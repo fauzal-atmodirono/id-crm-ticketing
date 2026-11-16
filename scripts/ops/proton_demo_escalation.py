@@ -33,10 +33,12 @@ F = "fauzal.atmodirono{}@devoteam.com"
 K = "komang.mertayasa{}@devoteam.com"
 
 # Fauzal = the front line who replies (in the demo: the PIC mailbox, Window B).
-# Komang = management who get reminders and CCs (in the room tomorrow).
+# Komang = management who get reminders and CCs (in the room tomorrow). His CC on
+# dept engineer is his PLAIN address: replies are matched to the exact address on
+# file, so this is what lets Komang send the PIC reply in segment 4.
 ROUTING = {
     "pic": {"department": "engineer", "pic_email": F.format(""),
-            "cc_emails": [K.format("+cc")], "escalation_manager_email": K.format("+tier2")},
+            "cc_emails": [K.format("")], "escalation_manager_email": K.format("+tier2")},
     "dealer": {"dealer": "petaling_jaya", "region": "central",
                "emails": [F.format("+cre"), F.format("+salesmgr"), K.format("+principal")],
                "contacts": {"cre": F.format("+cre"), "sales_aftersales_mgr": F.format("+salesmgr"),

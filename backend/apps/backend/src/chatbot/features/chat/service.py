@@ -51,8 +51,8 @@ from chatbot.features.chat.ports import (
     TicketingPort,
 )
 from chatbot.features.chat.prompts import AGENT_INSTRUCTION, build_agent_instruction
-from chatbot.features.contact_context.personal import BOOKING_LINE, has_facts
-from chatbot.features.contact_context.router import contact_view, instruction_for
+from chatbot.features.contact_context.personal import BOOKING_LINE
+from chatbot.features.contact_context.router import instruction_for
 from chatbot.features.metrics.events import build_turn_event
 from chatbot.features.metrics.mapping import CATEGORY_TO_DIVISION
 from chatbot.platform.metered_genai import (
@@ -582,10 +582,11 @@ class OrchestratorService:
             try:
                 ctx = await asyncio.wait_for(self._caller_context_lookup(phone), timeout=timeout)
                 paragraph = instruction_for(ctx)
-                view = contact_view(ctx)
-                if paragraph and view["match"] == "single" and has_facts(view["customers"][0]):
+                if paragraph:
                     # Every phone reaching here is trusted (signed webhook or
-                    # allowlisted persona -- _turn_caller_phone).
+                    # allowlisted persona -- _turn_caller_phone), whether or not
+                    # it matches a record: a new WhatsApp customer is writing
+                    # FROM that number, so asking for it is wasted (16 Nov).
                     trusted = phone
                     paragraph += " " + BOOKING_LINE
             except Exception as e:  # includes TimeoutError

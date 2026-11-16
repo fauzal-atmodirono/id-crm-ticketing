@@ -65,7 +65,8 @@ _CHAT_UNKNOWN = (
 )
 
 
-# /chat/turn + /voice/turn, recognised customer on a trusted number (R51):
+# /chat/turn + /voice/turn, any customer on a trusted number (R51; since 16 Nov
+# also a new or shared-number customer, who is writing FROM that number):
 # book_test_drive_tool is given the number server-side, so the model never
 # needs to ask for it -- and still never reads it out (PRIVACY_FLOOR).
 BOOKING_LINE = (

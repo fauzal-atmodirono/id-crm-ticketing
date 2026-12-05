@@ -184,13 +184,21 @@ async def ingest_voicemail(
         # the account has public media URLs on; it is the same URL the
         # recording-status path stores in the call-recording attributes.
         listen_url = recording_url if recording_url.endswith(".mp3") else f"{recording_url}.mp3"
+        # Task 17: with Twilio's copy deleted once archived, its link would go
+        # dead -- point at the CRM player instead. Flag off: byte-identical.
+        if settings.phone_recording_twilio_delete_enabled:
+            recording_line = "Recording: play it from the call recording on this conversation"
+        else:
+            recording_line = (
+                f"Recording: {listen_url} (playing the recording needs a Twilio console login)"
+            )
         note = (
             f"[Voicemail] {why}\n"
             f"Menu choice: {cat}\n"
             f"Language: {_LANGUAGE_LABEL.get(language, language)}\n"
             f"Caller: {from_number or 'unknown'}\n"
             f"Duration: {payload.get('RecordingDuration') or '?'} s\n"
-            f"Recording: {listen_url} (playing the recording needs a Twilio console login)\n"
+            f"{recording_line}\n"
             f"Attend after: {conv['attend_after']}"
         )
         await log_port.append_conversation_comment(ticket_id, note, "open")

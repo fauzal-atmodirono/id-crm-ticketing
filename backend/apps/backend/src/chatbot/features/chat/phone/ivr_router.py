@@ -361,10 +361,20 @@ class IvrRoutes:
         ticket_id = await ingest_voicemail(
             params, settings, self._log_port, language=lang, category=cat, reason=reason
         )
-        if ticket_id and settings.phone_recording_transcription_enabled:
+        # Archive-only counts too (Task 17): a voicemail that never reaches the
+        # archive keeps its Twilio copy, and its storage bill, forever.
+        if ticket_id and (
+            settings.phone_recording_transcription_enabled
+            or settings.phone_recording_archive_enabled
+        ):
             try:
                 await process_recording(
-                    settings, self._log_port, ticket_id, params["RecordingUrl"], params.get("CallSid", "")
+                    settings,
+                    self._log_port,
+                    ticket_id,
+                    params["RecordingUrl"],
+                    params.get("CallSid", ""),
+                    recording_sid=params.get("RecordingSid", ""),
                 )
             except Exception as e:
                 _log.error("phone_ivr_voicemail_transcription_failed", error=str(e))

@@ -589,13 +589,23 @@ class Settings(BaseSettings):
     # Copy the finished recording and its transcript to a bucket the TENANT
     # owns. Twilio is otherwise the only copy, which puts residency in
     # Twilio's region, makes PHONE_RECORDING_RETENTION_DAYS unenforceable
-    # (no delete adapter exists), and bills storage forever. Layout is
-    # <prefix>/<YYYY-MM-DD>/<CallSid>.<mp3|txt> -- date-partitioned so a GCS
-    # lifecycle rule can make retention real.
+    # (no delete adapter exists), and bills storage forever unless
+    # phone_recording_twilio_delete_enabled (below) removes Twilio's copy.
+    # Layout is <prefix>/<YYYY-MM-DD>/<CallSid>.<mp3|txt> -- date-partitioned
+    # so a GCS lifecycle rule can make retention real.
     phone_recording_archive_enabled: bool = False
     phone_recording_archive_bucket: str = ""
     phone_recording_archive_prefix: str = "proton-crm/call-recording"
     phone_recording_archive_format: str = "mp3"  # mp3 | wav
+    # Delete Twilio's copy of a recording once the archive above holds it, so
+    # Twilio stops billing monthly storage on a duplicate (Twilio's one-time
+    # per-minute recording charge is unaffected). ONLY after the archived
+    # object is read back with the downloaded size and this recording's SID
+    # in its metadata -- any doubt keeps the Twilio copy, because deleting is
+    # irreversible. Does nothing unless the archive is on. The backfill for
+    # recordings already on Twilio is a separate, explicit operator command:
+    # python -m chatbot.features.chat.phone.twilio_recording_cleanup [--apply]
+    phone_recording_twilio_delete_enabled: bool = False
     # Browser-softphone access tokens (Twilio Voice grant)
     twilio_api_key_sid: str = ""
     twilio_api_key_secret: str = ""

@@ -178,3 +178,94 @@ async def test_transcribe_audio_uses_the_glossary_prompt(settings):
     with patch("chatbot.features.chat.phone.recording_transcriber._transcribe_sync", new=_fake):
         assert await transcribe_audio(settings, b"audio") == "CUSTOMER: saya nak tanya pasal X70"
     assert "X70" in seen[0] and "[inaudible]" in seen[0]
+
+
+# --- Task 17: Twilio's copy goes once the audio is archived -------------------
+
+_RE = "RE" + "a" * 32
+_URL = f"https://api.twilio.com/2010-04-01/Accounts/AC1/Recordings/{_RE}"
+_T = "chatbot.features.chat.phone.recording_transcriber"
+
+
+def _archiving(settings, **extra):
+    return settings.model_copy(
+        update={
+            "phone_recording_archive_enabled": True,
+            "phone_recording_archive_bucket": "bucket-x",
+            "phone_recording_twilio_delete_enabled": True,
+            **extra,
+        }
+    )
+
+
+async def test_archived_recording_removes_twilio_copy(settings):
+    archive = AsyncMock(return_value={"audio": "gs://bucket-x/p/2026-12-01/CA1.mp3"})
+    remove = AsyncMock(return_value=True)
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio-bytes")), patch(
+        f"{_T}._transcribe_sync", return_value="CUSTOMER: hi"
+    ), patch(f"{_T}.archive_call", new=archive), patch(f"{_T}.remove_twilio_copy", new=remove):
+        assert await process_recording(
+            _archiving(settings), AsyncMock(), "42", _URL, "CA1", recording_sid=_RE
+        )
+    assert archive.await_args.kwargs["recording_sid"] == _RE
+    args = remove.await_args.args
+    assert args[1:] == (_RE, "p/2026-12-01/CA1.mp3", len(b"audio-bytes"))
+
+
+async def test_failed_archive_keeps_twilio_copy(settings):
+    remove = AsyncMock(return_value=True)
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio")), patch(
+        f"{_T}._transcribe_sync", return_value="CUSTOMER: hi"
+    ), patch(f"{_T}.archive_call", new=AsyncMock(return_value={})), patch(
+        f"{_T}.remove_twilio_copy", new=remove
+    ):
+        await process_recording(_archiving(settings), AsyncMock(), "42", _URL, "CA1", recording_sid=_RE)
+    remove.assert_not_awaited()
+
+
+async def test_transcript_only_archive_keeps_twilio_copy(settings):
+    remove = AsyncMock(return_value=True)
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio")), patch(
+        f"{_T}._transcribe_sync", return_value="CUSTOMER: hi"
+    ), patch(
+        f"{_T}.archive_call", new=AsyncMock(return_value={"transcript": "gs://bucket-x/p/d/CA1.txt"})
+    ), patch(f"{_T}.remove_twilio_copy", new=remove):
+        await process_recording(_archiving(settings), AsyncMock(), "42", _URL, "CA1", recording_sid=_RE)
+    remove.assert_not_awaited()
+
+
+async def test_failed_transcription_still_removes_twilio_copy_once_audio_archived(settings):
+    remove = AsyncMock(return_value=True)
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio")), patch(
+        f"{_T}._transcribe_sync", return_value=None
+    ), patch(
+        f"{_T}.archive_call", new=AsyncMock(return_value={"audio": "gs://bucket-x/p/d/CA1.mp3"})
+    ), patch(f"{_T}.remove_twilio_copy", new=remove):
+        await process_recording(_archiving(settings), AsyncMock(), "42", _URL, "CA1", recording_sid=_RE)
+    remove.assert_awaited_once()
+
+
+async def test_recording_sid_falls_back_to_url(settings):
+    remove = AsyncMock(return_value=True)
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio")), patch(
+        f"{_T}._transcribe_sync", return_value="x"
+    ), patch(
+        f"{_T}.archive_call", new=AsyncMock(return_value={"audio": "gs://bucket-x/p/d/CA1.mp3"})
+    ) as archive, patch(f"{_T}.remove_twilio_copy", new=remove):
+        await process_recording(_archiving(settings), AsyncMock(), "42", _URL, "CA1")
+    assert archive.await_args.kwargs["recording_sid"] == _RE
+    assert remove.await_args.args[1] == _RE
+
+
+async def test_redelivery_after_delete_leaves_archive_untouched(settings):
+    """Twilio redelivers `completed` after its copy is gone: the download
+    fails, so no audio is (re)written over the archive and nothing is deleted."""
+    remove = AsyncMock(return_value=True)
+    upload = patch("chatbot.features.chat.phone.recording_archive._upload_sync")
+    no_transcript = _archiving(settings, phone_recording_transcription_enabled=False)
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=None)), upload as up, patch(
+        f"{_T}.remove_twilio_copy", new=remove
+    ):
+        assert await process_recording(no_transcript, AsyncMock(), "42", _URL, "CA1", recording_sid=_RE) is False
+    up.assert_not_called()
+    remove.assert_not_awaited()

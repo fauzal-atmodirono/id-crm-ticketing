@@ -84,6 +84,7 @@ async def archive_call(
     transcript: str | None,
     when: datetime | None = None,
     conversation_id: str = "",
+    recording_sid: str = "",
 ) -> dict[str, str]:
     """Upload whatever we have. Returns {"audio": uri, "transcript": uri} for
     the parts that succeeded -- a partial result is deliberate: a transcript
@@ -93,6 +94,11 @@ async def archive_call(
     (`conversation_id`, `call_sid`). That metadata -- not anything stored in
     Chatwoot -- is what the call-recording player checks before it will play
     an object for a conversation (recording_access.py).
+
+    `recording_sid`, when given, is written as `recording_sid` metadata too:
+    it is what lets twilio_recording_cleanup.py prove the object holds THIS
+    recording before deleting Twilio's copy. Two recordings on one call share
+    `<CallSid>.mp3`, so the CallSid alone cannot prove it.
     """
     if not settings.phone_recording_archive_enabled:
         return {}
@@ -112,6 +118,8 @@ async def archive_call(
     meta = {"call_sid": call_sid}
     if conversation_id:
         meta["conversation_id"] = str(conversation_id)
+    if recording_sid:
+        meta["recording_sid"] = str(recording_sid)
 
     if audio:
         uri = await asyncio.to_thread(
@@ -138,6 +146,30 @@ async def archive_call(
     if out:
         _log.info("recording_archived", call_sid=call_sid, **out)
     return out
+
+
+def _read_sync(settings: Settings, object_name: str) -> tuple[int, dict[str, str]] | None:
+    """Blocking read of one archived object's size and custom metadata;
+    callers run it via asyncio.to_thread. None when missing or unreadable."""
+    try:
+        from google.cloud import storage  # noqa: PLC0415
+
+        client = storage.Client(project=settings.firestore_project_id or None)
+        blob = client.bucket(settings.phone_recording_archive_bucket).blob(object_name)
+        blob.reload()
+        return int(blob.size or 0), dict(blob.metadata or {})
+    except Exception as e:
+        _log.warning("recording_archive_read_failed", path=object_name, error=str(e))
+        return None
+
+
+async def read_archived_object(
+    settings: Settings, object_name: str
+) -> tuple[int, dict[str, str]] | None:
+    """`(size, metadata)` of an archived object as GCS has it NOW -- read
+    back rather than trusted from the upload's return value, because this is
+    the proof a recording is safe before Twilio's copy is deleted."""
+    return await asyncio.to_thread(_read_sync, settings, object_name)
 
 
 async def note_archive_locations(log_port: Any, ticket_id: str, uris: dict[str, str]) -> bool:

@@ -2377,6 +2377,7 @@ class ChatRouter:
                 ticket_id,
                 params.get("RecordingUrl", ""),
                 call_sid,
+                recording_sid=params.get("RecordingSid", ""),
             )
         return Response(status_code=200)
 

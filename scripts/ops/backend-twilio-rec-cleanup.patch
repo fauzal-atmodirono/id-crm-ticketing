@@ -1,5 +1,5 @@
 diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py b/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py
-index dfdb5402..5a801ff9 100644
+index dfdb5402..3be76cfd 100644
 --- a/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py
 +++ b/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py
 @@ -19,6 +19,7 @@ handled, return falsy", and wrap only the actual SDK call in try/except.
@@ -10,7 +10,7 @@ index dfdb5402..5a801ff9 100644
  from typing import TYPE_CHECKING, Any
  
  import structlog
-@@ -50,6 +51,10 @@ _log = structlog.get_logger(__name__)
+@@ -50,6 +51,15 @@ _log = structlog.get_logger(__name__)
  # timeout strictly shorter than the asyncio bound) is preserved.
  _TWILIO_HTTP_TIMEOUT_SECONDS = 2.5
  
@@ -18,10 +18,15 @@ index dfdb5402..5a801ff9 100644
 +# re-run backfill), which is the outcome delete_recording was asked for.
 +_HTTP_NOT_FOUND = 404
 +
++# Twilio's documented maximum is 1000 per page, and each page must arrive
++# within _TWILIO_HTTP_TIMEOUT_SECONDS; twilio-python otherwise sends
++# PageSize=limit. Smaller pages just mean more round trips.
++_RECORDING_PAGE_SIZE = 200
++
  
  class CallControl:
      def __init__(self, settings: Settings, client: Any | None = None) -> None:
-@@ -131,6 +136,56 @@ class CallControl:
+@@ -131,6 +141,78 @@ class CallControl:
              _log.error("call_recording_start_failed", call_sid=call_sid, error=str(e))
              return None
  
@@ -58,7 +63,11 @@ index dfdb5402..5a801ff9 100644
 +            return None
 +        try:
 +            items = await asyncio.to_thread(
-+                lambda: client.recordings.list(date_created_before=created_before, limit=limit)
++                lambda: client.recordings.list(
++                    date_created_before=created_before,
++                    limit=limit,
++                    page_size=min(limit, _RECORDING_PAGE_SIZE),
++                )
 +            )
 +        except Exception as e:
 +            _log.error("twilio_recording_list_failed", error=str(e))
@@ -74,6 +83,24 @@ index dfdb5402..5a801ff9 100644
 +                }
 +            )
 +        return out
++
++    async def count_call_recordings(self, call_sid: str) -> int | None:
++        """How many recordings Twilio has for one call, soft-deleted ones
++        included (they existed, so they are not proof of "only one"). None on
++        failure. Capped at 20 -- callers only ask "exactly one?"."""
++        client = self._twilio()
++        if client is None:
++            return None
++        try:
++            items = await asyncio.to_thread(
++                lambda: client.recordings.list(
++                    call_sid=call_sid, include_soft_deleted=True, limit=20, page_size=20
++                )
++            )
++            return len(items)
++        except Exception as e:
++            _log.error("twilio_recording_count_failed", call_sid=call_sid, error=str(e))
++            return None
 +
      # --- FIX-15: hold and transfer (see hold_transfer.py) -------------------
      # Same fail-open shape as above. None of these sit in the audio pump: they
@@ -106,10 +133,122 @@ index eac53a0c..e879e375 100644
              except Exception as e:
                  _log.error("phone_ivr_voicemail_transcription_failed", error=str(e))
 diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/recording_archive.py b/backend/apps/backend/src/chatbot/features/chat/phone/recording_archive.py
-index 7aedd818..867f68f5 100644
+index 7aedd818..f5ecec95 100644
 --- a/backend/apps/backend/src/chatbot/features/chat/phone/recording_archive.py
 +++ b/backend/apps/backend/src/chatbot/features/chat/phone/recording_archive.py
-@@ -84,6 +84,7 @@ async def archive_call(
+@@ -19,7 +19,10 @@ than documentary.
+ Named by **CallSid**, not a fixed `call-recording.mp3`: a constant filename
+ would have every call in a day overwrite the previous one, and the SID is the
+ same identifier Twilio, the Chatwoot conversation and the logs already use, so
+-a file traces back without a lookup table.
++a file traces back without a lookup table. When the recording SID is known, a
++SECOND recording of the same call is written as `<CallSid>-<RecordingSid>.*`
++instead of over the first (`_archive_audio`): Twilio's copy is deleted after
++archiving (twilio_recording_cleanup.py), so an overwrite would lose the first.
+ 
+ Fail-open, like everything on this path: a failed upload logs and returns None,
+ leaving the Twilio copy and the CRM note exactly as they were. This runs as a
+@@ -52,17 +55,28 @@ def object_path(prefix: str, call_sid: str, when: datetime, suffix: str) -> str:
+     return f"{prefix.strip('/')}/{day}/{call_sid}.{suffix}"
+ 
+ 
++class _ObjectExists(Exception):
++    """An `only_if_absent` upload found the name taken."""
++
++
+ def _upload_sync(
+     settings: Settings,
+     path: str,
+     data: bytes,
+     content_type: str,
+     metadata: dict[str, str] | None = None,
++    *,
++    only_if_absent: bool = False,
+ ) -> str | None:
+     """Blocking GCS upload; callers run it via asyncio.to_thread. Returns the
+     gs:// URI. `metadata` becomes the object's custom metadata -- set before
+-    the write, so the object never exists without it."""
++    the write, so the object never exists without it.
++
++    `only_if_absent` makes the write atomic-create (`if_generation_match=0`)
++    and raises `_ObjectExists` when the name is taken -- the one outcome that
++    is NOT swallowed, because the caller has to choose another name."""
+     try:
++        from google.api_core.exceptions import PreconditionFailed  # noqa: PLC0415
+         from google.cloud import storage  # noqa: PLC0415
+ 
+         client = storage.Client(project=settings.firestore_project_id or None)
+@@ -70,13 +84,68 @@ def _upload_sync(
+         blob = bucket.blob(path)
+         if metadata:
+             blob.metadata = dict(metadata)
+-        blob.upload_from_string(data, content_type=content_type)
++        try:
++            if only_if_absent:
++                blob.upload_from_string(data, content_type=content_type, if_generation_match=0)
++            else:
++                blob.upload_from_string(data, content_type=content_type)
++        except PreconditionFailed as e:
++            raise _ObjectExists(path) from e
+         return f"gs://{settings.phone_recording_archive_bucket}/{path}"
++    except _ObjectExists:
++        raise
+     except Exception as e:
+         _log.error("recording_archive_upload_failed", path=path, error=str(e))
+         return None
+ 
+ 
++async def _archive_audio(
++    settings: Settings,
++    call_sid: str,
++    recording_sid: str,
++    stamp: datetime,
++    audio: bytes,
++    meta: dict[str, str],
++) -> tuple[str, str | None]:
++    """Upload the audio without ever overwriting a DIFFERENT recording.
++
++    Returns `(object key, uri)`, where the key (`<CallSid>` or
++    `<CallSid>-<RecordingSid>`) also names the transcript. Review fix
++    (Critical 1): with Twilio's copy deleted after archiving, overwriting
++    `<CallSid>.mp3` with a second recording of the same call would leave the
++    first one nowhere. So the first recording of a call takes `<CallSid>`
++    (an atomic create); a later one finding that name held by another -- or an
++    unknown -- recording takes `<CallSid>-<RecordingSid>`. The same recording
++    redelivered finds its own object and reuses it.
++    """
++    prefix = settings.phone_recording_archive_prefix
++    fmt = settings.phone_recording_archive_format
++    content_type = f"audio/{'mpeg' if fmt == 'mp3' else fmt}"
++    path = object_path(prefix, call_sid, stamp, fmt)
++    try:
++        uri = await asyncio.to_thread(
++            _upload_sync, settings, path, audio, content_type, metadata=meta, only_if_absent=True
++        )
++        return call_sid, uri
++    except _ObjectExists:
++        pass
++    existing = await asyncio.to_thread(_read_sync, settings, path)
++    if existing is not None and existing[1].get("recording_sid") == recording_sid:
++        _log.info("recording_archive_already_present", call_sid=call_sid, path=path)
++        return call_sid, f"gs://{settings.phone_recording_archive_bucket}/{path}"
++    key = f"{call_sid}-{recording_sid}"
++    _log.info("recording_archive_second_recording_on_call", call_sid=call_sid, key=key)
++    uri = await asyncio.to_thread(
++        _upload_sync,
++        settings,
++        object_path(prefix, key, stamp, fmt),
++        audio,
++        content_type,
++        metadata=meta,
++    )
++    return key, uri
++
++
+ async def archive_call(
+     settings: Settings,
+     call_sid: str,
+@@ -84,6 +153,7 @@ async def archive_call(
      transcript: str | None,
      when: datetime | None = None,
      conversation_id: str = "",
@@ -117,7 +256,7 @@ index 7aedd818..867f68f5 100644
  ) -> dict[str, str]:
      """Upload whatever we have. Returns {"audio": uri, "transcript": uri} for
      the parts that succeeded -- a partial result is deliberate: a transcript
-@@ -93,6 +94,11 @@ async def archive_call(
+@@ -93,6 +163,11 @@ async def archive_call(
      (`conversation_id`, `call_sid`). That metadata -- not anything stored in
      Chatwoot -- is what the call-recording player checks before it will play
      an object for a conversation (recording_access.py).
@@ -129,16 +268,33 @@ index 7aedd818..867f68f5 100644
      """
      if not settings.phone_recording_archive_enabled:
          return {}
-@@ -112,6 +118,8 @@ async def archive_call(
+@@ -112,8 +187,15 @@ async def archive_call(
      meta = {"call_sid": call_sid}
      if conversation_id:
          meta["conversation_id"] = str(conversation_id)
 +    if recording_sid:
 +        meta["recording_sid"] = str(recording_sid)
  
-     if audio:
+-    if audio:
++    key = call_sid
++    if audio and recording_sid:
++        key, uri = await _archive_audio(settings, call_sid, recording_sid, stamp, audio, meta)
++        if uri:
++            out["audio"] = uri
++    elif audio:
          uri = await asyncio.to_thread(
-@@ -140,6 +148,30 @@ async def archive_call(
+             _upload_sync,
+             settings,
+@@ -128,7 +210,7 @@ async def archive_call(
+         uri = await asyncio.to_thread(
+             _upload_sync,
+             settings,
+-            object_path(prefix, call_sid, stamp, "txt"),
++            object_path(prefix, key, stamp, "txt"),
+             transcript.encode("utf-8"),
+             "text/plain; charset=utf-8",
+             metadata=meta,
+@@ -140,6 +222,30 @@ async def archive_call(
      return out
  
  
@@ -221,10 +377,10 @@ index 1681e95b..48ee7b69 100644
      return wrote
 diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/twilio_recording_cleanup.py b/backend/apps/backend/src/chatbot/features/chat/phone/twilio_recording_cleanup.py
 new file mode 100644
-index 00000000..70c5a440
+index 00000000..c57cb0dd
 --- /dev/null
 +++ b/backend/apps/backend/src/chatbot/features/chat/phone/twilio_recording_cleanup.py
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,254 @@
 +"""Delete Twilio's copy of a call recording once Cloud Storage holds it.
 +
 +**Why.** Twilio records every call (and every voicemail `<Record>`), and
@@ -360,7 +516,9 @@ index 00000000..70c5a440
 +        name = str(blob.name)
 +        if not name.endswith(suffix):
 +            continue
-+        call_sid = name.rsplit("/", 1)[-1][: -len(suffix)]
++        # `<CallSid>` or, for a later recording of the same call,
++        # `<CallSid>-<RecordingSid>` (recording_archive._archive_audio).
++        call_sid = name.rsplit("/", 1)[-1][: -len(suffix)].split("-", 1)[0]
 +        out.setdefault(call_sid, []).append(
 +            {
 +                "name": name,
@@ -371,12 +529,28 @@ index 00000000..70c5a440
 +    return out
 +
 +
-+def _proven(rec: dict[str, str], objects: list[dict[str, Any]], twilio_count: int) -> bool:
-+    """Is this Twilio recording provably held by one of the call's objects?"""
++async def _proven(
++    rec: dict[str, str],
++    objects: list[dict[str, Any]],
++    listed_for_call: int,
++    control: CallControl,
++) -> bool:
++    """Is this Twilio recording provably held by one of the call's objects?
++
++    Tagged proof: an object whose `recording_sid` metadata names it. Legacy
++    proof (objects archived before the tag existed): the call's only object,
++    and the call's only recording -- counted by TWILIO for the whole call
++    (review fix), not from the listed page, which is cut by age and limit and
++    misses soft-deleted recordings."""
 +    if any(o["size"] > 0 and o["recording_sid"] == rec["sid"] for o in objects):
 +        return True
-+    legacy = [o for o in objects if not o["recording_sid"]]
-+    return twilio_count == 1 and len(objects) == 1 and len(legacy) == 1 and legacy[0]["size"] > 0
++    legacy_candidate = (
++        listed_for_call == 1
++        and len(objects) == 1
++        and not objects[0]["recording_sid"]
++        and objects[0]["size"] > 0
++    )
++    return legacy_candidate and await control.count_call_recordings(rec["call_sid"]) == 1
 +
 +
 +async def backfill(
@@ -416,8 +590,8 @@ index 00000000..70c5a440
 +        if not any(o["size"] > 0 for o in objects):
 +            counts["not_archived"] += 1
 +            continue
-+        if not _RECORDING_SID.match(rec["sid"]) or not _proven(
-+            rec, objects, per_call[rec["call_sid"]]
++        if not _RECORDING_SID.match(rec["sid"]) or not await _proven(
++            rec, objects, per_call[rec["call_sid"]], control
 +        ):
 +            counts["ambiguous"] += 1
 +            continue
@@ -462,17 +636,26 @@ index 00000000..70c5a440
 +if __name__ == "__main__":
 +    raise SystemExit(main())
 diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/voicemail_ingest.py b/backend/apps/backend/src/chatbot/features/chat/phone/voicemail_ingest.py
-index 74e844f4..3174cc13 100644
+index 74e844f4..3abd1dad 100644
 --- a/backend/apps/backend/src/chatbot/features/chat/phone/voicemail_ingest.py
 +++ b/backend/apps/backend/src/chatbot/features/chat/phone/voicemail_ingest.py
-@@ -184,13 +184,21 @@ async def ingest_voicemail(
+@@ -184,13 +184,30 @@ async def ingest_voicemail(
          # the account has public media URLs on; it is the same URL the
          # recording-status path stores in the call-recording attributes.
          listen_url = recording_url if recording_url.endswith(".mp3") else f"{recording_url}.mp3"
-+        # Task 17: with Twilio's copy deleted once archived, its link would go
-+        # dead -- point at the CRM player instead. Flag off: byte-identical.
-+        if settings.phone_recording_twilio_delete_enabled:
-+            recording_line = "Recording: play it from the call recording on this conversation"
++        # Task 17: with Twilio's copy deleted once archived, the CRM player is
++        # where to listen. The Twilio link stays as the fallback until then --
++        # and for good if archiving fails, when Twilio's copy is kept (review
++        # fix, Important 2). Deletion needs the archive, so the archive flag
++        # gates the wording too. Either flag off: byte-identical to before.
++        if (
++            settings.phone_recording_twilio_delete_enabled
++            and settings.phone_recording_archive_enabled
++        ):
++            recording_line = (
++                "Recording: play it from the call recording on this conversation. "
++                f"Until it is archived: {listen_url} (needs a Twilio console login)"
++            )
 +        else:
 +            recording_line = (
 +                f"Recording: {listen_url} (playing the recording needs a Twilio console login)"

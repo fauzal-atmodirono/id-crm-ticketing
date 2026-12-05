@@ -184,10 +184,19 @@ async def ingest_voicemail(
         # the account has public media URLs on; it is the same URL the
         # recording-status path stores in the call-recording attributes.
         listen_url = recording_url if recording_url.endswith(".mp3") else f"{recording_url}.mp3"
-        # Task 17: with Twilio's copy deleted once archived, its link would go
-        # dead -- point at the CRM player instead. Flag off: byte-identical.
-        if settings.phone_recording_twilio_delete_enabled:
-            recording_line = "Recording: play it from the call recording on this conversation"
+        # Task 17: with Twilio's copy deleted once archived, the CRM player is
+        # where to listen. The Twilio link stays as the fallback until then --
+        # and for good if archiving fails, when Twilio's copy is kept (review
+        # fix, Important 2). Deletion needs the archive, so the archive flag
+        # gates the wording too. Either flag off: byte-identical to before.
+        if (
+            settings.phone_recording_twilio_delete_enabled
+            and settings.phone_recording_archive_enabled
+        ):
+            recording_line = (
+                "Recording: play it from the call recording on this conversation. "
+                f"Until it is archived: {listen_url} (needs a Twilio console login)"
+            )
         else:
             recording_line = (
                 f"Recording: {listen_url} (playing the recording needs a Twilio console login)"

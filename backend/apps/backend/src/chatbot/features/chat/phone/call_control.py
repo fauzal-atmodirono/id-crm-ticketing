@@ -55,6 +55,11 @@ _TWILIO_HTTP_TIMEOUT_SECONDS = 2.5
 # re-run backfill), which is the outcome delete_recording was asked for.
 _HTTP_NOT_FOUND = 404
 
+# Twilio's documented maximum is 1000 per page, and each page must arrive
+# within _TWILIO_HTTP_TIMEOUT_SECONDS; twilio-python otherwise sends
+# PageSize=limit. Smaller pages just mean more round trips.
+_RECORDING_PAGE_SIZE = 200
+
 
 class CallControl:
     def __init__(self, settings: Settings, client: Any | None = None) -> None:
@@ -169,7 +174,11 @@ class CallControl:
             return None
         try:
             items = await asyncio.to_thread(
-                lambda: client.recordings.list(date_created_before=created_before, limit=limit)
+                lambda: client.recordings.list(
+                    date_created_before=created_before,
+                    limit=limit,
+                    page_size=min(limit, _RECORDING_PAGE_SIZE),
+                )
             )
         except Exception as e:
             _log.error("twilio_recording_list_failed", error=str(e))
@@ -185,6 +194,24 @@ class CallControl:
                 }
             )
         return out
+
+    async def count_call_recordings(self, call_sid: str) -> int | None:
+        """How many recordings Twilio has for one call, soft-deleted ones
+        included (they existed, so they are not proof of "only one"). None on
+        failure. Capped at 20 -- callers only ask "exactly one?"."""
+        client = self._twilio()
+        if client is None:
+            return None
+        try:
+            items = await asyncio.to_thread(
+                lambda: client.recordings.list(
+                    call_sid=call_sid, include_soft_deleted=True, limit=20, page_size=20
+                )
+            )
+            return len(items)
+        except Exception as e:
+            _log.error("twilio_recording_count_failed", call_sid=call_sid, error=str(e))
+            return None
 
     # --- FIX-15: hold and transfer (see hold_transfer.py) -------------------
     # Same fail-open shape as above. None of these sit in the audio pump: they

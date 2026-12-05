@@ -217,7 +217,8 @@ async def test_list_recordings_maps_sid_call_sid_and_date(settings):
     out = await cc.list_recordings(cutoff, 50)
 
     assert out == [{"sid": _RE, "call_sid": "CA1", "date_created": "2026-11-20T03:04:05+00:00"}]
-    assert recs.list_kwargs == {"date_created_before": cutoff, "limit": 50}
+    assert recs.list_kwargs["date_created_before"] == cutoff
+    assert recs.list_kwargs["limit"] == 50
 
 
 async def test_list_recordings_returns_none_on_error(settings):
@@ -225,3 +226,28 @@ async def test_list_recordings_returns_none_on_error(settings):
 
     cc = CallControl(settings, client=_FakeTwilioRecordings(_FakeRecordings(raises=RuntimeError("x"))))
     assert await cc.list_recordings(datetime(2026, 12, 5, tzinfo=UTC), 50) is None
+
+
+async def test_count_call_recordings_includes_soft_deleted(settings):
+    items = [type("R", (), {"sid": _RE, "call_sid": "CA1", "date_created": None})()] * 2
+    recs = _FakeRecordings(items=items)
+    cc = CallControl(settings, client=_FakeTwilioRecordings(recs))
+    assert await cc.count_call_recordings("CA1") == 2
+    assert recs.list_kwargs["call_sid"] == "CA1"
+    assert recs.list_kwargs["include_soft_deleted"] is True
+
+
+async def test_count_call_recordings_returns_none_on_error(settings):
+    cc = CallControl(settings, client=_FakeTwilioRecordings(_FakeRecordings(raises=RuntimeError("x"))))
+    assert await cc.count_call_recordings("CA1") is None
+
+
+async def test_list_recordings_pages_within_twilio_maximum(settings):
+    """Review fix: twilio-python sends PageSize=limit when only limit is
+    given; Twilio's documented page maximum is 1000."""
+    from datetime import UTC, datetime
+
+    recs = _FakeRecordings(items=[])
+    cc = CallControl(settings, client=_FakeTwilioRecordings(recs))
+    await cc.list_recordings(datetime(2026, 12, 5, tzinfo=UTC), 5000)
+    assert recs.list_kwargs["page_size"] <= 1000

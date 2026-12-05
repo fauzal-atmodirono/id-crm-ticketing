@@ -133,7 +133,9 @@ def _list_archived_audio_sync(settings: Settings) -> dict[str, list[dict[str, An
         name = str(blob.name)
         if not name.endswith(suffix):
             continue
-        call_sid = name.rsplit("/", 1)[-1][: -len(suffix)]
+        # `<CallSid>` or, for a later recording of the same call,
+        # `<CallSid>-<RecordingSid>` (recording_archive._archive_audio).
+        call_sid = name.rsplit("/", 1)[-1][: -len(suffix)].split("-", 1)[0]
         out.setdefault(call_sid, []).append(
             {
                 "name": name,
@@ -144,12 +146,28 @@ def _list_archived_audio_sync(settings: Settings) -> dict[str, list[dict[str, An
     return out
 
 
-def _proven(rec: dict[str, str], objects: list[dict[str, Any]], twilio_count: int) -> bool:
-    """Is this Twilio recording provably held by one of the call's objects?"""
+async def _proven(
+    rec: dict[str, str],
+    objects: list[dict[str, Any]],
+    listed_for_call: int,
+    control: CallControl,
+) -> bool:
+    """Is this Twilio recording provably held by one of the call's objects?
+
+    Tagged proof: an object whose `recording_sid` metadata names it. Legacy
+    proof (objects archived before the tag existed): the call's only object,
+    and the call's only recording -- counted by TWILIO for the whole call
+    (review fix), not from the listed page, which is cut by age and limit and
+    misses soft-deleted recordings."""
     if any(o["size"] > 0 and o["recording_sid"] == rec["sid"] for o in objects):
         return True
-    legacy = [o for o in objects if not o["recording_sid"]]
-    return twilio_count == 1 and len(objects) == 1 and len(legacy) == 1 and legacy[0]["size"] > 0
+    legacy_candidate = (
+        listed_for_call == 1
+        and len(objects) == 1
+        and not objects[0]["recording_sid"]
+        and objects[0]["size"] > 0
+    )
+    return legacy_candidate and await control.count_call_recordings(rec["call_sid"]) == 1
 
 
 async def backfill(
@@ -189,8 +207,8 @@ async def backfill(
         if not any(o["size"] > 0 for o in objects):
             counts["not_archived"] += 1
             continue
-        if not _RECORDING_SID.match(rec["sid"]) or not _proven(
-            rec, objects, per_call[rec["call_sid"]]
+        if not _RECORDING_SID.match(rec["sid"]) or not await _proven(
+            rec, objects, per_call[rec["call_sid"]], control
         ):
             counts["ambiguous"] += 1
             continue

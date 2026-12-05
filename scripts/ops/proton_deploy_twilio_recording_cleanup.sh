@@ -34,9 +34,9 @@
 # No secret value is ever printed.
 set -euo pipefail
 MODE="${1:---dry-run}"
-D=/opt/platform/deploy
-BK=/backups/predeploy-twilio-rec-cleanup-20261206
-SRC=/tmp
+D="${PLATFORM_DEPLOY_DIR:-/opt/platform/deploy}"
+BK="${DEPLOY_BACKUP_DIR:-/backups/predeploy-twilio-rec-cleanup-20261206}"
+SRC="${DEPLOY_SRC_DIR:-/tmp}"
 P=backend-twilio-rec-cleanup.patch
 NEW=platform-backend:proton-twilio-rec-cleanup
 PRE=platform-backend:pre-twilio-rec-cleanup
@@ -64,11 +64,14 @@ applied_in_container() {
 flags() {
   docker exec proton-backend python -c "from chatbot.platform.config import get_settings as g;s=g();print('archive_enabled=%s bucket_set=%s twilio_delete_enabled=%s twilio_creds_set=%s'%(s.phone_recording_archive_enabled,bool(s.phone_recording_archive_bucket),s.phone_recording_twilio_delete_enabled,bool(s.twilio_account_sid and s.twilio_auth_token)))"
 }
+# The shared `latest` tag is put back whatever `up` does (review fix): left
+# on proton's image, aeon360 would pick it up on its next `up`.
 recreate_on() {
-  local saved; saved=$(docker image inspect -f '{{.Id}}' platform-backend:latest)
+  local saved rc=0; saved=$(docker image inspect -f '{{.Id}}' platform-backend:latest)
   docker tag "$1" platform-backend:latest
-  $C up -d --no-build --force-recreate backend 2>&1 | tail -1
+  $C up -d --no-build --force-recreate backend 2>&1 | tail -1 || rc=$?
   docker tag "$saved" platform-backend:latest
+  [ "$rc" -eq 0 ] || { echo "FAIL: compose up (latest restored)"; return "$rc"; }
   docker tag "$1" platform-backend:proton-demo
 }
 # $1 = workdir, $2 = extra patch flags. Copies each existing file out of the
@@ -115,11 +118,14 @@ case "$MODE" in
   W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
   patch_tree "$W" "" >/dev/null
   { echo "FROM $PRE"; for rel in $FILES $NEW_FILES; do echo "COPY backend/apps/backend/src/chatbot/$rel $PK/$rel"; done; } > "$W/Dockerfile"
-  docker build -q -t "$NEW" "$W" >/dev/null && echo "ok: built $NEW"
+  docker build -q -t "$NEW" "$W" >/dev/null || { echo "FAIL: build $NEW (nothing deployed)"; exit 1; }
+  echo "ok: built $NEW"
+  recreate_on "$NEW" || { echo "run --rollback to return to $PRE"; exit 1; }
+  backend_healthy || { echo "run --rollback to return to $PRE"; exit 1; }
   touch "$BK/applied"
-  recreate_on "$NEW"; backend_healthy
   echo "in container: $(applied_in_container) (expect >= 1)"
-  docker exec proton-backend python -c "import $CLEANUP" && echo "ok: cleanup module imports"
+  docker exec proton-backend python -c "import $CLEANUP" || { echo "FAIL: cleanup module does not import; run --rollback"; exit 1; }
+  echo "ok: cleanup module imports"
   echo "flags now: $(flags) (twilio_delete_enabled stays False until you set it)"
   echo "tracebacks: backend=$(docker logs proton-backend 2>&1 | grep -c Traceback || true)"
   echo "==> APPLY DONE — next: --backfill-dry-run";;
@@ -127,7 +133,8 @@ case "$MODE" in
   # After editing proton.env: re-create the backend on the new image so the
   # env is re-read.
   [ -e "$BK/applied" ] || { echo "not applied yet; run --apply first"; exit 1; }
-  recreate_on "$NEW"; backend_healthy
+  recreate_on "$NEW" || exit 1
+  backend_healthy || exit 1
   echo "flags now: $(flags)"
   echo "==> RECREATED — make one test call, then: docker logs --since 15m proton-backend | grep -E 'twilio_recording_(deleted|delete_skipped)'";;
 --backfill-dry-run)

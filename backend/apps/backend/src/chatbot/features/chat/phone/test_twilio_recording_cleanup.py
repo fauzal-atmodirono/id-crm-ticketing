@@ -43,10 +43,13 @@ def settings():
     )
 
 
-def _control(deleted: bool = True, listed: list | None = None) -> AsyncMock:
+def _control(
+    deleted: bool = True, listed: list | None = None, per_call: int | None = 1
+) -> AsyncMock:
     control = AsyncMock()
     control.delete_recording = AsyncMock(return_value=deleted)
     control.list_recordings = AsyncMock(return_value=listed if listed is not None else [])
+    control.count_call_recordings = AsyncMock(return_value=per_call)
     return control
 
 
@@ -290,3 +293,176 @@ def test_backfill_main_defaults_to_dry_run(capsys):
         assert cleanup.main([]) == 0
     kwargs = run.await_args.kwargs
     assert (kwargs["apply"], kwargs["older_than_hours"], kwargs["limit"]) == (False, 24, 5000)
+
+
+# --- Review fix (Critical 1): two recordings on one call, processed in turn ----
+# The metadata check alone protects only "second upload, then first check".
+# In the normal order -- A archived + verified + deleted, THEN B arrives -- B
+# overwrote `<CallSid>.mp3` and A existed nowhere. The archive must never
+# overwrite an object that holds a different recording.
+
+
+class _GcsStore:
+    """In-memory GCS: names -> (bytes, metadata), honouring if_generation_match=0."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, tuple[bytes, dict[str, str]]] = {}
+
+    def client_class(self):
+        store = self
+
+        class _Blob:
+            def __init__(self, name: str) -> None:
+                self.name, self.metadata, self.size = name, None, None
+
+            def upload_from_string(self, data, content_type, if_generation_match=None):
+                from google.api_core.exceptions import PreconditionFailed
+
+                if if_generation_match == 0 and self.name in store.objects:
+                    raise PreconditionFailed("exists")
+                store.objects[self.name] = (bytes(data), dict(self.metadata or {}))
+
+            def reload(self):
+                from google.api_core.exceptions import NotFound
+
+                if self.name not in store.objects:
+                    raise NotFound(self.name)
+                data, meta = store.objects[self.name]
+                self.size, self.metadata = len(data), dict(meta)
+
+        class _Bucket:
+            def blob(self, name):
+                return _Blob(name)
+
+        class _Client:
+            def __init__(self, project=None):
+                pass
+
+            def bucket(self, name):
+                return _Bucket()
+
+        return _Client
+
+
+async def test_two_recordings_on_one_call_processed_in_turn_both_survive(settings):
+    from chatbot.features.chat.phone.recording_transcriber import process_recording
+
+    store = _GcsStore()
+    twilio = {_RE: b"first-recording-audio", _RE2: b"second-recording!"}
+    deleted: list[str] = []
+
+    class _Twilio:
+        def __init__(self, *_a, **_k) -> None:
+            pass
+
+        async def delete_recording(self, sid: str) -> bool:
+            deleted.append(sid)
+            twilio.pop(sid, None)
+            return True
+
+    async def _fetch(_settings, url):
+        return twilio.get(recording_sid_from_url(url))
+
+    s = settings.model_copy(update={"phone_recording_transcription_enabled": False})
+    base = "https://api.twilio.com/2010-04-01/Accounts/AC1/Recordings/"
+    originals = dict(twilio)
+    with (
+        patch("google.cloud.storage.Client", store.client_class()),
+        patch("chatbot.features.chat.phone.recording_transcriber.fetch_recording", new=_fetch),
+        patch.object(cleanup, "CallControl", _Twilio),
+    ):
+        await process_recording(s, AsyncMock(), "42", base + _RE, "CA1", recording_sid=_RE)
+        await process_recording(s, AsyncMock(), "42", base + _RE2, "CA1", recording_sid=_RE2)
+
+    for sid, audio in originals.items():
+        in_gcs = any(
+            meta.get("recording_sid") == sid and data == audio
+            for data, meta in store.objects.values()
+        )
+        assert sid in twilio or in_gcs, f"{sid} exists nowhere"
+    assert set(deleted) == {_RE, _RE2}  # both were provably archived, so both went
+
+
+async def test_redelivered_recording_is_not_archived_twice(settings):
+    """The same recording redelivered (before Twilio's copy went) finds its
+    own object and does not write a second one."""
+    from chatbot.features.chat.phone.recording_transcriber import process_recording
+
+    store = _GcsStore()
+    s = settings.model_copy(
+        update={
+            "phone_recording_transcription_enabled": False,
+            "phone_recording_twilio_delete_enabled": False,
+        }
+    )
+    url = f"https://api.twilio.com/2010-04-01/Accounts/AC1/Recordings/{_RE}"
+    with (
+        patch("google.cloud.storage.Client", store.client_class()),
+        patch(
+            "chatbot.features.chat.phone.recording_transcriber.fetch_recording",
+            new=AsyncMock(return_value=b"audio"),
+        ),
+    ):
+        await process_recording(s, AsyncMock(), "42", url, "CA1", recording_sid=_RE)
+        await process_recording(s, AsyncMock(), "42", url, "CA1", recording_sid=_RE)
+    assert [n for n in store.objects if n.endswith(".mp3")] == [
+        n for n in store.objects if n.endswith("/CA1.mp3")
+    ]
+    assert len(store.objects) == 1
+
+
+def test_list_archived_audio_reads_call_sid_from_suffixed_name(settings):
+    """A second recording on a call is archived as `<CallSid>-<RecordingSid>`."""
+
+    class _Blob:
+        def __init__(self, name, size, metadata):
+            self.name, self.size, self.metadata = name, size, metadata
+
+    blobs = [
+        _Blob(f"proton-crm/call-recording/2026-11-20/CA1-{_RE2}.mp3", 5, {"recording_sid": _RE2})
+    ]
+
+    class _Client:
+        def __init__(self, project=None):
+            pass
+
+        def list_blobs(self, bucket, prefix):
+            return blobs
+
+    with patch("google.cloud.storage.Client", _Client):
+        out = cleanup._list_archived_audio_sync(settings)
+    assert out == {"CA1": [{"name": blobs[0].name, "size": 5, "recording_sid": _RE2}]}
+
+
+async def test_backfill_legacy_proof_checks_the_calls_full_recording_count(settings):
+    """Review fix: the listed recordings are cut by age and limit, so a call
+    whose other recording is newer than the cutoff (or already soft-deleted)
+    looks like a one-recording call. Twilio's own count for the call decides."""
+    control = _control(listed=[_rec(_RE, "CA1")], per_call=2)
+    out = await backfill(
+        settings, apply=True, control=control, archived={"CA1": [_obj("CA1")]}, now=_NOW
+    )
+    control.count_call_recordings.assert_awaited_once_with("CA1")
+    assert out["ambiguous"] == 1
+    control.delete_recording.assert_not_awaited()
+
+
+async def test_backfill_legacy_proof_keeps_when_count_unknown(settings):
+    control = _control(listed=[_rec(_RE, "CA1")], per_call=None)
+    out = await backfill(
+        settings, apply=True, control=control, archived={"CA1": [_obj("CA1")]}, now=_NOW
+    )
+    assert out["ambiguous"] == 1
+    control.delete_recording.assert_not_awaited()
+
+
+async def test_backfill_tagged_proof_needs_no_count(settings):
+    control = _control(listed=[_rec(_RE, "CA1")], per_call=5)
+    await backfill(
+        settings,
+        apply=False,
+        control=control,
+        archived={"CA1": [_obj("CA1", recording_sid=_RE)]},
+        now=_NOW,
+    )
+    control.count_call_recordings.assert_not_awaited()

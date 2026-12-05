@@ -1,0 +1,533 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py b/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py
+index dfdb5402..5a801ff9 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py
+@@ -19,6 +19,7 @@ handled, return falsy", and wrap only the actual SDK call in try/except.
+ from __future__ import annotations
+ 
+ import asyncio
++from datetime import datetime
+ from typing import TYPE_CHECKING, Any
+ 
+ import structlog
+@@ -50,6 +51,10 @@ _log = structlog.get_logger(__name__)
+ # timeout strictly shorter than the asyncio bound) is preserved.
+ _TWILIO_HTTP_TIMEOUT_SECONDS = 2.5
+ 
++# A recording Twilio no longer has: already deleted (a redelivered callback, a
++# re-run backfill), which is the outcome delete_recording was asked for.
++_HTTP_NOT_FOUND = 404
++
+ 
+ class CallControl:
+     def __init__(self, settings: Settings, client: Any | None = None) -> None:
+@@ -131,6 +136,56 @@ class CallControl:
+             _log.error("call_recording_start_failed", call_sid=call_sid, error=str(e))
+             return None
+ 
++    # --- Task 17: Twilio's copy of a recording, once it is archived ---------
++    # Post-call only (recording-status background task, or the operator's
++    # backfill), never in the audio pump. The decision to delete lives in
++    # twilio_recording_cleanup.py; these are just the two REST calls.
++
++    async def delete_recording(self, recording_sid: str) -> bool:
++        """Delete one recording from Twilio. True when it is gone -- deleted
++        now, or already gone (404), which is what a redelivered callback or a
++        re-run backfill meets. False on any other failure. Never raises."""
++        client = self._twilio()
++        if client is None:
++            return False
++        try:
++            await asyncio.to_thread(lambda: client.recordings(recording_sid).delete())
++            return True
++        except Exception as e:
++            if getattr(e, "status", None) == _HTTP_NOT_FOUND:
++                _log.info("twilio_recording_already_gone", recording_sid=recording_sid)
++                return True
++            _log.error("twilio_recording_delete_failed", recording_sid=recording_sid, error=str(e))
++            return False
++
++    async def list_recordings(
++        self, created_before: datetime, limit: int
++    ) -> list[dict[str, str]] | None:
++        """Recordings created before `created_before`, as `{sid, call_sid,
++        date_created}` with the date in ISO 8601. None on failure, so a
++        caller can tell "Twilio has none" from "could not ask"."""
++        client = self._twilio()
++        if client is None:
++            return None
++        try:
++            items = await asyncio.to_thread(
++                lambda: client.recordings.list(date_created_before=created_before, limit=limit)
++            )
++        except Exception as e:
++            _log.error("twilio_recording_list_failed", error=str(e))
++            return None
++        out: list[dict[str, str]] = []
++        for rec in items:
++            created = getattr(rec, "date_created", None)
++            out.append(
++                {
++                    "sid": str(rec.sid),
++                    "call_sid": str(getattr(rec, "call_sid", "") or ""),
++                    "date_created": created.isoformat() if created else "",
++                }
++            )
++        return out
++
+     # --- FIX-15: hold and transfer (see hold_transfer.py) -------------------
+     # Same fail-open shape as above. None of these sit in the audio pump: they
+     # run from an agent's button press or a Twilio webhook.
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/ivr_router.py b/backend/apps/backend/src/chatbot/features/chat/phone/ivr_router.py
+index eac53a0c..e879e375 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/ivr_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/ivr_router.py
+@@ -361,10 +361,20 @@ class IvrRoutes:
+         ticket_id = await ingest_voicemail(
+             params, settings, self._log_port, language=lang, category=cat, reason=reason
+         )
+-        if ticket_id and settings.phone_recording_transcription_enabled:
++        # Archive-only counts too (Task 17): a voicemail that never reaches the
++        # archive keeps its Twilio copy, and its storage bill, forever.
++        if ticket_id and (
++            settings.phone_recording_transcription_enabled
++            or settings.phone_recording_archive_enabled
++        ):
+             try:
+                 await process_recording(
+-                    settings, self._log_port, ticket_id, params["RecordingUrl"], params.get("CallSid", "")
++                    settings,
++                    self._log_port,
++                    ticket_id,
++                    params["RecordingUrl"],
++                    params.get("CallSid", ""),
++                    recording_sid=params.get("RecordingSid", ""),
+                 )
+             except Exception as e:
+                 _log.error("phone_ivr_voicemail_transcription_failed", error=str(e))
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/recording_archive.py b/backend/apps/backend/src/chatbot/features/chat/phone/recording_archive.py
+index 7aedd818..867f68f5 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/recording_archive.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/recording_archive.py
+@@ -84,6 +84,7 @@ async def archive_call(
+     transcript: str | None,
+     when: datetime | None = None,
+     conversation_id: str = "",
++    recording_sid: str = "",
+ ) -> dict[str, str]:
+     """Upload whatever we have. Returns {"audio": uri, "transcript": uri} for
+     the parts that succeeded -- a partial result is deliberate: a transcript
+@@ -93,6 +94,11 @@ async def archive_call(
+     (`conversation_id`, `call_sid`). That metadata -- not anything stored in
+     Chatwoot -- is what the call-recording player checks before it will play
+     an object for a conversation (recording_access.py).
++
++    `recording_sid`, when given, is written as `recording_sid` metadata too:
++    it is what lets twilio_recording_cleanup.py prove the object holds THIS
++    recording before deleting Twilio's copy. Two recordings on one call share
++    `<CallSid>.mp3`, so the CallSid alone cannot prove it.
+     """
+     if not settings.phone_recording_archive_enabled:
+         return {}
+@@ -112,6 +118,8 @@ async def archive_call(
+     meta = {"call_sid": call_sid}
+     if conversation_id:
+         meta["conversation_id"] = str(conversation_id)
++    if recording_sid:
++        meta["recording_sid"] = str(recording_sid)
+ 
+     if audio:
+         uri = await asyncio.to_thread(
+@@ -140,6 +148,30 @@ async def archive_call(
+     return out
+ 
+ 
++def _read_sync(settings: Settings, object_name: str) -> tuple[int, dict[str, str]] | None:
++    """Blocking read of one archived object's size and custom metadata;
++    callers run it via asyncio.to_thread. None when missing or unreadable."""
++    try:
++        from google.cloud import storage  # noqa: PLC0415
++
++        client = storage.Client(project=settings.firestore_project_id or None)
++        blob = client.bucket(settings.phone_recording_archive_bucket).blob(object_name)
++        blob.reload()
++        return int(blob.size or 0), dict(blob.metadata or {})
++    except Exception as e:
++        _log.warning("recording_archive_read_failed", path=object_name, error=str(e))
++        return None
++
++
++async def read_archived_object(
++    settings: Settings, object_name: str
++) -> tuple[int, dict[str, str]] | None:
++    """`(size, metadata)` of an archived object as GCS has it NOW -- read
++    back rather than trusted from the upload's return value, because this is
++    the proof a recording is safe before Twilio's copy is deleted."""
++    return await asyncio.to_thread(_read_sync, settings, object_name)
++
++
+ async def note_archive_locations(log_port: Any, ticket_id: str, uris: dict[str, str]) -> bool:
+     """Record the gs:// locations on the conversation so an operator can find
+     the audio without going through Twilio."""
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/recording_transcriber.py b/backend/apps/backend/src/chatbot/features/chat/phone/recording_transcriber.py
+index 1681e95b..48ee7b69 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/recording_transcriber.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/recording_transcriber.py
+@@ -39,6 +39,10 @@ from chatbot.features.chat.phone.recording_glossary import (
+     build_transcribe_prompt,
+     glossary_terms,
+ )
++from chatbot.features.chat.phone.twilio_recording_cleanup import (
++    recording_sid_from_url,
++    remove_twilio_copy,
++)
+ 
+ if TYPE_CHECKING:
+     from chatbot.platform.config import Settings
+@@ -210,9 +214,13 @@ async def process_recording(
+     ticket_id: str,
+     recording_url: str,
+     call_sid: str = "",
++    recording_sid: str = "",
+ ) -> bool:
+     """Download the recording ONCE, then transcribe it, attach the transcript
+-    to the conversation, and archive both to Cloud Storage.
++    to the conversation, and archive both to Cloud Storage. Once the AUDIO is
++    archived, hand Twilio's copy to `remove_twilio_copy` (Task 17), which
++    deletes it only after proving the archived object holds these bytes.
++    `recording_sid` falls back to the SID inside `recording_url`.
+ 
+     One download on purpose: transcription and archiving need the same bytes,
+     and fetching twice would double Twilio egress and wall-clock for every
+@@ -248,9 +256,18 @@ async def process_recording(
+                 _log.error("recording_transcript_attach_failed", ticket_id=ticket_id, error=str(e))
+ 
+     if settings.phone_recording_archive_enabled:
+-        uris = await archive_call(settings, call_sid, audio, text, conversation_id=ticket_id)
++        sid = recording_sid or recording_sid_from_url(recording_url)
++        uris = await archive_call(
++            settings, call_sid, audio, text, conversation_id=ticket_id, recording_sid=sid
++        )
+         if uris:
+             await note_archive_locations(log_port, ticket_id, uris)
+             await _stamp_archive_attributes(settings, log_port, ticket_id, uris)
+             wrote = True
++        # Last, after the CRM already points at the archive. Never on a
++        # transcript-only archive: Twilio's copy would then be the only audio.
++        if audio and uris.get("audio"):
++            await remove_twilio_copy(
++                settings, sid, _object_name(settings, uris["audio"]), len(audio)
++            )
+     return wrote
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/twilio_recording_cleanup.py b/backend/apps/backend/src/chatbot/features/chat/phone/twilio_recording_cleanup.py
+new file mode 100644
+index 00000000..70c5a440
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/twilio_recording_cleanup.py
+@@ -0,0 +1,236 @@
++"""Delete Twilio's copy of a call recording once Cloud Storage holds it.
++
++**Why.** Twilio records every call (and every voicemail `<Record>`), and
++`recording_transcriber.process_recording` copies the audio to the tenant's
++bucket -- the 7-year record the CRM player reads. Nothing ever deleted the
++Twilio copy, so Twilio billed monthly storage on a duplicate, for every call,
++forever. This module removes that duplicate. Twilio's one-time per-minute
++recording charge is unaffected: the human half of a call happens in a
++Twilio-side bridge our media stream never sees, so Twilio still records it.
++
++**Every doubt keeps the Twilio copy.** Deleting is irreversible, and the
++Twilio copy is the only other one. So a recording is deleted only when ALL of
++these hold:
++
++* the tenant turned on `phone_recording_twilio_delete_enabled`;
++* the SID really is a recording SID (`RE` + 32 hex);
++* the archived object, read back from GCS now -- not trusted from the upload's
++  return value -- exists with exactly the size of the bytes we downloaded;
++* the object's `recording_sid` metadata names THIS recording. Two recordings on
++  one call (the call recording plus a voicemail) share `<CallSid>.mp3`, so the
++  second overwrites the first; without this check the first recording's
++  Twilio copy -- by then the only copy -- would be deleted.
++
++Anything else is logged as `twilio_recording_delete_skipped` with a reason and
++the Twilio copy stays.
++
++**Backfill.** Recordings made before this shipped are cleared by an explicit
++operator command, dry run by default:
++
++    python -m chatbot.features.chat.phone.twilio_recording_cleanup [--apply]
++
++Objects archived before this shipped have no `recording_sid` metadata; such an
++object counts as proof only when its call has exactly one Twilio recording and
++exactly one non-empty archived audio object. The backfill does not need the
++flag: `--apply` is its gate. Only recordings older than `--older-than-hours`
++(default 24) are considered, so it never races the live callback path.
++
++**Not retention.** `retention.py` is about deleting the customer's recording
++when its retention period ends. This removes only a duplicate; the archive and
++its lifecycle are untouched.
++
++Fail-open like the rest of this package: nothing here raises.
++"""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import json
++import re
++from datetime import UTC, datetime, timedelta
++from typing import TYPE_CHECKING, Any
++
++import structlog
++
++from chatbot.features.chat.phone.call_control import CallControl
++from chatbot.features.chat.phone.recording_archive import read_archived_object
++
++if TYPE_CHECKING:
++    from chatbot.platform.config import Settings
++
++_log = structlog.get_logger(__name__)
++
++_RECORDING_SID = re.compile(r"^RE[0-9a-fA-F]{32}$")
++_SID_IN_URL = re.compile(r"/Recordings/(RE[0-9a-fA-F]{32})(?:\.\w+)?(?:$|[/?#])")
++
++_COUNT_KEYS = ("listed", "deleted", "would_delete", "not_archived", "ambiguous", "failed")
++
++
++def recording_sid_from_url(url: str) -> str:
++    """The `RE…` SID inside a Twilio RecordingUrl, or "" when there is none."""
++    m = _SID_IN_URL.search(url or "")
++    return m.group(1) if m else ""
++
++
++async def _skip_reason(
++    settings: Settings, recording_sid: str, audio_object: str, expected_size: int
++) -> str | None:
++    """Why Twilio's copy must stay, or None when the archive provably holds it."""
++    if not settings.phone_recording_twilio_delete_enabled:
++        return "flag_off"
++    if not _RECORDING_SID.match(recording_sid or ""):
++        return "bad_sid"
++    info = await read_archived_object(settings, audio_object)
++    if info is None:
++        return "object_missing"
++    size, metadata = info
++    if expected_size <= 0 or size != expected_size:
++        return "size_mismatch"
++    if metadata.get("recording_sid") != recording_sid:
++        return "sid_mismatch"
++    return None
++
++
++async def remove_twilio_copy(
++    settings: Settings,
++    recording_sid: str,
++    audio_object: str,
++    expected_size: int,
++    control: CallControl | None = None,
++) -> bool:
++    """Delete Twilio's copy of `recording_sid` once `audio_object` in the
++    archive bucket is proven to hold it (see the module docstring). True only
++    when Twilio's copy is gone. Never raises."""
++    try:
++        reason = await _skip_reason(settings, recording_sid, audio_object, expected_size)
++        if reason is None and not await (control or CallControl(settings)).delete_recording(
++            recording_sid
++        ):
++            reason = "delete_failed"
++    except Exception as e:
++        _log.error("twilio_recording_cleanup_failed", recording_sid=recording_sid, error=str(e))
++        return False
++    if reason is not None:
++        _log.info("twilio_recording_delete_skipped", reason=reason, recording_sid=recording_sid)
++        return False
++    _log.info("twilio_recording_deleted", recording_sid=recording_sid)
++    return True
++
++
++def _list_archived_audio_sync(settings: Settings) -> dict[str, list[dict[str, Any]]]:
++    """Every archived audio object, grouped by the CallSid in its file name:
++    `{call_sid: [{name, size, recording_sid}]}`. Blocking; run via
++    asyncio.to_thread. Raises on a GCS failure -- the backfill must not read
++    "could not list" as "nothing is archived"."""
++    from google.cloud import storage  # noqa: PLC0415
++
++    prefix = settings.phone_recording_archive_prefix.strip("/") + "/"
++    suffix = "." + settings.phone_recording_archive_format
++    client = storage.Client(project=settings.firestore_project_id or None)
++    out: dict[str, list[dict[str, Any]]] = {}
++    for blob in client.list_blobs(settings.phone_recording_archive_bucket, prefix=prefix):
++        name = str(blob.name)
++        if not name.endswith(suffix):
++            continue
++        call_sid = name.rsplit("/", 1)[-1][: -len(suffix)]
++        out.setdefault(call_sid, []).append(
++            {
++                "name": name,
++                "size": int(blob.size or 0),
++                "recording_sid": str((blob.metadata or {}).get("recording_sid", "")),
++            }
++        )
++    return out
++
++
++def _proven(rec: dict[str, str], objects: list[dict[str, Any]], twilio_count: int) -> bool:
++    """Is this Twilio recording provably held by one of the call's objects?"""
++    if any(o["size"] > 0 and o["recording_sid"] == rec["sid"] for o in objects):
++        return True
++    legacy = [o for o in objects if not o["recording_sid"]]
++    return twilio_count == 1 and len(objects) == 1 and len(legacy) == 1 and legacy[0]["size"] > 0
++
++
++async def backfill(
++    settings: Settings,
++    *,
++    apply: bool,
++    older_than_hours: int = 24,
++    limit: int = 5000,
++    control: CallControl | None = None,
++    archived: dict[str, list[dict[str, Any]]] | None = None,
++    now: datetime | None = None,
++) -> dict[str, int]:
++    """Clear recordings already on Twilio whose audio the archive provably
++    holds. Dry run unless `apply`. Returns the counts in `_COUNT_KEYS`."""
++    counts = dict.fromkeys(_COUNT_KEYS, 0)
++    control = control or CallControl(settings)
++    cutoff = (now or datetime.now(UTC)) - timedelta(hours=older_than_hours)
++    recordings = await control.list_recordings(cutoff, limit)
++    if recordings is None:
++        counts["failed"] += 1
++        return counts
++    if archived is None:
++        try:
++            archived = await asyncio.to_thread(_list_archived_audio_sync, settings)
++        except Exception as e:
++            _log.error("twilio_recording_backfill_archive_list_failed", error=str(e))
++            counts["failed"] += 1
++            return counts
++
++    per_call: dict[str, int] = {}
++    for rec in recordings:
++        per_call[rec["call_sid"]] = per_call.get(rec["call_sid"], 0) + 1
++
++    for rec in recordings:
++        counts["listed"] += 1
++        objects = archived.get(rec["call_sid"], []) if rec["call_sid"] else []
++        if not any(o["size"] > 0 for o in objects):
++            counts["not_archived"] += 1
++            continue
++        if not _RECORDING_SID.match(rec["sid"]) or not _proven(
++            rec, objects, per_call[rec["call_sid"]]
++        ):
++            counts["ambiguous"] += 1
++            continue
++        if not apply:
++            counts["would_delete"] += 1
++            continue
++        if await control.delete_recording(rec["sid"]):
++            counts["deleted"] += 1
++        else:
++            counts["failed"] += 1
++
++    _log.info("twilio_recording_backfill_done", apply=apply, **counts)
++    return counts
++
++
++def main(argv: list[str] | None = None) -> int:
++    """CLI for the backfill. Prints the counts as one JSON line; exits 1 when
++    anything failed, so an operator script can stop on it."""
++    parser = argparse.ArgumentParser(
++        description="Delete Twilio's copy of recordings already archived to Cloud Storage. "
++        "Dry run unless --apply."
++    )
++    parser.add_argument("--apply", action="store_true", help="actually delete (default: dry run)")
++    parser.add_argument("--older-than-hours", type=int, default=24)
++    parser.add_argument("--limit", type=int, default=5000)
++    args = parser.parse_args(argv)
++
++    from chatbot.platform.config import get_settings  # noqa: PLC0415
++
++    counts = asyncio.run(
++        backfill(
++            get_settings(),
++            apply=args.apply,
++            older_than_hours=args.older_than_hours,
++            limit=args.limit,
++        )
++    )
++    print(json.dumps(counts, sort_keys=True))
++    return 1 if counts.get("failed") else 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/voicemail_ingest.py b/backend/apps/backend/src/chatbot/features/chat/phone/voicemail_ingest.py
+index 74e844f4..3174cc13 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/voicemail_ingest.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/voicemail_ingest.py
+@@ -184,13 +184,21 @@ async def ingest_voicemail(
+         # the account has public media URLs on; it is the same URL the
+         # recording-status path stores in the call-recording attributes.
+         listen_url = recording_url if recording_url.endswith(".mp3") else f"{recording_url}.mp3"
++        # Task 17: with Twilio's copy deleted once archived, its link would go
++        # dead -- point at the CRM player instead. Flag off: byte-identical.
++        if settings.phone_recording_twilio_delete_enabled:
++            recording_line = "Recording: play it from the call recording on this conversation"
++        else:
++            recording_line = (
++                f"Recording: {listen_url} (playing the recording needs a Twilio console login)"
++            )
+         note = (
+             f"[Voicemail] {why}\n"
+             f"Menu choice: {cat}\n"
+             f"Language: {_LANGUAGE_LABEL.get(language, language)}\n"
+             f"Caller: {from_number or 'unknown'}\n"
+             f"Duration: {payload.get('RecordingDuration') or '?'} s\n"
+-            f"Recording: {listen_url} (playing the recording needs a Twilio console login)\n"
++            f"{recording_line}\n"
+             f"Attend after: {conv['attend_after']}"
+         )
+         await log_port.append_conversation_comment(ticket_id, note, "open")
+diff --git a/backend/apps/backend/src/chatbot/features/chat/router.py b/backend/apps/backend/src/chatbot/features/chat/router.py
+index 37722795..d2b1c4a5 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/router.py
+@@ -2377,6 +2377,7 @@ class ChatRouter:
+                 ticket_id,
+                 params.get("RecordingUrl", ""),
+                 call_sid,
++                recording_sid=params.get("RecordingSid", ""),
+             )
+         return Response(status_code=200)
+ 
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index 051fbb89..5834d1e1 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -589,13 +589,23 @@ class Settings(BaseSettings):
+     # Copy the finished recording and its transcript to a bucket the TENANT
+     # owns. Twilio is otherwise the only copy, which puts residency in
+     # Twilio's region, makes PHONE_RECORDING_RETENTION_DAYS unenforceable
+-    # (no delete adapter exists), and bills storage forever. Layout is
+-    # <prefix>/<YYYY-MM-DD>/<CallSid>.<mp3|txt> -- date-partitioned so a GCS
+-    # lifecycle rule can make retention real.
++    # (no delete adapter exists), and bills storage forever unless
++    # phone_recording_twilio_delete_enabled (below) removes Twilio's copy.
++    # Layout is <prefix>/<YYYY-MM-DD>/<CallSid>.<mp3|txt> -- date-partitioned
++    # so a GCS lifecycle rule can make retention real.
+     phone_recording_archive_enabled: bool = False
+     phone_recording_archive_bucket: str = ""
+     phone_recording_archive_prefix: str = "proton-crm/call-recording"
+     phone_recording_archive_format: str = "mp3"  # mp3 | wav
++    # Delete Twilio's copy of a recording once the archive above holds it, so
++    # Twilio stops billing monthly storage on a duplicate (Twilio's one-time
++    # per-minute recording charge is unaffected). ONLY after the archived
++    # object is read back with the downloaded size and this recording's SID
++    # in its metadata -- any doubt keeps the Twilio copy, because deleting is
++    # irreversible. Does nothing unless the archive is on. The backfill for
++    # recordings already on Twilio is a separate, explicit operator command:
++    # python -m chatbot.features.chat.phone.twilio_recording_cleanup [--apply]
++    phone_recording_twilio_delete_enabled: bool = False
+     # Browser-softphone access tokens (Twilio Voice grant)
+     twilio_api_key_sid: str = ""
+     twilio_api_key_secret: str = ""

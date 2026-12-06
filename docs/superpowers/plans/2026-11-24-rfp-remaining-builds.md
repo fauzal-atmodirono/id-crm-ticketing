@@ -140,7 +140,7 @@ Rule: when the flag is on and `inbox_id` is given, an online agent is a candidat
   - `daily_stats(start: date, end: date) -> list[dict]`. Keys: `day`, `offered`, `answered`, `answered_within_target`, `abandoned`, `voicemail`, `avg_queue_seconds`, `max_queue_seconds`.
 - Produces: `build_call_queue_store(url: str, timezone: str) -> CallQueueStore`. When `phone_queue_database_url` is empty, it reuses `call_abandon_database_url`.
 - Settings: `phone_queue_enabled: bool = False`, `phone_queue_database_url: str = ""`, `phone_queue_hold_seconds: int = 20`, `phone_queue_max_wait_seconds: int = 180`, `phone_queue_answer_target_seconds: int = 20` (B-IVR-09).
-- Answered time = `close("answered")` time minus `entered_at`. A visit still open after `phone_queue_max_wait_seconds + 120` counts as `abandoned` in `daily_stats`, without a write.
+- Answered time = `close("answered")` time minus `entered_at`. **Final review C1 (6 Dec):** with `PHONE_QUEUE_ENABLED` on, the visit opens when the handoff FIRST rings (`entered_at` = ring start, the caller-leg status callback set at the same moment), not when the caller enters the hold queue after an unanswered ring. So every handoff that rings counts as offered, and a call answered on its first ring counts as answered with its real ring wait (pick-up = dial-status time minus `DialCallDuration`). Later laps reuse the same visit, so the wait always runs from the first ring. A visit still open after `phone_queue_max_wait_seconds + 120` counts as `abandoned` in `daily_stats`, without a write.
 
 - [x] **Step 1: Write the failing tests:**
   - `test_enter_is_idempotent` (two `enter` → one row, `attempts == 0`).
@@ -806,6 +806,8 @@ From the brief:
   - hold;
   - hang up while on hold (counted abandoned);
   - answered after the second ring;
+  - answered on the first ring (counted as offered and answered, wait under 20 s);
+  - caller hangs up first after an agent answered (counted answered, not abandoned);
   - max-wait voicemail.
 - **After-hours calls,** urgent and not urgent.
 - **REP-019, C360-008, CONV-031, AI-006 and VOICE-002.**

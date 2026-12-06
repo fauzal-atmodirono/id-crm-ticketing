@@ -373,6 +373,14 @@ class PhoneBridge:
         # when PHONE_QUEUE_ENABLED is on and a store is wired). None = the
         # no-target branch of _attempt_transfer behaves exactly as before.
         self._call_queue = call_queue
+        # Final review C1/M1: the queue visit + status callback are opened in
+        # their own task once a redirect has succeeded, shielded from pump()'s
+        # cancellation (the redirect tears the stream down at once);
+        # finalize() settles it, like every other detached task here.
+        self._queue_visit_task: asyncio.Task[None] | None = None
+        # Final review I6: the caller was sent to the after-hours message +
+        # voicemail; finalize() leaves the `[Handoff unanswered]` marker.
+        self._after_hours_redirected = False
         self._rebuild_handoff_resolver(handoff_resolver)
         # Review fix (Important 2): once a redirect has actually been
         # accepted by Twilio, the call is mid-<Dial> -- a SECOND
@@ -1577,7 +1585,71 @@ class PhoneBridge:
         if not ok:
             return "ticket_created"
         self._transfer_dialed = True
+        if self._queue_active():
+            # Final review C1: the handoff's FIRST ring starts now, so the
+            # queue visit opens now (entered_at = ring start) -- a call
+            # answered on this ring is then offered + answered with its real
+            # wait. Only after the redirect succeeded (M1).
+            await self._open_queue_visit_after_redirect(self.call_sid, self._handoff_urgent())
         return "transferring"
+
+    def _queue_active(self) -> bool:
+        """The call queue is on and usable from here (flag, store, handoff
+        route for its rings to report to, and a callback base)."""
+        settings = self._settings
+        return bool(
+            settings.phone_queue_enabled
+            and settings.phone_handoff_enabled
+            and self._call_queue is not None
+            and settings.twilio_webhook_base_url
+        )
+
+    def _handoff_urgent(self) -> bool:
+        """Breakdown/safety handoff (`handoff_priority`, the same rule the
+        handoff note uses to raise the conversation's priority)."""
+        handoff = self.handoff or {}
+        return handoff_priority(texts=[handoff.get("reason"), handoff.get("summary")]) == "urgent"
+
+    async def _open_queue_visit_after_redirect(self, call_sid: str, urgent: bool) -> None:
+        """Open the visit and point the caller leg's status callback at
+        `/webhooks/phone/queue/status`, in their own task. Callers run this
+        only after `redirect()` succeeded (M1: a failed redirect leaves no
+        visit and no callback behind). The redirect tears the media stream
+        down, which cancels pump() -- the task is shielded, so it still
+        completes, and finalize() settles it. Never raises (beyond the
+        caller's own cancellation)."""
+        self._queue_visit_task = asyncio.create_task(self._open_queue_visit(call_sid, urgent))
+        await asyncio.shield(self._queue_visit_task)
+
+    async def _open_queue_visit(self, call_sid: str, urgent: bool) -> None:
+        root = self._settings.twilio_webhook_base_url.rstrip("/")
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(
+                    self._call_queue.enter(call_sid, urgent=urgent),  # type: ignore[union-attr]
+                    self._call_control.set_status_callback(
+                        call_sid, f"{root}/webhooks/phone/queue/status"
+                    ),
+                ),
+                timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            # Fail open: the retry route enters a missing visit itself.
+            _log.warning("phone_queue_enter_failed", call_sid=call_sid, error=str(e))
+            return
+        _log.info("phone_queue_visit_opened_from_bridge", call_sid=call_sid, urgent=urgent)
+
+    async def _settle_queue_visit_task(self) -> None:
+        """Await the C1 visit-open task (bounded inside by the redirect cap)
+        so it is not left detached past teardown."""
+        if self._queue_visit_task is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self._queue_visit_task, timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS + 1.0
+            )
+        except Exception as e:
+            _log.error("phone_finalize_queue_visit_task_failed", call_sid=self.call_sid, error=str(e))
 
     async def _redirect_into_queue(self) -> str:
         """B-IVR-08 / FIX-60: nobody to dial right now -- with the call queue
@@ -1602,20 +1674,15 @@ class PhoneBridge:
 
         Runs inline in pump() like the rest of _attempt_transfer, so every
         await is bounded by the same caps (the hours read by the resolve cap,
-        the visit + status callback by the redirect cap, then the redirect
-        itself). The visit is urgent when the handoff reads as a breakdown/
+        the redirect, then -- only once it succeeded, M1 -- the visit +
+        status callback by the redirect cap, in a shielded task). The visit
+        is urgent when the handoff reads as a breakdown/
         safety call (`handoff_priority`, the same rule the handoff note uses),
         so its timeout dials the RSA line.
         """
         settings = self._settings
         base = settings.twilio_webhook_base_url
-        if (
-            not settings.phone_queue_enabled
-            or not settings.phone_handoff_enabled
-            or self._call_queue is None
-            or not base
-            or self.call_sid is None
-        ):
+        if not self._queue_active() or self.call_sid is None:
             return "ticket_created"
         call_sid = self.call_sid
         try:
@@ -1627,8 +1694,7 @@ class PhoneBridge:
             # Same fail-open answer within_business_hours gives on its own errors.
             _log.warning("phone_queue_hours_check_failed", call_sid=call_sid, error=str(e))
             in_hours = True
-        handoff = self.handoff or {}
-        urgent = handoff_priority(texts=[handoff.get("reason"), handoff.get("summary")]) == "urgent"
+        urgent = self._handoff_urgent()
         if not in_hours:
             after_hours = ai_path_after_hours_twiml(
                 settings, ivr_base_url(settings), self._after_hours_language(), urgent
@@ -1647,19 +1713,6 @@ class PhoneBridge:
             # urgent visit, so its max-wait ending dials the RSA line.
             _log.info("phone_queue_urgent_after_hours_from_bridge", call_sid=call_sid)
         root = base.rstrip("/")
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(
-                    self._call_queue.enter(call_sid, urgent=urgent),
-                    self._call_control.set_status_callback(
-                        call_sid, f"{root}/webhooks/phone/queue/status"
-                    ),
-                ),
-                timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
-            )
-        except Exception as e:
-            # Fail open: the retry route enters a missing visit itself.
-            _log.warning("phone_queue_enter_failed", call_sid=call_sid, error=str(e))
         twiml = queue_hold_twiml(settings, f"{root}/webhooks/phone/queue/retry")
         try:
             ok = await asyncio.wait_for(
@@ -1673,6 +1726,11 @@ class PhoneBridge:
             return "ticket_created"
         _log.info("phone_queue_entered_from_bridge", call_sid=call_sid, urgent=urgent)
         self._transfer_dialed = True
+        # Final review M1: the visit and the status callback only once the
+        # redirect succeeded -- a failed redirect keeps the caller with the
+        # AI, and a callback left pointing at the queue would later close a
+        # visit for a call that was never queued.
+        await self._open_queue_visit_after_redirect(call_sid, urgent)
         return "transferring"
 
     def _after_hours_language(self) -> str:
@@ -1709,7 +1767,29 @@ class PhoneBridge:
                 _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
         _log.info("phone_after_hours_voicemail_from_bridge", call_sid=call_sid)
         self._transfer_dialed = True
+        # Final review I6: a caller who hangs up here without leaving a
+        # voicemail must still be owed a callback -- finalize() (which runs
+        # as soon as this redirect ends the stream) adds the marker.
+        self._after_hours_redirected = True
         return "transferring"
+
+    async def _mark_after_hours_unanswered(self, ticket_id: str) -> None:
+        """I6: the same `[Handoff unanswered]` note + `unanswered_handoff` tag
+        the router's dial-status branch writes, reason `after_hours`. Gated
+        on the tag (already handled -> no second note). Never raises."""
+        try:
+            already = await self._log_port.has_ticket_tag(ticket_id, "unanswered_handoff")
+        except Exception as e:
+            _log.error("phone_after_hours_tag_check_failed", call_sid=self.call_sid, error=str(e))
+            already = False
+        try:
+            if not already:
+                await self._log_port.append_conversation_comment(
+                    ticket_id, "[Handoff unanswered -- after_hours]", status="open"
+                )
+            await self._log_port.add_ticket_tag(ticket_id, "unanswered_handoff")
+        except Exception as e:
+            _log.error("phone_after_hours_mark_failed", call_sid=self.call_sid, error=str(e))
 
     async def pump(self) -> None:
         async for event in self._live.events():
@@ -2059,6 +2139,7 @@ class PhoneBridge:
         self._log_timing(None)
         await self._settle_ticket_create_task()
         await self._settle_recording_task()
+        await self._settle_queue_visit_task()
         await self._settle_handoff_prefetch_task()
         await self._settle_caller_write_task()
         await self._settle_handoff_note_task()
@@ -2136,6 +2217,8 @@ class PhoneBridge:
                         f"\nDealer: {dealer or 'not given'}"
                     )
                 await self._log_port.append_conversation_comment(ticket_id, note, status="open")
+            if self._after_hours_redirected:
+                await self._mark_after_hours_unanswered(ticket_id)
             # With live streaming on, at least one block already
             # successfully posted (during pump() or the forced flush just
             # above), AND none of them failed, the ticket already holds the

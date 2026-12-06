@@ -180,7 +180,10 @@ async def test_after_hours_non_urgent_gets_message_then_voicemail(store: CallQue
     assert res.text == twiml
     assert await store.get("CA9") is None
     cc.set_status_callback.assert_not_awaited()
-    assert log.tags == [] and log.comments == []
+    # Final review I6: the callback marker is still left (after the response),
+    # so a caller who hangs up without a voicemail is owed a callback.
+    assert log.tags == [("T-1", "unanswered_handoff")]
+    assert log.comments == [("T-1", "[Handoff unanswered -- after_hours]", "open")]
 
 
 async def test_after_hours_twiml_language_order_ms() -> None:

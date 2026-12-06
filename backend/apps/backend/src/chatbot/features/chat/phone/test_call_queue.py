@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
+import chatbot.features.chat.router as router_module
 from chatbot.features.chat.phone.call_queue import CallQueueStore, build_call_queue_store
 from chatbot.features.chat.phone.test_handoff import _client as _handoff_client
 from chatbot.features.chat.phone.test_handoff import _DialLog
@@ -26,6 +27,13 @@ def _sign(token: str, url: str, params: dict[str, str]) -> str:
 @pytest.fixture(autouse=True)
 def _fake_gemini_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key-not-a-real-credential")
+
+
+@pytest.fixture(autouse=True)
+def _no_abandon_defer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Final review I1 defers the status callback's abandoned close ~5 s;
+    the TestClient runs that background task inline, so skip the wait."""
+    monkeypatch.setattr(router_module, "_QUEUE_ABANDON_DEFER_SECONDS", 0.0)
 
 
 @pytest.fixture

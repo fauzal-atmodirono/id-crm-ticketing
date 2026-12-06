@@ -1,8 +1,11 @@
 """RFP 4.63/4.66 + B-IVR-09: the call queue's data half.
 
-One row per caller who is put into the queue (`call_queue_visits`), keyed on
-CallSid so every Twilio redelivery is idempotent. The row records when the
-caller entered, how many retry rounds ran, and how the visit ended
+One row per handed-off call (`call_queue_visits`), keyed on CallSid so every
+Twilio redelivery is idempotent. Final review C1: the row opens when the
+handoff FIRST rings (`entered_at` = ring start), not when the caller is first
+put on hold, so a call answered on its first ring is offered and answered
+with its real wait. The row records when the ring started, how many retry
+rounds ran, and how the visit ended
 (`answered` / `abandoned` / `voicemail` / `timeout`). `daily_stats` turns the
 rows into the queue KPIs on `/metrics/callcenter`.
 

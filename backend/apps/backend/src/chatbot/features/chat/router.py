@@ -67,7 +67,14 @@ from chatbot.features.chat.phone.handoff_csat_tools import (
     SUBMIT_NPS_TOOL,
 )
 from chatbot.features.chat.phone.recording_transcriber import process_recording
-from chatbot.features.chat.phone.handoff_target import fanout_twiml
+from chatbot.features.chat.phone import ivr
+from chatbot.features.chat.phone.handoff_target import (
+    HandoffTarget,
+    dial_twiml,
+    fanout_twiml,
+    queue_hold_twiml,
+    within_business_hours,
+)
 from chatbot.features.chat.phone.ivr_router import IvrRoutes
 from chatbot.features.chat.phone.kb_tool import KB_SEARCH_TOOL
 from chatbot.features.chat.phone.rate_limit import RateLimiter
@@ -118,6 +125,22 @@ SERVER_OWNED_SESSION_PREFIXES = (
 
 # FIX-15: cap on the dial-status hold/transfer session lookup (fail open).
 _HOLD_HOOK_TIMEOUT_SECONDS = 3.0
+# Call queue (B-IVR-08 / FIX-60): cap on each queue-store read/write that sits
+# in front of TwiML for a live caller (fail open; named for the answered-close
+# it was first added for), and on the CRM/Twilio lookups the queue decisions
+# need. Same style as the hold hook cap above. Worst case with everything
+# hanging: dial-status ~11 s (hold hook 3 + get 2 + hours||priority 3 +
+# enter||status-callback 3), retry ~12 s (get 2 + enter-if-missing 2 + bump 2
+# + ticket 3 + fan-out 3; the timeout path closes instead of ringing) --
+# inside Twilio's ~15 s.
+_QUEUE_CLOSE_TIMEOUT_SECONDS = 2.0
+_QUEUE_LOOKUP_TIMEOUT_SECONDS = 3.0
+_QUEUE_RETRY_PATH = "/webhooks/phone/queue/retry"
+_QUEUE_STATUS_PATH = "/webhooks/phone/queue/status"
+# A dial ends `canceled` when the caller hung up while it rang: nobody is
+# left to put into the queue (an already-open visit just keeps its loop; the
+# status callback closes it as abandoned).
+_QUEUE_NO_ENTRY_STATUSES = frozenset({"canceled"})
 
 
 class ChatTurnRequest(BaseModel):
@@ -686,8 +709,15 @@ class ChatRouter:
             and call_queue is not None
         ):
             self.router.add_api_route(
-                "/webhooks/phone/queue/status",
+                _QUEUE_STATUS_PATH,
                 self.phone_queue_status_webhook,
+                methods=["POST"],
+            )
+            # The hold lap's <Redirect> target: its own path (Twilio signs
+            # the exact URL, so no `?stage=` on the routes above).
+            self.router.add_api_route(
+                _QUEUE_RETRY_PATH,
+                self.phone_queue_retry_webhook,
                 methods=["POST"],
             )
         # Stage 2 of the softphone handoff. A SEPARATE PATH, not a query
@@ -2214,6 +2244,7 @@ class ChatRouter:
                     settings,
                     softphone_registry=self._softphone_registry,
                     presence_fetcher=self._presence_fetcher,
+                    call_queue=self._call_queue,
                     caller_service=self._caller_context_service if caller_on else None,
                     caller_context=caller_ctx,
                     dealer_slugs=dealer_slugs,
@@ -2525,11 +2556,14 @@ class ChatRouter:
                     self._enter_acw_best_effort, call_sid, params.get("DialCallSid") or None
                 )
             # Call queue: a completed dial means an agent took the call, so
-            # the open queue visit (if any) ends as answered. Background +
-            # fail-open, no-op when no visit exists or the queue is off.
+            # the open queue visit (if any) ends as answered. AWAITED inline,
+            # not a background task: the queue status callback closes inline,
+            # and if it landed first an answered call would be recorded as
+            # abandoned (first closer wins). Bounded by
+            # _QUEUE_CLOSE_TIMEOUT_SECONDS and fail-open, so it can never
+            # cost the TwiML more than that; no-op when no visit exists.
             if self._call_queue is not None:
-                background_tasks.add_task(
-                    self._close_queue_visit,
+                await self._close_queue_visit(
                     call_sid,
                     "answered",
                     self._queue_pick_up_time(call_sid, params.get("DialCallDuration")),
@@ -2537,6 +2571,32 @@ class ChatRouter:
             return Response(content=_DIAL_HANGUP_TWIML, media_type="application/xml")
 
         _log.info("phone_dial_status_unanswered", call_sid=call_sid, status=status)
+        # B-IVR-08 / FIX-60: with the call queue on, an unanswered dial holds
+        # the caller with the busy prompt and keeps ringing instead of
+        # apologising. None (flag off, no store, out of hours, the visit is
+        # already closed, ...) = today's apology below, unchanged.
+        if settings.phone_queue_enabled and self._call_queue is not None:
+            queued = await self._queue_after_unanswered(call_sid, status, params, background_tasks)
+            if queued is not None:
+                return Response(content=queued, media_type="application/xml")
+        await self._mark_unanswered_handoff(call_sid, status, params)
+        return Response(
+            content=fallback_twiml(
+                [
+                    (_UNANSWERED_HANDOFF_APOLOGY_EN, "en-US", GOOGLE_VOICE_EN_US),
+                    (_UNANSWERED_HANDOFF_APOLOGY_MS, "ms-MY", GOOGLE_VOICE_MS_MY),
+                ]
+            ),
+            media_type="application/xml",
+        )
+
+    async def _mark_unanswered_handoff(
+        self, call_sid: str, status: str, params: dict[str, str]
+    ) -> None:
+        """The unanswered branch's CRM write: an `[Handoff unanswered]` note
+        (status `open`) and the `unanswered_handoff` tag, so the case is
+        visibly owed a callback. Moved out of `phone_dial_status_webhook`
+        unchanged so the queue's timeout path can reuse it. Never raises."""
         session_id = f"phone-{call_sid}"
         port = self.orchestrator._conversation_log_port
         try:
@@ -2579,16 +2639,6 @@ class ChatRouter:
                 _log.error(
                     "phone_dial_status_ticket_update_failed", call_sid=call_sid, error=str(e)
                 )
-
-        return Response(
-            content=fallback_twiml(
-                [
-                    (_UNANSWERED_HANDOFF_APOLOGY_EN, "en-US", GOOGLE_VOICE_EN_US),
-                    (_UNANSWERED_HANDOFF_APOLOGY_MS, "ms-MY", GOOGLE_VOICE_MS_MY),
-                ]
-            ),
-            media_type="application/xml",
-        )
 
     async def _record_outcome_then_hold_check(
         self, call_sid: str, status: str, background_tasks: BackgroundTasks
@@ -2666,9 +2716,300 @@ class ChatRouter:
         if self._call_queue is None:
             return
         try:
-            await self._call_queue.close(call_sid, outcome, at)  # type: ignore[arg-type]
+            await asyncio.wait_for(
+                self._call_queue.close(call_sid, outcome, at),  # type: ignore[arg-type]
+                timeout=_QUEUE_CLOSE_TIMEOUT_SECONDS,
+            )
         except Exception as e:
             _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
+
+    # --- call queue loop (B-IVR-08 / FIX-60) --------------------------------
+    #
+    # The loop, all on the caller's own live leg:
+    #   unanswered dial -> enter visit + status callback -> hold lap
+    #   hold lap <Redirect> -> /webhooks/phone/queue/retry
+    #   retry -> ring everyone available (action = FINAL dial-status), or
+    #            another hold lap when nobody is, or END after the max wait
+    #   that ring unanswered -> dial-status -> visit still open -> hold lap
+    # Every path that ENDS the loop closes the visit before returning TwiML
+    # (`timeout`); `answered` is closed by dial-status `completed`, and
+    # `abandoned` by the status callback when the caller hangs up.
+
+    def _queue_url(self, path: str) -> str:
+        base = self.orchestrator._settings.twilio_webhook_base_url
+        return f"{base.rstrip('/')}{path}" if base else ""
+
+    async def _queue_bounded(
+        self,
+        coro: Any,
+        default: Any,
+        event: str,
+        call_sid: str,
+        cap: float = _QUEUE_LOOKUP_TIMEOUT_SECONDS,
+    ) -> Any:
+        """Await one queue-path dependency under a cap (the lookup cap for
+        CRM/Twilio calls, the shorter store cap for queue-store reads and
+        writes); any failure or timeout is logged and answered with
+        `default` (fail open)."""
+        try:
+            return await asyncio.wait_for(coro, timeout=cap)
+        except Exception as e:
+            _log.warning(event, call_sid=call_sid, error=str(e) or type(e).__name__)
+            return default
+
+    async def _queue_visit(self, call_sid: str) -> Any:
+        if self._call_queue is None:
+            return None
+        return await self._queue_bounded(
+            self._call_queue.get(call_sid),
+            None,
+            "phone_queue_get_failed",
+            call_sid,
+            _QUEUE_CLOSE_TIMEOUT_SECONDS,
+        )
+
+    async def _conversation_is_urgent(self, call_sid: str, params: dict[str, str]) -> bool:
+        """Conversation priority == "urgent" (the handoff note raises it for
+        breakdown/safety calls). False on any miss: a port without
+        `get_conversation`, no conversation found, or a failed read."""
+        getter = getattr(self.orchestrator._conversation_log_port, "get_conversation", None)
+        if getter is None:
+            return False
+        ticket_id = await self._find_call_ticket(f"phone-{call_sid}", params)
+        if ticket_id is None:
+            return False
+        conv = await getter(ticket_id)
+        return isinstance(conv, dict) and str(conv.get("priority") or "").lower() == "urgent"
+
+    async def _queue_after_unanswered(  # noqa: PLR0911 -- one return per documented queue decision
+        self,
+        call_sid: str,
+        status: str,
+        params: dict[str, str],
+        background_tasks: BackgroundTasks,
+    ) -> str | None:
+        """The unanswered dial-status branch with the queue on. Returns the
+        TwiML to answer with, or None for today's apology path.
+
+        - A visit is still OPEN: this was one of the queue's own rings, so
+          the loop goes on (another hold lap), or ends as `timeout` once the
+          max wait has passed.
+        - The visit is CLOSED (e.g. the RSA dial after a timeout rang out):
+          None, so the caller gets today's apology and never a second lap.
+        - No visit yet: enter the queue when within business hours OR the
+          conversation is urgent (urgent calls queue at any hour; their
+          timeout dials the RSA line), then hold. A `canceled` dial (the
+          caller hung up while it rang) never starts a visit.
+        """
+        settings = self.orchestrator._settings
+        retry_url = self._queue_url(_QUEUE_RETRY_PATH)
+        if not retry_url or self._call_queue is None:
+            return None
+        visit = await self._queue_visit(call_sid)
+        if visit is not None:
+            if visit.outcome is not None:
+                return None
+            waited = (datetime.now(UTC) - visit.entered_at).total_seconds()
+            if waited >= settings.phone_queue_max_wait_seconds:
+                return await self._end_queue_loop(call_sid, visit, params, background_tasks)
+            _log.info("phone_queue_ring_unanswered", call_sid=call_sid, status=status)
+            return queue_hold_twiml(settings, retry_url)
+        if status in _QUEUE_NO_ENTRY_STATUSES:
+            return None
+        port = self.orchestrator._conversation_log_port
+        in_hours, urgent = await asyncio.gather(
+            self._queue_bounded(
+                within_business_hours(settings, port), True, "phone_queue_hours_failed", call_sid
+            ),
+            self._queue_bounded(
+                self._conversation_is_urgent(call_sid, params),
+                False,
+                "phone_queue_priority_failed",
+                call_sid,
+            ),
+        )
+        if not (in_hours or urgent):
+            _log.info("phone_queue_skipped_out_of_hours", call_sid=call_sid)
+            return None
+        await self._enter_queue(call_sid, urgent=bool(urgent))
+        return queue_hold_twiml(settings, retry_url)
+
+    async def _enter_queue(self, call_sid: str, *, urgent: bool) -> None:
+        """Open the visit and point the caller leg's status callback at
+        `/webhooks/phone/queue/status` (hang-up while waiting = abandoned).
+        Both bounded and fail-open; run concurrently to keep the caller's
+        silence short."""
+        if self._call_queue is None:
+            return
+        status_url = self._queue_url(_QUEUE_STATUS_PATH)
+        calls: list[Any] = [
+            self._queue_bounded(
+                self._call_queue.enter(call_sid, urgent=urgent),
+                None,
+                "phone_queue_enter_failed",
+                call_sid,
+                _QUEUE_CLOSE_TIMEOUT_SECONDS,
+            )
+        ]
+        if self._call_control is not None and status_url:
+            calls.append(
+                self._queue_bounded(
+                    self._call_control.set_status_callback(call_sid, status_url),
+                    False,
+                    "phone_queue_status_callback_failed",
+                    call_sid,
+                )
+            )
+        await asyncio.gather(*calls)
+        _log.info("phone_queue_entered", call_sid=call_sid, urgent=urgent)
+
+    async def _end_queue_loop(
+        self,
+        call_sid: str,
+        visit: Any | None,
+        params: dict[str, str],
+        background_tasks: BackgroundTasks,
+        *,
+        close: bool = True,
+    ) -> str:
+        """The max wait has passed: close the visit as `timeout` (unless it
+        is already closed -- a redelivery), then, in order:
+
+        1. an urgent visit with `phone_ivr_rsa_number` set dials the RSA
+           line (action = the final dial-status route; its unanswered outcome
+           lands on this now-closed visit and gets today's apology);
+        2. voicemail (`phone_voicemail_ingest_enabled`), reason `no_answer`;
+        3. today's apology, with the case tagged `unanswered_handoff` after
+           the response (a background task, so the CRM writes cannot delay
+           the TwiML).
+        """
+        settings = self.orchestrator._settings
+        if close:
+            await self._close_queue_visit(call_sid, "timeout")
+        urgent = bool(getattr(visit, "urgent", False))
+        _log.info("phone_queue_timeout", call_sid=call_sid, urgent=urgent)
+        rsa = settings.phone_ivr_rsa_number.strip()
+        action_url = self._dial_status_action_url()
+        if urgent and rsa and action_url:
+            return dial_twiml(
+                HandoffTarget(kind="pstn", value=rsa),
+                action_url,
+                settings.phone_handoff_timeout_seconds,
+                settings.phone_handoff_caller_id.strip(),
+            )
+        base = self._queue_url("")
+        if settings.phone_voicemail_ingest_enabled and base:
+            return ivr.voicemail_twiml(settings, base, "en", "unselected", "no_answer")
+        background_tasks.add_task(self._mark_unanswered_handoff, call_sid, "queue_timeout", params)
+        return fallback_twiml(
+            [
+                (_UNANSWERED_HANDOFF_APOLOGY_EN, "en-US", GOOGLE_VOICE_EN_US),
+                (_UNANSWERED_HANDOFF_APOLOGY_MS, "ms-MY", GOOGLE_VOICE_MS_MY),
+            ]
+        )
+
+    async def phone_queue_retry_webhook(
+        self, request: Request, background_tasks: BackgroundTasks
+    ) -> Response:
+        """The hold lap's `<Redirect>` (B-IVR-08 / FIX-60): one retry round.
+
+        1. `bump_attempt` (debounced, so a Twilio redelivery is not a round);
+        2. past `phone_queue_max_wait_seconds` -> close as `timeout` and end
+           the loop (RSA line / voicemail / apology, see `_end_queue_loop`);
+        3. otherwise ring every available agent of the conversation's inbox
+           (Task 1 rule, via `_fanout_identities(ticket_id=...)`) with the
+           FINAL dial-status route as `action` and the fan-out ring timeout;
+        4. nobody available -> another hold lap.
+
+        A store that cannot persist (attempt count stays 0) ends the loop
+        rather than holding the caller forever with an elapsed time that
+        never grows. Authenticated like the status callback; always answers
+        valid TwiML on the live call.
+        """
+        settings = self.orchestrator._settings
+        token = settings.twilio_auth_token
+        if not token:
+            _log.warning("phone_queue_retry_no_auth_token_configured")
+            raise HTTPException(status_code=401, detail="Queue retry webhook not configured")
+        form = await request.form()
+        params = {k: str(v) for k, v in form.items()}
+        base = settings.twilio_webhook_base_url
+        verify_url = f"{base.rstrip('/')}{request.url.path}" if base else str(request.url)
+        if not verify_twilio_signature(
+            token, verify_url, params, request.headers.get("X-Twilio-Signature")
+        ):
+            _log.warning("phone_queue_retry_signature_invalid")
+            raise HTTPException(status_code=401, detail="Invalid signature")
+        twiml = await self._queue_retry_twiml(params, background_tasks)
+        return Response(content=twiml, media_type="application/xml")
+
+    async def _queue_retry_twiml(  # noqa: PLR0911 -- one return per documented loop step
+        self, params: dict[str, str], background_tasks: BackgroundTasks
+    ) -> str:
+        settings = self.orchestrator._settings
+        call_sid = params.get("CallSid", "").strip()
+        if not call_sid or self._call_queue is None:
+            _log.warning("phone_queue_retry_missing_call_sid")
+            return _DIAL_HANGUP_TWIML
+        visit = await self._queue_visit(call_sid)
+        if visit is None:
+            # Normally entered before the first hold lap; enter now (idempotent)
+            # so a lost first write still gets a bounded wait.
+            visit = await self._queue_bounded(
+                self._call_queue.enter(call_sid, urgent=False),
+                None,
+                "phone_queue_enter_failed",
+                call_sid,
+                _QUEUE_CLOSE_TIMEOUT_SECONDS,
+            )
+        if visit is not None and visit.outcome is not None:
+            # A redelivered retry after the loop already ended: answer the
+            # same ending again without a second close; a call that was
+            # answered or abandoned has nothing left to say.
+            if visit.outcome in ("timeout", "voicemail"):
+                return await self._end_queue_loop(
+                    call_sid, visit, params, background_tasks, close=False
+                )
+            return _DIAL_HANGUP_TWIML
+        attempts = await self._queue_bounded(
+            self._call_queue.bump_attempt(call_sid),
+            0,
+            "phone_queue_bump_failed",
+            call_sid,
+            _QUEUE_CLOSE_TIMEOUT_SECONDS,
+        )
+        if visit is None or not attempts:
+            _log.error("phone_queue_store_unavailable_ending_loop", call_sid=call_sid)
+            return await self._end_queue_loop(call_sid, None, params, background_tasks, close=False)
+        waited = (datetime.now(UTC) - visit.entered_at).total_seconds()
+        if waited >= settings.phone_queue_max_wait_seconds:
+            return await self._end_queue_loop(call_sid, visit, params, background_tasks)
+        retry_url = self._queue_url(_QUEUE_RETRY_PATH)
+        action_url = self._dial_status_action_url()
+        ticket_id = await self._queue_bounded(
+            self._find_call_ticket(f"phone-{call_sid}", params),
+            None,
+            "phone_queue_ticket_lookup_failed",
+            call_sid,
+        )
+        identities = await self._queue_bounded(
+            self._fanout_identities(ticket_id=ticket_id),
+            [],
+            "phone_queue_fanout_lookup_failed",
+            call_sid,
+        )
+        if identities and action_url:
+            _log.info(
+                "phone_queue_ringing", call_sid=call_sid, attempt=attempts, agents=len(identities)
+            )
+            return fanout_twiml(
+                identities,
+                action_url,
+                settings.phone_fanout_ring_timeout_seconds,
+                {"conversation_id": ticket_id} if ticket_id else None,
+            )
+        _log.info("phone_queue_nobody_available", call_sid=call_sid, attempt=attempts)
+        return queue_hold_twiml(settings, retry_url)
 
     async def _record_dial_outcome(self, call_sid: str, status: str) -> None:
         try:

@@ -42,7 +42,12 @@ from chatbot.features.chat.phone.caller_context import (
     spoken_match_vehicles,
 )
 from chatbot.features.chat.phone.handoff_csat_tools import parse_csat_score, parse_nps_score
-from chatbot.features.chat.phone.handoff_target import HandoffTargetResolver, dial_twiml
+from chatbot.features.chat.phone.handoff_target import (
+    HandoffTargetResolver,
+    dial_twiml,
+    queue_hold_twiml,
+    within_business_hours,
+)
 from chatbot.features.chat.phone.kb_tool import dispatch_kb_search
 from chatbot.features.chat.phone.live_events import (
     AudioOut,
@@ -230,6 +235,7 @@ class PhoneBridge:
         handoff_resolver: HandoffTargetResolver | None = None,
         softphone_registry: SoftphoneRegistry | None = None,
         presence_fetcher: Any | None = None,
+        call_queue: Any | None = None,
         caller_service: CallerContextService | None = None,
         caller_context: CallerContext | None = None,
         dealer_slugs: list[str] | None = None,
@@ -360,6 +366,10 @@ class PhoneBridge:
         # Lets the resolver fan out when a conversation has no assignee -- the
         # normal case for an inbound phone call.
         self._presence_fetcher = presence_fetcher
+        # B-IVR-08 / FIX-60: the call queue store (router.py passes it only
+        # when PHONE_QUEUE_ENABLED is on and a store is wired). None = the
+        # no-target branch of _attempt_transfer behaves exactly as before.
+        self._call_queue = call_queue
         self._rebuild_handoff_resolver(handoff_resolver)
         # Review fix (Important 2): once a redirect has actually been
         # accepted by Twilio, the call is mid-<Dial> -- a SECOND
@@ -1530,7 +1540,7 @@ class PhoneBridge:
             _log.error("phone_handoff_resolve_failed", call_sid=self.call_sid, error=str(e))
             return "ticket_created"
         if target is None:
-            return "ticket_created"
+            return await self._redirect_into_queue()
         # An immediate fan-out IS stage 2: its outcome must be final (apology +
         # unanswered tag), not handed to the stage-2 handler, which would ring
         # the same agents a second time.
@@ -1563,6 +1573,75 @@ class PhoneBridge:
             return "ticket_created"
         if not ok:
             return "ticket_created"
+        self._transfer_dialed = True
+        return "transferring"
+
+    async def _redirect_into_queue(self) -> str:
+        """B-IVR-08 / FIX-60: nobody to dial right now -- with the call queue
+        on and within business hours, hold the caller (busy prompt + hold
+        media) and let `/webhooks/phone/queue/retry` keep ringing, instead of
+        today's "ticket_created". Anything else returns "ticket_created"
+        exactly as before: queue off or no store, handoff off (no dial-status
+        route for the retry ring to report to), no callback base, out of
+        hours (Task 4's after-hours path), or any failure.
+
+        Runs inline in pump() like the rest of _attempt_transfer, so every
+        await is bounded by the same caps (the hours read by the resolve cap,
+        the visit + status callback by the redirect cap, then the redirect
+        itself). The visit is urgent when the handoff reads as a breakdown/
+        safety call (`handoff_priority`, the same rule the handoff note uses),
+        so its timeout dials the RSA line.
+        """
+        settings = self._settings
+        base = settings.twilio_webhook_base_url
+        if (
+            not settings.phone_queue_enabled
+            or not settings.phone_handoff_enabled
+            or self._call_queue is None
+            or not base
+            or self.call_sid is None
+        ):
+            return "ticket_created"
+        call_sid = self.call_sid
+        try:
+            in_hours = await asyncio.wait_for(
+                within_business_hours(settings, self._log_port),
+                timeout=_HANDOFF_RESOLVE_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            # Same fail-open answer within_business_hours gives on its own errors.
+            _log.warning("phone_queue_hours_check_failed", call_sid=call_sid, error=str(e))
+            in_hours = True
+        if not in_hours:
+            return "ticket_created"
+        handoff = self.handoff or {}
+        urgent = handoff_priority(texts=[handoff.get("reason"), handoff.get("summary")]) == "urgent"
+        root = base.rstrip("/")
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(
+                    self._call_queue.enter(call_sid, urgent=urgent),
+                    self._call_control.set_status_callback(
+                        call_sid, f"{root}/webhooks/phone/queue/status"
+                    ),
+                ),
+                timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            # Fail open: the retry route enters a missing visit itself.
+            _log.warning("phone_queue_enter_failed", call_sid=call_sid, error=str(e))
+        twiml = queue_hold_twiml(settings, f"{root}/webhooks/phone/queue/retry")
+        try:
+            ok = await asyncio.wait_for(
+                self._call_control.redirect(call_sid, twiml),
+                timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            _log.error("phone_queue_redirect_failed", call_sid=call_sid, error=str(e))
+            return "ticket_created"
+        if not ok:
+            return "ticket_created"
+        _log.info("phone_queue_entered_from_bridge", call_sid=call_sid, urgent=urgent)
         self._transfer_dialed = True
         return "transferring"
 

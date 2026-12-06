@@ -725,15 +725,17 @@ Not touched:
 > - **Image tags.** The images are tagged `platform-{backend,agent}:proton-rc25`. Only proton's `backend`/`agent`/`chatwoot-rails`/`chatwoot-sidekiq` are re-created. The shared `latest` tags are put back even on failure, and `--apply` checks that the aeon360 and default image ids are unchanged.
 > - **No env edits.** The script never writes `proton.env`. That includes `CHATWOOT_IMAGE`: the user sets it before `--apply`, and back before `--rollback`.
 >
+> - **Stale-pin warning.** Every mode ends with a WARNING, and the exact line to put back, when `proton.env`'s `CHATWOOT_IMAGE` differs from the image rails runs. This catches an `--apply` that stopped early, and a rollback where Chatwoot never moved.
+> - **Task 17 ownership.** After rc25 is applied, only rc25's `--recreate`/`--rollback` manage proton's backend. Task 17's script refuses `--apply`/`--recreate`/`--rollback` while an rc25 `applied` marker exists (override `RC25_OVERRIDE=1`); its backfill modes still work.
+>
 > The modes are `--dry-run` (the default), `--apply`, `--recreate` (re-read env after the user's edits) and `--rollback`. The header holds the exact Cloud Build line, the tarball commands and the env list. Env values are only ever reported as true/false/set/unset.
 
 Env additions for proton (the user edits `proton.env`):
 `ROUTING_INBOX_MEMBERSHIP_ENABLED=true`, `PHONE_QUEUE_ENABLED=true`, `PHONE_AFTER_HOURS_ENABLED=true`, `PHONE_VOICEMAIL_INGEST_ENABLED=true` (`PHONE_DTMF_MENU_ENABLED` stays `false`, per the 9 Nov decision), `PHONE_IVR_RSA_NUMBER=<Proton RSA line, from Proton>`, `LIFECYCLE_SOCIAL_WINDOW_HOURS=23`, `ASSIST_MEDIA_DESCRIBE_ENABLED=true`, `ASSIST_MEDIA_UNDERSTANDING_ENABLED=true` (backend) and `MEDIA_AGENT_NOTES_ENABLED=true` (agent), `WHATSAPP_TEMPLATE_SIDS_JSON=<approved SIDs from Task 15>`. `TRANSLATION_OUTBOUND_TAMIL_ENABLED=true` goes in only after Task 10 Step 4 passes. The custom feature `customer_popup_card` is switched on in the Custom features page. (6 Dec revision: the WhatsApp-call env vars and the `whatsapp_calling` feature are gone with Tasks 12–13. `PHONE_RECORDING_TWILIO_DELETE_ENABLED` ships earlier, in Task 17.) The complete list is in "Proton rc25 env additions" below.
 
-- [ ] **Step 1: Run the whole suites.** Run `cd backend/apps/backend && uv run pytest -q`, `cd agent && pytest -q`, and `cd deploy/chatwoot-fork && python3 -m pytest tests -q`. Expected: all PASS.
-  - 6 Dec run: the agent passed (645) and the fork passed (171). The backend had **1 failure in 4609** (4606 passed, 2 skipped): `features/authz/test_scope_enforcement.py::test_department_scoped_manager_sees_only_their_pics_and_no_dealers`.
-  - The cause is Task 8's address validation, which now rejects the test's fixture address `n@x` (no domain suffix) with 422.
-  - Fix the fixture (for example `n@x.com`), then re-run before Step 3.
+- [x] **Step 1: Run the whole suites.** Run `cd backend/apps/backend && uv run pytest -q`, `cd agent && pytest -q`, and `cd deploy/chatwoot-fork && python3 -m pytest tests -q`. Expected: all PASS.
+  - 6 Dec: backend 4607 passed, 2 skipped; agent 645 passed; fork 171 passed.
+  - The backend was green after `6f301746`, which fixed a test fixture address that Task 8's validation rightly rejected.
 - [ ] **Step 2: Cloud Build the rc25 image.** From a clean checkout of the commit you deploy, run `gcloud builds submit deploy/chatwoot-fork/ --config deploy/chatwoot-fork/cloudbuild.yaml --project lv-playground-genai --substitutions _REGISTRY=asia-southeast1-docker.pkg.dev/lv-playground-genai/proton-images,_TAG_SUFFIX=-rc25,_BUILD_SHA=$(git rev-parse --short HEAD)`. Expected: SUCCESS, pushing `proton-chatwoot:v4.15.1-custom-rc25`. (`cloudbuild.yaml` takes `_TAG_SUFFIX`, not `_TAG`.)
   - Patch `0102`'s `AgentReportsIndex.vue` hunk applies to an upstream file, so `simulate_patch_chain.sh` can't check it. Only this build proves it.
   - Task 5 also flagged two things to watch in the build log: lint on long definition strings, and whether the patch applies.
@@ -779,10 +781,12 @@ The user edits `/opt/platform/deploy/tenants/proton.env`; the script never does.
 
 Not env: switch on **Customer pop-up card** (`customer_popup_card`) in the Custom features page.
 
+Already set, checked by the script: `LIFECYCLE_SURVEY_ENABLED` (agent) defaults to **on**, so Task 9's window applies to Messenger/Instagram resolves unless proton sets it to `false`.
+
 Dependencies between them (`--dry-run` and `--recreate` warn on each):
 - **After-hours.** On the AI phone path it needs `PHONE_QUEUE_ENABLED`, plus `PHONE_VOICEMAIL_INGEST_ENABLED` (the message asks for a voicemail).
 - **Queue prerequisites.** The queue needs `PHONE_HANDOFF_ENABLED=true` and a database URL; without one the queue silently stays off. It re-rings softphone agents only (`PHONE_AGENT_SOFTPHONE_ENABLED`).
-- **Urgent night calls.** These queue, then ring `PHONE_IVR_RSA_NUMBER`, only while `PHONE_RSA_AFTER_HOURS_BYPASS=true`. With the bypass off, an urgent caller is treated like any other after-hours caller.
+- **Urgent night calls.** These queue, then ring `PHONE_IVR_RSA_NUMBER`, only while `PHONE_RSA_AFTER_HOURS_BYPASS=true`. The empty-number warning fires once both `PHONE_QUEUE_ENABLED` and `PHONE_AFTER_HOURS_ENABLED` are on. With the bypass off, an urgent caller is treated like any other after-hours caller.
 - **Working hours.** The AI path decides "after hours" from the Chatwoot **phone inbox's working hours**, not from the `PHONE_IVR_*` menu hours. Set them to match the spoken SOP hours.
 - **`dealer_alert`** stays out of `WHATSAPP_TEMPLATE_SIDS_JSON` and unsubmitted to Meta. It is reserved until dealer WhatsApp reminders are built. Set `CRM_PUBLIC_URL` before the templates.
 - **Media notes.** `MEDIA_AGENT_NOTES_ENABLED` does nothing without `ASSIST_MEDIA_DESCRIBE_ENABLED`.
@@ -790,7 +794,7 @@ Dependencies between them (`--dry-run` and `--recreate` warn on each):
 
 Live as soon as the rc25 code runs, with no flag (safety fixes, by design):
 - Task 8: PIC/dealer address validation, the send-failed stamp and the "Email not delivered" badge.
-- Task 9: the Messenger/Instagram survey window (only where `LIFECYCLE_SURVEY_ENABLED` is on).
+- Task 9: the Messenger/Instagram survey window, wherever `LIFECYCLE_SURVEY_ENABLED` is on. That is the agent's default.
 - Task 6: the BigQuery view-setup fix and the "unavailable" caption.
 - Task 5: the call-queue cards' empty state.
 

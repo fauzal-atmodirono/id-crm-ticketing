@@ -31,6 +31,12 @@
 #   sudo bash /tmp/proton_deploy_twilio_recording_cleanup.sh --rollback   # if needed
 # Rollback returns to the image running before --apply; also set the flag back
 # to false in proton.env (the old image ignores it either way).
+# AFTER rc25 (scripts/ops/proton_deploy_rc25_2026-11-24.sh): rc25 already
+# carries this code. Once rc25 is applied, --apply, --recreate and --rollback
+# here refuse to run: they would put proton's backend back on a pre-rc25 image.
+# Flip PHONE_RECORDING_TWILIO_DELETE_ENABLED, then run rc25's --recreate; undo
+# with rc25's --rollback. The backfill modes still work. Override (only if you
+# know why): RC25_OVERRIDE=1.
 # No secret value is ever printed.
 set -euo pipefail
 MODE="${1:---dry-run}"
@@ -46,7 +52,25 @@ FILES="features/chat/phone/call_control.py features/chat/phone/ivr_router.py fea
 NEW_FILES="features/chat/phone/twilio_recording_cleanup.py"
 CLEANUP=chatbot.features.chat.phone.twilio_recording_cleanup
 C="docker compose -p proton -f docker-compose.tenant.yml --env-file tenants/proton.env"
+BK_ROOT="${DEPLOY_BACKUP_ROOT:-/backups}"
 cd "$D"
+
+# rc25 owns proton's backend once applied (its image already has this code).
+defer_to_rc25() {
+  local m
+  m=$(ls -1d "$BK_ROOT"/predeploy-rc25-*/applied 2>/dev/null | sort | tail -1 || true)
+  [ -n "$m" ] || return 0
+  if [ "${RC25_OVERRIDE:-0}" = 1 ]; then
+    echo "WARN: rc25 is applied ($m); going on because RC25_OVERRIDE=1"; return 0
+  fi
+  echo "REFUSED: rc25 is applied ($m). Its image already holds this code, and $MODE here"
+  echo "  would put proton's backend back on a pre-rc25 image."
+  echo "  To flip PHONE_RECORDING_TWILIO_DELETE_ENABLED: edit proton.env, then run"
+  echo "    sudo bash /tmp/proton_deploy_rc25_2026-11-24.sh --recreate"
+  echo "  To undo: sudo bash /tmp/proton_deploy_rc25_2026-11-24.sh --rollback"
+  echo "  (override only if you know why: RC25_OVERRIDE=1)"
+  exit 1
+}
 
 backend_healthy() {
   for i in $(seq 1 60); do
@@ -109,6 +133,7 @@ case "$MODE" in
   [ -e "$BK/applied" ] && echo "NOTE: already applied (marker $BK/applied)"
   echo "==> dry-run complete";;
 --apply)
+  defer_to_rc25
   [ -e "$BK/applied" ] && { echo "already applied; use --rollback first"; exit 1; }
   [ -s "$SRC/$P" ] || { echo "missing $SRC/$P"; exit 1; }
   mkdir -p "$BK"; cp "$SRC/$P" "$BK/"; cp "$0" "$BK/" 2>/dev/null || true
@@ -130,6 +155,7 @@ case "$MODE" in
   echo "tracebacks: backend=$(docker logs proton-backend 2>&1 | grep -c Traceback || true)"
   echo "==> APPLY DONE — next: --backfill-dry-run";;
 --recreate)
+  defer_to_rc25
   # After editing proton.env: re-create the backend on the new image so the
   # env is re-read.
   [ -e "$BK/applied" ] || { echo "not applied yet; run --apply first"; exit 1; }
@@ -149,6 +175,7 @@ case "$MODE" in
   run_backfill --apply
   echo "==> done; full output in $BK/backfill-*-apply.log";;
 --rollback)
+  defer_to_rc25
   docker image inspect "$PRE" >/dev/null 2>&1 || { echo "no $PRE image"; exit 1; }
   recreate_on "$PRE"
   backend_healthy || true

@@ -21,7 +21,8 @@
 #   With no env change, every new feature stays off: --apply ships code only.
 #   Live on deploy WITHOUT a flag (by design, safety fixes): PIC/dealer address
 #   validation and the "Email not delivered" badge (Task 8), the Messenger/
-#   Instagram survey window (Task 9, only where LIFECYCLE_SURVEY_ENABLED), the
+#   Instagram survey window (Task 9, wherever LIFECYCLE_SURVEY_ENABLED is on --
+#   the agent's default is ON), the
 #   BigQuery view-setup fix and "unavailable" caption (Task 6), and the call-
 #   queue report cards' empty state (Task 5).
 #
@@ -74,9 +75,19 @@
 #    If the dry run lists files ONLY in the running image and you have checked
 #    they may go, run --apply with RC25_ALLOW_DROPPED=1.
 #
-# Task 17 (Twilio recording cleanup) ships with its own script. Its code is
-# already in this tarball; if rc25 goes first, that script's --apply reports
-# "already in the running container" and only its backfill modes are needed.
+# Task 17 (Twilio recording cleanup) ships with its own script, and its code
+# is already in this tarball. AFTER rc25 IS APPLIED, use THIS script's
+# --recreate (e.g. to flip PHONE_RECORDING_TWILIO_DELETE_ENABLED) and
+# --rollback -- never Task 17's --recreate/--rollback/--apply, which would put
+# proton's backend back on a pre-rc25 image (that script now refuses while
+# rc25 is applied). Only its --backfill-* modes are still needed. --dry-run and
+# --apply here say when Task 17's deploy is applied.
+#
+# STALE CHATWOOT_IMAGE PIN: you set CHATWOOT_IMAGE to rc25 before --apply. If
+# --apply stops before Chatwoot moves, or after --rollback, proton.env can name
+# a different image than rails runs; the next plain `docker compose -p proton
+# ... up` would then move Chatwoot. Every mode ends with a WARNING and the
+# exact line to put back when the two differ.
 #
 # ---------------------------------------------------------------------------
 # ENV ADDITIONS for proton.env (you edit; the script only reports booleans).
@@ -105,6 +116,7 @@
 #   TRANSLATION_OUTBOUND_TAMIL_ENABLED  [b]  gated      false    true ONLY after the Task 10 Tamil review passes
 #   BOUNCE_HANDLING_ENABLED             [a]  re-test    false    true      (CONV-031 bounce note; check it is on)
 # Prerequisites already in proton.env (checked, not new): PHONE_HANDOFF_ENABLED=true,
+#   LIFECYCLE_SURVEY_ENABLED (agent; default ON -- the Task 9 window applies),
 #   PHONE_AGENT_SOFTPHONE_ENABLED=true (the queue re-rings softphone agents),
 #   CALL_ABANDON_DATABASE_URL or PHONE_QUEUE_DATABASE_URL set.
 # Not env: Custom features page -> switch on "Customer pop-up card"
@@ -204,7 +216,8 @@ env_warnings() {
     warn "PHONE_QUEUE_ENABLED with no PHONE_QUEUE_DATABASE_URL or CALL_ABANDON_DATABASE_URL: the queue silently stays off"; fi
   if is_true PHONE_DTMF_MENU_ENABLED; then
     warn "PHONE_DTMF_MENU_ENABLED is true; it stays false (9 Nov decision, AI-first phone)"; fi
-  if [ "$(classify bool "$(env_value PHONE_RSA_AFTER_HOURS_BYPASS)")" != false ] && is_unset PHONE_IVR_RSA_NUMBER; then
+  if is_true PHONE_QUEUE_ENABLED && is_true PHONE_AFTER_HOURS_ENABLED \
+     && [ "$(classify bool "$(env_value PHONE_RSA_AFTER_HOURS_BYPASS)")" != false ] && is_unset PHONE_IVR_RSA_NUMBER; then
     warn "PHONE_IVR_RSA_NUMBER is empty: an urgent call nobody answers cannot reach the RSA line"; fi
   if ! is_unset WHATSAPP_TEMPLATE_SIDS_JSON; then
     is_unset CRM_PUBLIC_URL && warn "WHATSAPP_TEMPLATE_SIDS_JSON is set but CRM_PUBLIC_URL is not: alert links show '-'"
@@ -335,8 +348,12 @@ trap 'restore_latest; exit 130' INT TERM
 # $1 = backend image, $2 = agent image. Re-creates proton backend + agent only.
 recreate_on() {
   local rc=0
-  SAVED_B=$(docker image inspect -f '{{.Id}}' platform-backend:latest)
-  SAVED_A=$(docker image inspect -f '{{.Id}}' platform-agent:latest)
+  SAVED_B=$(docker image inspect -f '{{.Id}}' platform-backend:latest 2>/dev/null || true)
+  SAVED_A=$(docker image inspect -f '{{.Id}}' platform-agent:latest 2>/dev/null || true)
+  if [ -z "$SAVED_B" ] || [ -z "$SAVED_A" ]; then
+    SAVED_B=""; SAVED_A=""
+    say "FAIL: cannot read the current latest tags; nothing re-tagged, nothing re-created"; return 1
+  fi
   { docker tag "$1" platform-backend:latest && docker tag "$2" platform-agent:latest \
       && $C up -d --no-build --no-deps --force-recreate backend agent 2>&1 | tail -3; } || rc=$?
   restore_latest
@@ -361,6 +378,30 @@ proton_state() {
   say "proton now: backend $(short "$(img_id proton-backend)")  agent $(short "$(img_id proton-agent)")  rails $(tag_of "$(img_ref proton-chatwoot-rails)")  sidekiq $(tag_of "$(img_ref proton-chatwoot-sidekiq)")"
   say "latest:     backend $(short "$(docker image inspect -f '{{.Id}}' platform-backend:latest 2>/dev/null || echo none)")  agent $(short "$(docker image inspect -f '{{.Id}}' platform-agent:latest 2>/dev/null || echo none)")  (kept as is)"
 }
+# proton.env's CHATWOOT_IMAGE vs the image rails runs. A difference means the
+# next plain `compose up` of proton would move Chatwoot. Never fails.
+pin_check() {
+  local f r
+  f=$(env_value CHATWOOT_IMAGE 2>/dev/null || true); r=$(img_ref proton-chatwoot-rails)
+  [ "$r" = none ] && return 0
+  [ "$f" = "$r" ] && return 0
+  say "WARNING: proton.env CHATWOOT_IMAGE (tag $( [ -n "$f" ] && tag_of "$f" || echo unset)) differs from what Chatwoot runs ($(tag_of "$r"))."
+  say "  The next 'docker compose -p proton ... up' would move Chatwoot. Unless you are about to"
+  say "  run --apply, put this line back in $D/$ENVF:"
+  say "    CHATWOOT_IMAGE=$r"
+  return 0
+}
+task17_note() {
+  local m; m=$(ls -1d "$BK_ROOT"/predeploy-twilio-rec-cleanup-*/applied 2>/dev/null | sort | tail -1 || true)
+  [ -n "$m" ] || return 0
+  say "NOTE: Task 17's backend deploy is applied ($m). Its code is in rc25. After rc25, use THIS"
+  say "      script's --recreate/--rollback only; Task 17's --recreate/--rollback refuse while rc25 is applied."
+}
+backend_status_now() {
+  if docker exec proton-backend python -c "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=5).status==200 else 1)" >/dev/null 2>&1
+  then say "backend /healthz now: 200"
+  else say "backend /healthz now: NOT 200 (already failing before any change)"; fi
+}
 tracebacks() {
   say "tracebacks since start: backend=$(docker logs proton-backend 2>&1 | grep -c Traceback || true) agent=$(docker logs proton-agent 2>&1 | grep -c Traceback || true)"
 }
@@ -369,6 +410,8 @@ case "$MODE" in
 --dry-run)
   say "==> DRY RUN (nothing changes)"
   proton_state
+  backend_status_now
+  task17_note
   B=$(latest_bk)
   [ -n "$B" ] && say "last backup: $B$( [ -e "$B/applied" ] && echo ' [applied]')$( [ -e "$B/changed" ] && [ ! -e "$B/applied" ] && [ ! -e "$B/rolled-back" ] && echo ' [CHANGED, not finished: --rollback first]')$( [ -e "$B/rolled-back" ] && echo ' [rolled back]')"
   if docker manifest inspect "$IMG" >/dev/null 2>&1; then say "ok: rc25 Chatwoot image exists in Artifact Registry"
@@ -388,9 +431,13 @@ case "$MODE" in
   env_warnings
   say "aeon360/default containers (recorded at --apply, compared after):"
   others_snapshot | while read -r c i; do say "  $c $(short "$i")"; done
+  pin_check
   say "==> dry-run complete";;
 
 --apply)
+  W=""
+  trap '[ -n "$W" ] && rm -rf "$W"; restore_latest; pin_check' EXIT
+  task17_note
   B=$(latest_bk)
   if [ -n "$B" ] && [ -e "$B/changed" ] && [ ! -e "$B/rolled-back" ]; then
     [ -e "$B/applied" ] && say "already applied ($B); use --rollback first" \
@@ -414,7 +461,7 @@ case "$MODE" in
   docker tag "$(cat "$BK/backend-image")" "$PRE_B"; docker tag "$(cat "$BK/agent-image")" "$PRE_A"
   say "ok: backup in $BK (backend $(short "$(cat "$BK/backend-image")"), agent $(short "$(cat "$BK/agent-image")"), rails $(tag_of "$(cat "$BK/rails-image")")); running images tagged $PRE_B / $PRE_A"
   SHA=$(tr -dc '0-9a-f' < "$SHAFILE")
-  W=$(mktemp -d "$BUILD_ROOT/rc25-build.XXXXXX"); trap 'rm -rf "$W"; restore_latest' EXIT
+  W=$(mktemp -d "$BUILD_ROOT/rc25-build.XXXXXX")
   unpack "$W"
   source_compare "$W" "$BK/source-compare.txt" || { say "Nothing deployed."; exit 1; }
   show_compare "$BK/source-compare.txt"
@@ -433,7 +480,7 @@ case "$MODE" in
   recreate_on "$NEW_B" "$NEW_A" || { say "run --rollback"; exit 1; }
   backend_healthy || { say "run --rollback"; exit 1; }
   agent_healthy || { say "run --rollback"; exit 1; }
-  recreate_chatwoot
+  recreate_chatwoot || { say "FAIL: compose up chatwoot-rails chatwoot-sidekiq; run --rollback"; exit 1; }
   rails_healthy || { say "run --rollback"; exit 1; }
   [ "$(img_ref proton-chatwoot-rails)" = "$IMG" ] && [ "$(img_ref proton-chatwoot-sidekiq)" = "$IMG" ] \
     || { say "FAIL: rails/sidekiq not on rc25; run --rollback"; exit 1; }
@@ -467,6 +514,7 @@ case "$MODE" in
   agent_healthy || exit 1
   env_report
   tracebacks
+  pin_check
   say "==> RECREATED. Re-test list: plan Task 16, 'Proton rc25 re-test'.";;
 
 --rollback)
@@ -482,7 +530,8 @@ case "$MODE" in
   if [ "$(img_ref proton-chatwoot-rails)" = "$OLD" ] && [ "$(img_ref proton-chatwoot-sidekiq)" = "$(cat "$B/sidekiq-image")" ]; then
     say "ok: Chatwoot already on $(tag_of "$OLD")"
   elif [ "$(env_value CHATWOOT_IMAGE)" = "$OLD" ]; then
-    recreate_chatwoot; rails_healthy || true
+    recreate_chatwoot || { say "FAIL: compose up chatwoot-rails chatwoot-sidekiq; backend + agent are back"; exit 1; }
+    rails_healthy || true
   else
     say "PARTIAL: backend + agent are back. For Chatwoot, set in $D/$ENVF:"
     say "    CHATWOOT_IMAGE=$OLD"
@@ -491,6 +540,7 @@ case "$MODE" in
   fi
   rm -f "$B/applied"; touch "$B/rolled-back"
   proton_state
+  pin_check
   say "==> ROLLBACK DONE (new flags in proton.env are ignored by the old images; set them back to false if you prefer)";;
 
 -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d';;

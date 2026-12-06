@@ -12,7 +12,9 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import re
 from datetime import UTC, datetime, timedelta
+from html import unescape
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -255,7 +257,9 @@ async def test_retry_with_nobody_available_holds_again(store: CallQueueStore) ->
 
 
 async def test_retry_after_max_wait_goes_to_voicemail(store: CallQueueStore) -> None:
-    settings = _settings(phone_voicemail_ingest_enabled=True)
+    # The voicemail route is registered on this app (today: by the DTMF menu's
+    # IvrRoutes; after Task 4 also without the menu).
+    settings = _settings(phone_voicemail_ingest_enabled=True, phone_dtmf_menu_enabled=True)
     client, _ = _handoff_client(_DialLog(), settings, call_queue=store)
     await store.enter("CA9", urgent=False, now=_ago(181))
 
@@ -265,6 +269,31 @@ async def test_retry_after_max_wait_goes_to_voicemail(store: CallQueueStore) -> 
     assert "reason=no_answer" in res.text
     visit = await store.get("CA9")
     assert visit is not None and visit.outcome == "voicemail"
+    # The <Record action> is a route this app actually serves.
+    m = re.search(r'<Record action="([^"]+)"', res.text)
+    assert m is not None
+    action = unescape(m.group(1))
+    assert action.startswith(BASE)
+    params = {"CallSid": "CA9"}
+    sig = _sign("test_token", action, params)
+    posted = client.post(action[len(BASE) :], data=params, headers={"X-Twilio-Signature": sig})
+    assert posted.status_code == 200 and "<Hangup/>" in posted.text
+
+
+async def test_queue_voicemail_ending_requires_registered_route(store: CallQueueStore) -> None:
+    """Menu off, ingest on: /voice/phone/ivr/voicemail is not served, so the
+    max-wait ending is the apology (outcome `timeout`), never a <Record> whose
+    action would 404 on a caller who just left a message."""
+    settings = _settings(phone_voicemail_ingest_enabled=True)
+    client, _ = _handoff_client(_DialLog(), settings, call_queue=store)
+    assert client.post("/voice/phone/ivr/voicemail", data={}).status_code == 404
+    await store.enter("CA9", urgent=False, now=_ago(181))
+
+    res = _retry(client)
+
+    assert res.text == APOLOGY and "<Record" not in res.text
+    visit = await store.get("CA9")
+    assert visit is not None and visit.outcome == "timeout"
 
 
 async def test_max_wait_apology_records_timeout(store: CallQueueStore) -> None:
@@ -279,7 +308,7 @@ async def test_max_wait_apology_records_timeout(store: CallQueueStore) -> None:
 async def test_unanswered_past_max_wait_with_voicemail_records_voicemail(
     store: CallQueueStore,
 ) -> None:
-    settings = _settings(phone_voicemail_ingest_enabled=True)
+    settings = _settings(phone_voicemail_ingest_enabled=True, phone_dtmf_menu_enabled=True)
     client, _ = _handoff_client(_DialLog(), settings, call_queue=store)
     await store.enter("CA9", urgent=False, now=_ago(200))
 
@@ -315,7 +344,11 @@ async def test_retry_redelivery_does_not_double_count(store: CallQueueStore) -> 
 
 
 async def test_urgent_timeout_dials_rsa_line(store: CallQueueStore) -> None:
-    settings = _settings(phone_ivr_rsa_number="+60300000000", phone_voicemail_ingest_enabled=True)
+    settings = _settings(
+        phone_ivr_rsa_number="+60300000000",
+        phone_voicemail_ingest_enabled=True,
+        phone_dtmf_menu_enabled=True,
+    )
     client, _ = _handoff_client(_DialLog(), settings, call_queue=store)
     await store.enter("CA9", urgent=True, now=_ago(181))
 
@@ -507,6 +540,40 @@ async def test_hold_transfer_controller_has_session() -> None:
     )
     assert await ctl.has_session("CA1") is True
     assert await ctl.has_session("CA2") is False
+
+
+async def test_answered_then_held_call_closes_answered(store: CallQueueStore) -> None:
+    """FIX-15 Hold redirects the agent leg, which makes Twilio post dial-status
+    `completed` while the call is held. The held TwiML is returned, but the
+    queue visit must still close as answered (FIX-15 then replaces the
+    queue's status callback, so nothing else would ever close it)."""
+    hook = MagicMock()
+    hook.caller_twiml_after_dial = AsyncMock(return_value="<Response><Play>h</Play></Response>")
+    router = ChatRouter(
+        orchestrator=_orchestrator(_DialLog(), _settings()), call_queue=store, hold_transfer=hook
+    )
+    await store.enter("CA9", urgent=False, now=_ago(60))
+    params = {"CallSid": "CA9", "DialCallStatus": "completed", "DialCallDuration": "40"}
+    request = _dial_request(params, _sign("test_token", f"{BASE}{DIAL_PATH}", params))
+    request.scope["scheme"], request.scope["server"] = "http", ("testserver", 80)
+
+    res = await router.phone_dial_status_webhook(request, BackgroundTasks())
+
+    assert res.body == b"<Response><Play>h</Play></Response>"
+    visit = await store.get("CA9")
+    assert visit is not None and visit.outcome == "answered"
+    assert visit.answered_after_seconds == pytest.approx(20, abs=2)
+
+
+async def test_held_after_unanswered_dial_leaves_visit_open(store: CallQueueStore) -> None:
+    hook = MagicMock()
+    hook.caller_twiml_after_dial = AsyncMock(return_value="<Response/>")
+    client, _ = _handoff_client(_DialLog(), _settings(), call_queue=store, hold_transfer=hook)
+    await store.enter("CA9", urgent=False, now=_ago(30))
+
+    assert _dial(client, "no-answer").text == "<Response/>"
+    visit = await store.get("CA9")
+    assert visit is not None and visit.outcome is None
 
 
 # --- controller ruling 1: answered close is awaited before the response -----

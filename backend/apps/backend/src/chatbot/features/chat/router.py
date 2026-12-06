@@ -2533,6 +2533,18 @@ class ChatRouter:
         # ACW happens at the conference leave event instead).
         held = await self._record_outcome_then_hold_check(call_sid, status, background_tasks)
         if held is not None:
+            # Call queue: FIX-15 Hold redirects the agent leg, which posts THIS
+            # `completed` while the call is held -- an agent DID answer. Close
+            # the visit as answered here (bounded, fail-open, no-op without a
+            # visit): FIX-15 then replaces the queue's status callback, so
+            # nothing else would close it and the stale rule would count an
+            # answered call as abandoned.
+            if status == "completed" and self._call_queue is not None:
+                await self._close_queue_visit(
+                    call_sid,
+                    "answered",
+                    self._queue_pick_up_time(call_sid, params.get("DialCallDuration")),
+                )
             return held
 
         if status == "completed":
@@ -2894,6 +2906,15 @@ class ChatRouter:
             )
         )
 
+    def _voicemail_route_registered(self) -> bool:
+        """Whether this app serves the voicemail `<Record action>` route.
+        Keyed on the route itself, not on which flag or object registered it:
+        today only the DTMF menu's IvrRoutes does; Task 4 adds a
+        voicemail-only registration with the menu off."""
+        return any(
+            getattr(route, "path", None) == ivr.PATH_VOICEMAIL for route in self.router.routes
+        )
+
     async def _end_queue_loop(
         self,
         call_sid: str,
@@ -2911,7 +2932,10 @@ class ChatRouter:
            its unanswered outcome lands on this now-closed visit and gets
            today's apology);
         2. voicemail (`phone_voicemail_ingest_enabled`), reason `no_answer`,
-           closed as `voicemail`;
+           closed as `voicemail` -- only when `/voice/phone/ivr/voicemail`
+           (the `<Record action>`) is actually served by this app; otherwise
+           the recording would post to a 404 and Twilio would play its
+           application error to a caller who just left a message;
         3. today's apology, closed as `timeout`, with the case tagged `unanswered_handoff` after
            the response (a background task, so the CRM writes cannot delay
            the TwiML).
@@ -2931,7 +2955,7 @@ class ChatRouter:
                 settings.phone_handoff_caller_id.strip(),
             )
         base = self._queue_url("")
-        if settings.phone_voicemail_ingest_enabled and base:
+        if settings.phone_voicemail_ingest_enabled and base and self._voicemail_route_registered():
             # Recorded as `voicemail` (not `timeout`): the report's "Sent to
             # voicemail" figure counts exactly these.
             if close:

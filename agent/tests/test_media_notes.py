@@ -311,3 +311,72 @@ def test_message_created_dispatches_to_media_notes(monkeypatch):
         res = client.post("/webhooks/chatwoot", content=body, headers=headers)
     assert res.status_code == 200
     assert seen and seen[0]["id"] == 9
+
+
+def test_media_notes_task_runs_after_the_cheap_stamps(monkeypatch):
+    """Final review M4: the slow media task is queued LAST on message_created,
+    so the business-hours stamp, the customer-update stamp and the bounce
+    handler are not held up behind Gemini calls."""
+    import hashlib
+    import hmac
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    order = []
+
+    def _recorder(name):
+        async def _fake(payload):
+            order.append(name)
+
+        return _fake
+
+    for target, name in (
+        ("app.services.media_notes.maybe_post_media_notes", "media_notes"),
+        ("app.services.sync.maybe_stamp_business_hours", "business_hours"),
+        ("app.services.sync.maybe_stamp_customer_update", "customer_update"),
+        ("app.services.bounce_handler.maybe_handle_bounce", "bounce"),
+        ("app.services.escalation_replies.maybe_link_escalation_reply", "escalation_reply"),
+        ("app.services.dept_suggestion.maybe_suggest_department", "dept_suggestion"),
+    ):
+        monkeypatch.setattr(target, _recorder(name))
+    body = json.dumps({"event": "message_created", "id": 10}).encode()
+    ts = str(int(time.time()))
+    sig = hmac.new(
+        get_settings().chatwoot_webhook_secret.encode(), f"{ts}.".encode() + body, hashlib.sha256
+    ).hexdigest()
+    headers = {
+        "X-Chatwoot-Signature": f"sha256={sig}",
+        "X-Chatwoot-Timestamp": ts,
+        "X-Chatwoot-Delivery": f"media-order-{ts}",
+        "Content-Type": "application/json",
+    }
+    with TestClient(create_app()) as client:
+        res = client.post("/webhooks/chatwoot", content=body, headers=headers)
+    assert res.status_code == 200
+    assert order[-1] == "media_notes"
+    assert {"business_hours", "customer_update", "bounce"} <= set(order[:-1])
+
+
+def test_model_text_cannot_carry_markdown_links():
+    """Final review M5: model text is untrusted; markdown link and image
+    syntax is neutralised so neither renders as a link in the private note."""
+    note = media_notes.format_note(
+        {
+            "kind": "photo",
+            "summary": "Dashboard photo. [Click here](https://evil.test/x) for details",
+            "likely_issue": "![warning light](https://evil.test/pixel.png) engine light",
+            "follow_ups": ["See [a [nested] link](https://evil.test/n)?"],
+        }
+    )
+    assert note is not None
+    assert "](" not in note
+    assert "Click here" in note and "warning light" in note
+    assert "Dashboard photo." in note and "engine light" in note
+
+    voice = media_notes.format_note(
+        {"kind": "voice_note", "transcript": "call [me](tel:123)", "english": "[x](y)"}
+    )
+    assert voice is not None and "](" not in voice

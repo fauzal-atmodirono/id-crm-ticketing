@@ -89,9 +89,6 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
             escalation_replies.maybe_link_escalation_reply, payload
         )
         background_tasks.add_task(dept_suggestion.maybe_suggest_department, payload)
-        # RFP 4.20: private notes that transcribe voice notes and read
-        # photos/videos/PDFs. A separate task so it can never delay the bot.
-        background_tasks.add_task(media_notes.maybe_post_media_notes, payload)
         # P1: record whether the case arrived inside business hours. Dispatched
         # here rather than on conversation_updated because the requirement is
         # about ARRIVAL, and conversation_updated fires on every label write.
@@ -105,6 +102,13 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
         # arrived. The DSN lands in this same Email inbox, so it is read here
         # rather than needing a dedicated bounce mailbox.
         background_tasks.add_task(bounce_handler.maybe_handle_bounce, payload)
+        # RFP 4.20: private notes that transcribe voice notes and read
+        # photos/videos/PDFs. Queued LAST (final review M4): Starlette runs a
+        # request's background tasks one after another, and this one makes
+        # backend/Gemini calls, so the cheap stamps above must not wait behind
+        # it. The bot reply is a different webhook (/webhooks/chatwoot/bot)
+        # and never waits on it.
+        background_tasks.add_task(media_notes.maybe_post_media_notes, payload)
     elif event in _STATUS_ONLY_EVENTS:
         background_tasks.add_task(sync.record_conversation_status, payload)
         if settings_flags.lifecycle_enabled and payload.get("status") == "resolved":

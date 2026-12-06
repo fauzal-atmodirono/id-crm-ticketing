@@ -13,7 +13,8 @@ duplicate note is not (a Gemini call per attachment is also not free to repeat).
 This is deliberately the opposite of `release_claim`'s usage elsewhere.
 
 Model output is untrusted text. Notes are plain private-note text only, each
-field trimmed, and model text is never put in a URL or a log. Logs carry ids,
+field trimmed, markdown link/image syntax neutralised (so model text cannot
+plant a clickable link), and model text is never put in a URL or a log. Logs carry ids,
 kind and error type only.
 
 Runs as a FastAPI background task: it never raises, and it is a separate task
@@ -24,6 +25,7 @@ from the bot's so it cannot delay the bot reply. Flag-gated
 from __future__ import annotations
 
 import logging
+import re
 
 from app.clients.deps import get_chatwoot_client, get_proton_config_client
 from app.config import get_settings
@@ -61,8 +63,23 @@ _LABELS = {
 }
 
 
+# Final review M5: an inline markdown link or image (`[text](url)`,
+# `![alt](url)`) keeps only its text. Innermost first, repeated, so nested
+# brackets unwrap too; any `](` left over is broken with a space so no inline
+# link or image can form from model text.
+_MD_INLINE_LINK = re.compile(r"!?\[([^\[\]]*)\]\([^()]*\)")
+
+
+def _neutralise_links(text: str) -> str:
+    previous = None
+    while previous != text:
+        previous, text = text, _MD_INLINE_LINK.sub(r"\1", text)
+    return text.replace("](", "] (")
+
+
 def _clip(value: object, limit: int) -> str:
-    return " ".join(str(value or "").split())[:limit]
+    """Whitespace-collapsed, link-neutralised, trimmed model text."""
+    return _neutralise_links(" ".join(str(value or "").split()))[:limit]
 
 
 def _is_whatsapp(inbox: dict | None) -> bool:

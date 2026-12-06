@@ -30,6 +30,8 @@ import structlog
 
 _log = structlog.get_logger(__name__)
 
+# dealer_alert is RESERVED: it has a builder but no send site yet (the planned
+# dealer WhatsApp reminders will use it). Do not register it with Meta until then.
 TEMPLATE_KEYS = frozenset({"pic_alert", "dealer_alert", "sla_alert", "agent_unavailable_alert"})
 
 # WhatsApp rejects a template variable over 1,024 characters or containing a
@@ -50,7 +52,8 @@ def clean_variable(value: object) -> str:
     """One WhatsApp-safe template variable: single line, at most 1,024 chars."""
     text = "" if value is None else str(value)
     text = " ".join(text.replace("\t", " ").split())  # drops \r \n and runs of spaces
-    return text[:VARIABLE_LIMIT]
+    # WhatsApp rejects an empty variable, so blank becomes a dash.
+    return text[:VARIABLE_LIMIT] or "-"
 
 
 def _parse_sids(raw: str) -> dict[str, str] | None:
@@ -96,7 +99,14 @@ def build(settings: Any, key: str, values: list[object]) -> TemplateMessage | No
 
 
 def crm_case_link(settings: Any, conv_id: str) -> str:
-    base = (getattr(settings, "chatwoot_api_url", "") or "").rstrip("/")
+    """Public CRM link to the case, or "-" when crm_public_url is unset.
+
+    Never falls back to chatwoot_api_url: that is an internal address that does
+    not open from a phone.
+    """
+    base = (getattr(settings, "crm_public_url", "") or "").strip().rstrip("/")
+    if not base:
+        return "-"
     account = getattr(settings, "chatwoot_account_id", 1)
     return f"{base}/app/accounts/{account}/conversations/{conv_id}"
 

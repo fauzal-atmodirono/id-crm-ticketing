@@ -74,7 +74,7 @@ def test_variables_strip_newlines_and_cap_length() -> None:
     assert "\n" not in out and "\r" not in out and "\t" not in out
     assert out == "line one line two x y"
     assert len(wt.clean_variable("a" * 5000)) == 1024
-    assert wt.clean_variable(None) == ""
+    assert wt.clean_variable(None) == "-"
 
 
 def test_empty_config_resolves_nothing() -> None:
@@ -132,7 +132,7 @@ async def test_empty_config_is_byte_identical() -> None:
 
 @pytest.mark.parametrize("builder", [wt.pic_alert, wt.dealer_alert])
 def test_pic_and_dealer_template_variables_exclude_customer_data(builder: Any) -> None:
-    s = _settings(whatsapp_template_sids_json=_SIDS)
+    s = _settings(whatsapp_template_sids_json=_SIDS, crm_public_url="https://crm.example.com")
     tmpl = builder(s, conv_id="42", category="apps", dealer="kl_pj")
     assert tmpl is not None
     assert list(tmpl.variables) == ["1", "2", "3", "4"]
@@ -184,3 +184,28 @@ def test_template_logs_never_include_variable_values() -> None:
         wt.pic_alert(s, conv_id="SECRET-CASE", category="cat", dealer="dlr")
         wt.resolve(_settings(whatsapp_template_sids_json="{bad"), "pic_alert")
     assert "SECRET-CASE" not in json.dumps(logs, default=str)
+
+
+def test_alert_link_uses_public_crm_url() -> None:
+    s = _settings(
+        whatsapp_template_sids_json=_SIDS,
+        crm_public_url="https://crm.proton.example/",
+        chatwoot_api_url="http://tenant-chatwoot-rails:3000",
+    )
+    link = wt.pic_alert(s, conv_id="42", category="apps", dealer="d").variables["4"]  # type: ignore[union-attr]
+    assert link.startswith("https://crm.proton.example/app/accounts/")
+    assert link.endswith("/conversations/42")
+    assert "chatwoot-rails" not in link
+
+
+def test_alert_link_dash_when_public_url_unset() -> None:
+    s = _settings(whatsapp_template_sids_json=_SIDS, chatwoot_api_url="http://localhost:3000")
+    for builder in (wt.pic_alert, wt.dealer_alert):
+        assert builder(s, conv_id="42", category="a", dealer="d").variables["4"] == "-"  # type: ignore[union-attr]
+
+
+def test_empty_variables_become_dash() -> None:
+    s = _settings(whatsapp_template_sids_json=_SIDS)
+    tmpl = wt.sla_alert(s, conv_id="42", state="SLA_BREACH", remark="  \n ")
+    assert tmpl is not None and tmpl.variables["3"] == "-"
+    assert wt.clean_variable("") == "-"

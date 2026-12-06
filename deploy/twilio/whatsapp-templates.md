@@ -33,6 +33,8 @@ Bahasa Melayu:
 
 ## 2. dealer_alert  (variable order: case, category, dealer, link)
 
+**Reserved, not sent yet. Do not submit it to Meta until dealer WhatsApp reminders are built.**
+
 Same variables as pic_alert.
 
 English:

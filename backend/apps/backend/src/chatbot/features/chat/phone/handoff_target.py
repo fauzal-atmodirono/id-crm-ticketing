@@ -307,16 +307,17 @@ def queue_hold_twiml(settings: Settings, retry_url: str) -> str:
 
     The SOP's queue-busy prompt (English, then Bahasa Melayu, each in its own
     Google voice -- see `twiml.GOOGLE_VOICE_MS_MY` for why `language=` alone
-    is not enough), then the hold media played ONCE (`loop="1"`), then a
+    is not enough), then the queue's own hold clip
+    (`phone_queue_hold_media_url`) played ONCE (`loop="1"`), then a
     `<Redirect>` to `/webhooks/phone/queue/retry`, which rings the available
     agents again or ends the loop after `phone_queue_max_wait_seconds`.
 
-    The lap length is meant to be `phone_queue_hold_seconds`. With no hold
-    media configured the whole hold is `<Pause>` padding of exactly that
-    length. With media, TwiML has no way to cut a `<Play>` short and the
-    server cannot know the track's length, so the lap lasts as long as the
-    track: the tenant's hold clip should be about `phone_queue_hold_seconds`
-    long (the same constraint `hold_transfer.hold_twiml` documents).
+    The lap length is meant to be `phone_queue_hold_seconds`. With no queue
+    clip configured (the default) the hold is `<Pause>` padding of exactly
+    that length, so agents are re-rung on schedule. With a clip, TwiML has no
+    way to cut a `<Play>` short and the server cannot know its length, so
+    the clip should be about `phone_queue_hold_seconds` long. The agent-hold
+    music (`phone_hold_media_url`, a long track) is deliberately NOT used.
 
     If the retry webhook cannot be reached Twilio ends the call itself after
     the `<Redirect>` fails, so a caller is never held without a server
@@ -329,7 +330,7 @@ def queue_hold_twiml(settings: Settings, retry_url: str) -> str:
             (QUEUE_BUSY_MS, "ms-MY", GOOGLE_VOICE_MS_MY),
         )
     )
-    media = settings.phone_hold_media_url.strip()
+    media = settings.phone_queue_hold_media_url.strip()
     if media:
         hold = f'<Play loop="1">{escape(media)}</Play>'
     else:

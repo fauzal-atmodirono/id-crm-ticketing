@@ -205,6 +205,12 @@ class Settings(BaseSettings):
     phone_queue_hold_seconds: int = 20
     phone_queue_max_wait_seconds: int = 180
     phone_queue_answer_target_seconds: int = 20
+    # The queue's own hold clip, played once per lap after the busy prompt.
+    # Should be a short clip, about phone_queue_hold_seconds long, because
+    # Twilio plays the whole file before agents are re-rung. Empty = busy
+    # prompt then <Pause> for phone_queue_hold_seconds. Deliberately NOT
+    # phone_hold_media_url (the agent-hold music, a long track).
+    phone_queue_hold_media_url: str = ""
 
     # --- DMS/TSP integration shell (Package F) ---
     # Wires MockDmsClient into Customer 360's optional `dms` block. Phase 1

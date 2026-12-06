@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
 import chatbot.features.chat.phone.bridge as bridge_module
 import chatbot.features.chat.router as router_module
@@ -30,6 +31,7 @@ from chatbot.features.chat.phone.handoff_target import (
     queue_hold_twiml,
     within_business_hours,
 )
+from chatbot.features.chat.phone.hold_transfer import HoldTransferController
 from chatbot.features.chat.phone.ivr_prompts import QUEUE_BUSY_EN, QUEUE_BUSY_MS
 from chatbot.features.chat.phone.test_handoff import _client as _handoff_client
 from chatbot.features.chat.phone.test_handoff import (
@@ -136,7 +138,8 @@ async def test_unanswered_enters_queue_and_plays_busy_prompt(store: CallQueueSto
 
     assert res.status_code == 200
     assert QUEUE_BUSY_EN in res.text and QUEUE_BUSY_MS in res.text
-    assert f'<Play loop="1">{settings.phone_hold_media_url}</Play>' in res.text
+    assert '<Pause length="20"/>' in res.text
+    assert settings.phone_hold_media_url not in res.text  # agent-hold music, not the queue's
     assert "<Redirect" in res.text and f"{BASE}{RETRY_PATH}" in res.text
     visit = await store.get("CA9")
     assert visit is not None and visit.outcome is None and visit.urgent is False
@@ -160,7 +163,7 @@ async def test_flag_off_unanswered_is_unchanged(store: CallQueueStore) -> None:
 
 
 def test_queue_hold_twiml_shape() -> None:
-    s = _settings(phone_queue_hold_seconds=20)
+    s = _settings(phone_queue_hold_seconds=20, phone_queue_hold_media_url="https://x/clip.mp3")
     twiml = queue_hold_twiml(s, f"{BASE}{RETRY_PATH}")
     assert twiml.startswith('<?xml version="1.0" encoding="UTF-8"?><Response>')
     en = twiml.index(QUEUE_BUSY_EN)
@@ -170,9 +173,30 @@ def test_queue_hold_twiml_shape() -> None:
     assert en < ms < play < redirect
     assert f'voice="{GOOGLE_VOICE_EN_US}"' in twiml and f'voice="{GOOGLE_VOICE_MS_MY}"' in twiml
     assert twiml.endswith(f'<Redirect method="POST">{BASE}{RETRY_PATH}</Redirect></Response>')
-    # No hold media: the whole hold is <Pause> padding, capped at hold seconds.
-    silent = queue_hold_twiml(s.model_copy(update={"phone_hold_media_url": ""}), "u")
-    assert "<Play" not in silent and '<Pause length="20"/>' in silent
+
+
+def test_queue_hold_media_setting_defaults_empty() -> None:
+    assert Settings(_env_file=None).phone_queue_hold_media_url == ""
+
+
+def test_queue_hold_without_clip_pauses_for_hold_seconds() -> None:
+    """No queue clip: busy prompt, then <Pause> for the hold length -- never
+    the (long) agent-hold music, so agents are re-rung on schedule."""
+    s = _settings(phone_queue_hold_seconds=25)
+    assert s.phone_hold_media_url  # the agent-hold music IS set by default
+    twiml = queue_hold_twiml(s, "https://x/retry")
+    assert "<Play" not in twiml
+    assert s.phone_hold_media_url not in twiml
+    assert twiml.index(QUEUE_BUSY_MS) < twiml.index('<Pause length="25"/>')
+    assert twiml.index('<Pause length="25"/>') < twiml.index("<Redirect")
+
+
+def test_queue_hold_uses_its_own_clip() -> None:
+    s = _settings(phone_queue_hold_media_url="https://cdn.example/queue-20s.mp3")
+    twiml = queue_hold_twiml(s, "https://x/retry")
+    assert '<Play loop="1">https://cdn.example/queue-20s.mp3</Play>' in twiml
+    assert s.phone_hold_media_url not in twiml
+    assert "<Pause" not in twiml
 
 
 # --- the retry loop ---------------------------------------------------------
@@ -240,7 +264,28 @@ async def test_retry_after_max_wait_goes_to_voicemail(store: CallQueueStore) -> 
     assert "<Record" in res.text
     assert "reason=no_answer" in res.text
     visit = await store.get("CA9")
+    assert visit is not None and visit.outcome == "voicemail"
+
+
+async def test_max_wait_apology_records_timeout(store: CallQueueStore) -> None:
+    client, _ = _handoff_client(_DialLog(), _settings(), call_queue=store)
+    await store.enter("CA9", urgent=False, now=_ago(181))
+
+    assert _retry(client).text == APOLOGY
+    visit = await store.get("CA9")
     assert visit is not None and visit.outcome == "timeout"
+
+
+async def test_unanswered_past_max_wait_with_voicemail_records_voicemail(
+    store: CallQueueStore,
+) -> None:
+    settings = _settings(phone_voicemail_ingest_enabled=True)
+    client, _ = _handoff_client(_DialLog(), settings, call_queue=store)
+    await store.enter("CA9", urgent=False, now=_ago(200))
+
+    assert "<Record" in _dial(client).text
+    visit = await store.get("CA9")
+    assert visit is not None and visit.outcome == "voicemail"
 
 
 async def test_retry_after_max_wait_without_voicemail_apologises(store: CallQueueStore) -> None:
@@ -415,6 +460,53 @@ async def test_out_of_hours_does_not_queue(
     assert await bridge._attempt_transfer() == "ticket_created"
     bcc.redirect.assert_not_awaited()
     assert await store.get("CA-BRIDGE") is None
+
+
+# --- the queue never replaces the FIX-15 hold/transfer status callback ---
+
+
+async def test_queue_keeps_hold_transfer_status_callback(store: CallQueueStore) -> None:
+    """A caller leg with a live hold/transfer session already has FIX-15's
+    caller-status callback; the queue must not swap it for its own."""
+    hook = MagicMock()
+    hook.caller_twiml_after_dial = AsyncMock(return_value=None)
+    hook.has_session = AsyncMock(return_value=True)
+    cc = _call_control()
+    router = ChatRouter(
+        orchestrator=_orchestrator(_DialLog(), _settings()),
+        call_queue=store,
+        call_control=cc,
+        hold_transfer=hook,
+    )
+    with capture_logs() as logs:
+        await router._enter_queue("CA9", urgent=False)
+
+    cc.set_status_callback.assert_not_awaited()
+    hook.has_session.assert_awaited_once_with("CA9")
+    visit = await store.get("CA9")
+    assert visit is not None and visit.outcome is None  # still queued
+    kept = [e for e in logs if e["event"] == "call_queue_status_callback_kept_hold_transfer"]
+    assert kept and set(kept[0]) <= {"event", "log_level", "call_sid"}
+
+    # No session -> the queue's own callback is set as usual.
+    hook.has_session = AsyncMock(return_value=False)
+    await router._enter_queue("CA10", urgent=False)
+    cc.set_status_callback.assert_awaited_once_with("CA10", STATUS_URL)
+
+
+async def test_hold_transfer_controller_has_session() -> None:
+    store_ = MagicMock()
+    store_.get = AsyncMock(side_effect=lambda sid: object() if sid == "CA1" else None)
+    ctl = HoldTransferController(
+        _settings(),
+        call_control=_call_control(),
+        store=store_,
+        registry=MagicMock(),
+        presence=MagicMock(),
+        find_ticket=AsyncMock(return_value=None),
+    )
+    assert await ctl.has_session("CA1") is True
+    assert await ctl.has_session("CA2") is False
 
 
 # --- controller ruling 1: answered close is awaited before the response -----

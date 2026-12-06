@@ -605,6 +605,12 @@ class HoldTransferController:
 
     # --- Twilio callbacks -----------------------------------------------
 
+    async def has_session(self, caller_sid: str) -> bool:
+        """Whether this caller leg has a live hold/transfer session (so it
+        already carries this module's caller-status callback). Same store read
+        as `caller_twiml_after_dial`; an unreadable store answers False."""
+        return await self._store.get(caller_sid) is not None
+
     async def caller_twiml_after_dial(self, caller_sid: str) -> str | None:
         """Called by the dial-status handler before its own logic. None = not
         ours, carry on exactly as today."""

@@ -5,31 +5,28 @@
       "details": {
         "protocol": "google-bigquery",
         "address": {
-          "project": "REPLACE_WITH_BIGQUERY_PROJECT_ID",
-          "dataset": "REPLACE_WITH_BIGQUERY_DATASET"
+          "project": "lv-playground-genai",
+          "dataset": "proton_crm"
         }
       },
-      "mode": "DirectQuery"
+      "mode": "Import"
     }
   ],
   "_comment": [
-    "Power BI Data Source file (.pbids) -- open this in Power BI Desktop and it",
-    "opens the Navigator already pointed at the tenant's BigQuery dataset in",
-    "DirectQuery mode, so nobody has to retype the connection or accidentally",
-    "pick Import and ship a stale snapshot.",
+    "Power BI Data Source file (.pbids) for Proton's reporting dataset. Open it in",
+    "Power BI Desktop (Windows) and the Navigator opens already pointed at",
+    "lv-playground-genai / proton_crm.",
     "",
-    "This is NOT the .pbix. A .pbix is a proprietary binary that only Power BI",
-    "Desktop can author; see docs/analysis/2026-08-09-blocked-work-register.md.",
-    "This file is the part that can be version-controlled, reviewed and diffed.",
+    "Mode is Import with a scheduled refresh 4 times a day, matching the",
+    "METRICS_SYNC cadence (see 'Proton go-live' in power-bi-runbook.md). The",
+    "report therefore shows data as of the last refresh, and the page says so.",
     "",
-    "Replace both REPLACE_WITH_ placeholders with the tenant's values -- they are",
-    "settings.bigquery_project_id and settings.bigquery_dataset. Deliberately not",
-    "pre-filled: this file is committed, and a real project id in the repo is a",
-    "small invitation to point a report at the wrong tenant.",
+    "This file holds NO sign-in. In Desktop choose the Google BigQuery 'Service",
+    "Account' option and supply the proton-powerbi-reader key at that prompt;",
+    "never put a key in this file or in git.",
     "",
-    "DirectQuery, not Import, is the mode that matters. Import copies the data",
-    "into the .pbix, so the report silently serves whatever was true at the last",
-    "refresh -- which is exactly the failure the client raised at the 2026-07-28",
-    "demo. See power-bi-runbook.md."
+    "This is NOT the .pbix. A .pbix is a proprietary binary only Power BI Desktop",
+    "can author; this file is the part that can be version-controlled and diffed.",
+    "For another tenant, copy the file and change project and dataset."
   ]
 }

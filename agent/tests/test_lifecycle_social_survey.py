@@ -107,3 +107,64 @@ async def test_newest_incoming_wins_over_old_one(chatwoot):
         )
     )
     chatwoot.create_message.assert_awaited_once()
+
+
+async def test_payload_last_message_outgoing_fetches_incoming_time(chatwoot):
+    chatwoot.get_messages.return_value = {
+        "payload": [
+            {"message_type": 0, "created_at": _ago(30)},
+            {"message_type": 1, "created_at": _ago(0.1)},
+        ]
+    }
+    await lifecycle_store.seed_active(908, channel="Channel::FacebookPage")
+    await lifecycle.on_human_resolved(
+        _payload(
+            908,
+            messages=[{"message_type": 1, "created_at": _ago(0.1)}],
+            last_activity_at=_ago(0.1),
+        )
+    )
+    chatwoot.get_messages.assert_awaited_once_with(908)
+    chatwoot.create_message.assert_not_awaited()
+    assert await lifecycle_store.get_state(908) == lifecycle.CLOSED
+
+
+async def test_fetch_failure_falls_back_to_last_activity(chatwoot, caplog):
+    chatwoot.get_messages.side_effect = RuntimeError("boom")
+    await lifecycle_store.seed_active(909, channel="Channel::FacebookPage")
+    with caplog.at_level(logging.INFO):
+        await lifecycle.on_human_resolved(
+            _payload(
+                909,
+                messages=[{"message_type": 1, "created_at": _ago(0.1)}],
+                last_activity_at=_ago(1),
+            )
+        )
+    assert "reason=fetch_failed" in caplog.text
+    chatwoot.create_message.assert_awaited_once()
+
+
+async def test_whatsapp_makes_no_message_fetch(chatwoot):
+    chatwoot.get_inbox.return_value = {"channel_type": "Channel::Whatsapp"}
+    await lifecycle_store.seed_active(910, channel="Channel::Whatsapp")
+    await lifecycle.on_human_resolved(_payload(910, messages=[{"message_type": 1}]))
+    chatwoot.get_messages.assert_not_awaited()
+
+
+async def test_incoming_string_message_type(chatwoot):
+    await lifecycle_store.seed_active(911, channel="Channel::FacebookPage")
+    await lifecycle.on_human_resolved(
+        _payload(911, messages=[{"message_type": "incoming", "created_at": _ago(30)}])
+    )
+    chatwoot.create_message.assert_not_awaited()
+
+
+async def test_iso_timestamp(chatwoot):
+    from datetime import datetime, timedelta, timezone
+
+    old = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat().replace("+00:00", "Z")
+    await lifecycle_store.seed_active(912, channel="Channel::FacebookPage")
+    await lifecycle.on_human_resolved(
+        _payload(912, messages=[{"message_type": 0, "created_at": old}])
+    )
+    chatwoot.create_message.assert_not_awaited()

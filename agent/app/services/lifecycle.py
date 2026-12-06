@@ -554,18 +554,42 @@ def _to_epoch(value) -> float | None:
     return None
 
 
-def _last_customer_time(payload: dict) -> float | None:
-    """Epoch of the customer's newest incoming message, else last_activity_at."""
+def _newest_incoming(messages) -> float | None:
     incoming: list[float] = []
-    for m in payload.get("messages") or []:
+    for m in messages if isinstance(messages, list) else []:
         if not isinstance(m, dict) or m.get("message_type") not in (0, "incoming"):
             continue
         t = _to_epoch(m.get("created_at"))
         if t is not None:
             incoming.append(t)
-    if incoming:
-        return max(incoming)
-    return _to_epoch(payload.get("last_activity_at"))
+    return max(incoming) if incoming else None
+
+
+async def _last_customer_time(payload: dict, conversation_id: int) -> tuple[float | None, str | None]:
+    """Epoch of the customer's newest incoming message, plus a note on a failed fetch.
+
+    The webhook carries only the conversation's LAST message, usually the
+    agent's own reply, and last_activity_at is bumped by agent activity. So when
+    the payload holds no incoming message, read the real history; only then fall
+    back to last_activity_at (fail-open)."""
+    found = _newest_incoming(payload.get("messages"))
+    if found is not None:
+        return found, None
+    note = None
+    try:
+        data = await get_chatwoot_client().get_messages(conversation_id)
+        if isinstance(data, dict):
+            data = data.get("payload")
+        found = _newest_incoming(data)
+        if found is not None:
+            return found, None
+    except Exception:
+        note = "fetch_failed"
+        logger.warning(
+            "lifecycle: could not fetch messages for conversation %s (reason=fetch_failed)",
+            conversation_id,
+        )
+    return _to_epoch(payload.get("last_activity_at")), note
 
 
 async def on_human_resolved(payload: dict) -> None:
@@ -599,7 +623,7 @@ async def on_human_resolved(payload: dict) -> None:
     inbox_id: int | None = payload.get("inbox_id")
     channel_type = await _inbox_channel(inbox_id)
     if channel_type in _SOCIAL_CHANNELS:
-        last = _last_customer_time(payload)
+        last, _ = await _last_customer_time(payload, conversation_id)
         window = settings.lifecycle_social_window_hours * 3600
         reason = None
         if last is None:

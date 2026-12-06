@@ -428,6 +428,13 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is 
         delivery_status="delivered" if ok else "failed",
         error=error,
     )
+    if not ok:
+        # Email leg only (the phone branch returned above): a dead mailbox can
+        # pass the first send and fail every reminder, so the CRM must flag it.
+        try:
+            await notifier.mark_send_failed(ticket_id)
+        except Exception as exc:  # fail-open: never break the sweep
+            _log.warning("escalation_ladder_flag_failed", conv_id=ticket_id, error=str(exc))
     return {**plan, "action": "sent" if ok else "failed", "error": error}
 
 

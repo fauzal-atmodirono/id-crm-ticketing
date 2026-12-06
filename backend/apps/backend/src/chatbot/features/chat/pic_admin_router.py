@@ -20,7 +20,7 @@ from chatbot.features.chat.audit_events import (
     changed_fields,
     record_event,
 )
-from chatbot.features.metrics.email_sender import _blocked as _blocked_recipients  # noqa: PLC2701
+from chatbot.features.metrics.email_sender import blocked_recipients
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,7 +46,7 @@ def validate_email_address(addr: str, settings: Settings | None = None) -> str |
     candidate = (addr or "").strip()
     if not _EMAIL_RE.match(candidate):
         return "not a valid email address"
-    if settings is not None and candidate.lower() in _blocked_recipients(settings):
+    if settings is not None and candidate.lower() in blocked_recipients(settings):
         return "this address is blocked and cannot receive escalations"
     return None
 

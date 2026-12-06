@@ -119,3 +119,96 @@ async def test_in_flight_reports_bounced_and_send_failed() -> None:
     rows = await describe_in_flight(convs, settings=_settings())
     by_id = {r["conv_id"]: r["delivery_problem"] for r in rows}
     assert by_id == {"7": "bounced", "8": "send_failed", "9": None, "10": "bounced"}
+
+
+# --- ladder reminders ---------------------------------------------------------
+
+from datetime import UTC, datetime, timedelta  # noqa: E402
+
+from chatbot.features.chat.escalation_ladder import sweep_ladder  # noqa: E402
+from chatbot.features.chat.pic_store import DealerRecord  # noqa: E402
+
+_NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+
+
+class _Mailer:
+    def __init__(self, *, fail: bool) -> None:
+        self.fail = fail
+        self.sent = 0
+
+    def send(self, **_kw: Any) -> None:
+        self.sent += 1
+        if self.fail:
+            raise RuntimeError("smtp 550")
+
+
+class _Store:
+    async def get(self, _key: str) -> Any:
+        return DealerRecord(
+            dealer="kl", emails=["kl@dealer.my"],
+            contacts={"principal": "dp@kl.my", "owner": "o@kl.my"}, region="",
+        )
+
+
+def _ladder_notifier(cw: _Cw, mailer: _Mailer) -> EscalationNotifier:
+    return EscalationNotifier(
+        settings=_settings(),
+        pic_registry=PicRegistry({}),
+        email_sender=mailer,  # type: ignore[arg-type]
+        twilio_adapter=None,
+        chatwoot_request=cw.merge,
+        chatwoot_get_conversation=cw.get,
+    )
+
+
+async def _sweep(n: EscalationNotifier) -> list[dict[str, Any]]:
+    conv = {
+        "id": 42,
+        "status": "open",
+        "inbox_id": 4,
+        "labels": ["escalate", "dealer_kl"],
+        "custom_attributes": {
+            "escalation_notified_at": (_NOW - timedelta(hours=5)).isoformat(),
+            "escalation_step": 2,
+        },
+    }
+
+    async def _noop(_c: str, _a: dict) -> None:
+        return None
+
+    return await sweep_ladder(
+        [conv],
+        settings=Settings(
+            _env_file=None, escalation_policy_enabled=True, escalation_policy_dry_run=False,
+            sla_working_hours_enabled=False,
+        ),
+        notifier=n,
+        dealer_store=_Store(),  # type: ignore[arg-type]
+        set_attributes=_noop,
+        now=_NOW,
+    )
+
+
+@pytest.mark.asyncio
+async def test_ladder_step_email_failure_stamps_send_failed() -> None:
+    cw, mailer = _Cw(), _Mailer(fail=True)
+    acted = await _sweep(_ladder_notifier(cw, mailer))
+    assert mailer.sent == 1  # the (sync) send really ran, not a dropped coroutine
+    assert acted[0]["action"] == "failed"
+    assert ATTR in cw.attrs
+
+
+@pytest.mark.asyncio
+async def test_ladder_step_success_does_not_stamp() -> None:
+    cw, mailer = _Cw(), _Mailer(fail=False)
+    acted = await _sweep(_ladder_notifier(cw, mailer))
+    assert acted[0]["action"] == "sent"
+    assert cw.writes == []
+
+
+@pytest.mark.asyncio
+async def test_ladder_stamp_never_overwrites() -> None:
+    cw = _Cw({ATTR: "2026-01-01T00:00:00+00:00"})
+    await _sweep(_ladder_notifier(cw, _Mailer(fail=True)))
+    assert cw.writes == []
+    assert cw.attrs[ATTR] == "2026-01-01T00:00:00+00:00"

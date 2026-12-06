@@ -21,7 +21,7 @@ _log = structlog.get_logger(__name__)
 Attachment = tuple[str, bytes, str]  # (filename, content, mimetype)
 
 
-def _blocked(settings: Settings) -> set[str]:
+def blocked_recipients(settings: Settings) -> set[str]:
     """Addresses this service must never send to, whatever the config says.
 
     A last line of defence, deliberately enforced at the transport rather than
@@ -35,6 +35,9 @@ def _blocked(settings: Settings) -> set[str]:
     """
     raw = getattr(settings, "email_blocked_recipients", "") or ""
     return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+_blocked = blocked_recipients  # alias kept for existing internal callers
 
 
 class SmtpEmailSender:

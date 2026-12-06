@@ -33,8 +33,9 @@ from chatbot.features.chat.settings_facade import get_effective_value
 
 # Delivery outcomes recorded on each escalation leg. `delivered` means the SMTP
 # handoff succeeded -- NOT that the mail was accepted by the recipient's server.
-# Bounce/DSN handling needs a bounce mailbox (client question Q6) and is not
-# covered here; do not report §4.39 as fully closed on the strength of this.
+# A bounce that comes back later is caught by the agent service's bounce handler
+# (agent/app/services/bounce_handler.py, behind BOUNCE_HANDLING_ENABLED), which
+# stamps `escalation_bounced_at`; this module only knows about the send itself.
 ESCALATION_DELIVERED = "delivered"
 ESCALATION_FAILED = "failed"
 
@@ -327,6 +328,11 @@ class EscalationNotifier:
             _log.warning(
                 "escalation_failure_note_failed", conv_id=conv_id, error=str(exc)
             )
+
+    async def mark_send_failed(self, conv_id: str) -> None:
+        """Public entry for callers that sent mail themselves (the ladder's
+        reminders) and saw it fail. First failure wins; never raises."""
+        await self._stamp_send_failed(conv_id)
 
     async def _stamp_send_failed(self, conv_id: str) -> None:
         """Mark the case so the CRM can flag undelivered escalation mail.

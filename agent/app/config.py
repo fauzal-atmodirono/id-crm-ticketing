@@ -133,6 +133,10 @@ class Settings(BaseSettings):
     # `pending` is ours to sweep, and behavior is unchanged.
     lifecycle_skip_pending: bool = False
     lifecycle_survey_enabled: bool = True
+    # Meta only lets a page/IG account message a user within 24 h of the user's
+    # last message; 23 keeps an hour of margin. Past it the agent survey is
+    # skipped on Messenger/Instagram (Meta would reject the send).
+    lifecycle_social_window_hours: int = 23
     lifecycle_disclaimer_enabled: bool = True
     lifecycle_auto_categorize: bool = False
 

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+from datetime import datetime
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -533,6 +535,39 @@ async def handle_lifecycle_reply(
         return
 
 
+_SOCIAL_CHANNELS = ("Channel::FacebookPage", "Channel::Instagram")
+
+
+def _to_epoch(value) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+    return None
+
+
+def _last_customer_time(payload: dict) -> float | None:
+    """Epoch of the customer's newest incoming message, else last_activity_at."""
+    incoming: list[float] = []
+    for m in payload.get("messages") or []:
+        if not isinstance(m, dict) or m.get("message_type") not in (0, "incoming"):
+            continue
+        t = _to_epoch(m.get("created_at"))
+        if t is not None:
+            incoming.append(t)
+    if incoming:
+        return max(incoming)
+    return _to_epoch(payload.get("last_activity_at"))
+
+
 async def on_human_resolved(payload: dict) -> None:
     """When a human resolves a conversation, post the agent-performance survey.
 
@@ -562,6 +597,26 @@ async def on_human_resolved(payload: dict) -> None:
         return  # lifecycle already owns the ending
 
     inbox_id: int | None = payload.get("inbox_id")
+    channel_type = await _inbox_channel(inbox_id)
+    if channel_type in _SOCIAL_CHANNELS:
+        last = _last_customer_time(payload)
+        window = settings.lifecycle_social_window_hours * 3600
+        reason = None
+        if last is None:
+            reason = "no_incoming_time"
+        elif time.time() - last >= window:
+            reason = "outside_window"
+        if reason:
+            # Meta rejects a send outside its reply window (or one we cannot
+            # prove is inside it): drop only the survey and end the lifecycle.
+            logger.info(
+                "lifecycle_survey_skipped_outside_social_window conversation=%s channel=%s reason=%s",
+                conversation_id,
+                channel_type,
+                reason,
+            )
+            await _close_quietly(conversation_id)
+            return
     msgs = await _fetch_assistant_messages(inbox_id)
     timing = await _fetch_lifecycle_timing(inbox_id)
     await _post(

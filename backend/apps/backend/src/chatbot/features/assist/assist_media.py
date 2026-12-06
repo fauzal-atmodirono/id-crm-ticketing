@@ -307,16 +307,23 @@ async def fetch_attachment_outcome(
                     max_bytes=max_bytes,
                 )
                 return None, "too_large"
-            data = await response.aread()
-        if len(data) > max_bytes:
-            # Reached only when the server sent no Content-Length to check.
-            _log.warning(
-                "assist_media_too_large",
-                file_type=file_type,
-                bytes=len(data),
-                max_bytes=max_bytes,
-            )
-            return None, "too_large"
+            # Final review I4: streamed with a running count, never read
+            # whole first -- with no (or a false) Content-Length the cap must
+            # still stop the transfer as soon as the body passes it.
+            chunks: list[bytes] = []
+            received = 0
+            async for chunk in response.aiter_bytes():
+                received += len(chunk)
+                if received > max_bytes:
+                    _log.warning(
+                        "assist_media_too_large",
+                        file_type=file_type,
+                        bytes=received,
+                        max_bytes=max_bytes,
+                    )
+                    return None, "too_large"
+                chunks.append(chunk)
+            data = b"".join(chunks)
         return FetchedMedia(file_type=file_type, data=data, mime=mime or ""), None
     except Exception:
         _log.warning("assist_media_fetch_failed", file_type=file_type, exc_info=True)

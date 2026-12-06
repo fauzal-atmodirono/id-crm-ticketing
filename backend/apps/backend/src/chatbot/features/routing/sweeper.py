@@ -42,13 +42,17 @@ class _AgentPicker(Protocol):
     internals it has no business touching.
     """
 
-    async def pick_agent(self, conv_channel: str) -> int | None: ...
+    async def pick_agent(
+        self, conv_channel: str, inbox_id: int | None = None
+    ) -> int | None: ...
 
 
 class _ConversationAssigner(Protocol):
     """The three ``RoutingAssigner`` methods the sweeper needs."""
 
     async def resolve_channel(self, conversation_id: int) -> str: ...
+
+    async def resolve_inbox_id(self, conversation_id: int) -> int | None: ...
 
     async def resolve_assignee(self, conversation_id: int) -> int | None: ...
 
@@ -205,7 +209,16 @@ async def run_sweep(
                     continue
 
                 channel = await assigner.resolve_channel(conv_id)
-                agent_id = await routing_svc.pick_agent(channel)
+                inbox_id = (
+                    await assigner.resolve_inbox_id(conv_id)
+                    if settings.routing_inbox_membership_enabled
+                    else None
+                )
+                agent_id = (
+                    await routing_svc.pick_agent(channel, inbox_id=inbox_id)
+                    if inbox_id is not None
+                    else await routing_svc.pick_agent(channel)
+                )
                 if agent_id is None:
                     _log.info("routing_sweep_no_agent_available", conversation_id=conv_id)
                     skipped += 1

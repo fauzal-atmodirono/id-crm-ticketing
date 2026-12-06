@@ -2706,7 +2706,9 @@ class ChatRouter:
             return ""
         return f"{base.rstrip('/')}/webhooks/phone/dial-status"
 
-    async def _fanout_identities(self, exclude_agent_id: int | None = None) -> list[str]:
+    async def _fanout_identities(
+        self, exclude_agent_id: int | None = None, ticket_id: str | None = None
+    ) -> list[str]:
         """Agents to ring in stage 2: registered softphone AND `online` in
         Chatwoot.
 
@@ -2725,6 +2727,10 @@ class ChatRouter:
         immediately in stage 2, which is both a bad experience for them and
         exactly what ``docs/testing/agent-softphone-verification.md``
         scenario E asserts must not happen.
+
+        ``ticket_id`` (the conversation being rung for) lets
+        ``routing_inbox_membership_enabled`` drop agents who cannot open that
+        conversation's inbox; without it, no inbox filter applies.
         """
         settings = self.orchestrator._settings
         if self._softphone_registry is None or self._presence_fetcher is None:
@@ -2732,6 +2738,9 @@ class ChatRouter:
         try:
             registered = await self._softphone_registry.registered_ids()
             agents = await self._presence_fetcher.fetch_agents()
+            if ticket_id and settings.routing_inbox_membership_enabled:
+                inbox_id = await self._presence_fetcher.fetch_conversation_inbox_id(ticket_id)
+                agents = await self._presence_fetcher.filter_agents_for_inbox(agents, inbox_id)
         except Exception as e:
             _log.error("phone_fanout_lookup_failed", error=str(e))
             return []
@@ -2849,7 +2858,10 @@ class ChatRouter:
         if held is not None:
             return Response(content=held, media_type="application/xml")
         ticket_id, assignee_agent_id = await self._fanout_context(call_sid, params)
-        identities = await self._fanout_identities(exclude_agent_id=assignee_agent_id)
+        fanout_kwargs: dict[str, Any] = {"exclude_agent_id": assignee_agent_id}
+        if settings.routing_inbox_membership_enabled:
+            fanout_kwargs["ticket_id"] = ticket_id
+        identities = await self._fanout_identities(**fanout_kwargs)
         if not identities:
             _log.info("phone_fanout_nobody_available", call_sid=call_sid)
             return await self.phone_dial_status_webhook(request, background_tasks)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,9 @@ class AgentRecord:
     # P2: PIC records key on email, not Chatwoot agent id, so joining presence
     # to a PIC needs this. Defaulted for every existing construction site.
     email: str = ""
+    # "administrator" | "agent" (Chatwoot /agents `role`). Administrators can
+    # open every inbox, so inbox-membership filtering never drops them.
+    role: str = "agent"
 
 
 class PresenceFetcher:
@@ -32,6 +36,9 @@ class PresenceFetcher:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        # inbox_id -> (monotonic expiry, member ids). Successes only: a failed
+        # fetch must retry on the next call, not stick for the TTL.
+        self._inbox_members_cache: dict[int, tuple[float, set[int]]] = {}
 
     def _base(self) -> str:
         return (
@@ -87,6 +94,7 @@ class PresenceFetcher:
                     name=name,
                     availability_status=status,
                     email=str(item.get("email") or ""),
+                    role=str(item.get("role") or "agent"),
                 )
             )
         return agents
@@ -161,3 +169,51 @@ class PresenceFetcher:
         except Exception as e:
             _log.error("presence_fetch_open_counts_failed", error=str(e))
             return {}
+
+    async def fetch_inbox_member_ids(self, inbox_id: int) -> set[int] | None:
+        """Ids of the agents who are members of ``inbox_id``, or ``None``.
+
+        ``GET /inbox_members/{inbox_id}`` -> ``payload[*].id``. ``None`` on any
+        failure (fail-open: the caller keeps today's behaviour and logs it).
+        Successful answers are cached per inbox for
+        ``routing_inbox_members_cache_seconds`` -- the sweeper and every
+        handoff would otherwise re-read an almost-static list each time.
+        """
+        now = time.monotonic()
+        hit = self._inbox_members_cache.get(inbox_id)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+        res = await self._request("GET", f"/inbox_members/{inbox_id}")
+        payload = res.get("payload") if isinstance(res, dict) else None
+        if not isinstance(payload, list):
+            return None
+        members = {
+            int(m["id"]) for m in payload if isinstance(m, dict) and m.get("id") is not None
+        }
+        ttl = self._settings.routing_inbox_members_cache_seconds
+        self._inbox_members_cache[inbox_id] = (now + ttl, members)
+        return members
+
+    async def fetch_conversation_inbox_id(self, conversation_id: int | str) -> int | None:
+        """The inbox a conversation lives in, or ``None`` when unknown."""
+        res = await self._request("GET", f"/conversations/{conversation_id}")
+        inbox_id = res.get("inbox_id") if isinstance(res, dict) else None
+        return int(inbox_id) if isinstance(inbox_id, int) else None
+
+    async def filter_agents_for_inbox(
+        self, agents: list[AgentRecord], inbox_id: int | None
+    ) -> list[AgentRecord]:
+        """Drop agents who cannot open a conversation in ``inbox_id``.
+
+        The one place the "can this agent open it" rule lives (auto-assign and
+        the phone fan-out both call it). Unchanged when the flag is off, no
+        inbox is known, or the member list is unavailable (logged, fail-open).
+        Administrators are always kept.
+        """
+        if not self._settings.routing_inbox_membership_enabled or inbox_id is None:
+            return agents
+        members = await self.fetch_inbox_member_ids(inbox_id)
+        if members is None:
+            _log.warning("routing_inbox_members_unavailable", inbox_id=inbox_id)
+            return agents
+        return [a for a in agents if a.role == "administrator" or a.id in members]

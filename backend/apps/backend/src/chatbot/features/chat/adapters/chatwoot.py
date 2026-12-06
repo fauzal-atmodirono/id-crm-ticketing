@@ -187,6 +187,19 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
                 return channel
         return "web"
 
+    async def _conv_inbox_id(self, conv_id: str) -> int | None:
+        """The conversation's own inbox, falling back to the configured one.
+
+        Only read when inbox-membership routing is on, so the default path
+        costs no extra GET.
+        """
+        if not self._settings.routing_inbox_membership_enabled:
+            return None
+        fallback = self._settings.chatwoot_inbox_id or None
+        conv = await self._request("GET", f"/conversations/{conv_id}")
+        inbox_id = conv.get("inbox_id") if isinstance(conv, dict) else None
+        return inbox_id if isinstance(inbox_id, int) else fallback
+
     async def _assign_conversation(self, conv_id: str, fallback_team_id: int | None = None) -> None:
         """Assign to an agent (routing) or a team (fallback).
 
@@ -200,7 +213,12 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         """
         if self._settings.routing_enabled and self._routing_service is not None:
             channel = await self._resolve_conv_channel()
-            agent_id = await self._routing_service.pick_agent(channel)
+            inbox_id = await self._conv_inbox_id(conv_id)
+            agent_id = (
+                await self._routing_service.pick_agent(channel, inbox_id=inbox_id)
+                if inbox_id is not None
+                else await self._routing_service.pick_agent(channel)
+            )
             if agent_id is not None:
                 await self._request(
                     "POST",

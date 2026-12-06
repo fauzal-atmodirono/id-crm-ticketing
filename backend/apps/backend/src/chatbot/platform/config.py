@@ -238,6 +238,12 @@ class Settings(BaseSettings):
     # API key that guards write access to the /routing/priorities endpoints.
     # An empty value 401s every write (no unauthenticated mutation).
     routing_admin_api_key: str = ""
+    # Off = pick_agent and the phone fan-out consider any online agent. On =
+    # only agents who can open the conversation's inbox (members or
+    # administrators) are candidates.
+    routing_inbox_membership_enabled: bool = False
+    # How long an inbox's member list is cached. Inert while the flag is off.
+    routing_inbox_members_cache_seconds: int = 60
     # Per-agent round-robin ticket cap: max currently-open conversations an
     # agent may hold before pick_agent skips them. 0 = unlimited (today's
     # behavior, no cap enforced).

@@ -71,6 +71,12 @@ class RoutingAssigner:
         channel_type = inbox.get("channel_type") if isinstance(inbox, dict) else None
         return canonical_channel(channel_type)
 
+    async def resolve_inbox_id(self, conversation_id: int) -> int | None:
+        """The conversation's inbox id, or ``None`` when it cannot be read."""
+        conv = await self._request("GET", f"/conversations/{conversation_id}")
+        inbox_id = conv.get("inbox_id") if isinstance(conv, dict) else None
+        return inbox_id if isinstance(inbox_id, int) else None
+
     async def assign(self, conversation_id: int, agent_id: int) -> bool:
         """Assign an agent to a conversation. Returns whether Chatwoot took it.
 

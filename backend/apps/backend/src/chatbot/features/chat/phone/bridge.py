@@ -1588,11 +1588,17 @@ class PhoneBridge:
         route for the retry ring to report to), no callback base, out of
         hours, or any failure.
 
-        Task 4: out of hours with the AI-path after-hours flags on, a
+        Task 4: out of hours with the AI-path after-hours flags on
+        (`phone_after_hours_enabled` + `phone_voicemail_ingest_enabled`), a
         non-urgent caller (or an urgent one with `phone_rsa_after_hours_bypass`
         off) is redirected to the after-hours message + voicemail instead
-        (`_redirect_after_hours`), in the caller's known language. No visit
-        is created. The hours read is the same one; it fails open (in hours).
+        (`_redirect_after_hours`), in the caller's known language; no visit is
+        created. An URGENT caller with the bypass on enters the queue as an
+        urgent visit exactly as within hours (same status callback, same hold
+        redirect), so the queue's max-wait ending dials the RSA line -- the
+        same rule as the router's dial-status branch. With those flags off,
+        out of hours is "ticket_created" as before. The hours read is the
+        same one; it fails open (in hours).
 
         Runs inline in pump() like the rest of _attempt_transfer, so every
         await is bounded by the same caps (the hours read by the resolve cap,
@@ -1627,9 +1633,19 @@ class PhoneBridge:
             after_hours = ai_path_after_hours_twiml(
                 settings, ivr_base_url(settings), self._after_hours_language(), urgent
             )
-            if after_hours is None:
+            if after_hours is not None:
+                return await self._redirect_after_hours(call_sid, after_hours)
+            if not (
+                urgent
+                and settings.phone_after_hours_enabled
+                and settings.phone_voicemail_ingest_enabled
+                and settings.phone_rsa_after_hours_bypass
+            ):
+                # Flags off (or nothing to say): today's out-of-hours answer.
                 return "ticket_created"
-            return await self._redirect_after_hours(call_sid, after_hours)
+            # §8.1.6 RSA 24/7: urgent + bypass -> the normal queue below,
+            # urgent visit, so its max-wait ending dials the RSA line.
+            _log.info("phone_queue_urgent_after_hours_from_bridge", call_sid=call_sid)
         root = base.rstrip("/")
         try:
             await asyncio.wait_for(
@@ -1668,17 +1684,11 @@ class PhoneBridge:
 
     async def _redirect_after_hours(self, call_sid: str, twiml: str) -> str:
         """Task 4: redirect the caller to the after-hours message + voicemail.
-        A queue visit that already exists for the call is closed as
-        `voicemail` (no-op without one); never creates one. Every await is
-        bounded by the redirect cap and fails open like the queue path."""
-        if self._call_queue is not None:
-            try:
-                await asyncio.wait_for(
-                    self._call_queue.close(call_sid, "voicemail"),
-                    timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
-                )
-            except Exception as e:
-                _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
+        Only once the redirect has succeeded is a queue visit that already
+        exists for the call closed as `voicemail` (no-op without one; a failed
+        redirect leaves the caller -- and any visit -- as they were). Never
+        creates a visit. Every await is bounded by the redirect cap and fails
+        open like the queue path."""
         try:
             ok = await asyncio.wait_for(
                 self._call_control.redirect(call_sid, twiml),
@@ -1689,6 +1699,14 @@ class PhoneBridge:
             return "ticket_created"
         if not ok:
             return "ticket_created"
+        if self._call_queue is not None:
+            try:
+                await asyncio.wait_for(
+                    self._call_queue.close(call_sid, "voicemail"),
+                    timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+                )
+            except Exception as e:
+                _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
         _log.info("phone_after_hours_voicemail_from_bridge", call_sid=call_sid)
         self._transfer_dialed = True
         return "transferring"

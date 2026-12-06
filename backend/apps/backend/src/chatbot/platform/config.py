@@ -1549,8 +1549,10 @@ class Settings(BaseSettings):
     # when a handoff finds nobody / rings out and the tenant's Chatwoot inbox
     # working hours say closed, a non-urgent caller hears the after-hours
     # message and leaves a voicemail instead of joining the queue. Urgent
-    # (breakdown/safety) callers still queue at night while
-    # phone_rsa_after_hours_bypass is on. Hours lookup failure -> in hours.
+    # (breakdown/safety) callers -- from the dial-status branch and the AI
+    # bridge alike -- still join the queue as urgent visits at night while
+    # phone_rsa_after_hours_bypass is on, and the queue's max-wait ending
+    # dials phone_ivr_rsa_number. Hours lookup failure -> in hours.
     phone_after_hours_enabled: bool = False
     # DEFAULT ON -- the only default-on flag in this programme, and deliberately
     # so. §8.1.6 requires roadside assistance 24/7, so when the after-hours path

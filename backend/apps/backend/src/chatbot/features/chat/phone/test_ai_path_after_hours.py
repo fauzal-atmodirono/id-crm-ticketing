@@ -422,13 +422,71 @@ async def test_bridge_after_hours_closes_an_existing_visit(store: CallQueueStore
 
 @pytest.mark.usefixtures("after_hours")
 async def test_bridge_urgent_after_hours_with_bypass_skips_voicemail(store: CallQueueStore) -> None:
-    """Urgent + bypass: no after-hours message; the bridge's Task 3 out-of-hours
-    behaviour is unchanged."""
-    bridge, cc = _bridge(store, _on())
+    """Urgent + bypass (§8.1.6 RSA 24/7): no after-hours message; the caller
+    enters the queue as an URGENT visit, exactly like the router's dial-status
+    branch -- status callback set, redirected to the queue hold TwiML."""
+    settings = _on()
+    bridge, cc = _bridge(store, settings)
+    bridge.handoff = {"reason": "car broke down on the highway", "summary": ""}
+
+    assert await bridge._attempt_transfer() == "transferring"
+
+    cc.redirect.assert_awaited_once_with(
+        "CA-BRIDGE", queue_hold_twiml(settings, f"{BASE}{RETRY_PATH}")
+    )
+    cc.set_status_callback.assert_awaited_once_with(
+        "CA-BRIDGE", f"{BASE}/webhooks/phone/queue/status"
+    )
+    visit = await store.get("CA-BRIDGE")
+    assert visit is not None and visit.urgent is True and visit.outcome is None
+
+
+@pytest.mark.usefixtures("after_hours")
+async def test_bridge_urgent_after_hours_max_wait_dials_rsa_line(store: CallQueueStore) -> None:
+    """...and that urgent visit's max-wait ending dials the RSA line, outcome
+    `timeout` (never voicemail, even though voicemail is served)."""
+    settings = _on(phone_ivr_rsa_number="+60300000000", phone_queue_max_wait_seconds=0)
+    bridge, _cc = _bridge(store, settings)
+    bridge.handoff = {"reason": "car broke down on the highway", "summary": ""}
+    assert await bridge._attempt_transfer() == "transferring"
+    client, _ = _handoff_client(_DialLog(), settings, call_queue=store)
+
+    res = _post(client, RETRY_PATH, {"CallSid": "CA-BRIDGE", "CallStatus": "in-progress"})
+
+    assert "<Number>+60300000000</Number>" in res.text
+    assert f'action="{BASE}{DIAL_PATH}"' in res.text
+    assert "<Record" not in res.text and AFTER_HOURS_EN not in res.text
+    visit = await store.get("CA-BRIDGE")
+    assert visit is not None and visit.urgent is True and visit.outcome == "timeout"
+
+
+@pytest.mark.usefixtures("after_hours")
+async def test_bridge_urgent_after_hours_flags_off_unchanged(store: CallQueueStore) -> None:
+    """Task 4 flags off: an urgent out-of-hours bridge call keeps Task 3's
+    answer ("ticket_created", no visit, no redirect)."""
+    bridge, cc = _bridge(store, _settings())
     bridge.handoff = {"reason": "car broke down on the highway", "summary": ""}
 
     assert await bridge._attempt_transfer() == "ticket_created"
     cc.redirect.assert_not_awaited()
+    cc.set_status_callback.assert_not_awaited()
+    assert await store.get("CA-BRIDGE") is None
+
+
+@pytest.mark.usefixtures("after_hours")
+async def test_bridge_after_hours_failed_redirect_leaves_visit_open(
+    store: CallQueueStore,
+) -> None:
+    """The existing visit is closed as voicemail only once the redirect
+    succeeded."""
+    await store.enter("CA-BRIDGE", urgent=False)
+    bridge, cc = _bridge(store, _on())
+    cc.redirect = AsyncMock(return_value=False)
+
+    assert await bridge._attempt_transfer() == "ticket_created"
+
+    visit = await store.get("CA-BRIDGE")
+    assert visit is not None and visit.outcome is None
 
 
 @pytest.mark.usefixtures("after_hours")

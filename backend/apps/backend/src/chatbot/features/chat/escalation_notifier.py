@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chatbot.features.chat.case_state import CHATWOOT_CASE_STATE_ATTR, CaseState
+from chatbot.features.chat import whatsapp_templates
 from chatbot.features.chat.escalation_attachments import AttachmentFetcher
 from chatbot.features.chat.escalation_attachments import collect as collect_attachments
 from chatbot.features.chat.audit_events import (
@@ -200,7 +201,7 @@ class EscalationNotifier:
                 title=title,
                 body=body,
             )
-        await self._send_wa(pic, conv_id=conv_id, title=title)
+        await self._send_wa(pic, conv_id=conv_id, title=title, category=department)
         return pic
 
     def _reply_to_for(self, conv_id: str) -> str | None:
@@ -534,13 +535,27 @@ class EscalationNotifier:
             _log.warning("escalation_phone_task_deadline_failed", conv_id=conv_id, error=str(exc))
         return True
 
-    async def _send_wa(self, pic: PicEntry, *, conv_id: str, title: str) -> None:
+    async def _send_wa(
+        self,
+        pic: PicEntry,
+        *,
+        conv_id: str,
+        title: str,
+        category: str | None = None,
+        dealer: str | None = None,
+    ) -> None:
         if self._twilio is None:
             return
         to = "whatsapp:" + pic.pic_whatsapp.removeprefix("whatsapp:")
         text = f"🔔 New escalation (case {conv_id}): {title}. Please review and action."
         try:
-            await self._twilio.send_message(conversation_id=to, text=text)
+            tmpl = whatsapp_templates.pic_alert(
+                self._settings, conv_id=conv_id, category=category, dealer=dealer
+            )
+            if tmpl is not None:
+                await self._twilio.send_template(to, tmpl)
+            else:
+                await self._twilio.send_message(conversation_id=to, text=text)
         except Exception as exc:
             _log.warning("escalation_wa_failed", to=to, error=str(exc))
 

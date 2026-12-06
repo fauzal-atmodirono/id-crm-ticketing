@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 import httpx
 import structlog
 
 from chatbot.features.chat.ports import ChatPort
+
+if TYPE_CHECKING:
+    from chatbot.features.chat.whatsapp_templates import TemplateMessage
 
 if TYPE_CHECKING:
     from chatbot.platform.config import Settings
@@ -114,3 +118,49 @@ class TwilioChannelAdapter(ChatPort):
             )
         except Exception as e:
             _log.error("twilio_whatsapp_reply_failed", to=conversation_id, error=str(e))
+
+    async def send_template(self, to: str, template: TemplateMessage) -> None:
+        """Send an approved WhatsApp template (ContentSid), valid outside the
+        24-hour window. Posts ContentSid + ContentVariables and no Body.
+
+        Best-effort like send_message: a failure is logged with Twilio's error
+        code and swallowed. It is deliberately NOT retried as free text -- see
+        whatsapp_templates. Variable values are never logged (they carry case
+        details).
+        """
+        _log.info("sending_twilio_whatsapp_template", to=to, content_sid=template.content_sid)
+        data = {
+            "From": self._settings.twilio_whatsapp_number,
+            "To": to,
+            "ContentSid": template.content_sid,
+            "ContentVariables": json.dumps(template.variables),
+        }
+        try:
+            async with httpx.AsyncClient() as client:
+                res = await client.post(
+                    self._messages_url(),
+                    data=data,
+                    auth=(self._settings.twilio_account_sid, self._settings.twilio_auth_token),
+                    timeout=10.0,
+                )
+                res.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            code: Any = None
+            try:
+                code = e.response.json().get("code")
+            except Exception:
+                code = None
+            _log.error(
+                "twilio_whatsapp_template_failed",
+                to=to,
+                content_sid=template.content_sid,
+                twilio_error_code=code,
+                status=e.response.status_code,
+            )
+        except Exception as e:
+            _log.error(
+                "twilio_whatsapp_template_failed",
+                to=to,
+                content_sid=template.content_sid,
+                error=type(e).__name__,
+            )

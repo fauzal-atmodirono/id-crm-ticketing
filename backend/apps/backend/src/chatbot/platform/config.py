@@ -1168,6 +1168,10 @@ class Settings(BaseSettings):
     # here: a chart built on a half-filled column that does not say so invites
     # precisely the wrong conclusion.
     report_coverage_disclosure: bool = True
+    # Twilio content SIDs for approved WhatsApp templates, as a JSON object keyed
+    # pic_alert / dealer_alert / sla_alert / agent_unavailable_alert. Empty (or
+    # malformed) keeps today's free-text alerts. See deploy/twilio/whatsapp-templates.md.
+    whatsapp_template_sids_json: str = ""
     escalation_level2_whatsapp: str = ""  # E.164, e.g. "+60112345678"
     escalation_tier2_hours: float = 4.0  # hours after first breach before level-2 alert
 

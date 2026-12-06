@@ -38,6 +38,11 @@ from chatbot.features.chat.settings_facade import get_effective_value
 ESCALATION_DELIVERED = "delivered"
 ESCALATION_FAILED = "failed"
 
+# Conversation custom attribute stamped (ISO UTC, once) when an escalation leg
+# could not be sent at all. Its sibling `escalation_bounced_at` is stamped by
+# the agent service when a bounce comes back; the CRM flags either one.
+SEND_FAILED_ATTR = "escalation_send_failed_at"
+
 # What the SOP asks the recipient of each rung to do. Kept beside the send so
 # a reminder says what a reminder has to say -- "please action this promptly"
 # is the right line for a first contact and far too soft for a 2nd reminder
@@ -77,6 +82,7 @@ _log = structlog.get_logger(__name__)
 # a hand-rolled reimplementation. The type alias below is deliberately
 # narrow (not the old raw-request shape) so a future accidental revert to
 # injecting `_request` again is a mypy error, not a silent regression.
+_CWGetConversation = Callable[[str], Coroutine[Any, Any, dict[str, Any] | None]]
 _CWPostMessage = Callable[[str, dict[str, Any]], Coroutine[Any, Any, Any]]
 _CWMergeCustomAttributes = Callable[[str, dict[str, Any]], Coroutine[Any, Any, None]]
 
@@ -130,6 +136,7 @@ class EscalationNotifier:
         attachment_fetcher: AttachmentFetcher | None = None,
         audit: Any | None = None,
         presence: Any | None = None,
+        chatwoot_get_conversation: _CWGetConversation | None = None,
     ) -> None:
         self._settings = settings
         self._pic_registry = pic_registry
@@ -160,6 +167,9 @@ class EscalationNotifier:
         # recipients. None = not wired; gated additionally by
         # escalation_presence_check_enabled so the API call is opt-in.
         self._presence = presence
+        # Reads a conversation so the send-failure stamp never overwrites an
+        # earlier one. None = not wired, and the stamp is then skipped.
+        self._cw_get = chatwoot_get_conversation
 
     async def notify(
         self,
@@ -292,6 +302,9 @@ class EscalationNotifier:
             delivery_status=status,
         )
 
+        if not ok:
+            await self._stamp_send_failed(conv_id)
+
         if ok or not getattr(self._settings, "escalation_failure_note_enabled", False):
             return
         if self._post_message is None:
@@ -314,6 +327,25 @@ class EscalationNotifier:
             _log.warning(
                 "escalation_failure_note_failed", conv_id=conv_id, error=str(exc)
             )
+
+    async def _stamp_send_failed(self, conv_id: str) -> None:
+        """Mark the case so the CRM can flag undelivered escalation mail.
+
+        First failure wins: an existing stamp is never overwritten, and an
+        unreadable conversation is never stamped blind (the merge writer would
+        replace a stamp we could not see). Fail-open -- a dead Chatwoot must
+        not stop the remaining legs.
+        """
+        if self._cw_get is None:
+            return
+        try:
+            conv = await self._cw_get(conv_id)
+            attrs = (conv or {}).get("custom_attributes")
+            if conv is None or (isinstance(attrs, dict) and attrs.get(SEND_FAILED_ATTR)):
+                return
+            await self._cw(conv_id, {SEND_FAILED_ATTR: datetime.now(UTC).isoformat()})
+        except Exception as exc:
+            _log.warning("escalation_send_failed_stamp_failed", conv_id=conv_id, error=str(exc))
 
     async def _collect_attachments(self, conv_id: str) -> tuple[list, list[str]]:
         """The customer's evidence, for the internal legs only.

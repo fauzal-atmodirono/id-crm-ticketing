@@ -1,0 +1,55 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] Escalation Routing: flag escalation email that was not delivered
+
+The Overview tab's in-flight table now shows a red "Email not delivered"
+badge, with the reason in plain words, on any case whose escalation email
+failed to send or was sent back by the recipient's mail server, and the
+section header counts those cases. Frontend only: the rows already carry
+delivery_problem ("bounced" or "send_failed"); nothing is requested anew.
+---
+diff --git a/app/javascript/dashboard/views/escalationRouting/OverviewTab.vue b/app/javascript/dashboard/views/escalationRouting/OverviewTab.vue
+index 92b9b58..8d8d72f 100644
+--- a/app/javascript/dashboard/views/escalationRouting/OverviewTab.vue
++++ b/app/javascript/dashboard/views/escalationRouting/OverviewTab.vue
+@@ -39,6 +39,14 @@ const rows = computed(() =>
+   })
+ );
+ 
++// Escalation email that never reached anyone: the send itself failed, or the
++// recipient's server sent it back. Plain wording -- this is read by operators.
++const DELIVERY_REASONS = {
++  bounced: 'The email was sent back by the recipient’s mail server.',
++  send_failed: 'The email could not be sent.',
++};
++const notDelivered = computed(() => rows.value.filter(r => r.delivery_problem).length);
++
+ const steps = [
+   'The agent adds a dept_… label and, for a dealer case, a dealer_… label.',
+   'The escalate label emails the people set on the Departments and Dealers tabs.',
+@@ -105,6 +113,9 @@ const steps = [
+         <h2 id="er-flight" class="text-sm font-semibold text-n-slate-12">
+           Escalations in flight ({{ inFlight.length }})
+         </h2>
++        <span v-if="notDelivered" class="text-xs font-medium text-n-ruby-11">
++          {{ notDelivered }} {{ notDelivered === 1 ? 'case has' : 'cases have' }} email not delivered
++        </span>
+       </div>
+       <p v-if="inFlightError" class="px-5 pb-4 text-sm text-n-ruby-11">{{ inFlightError }}</p>
+       <p v-else-if="loadingInFlight" class="px-5 pb-4 text-sm text-n-slate-11">Loading…</p>
+@@ -139,6 +150,16 @@ const steps = [
+                 <span class="px-2.5 py-0.5 text-xs font-medium rounded-full" :class="row.chip.tone">
+                   {{ row.chip.text }}
+                 </span>
++                <div v-if="row.delivery_problem" class="flex flex-col gap-0.5 mt-1.5">
++                  <span
++                    class="self-start px-2.5 py-0.5 text-xs font-medium rounded-full bg-n-ruby-3 text-n-ruby-11"
++                  >
++                    Email not delivered
++                  </span>
++                  <span class="text-xs text-n-slate-11">
++                    {{ DELIVERY_REASONS[row.delivery_problem] || DELIVERY_REASONS.send_failed }}
++                  </span>
++                </div>
+               </td>
+             </tr>
+           </tbody>

@@ -679,6 +679,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             # to /custom_attributes REPLACES the whole object, and
             # notify() calls _write_case_state on every escalation.
             chatwoot_request=chatwoot_client._merge_custom_attributes,
+            chatwoot_get_conversation=chatwoot_client.get_conversation,
             dealer_email_map=build_dealer_email_map(settings),
             dealer_store=dealer_store,
             tenant_settings_store=_shared_tenant_settings_store,

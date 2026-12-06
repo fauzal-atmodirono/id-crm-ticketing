@@ -89,6 +89,7 @@ CUSTOM_FEATURE_REGISTRY: dict[str, CustomFeature] = {
         _f("agent_priorities", "Agent channel priorities", "Operations", "workforce.manage"),
         _f("ai_activity", "AI activity monitor", "AI", "ai_activity.view"),
         _f("customer360", "Customer 360", "Data", "customer360.view"),
+        _f("customer_popup_card", "Customer pop-up card", "Data", "customer360.view"),
         _f("integrations", "Business system integration", "Data", "integration.manage"),
         _f("audit_log", "Audit log", "Admin", "audit.view"),
         _f("roles_permissions", "Roles & permissions", "Admin", "roles.manage"),

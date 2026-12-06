@@ -257,8 +257,9 @@ async def test_retry_with_nobody_available_holds_again(store: CallQueueStore) ->
 
 
 async def test_retry_after_max_wait_goes_to_voicemail(store: CallQueueStore) -> None:
-    # The voicemail route is registered on this app (today: by the DTMF menu's
-    # IvrRoutes; after Task 4 also without the menu).
+    # The voicemail route is registered on this app (by the DTMF menu's
+    # IvrRoutes; with the menu off, by Task 4's voicemail-only registration --
+    # see test_ai_path_after_hours.py).
     settings = _settings(phone_voicemail_ingest_enabled=True, phone_dtmf_menu_enabled=True)
     client, _ = _handoff_client(_DialLog(), settings, call_queue=store)
     await store.enter("CA9", urgent=False, now=_ago(181))
@@ -278,22 +279,6 @@ async def test_retry_after_max_wait_goes_to_voicemail(store: CallQueueStore) -> 
     sig = _sign("test_token", action, params)
     posted = client.post(action[len(BASE) :], data=params, headers={"X-Twilio-Signature": sig})
     assert posted.status_code == 200 and "<Hangup/>" in posted.text
-
-
-async def test_queue_voicemail_ending_requires_registered_route(store: CallQueueStore) -> None:
-    """Menu off, ingest on: /voice/phone/ivr/voicemail is not served, so the
-    max-wait ending is the apology (outcome `timeout`), never a <Record> whose
-    action would 404 on a caller who just left a message."""
-    settings = _settings(phone_voicemail_ingest_enabled=True)
-    client, _ = _handoff_client(_DialLog(), settings, call_queue=store)
-    assert client.post("/voice/phone/ivr/voicemail", data={}).status_code == 404
-    await store.enter("CA9", urgent=False, now=_ago(181))
-
-    res = _retry(client)
-
-    assert res.text == APOLOGY and "<Record" not in res.text
-    visit = await store.get("CA9")
-    assert visit is not None and visit.outcome == "timeout"
 
 
 async def test_max_wait_apology_records_timeout(store: CallQueueStore) -> None:

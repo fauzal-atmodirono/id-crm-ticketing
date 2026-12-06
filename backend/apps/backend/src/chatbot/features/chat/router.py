@@ -75,7 +75,8 @@ from chatbot.features.chat.phone.handoff_target import (
     queue_hold_twiml,
     within_business_hours,
 )
-from chatbot.features.chat.phone.ivr_router import IvrRoutes
+from chatbot.features.chat.phone.after_hours import ai_path_after_hours_twiml
+from chatbot.features.chat.phone.ivr_router import IvrRoutes, ivr_base_url
 from chatbot.features.chat.phone.kb_tool import KB_SEARCH_TOOL
 from chatbot.features.chat.phone.rate_limit import RateLimiter
 from chatbot.features.chat.phone.token import mint_voice_token
@@ -755,6 +756,19 @@ class ChatRouter:
                 ),
             )
             self._ivr.register(self.router)
+        elif orchestrator._settings.phone_voicemail_ingest_enabled:
+            # Task 4: menu off, ingest on -> only /voice/phone/ivr/voicemail,
+            # the <Record action> of the AI path's after-hours message and of
+            # the queue's max-wait voicemail (`_voicemail_route_registered`).
+            # Deliberately NOT kept in self._ivr: that would make
+            # phone_incoming() answer with the menu.
+            IvrRoutes(
+                orchestrator._settings,
+                orchestrator._conversation_log_port,
+                bridge_twiml=self._bridge_twiml,
+                fanout_identities=self._fanout_identities,
+                voicemail_only=True,
+            ).register(self.router)
 
     # --- CRM webhooks -------------------------------------------------------
 
@@ -2812,6 +2826,15 @@ class ChatRouter:
           conversation is urgent (urgent calls queue at any hour; their
           timeout dials the RSA line), then hold. A `canceled` dial (the
           caller hung up while it rang) never starts a visit.
+        - Task 4, out of hours with `phone_after_hours_enabled` +
+          `phone_voicemail_ingest_enabled`: a non-urgent caller (or an urgent
+          one with `phone_rsa_after_hours_bypass` off) hears the after-hours
+          message and leaves a voicemail INSTEAD of entering the queue -- no
+          visit is created (never offered to agents, so neither offered nor
+          abandoned); a visit that already exists (re-entry, or a lost read)
+          is closed as `voicemail`. The hours read below is the one Task 3
+          already makes, so this adds no lookup; it fails open (in hours).
+          No language is known on this path, so the message starts in English.
         """
         settings = self.orchestrator._settings
         retry_url = self._queue_url(_QUEUE_RETRY_PATH)
@@ -2842,6 +2865,13 @@ class ChatRouter:
             ),
             self._caller_has_hold_session(call_sid),
         )
+        if not in_hours:
+            after_hours = self._ai_path_after_hours_twiml(bool(urgent))
+            if after_hours is not None:
+                # Re-entry only; a no-op (bounded, fail-open) without a visit.
+                await self._close_queue_visit(call_sid, "voicemail")
+                _log.info("phone_queue_after_hours_voicemail", call_sid=call_sid)
+                return after_hours
         if not (in_hours or urgent):
             _log.info("phone_queue_skipped_out_of_hours", call_sid=call_sid)
             return None
@@ -2906,11 +2936,21 @@ class ChatRouter:
             )
         )
 
+    def _ai_path_after_hours_twiml(self, urgent: bool) -> str | None:
+        """Task 4: the after-hours message + voicemail for an out-of-hours
+        caller at the queue's entry, or None to keep today's behaviour (see
+        `ai_path_after_hours_twiml`). Also None when the voicemail
+        `<Record action>` route is not served by this app."""
+        if not self._voicemail_route_registered():
+            return None
+        settings = self.orchestrator._settings
+        return ai_path_after_hours_twiml(settings, ivr_base_url(settings), "en", urgent)
+
     def _voicemail_route_registered(self) -> bool:
         """Whether this app serves the voicemail `<Record action>` route.
         Keyed on the route itself, not on which flag or object registered it:
-        today only the DTMF menu's IvrRoutes does; Task 4 adds a
-        voicemail-only registration with the menu off."""
+        the DTMF menu's IvrRoutes, or (menu off) Task 4's voicemail-only
+        registration."""
         return any(
             getattr(route, "path", None) == ivr.PATH_VOICEMAIL for route in self.router.routes
         )

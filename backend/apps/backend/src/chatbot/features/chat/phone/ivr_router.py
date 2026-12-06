@@ -3,6 +3,10 @@
 Registered by `ChatRouter` only when `PHONE_DTMF_MENU_ENABLED` is on (the
 voicemail route only when `PHONE_VOICEMAIL_INGEST_ENABLED` is on too), so a
 tenant with the flag off has no such routes at all -- FastAPI's own 404.
+Task 4: with the menu OFF and `PHONE_VOICEMAIL_INGEST_ENABLED` on, a
+`voicemail_only` instance registers just `/voice/phone/ivr/voicemail` -- the
+`<Record action>` of the AI path's after-hours message and of the call
+queue's max-wait ending; the menu routes stay unregistered (404).
 
 Paths live under `/voice/` on purpose: Proton's Caddy matcher already sends
 `/voice/*` to the backend (`/voice/phone/incoming` is the Twilio voice URL), so
@@ -85,8 +89,13 @@ class IvrRoutes:
         record_dial_outcome: Callable[[str, str], Awaitable[None]] | None = None,
         hold_transfer_twiml: Callable[[str], Awaitable[str | None]] | None = None,
         enter_acw: Callable[[str, str | None], Awaitable[None]] | None = None,
+        voicemail_only: bool = False,
     ) -> None:
         self._settings = settings
+        # Task 4: True -> only the voicemail `<Record action>` route (the AI
+        # path's after-hours message and the queue's max-wait voicemail need
+        # it with the menu off); never the menu, so `entry_twiml` is unused.
+        self._voicemail_only = voicemail_only
         self._log_port = log_port
         self._bridge_twiml = bridge_twiml
         self._fanout_identities = fanout_identities
@@ -101,6 +110,9 @@ class IvrRoutes:
         self._enter_acw = enter_acw
 
     def register(self, router: APIRouter) -> None:
+        if self._voicemail_only:
+            router.add_api_route(ivr.PATH_VOICEMAIL, self.voicemail, methods=["POST"])
+            return
         router.add_api_route(ivr.PATH_LANGUAGE, self.language, methods=["POST"])
         router.add_api_route(ivr.PATH_MENU, self.menu, methods=["POST"])
         router.add_api_route(ivr.PATH_RING, self.ring, methods=["POST"])

@@ -22,6 +22,7 @@ from chatbot.features.chat.handoff_note import (
     handoff_priority,
 )
 from chatbot.features.chat.nps import record_nps_agent_attribution, record_nps_on_ticket
+from chatbot.features.chat.phone.after_hours import ai_path_after_hours_twiml
 from chatbot.features.chat.phone.agent_client_resolver import AgentClientResolver, ChainedResolver
 from chatbot.features.chat.phone.audio_codec import mulaw8k_to_pcm16k, pcm24k_to_mulaw8k
 from chatbot.features.chat.phone.call_control import CallControl
@@ -32,6 +33,7 @@ from chatbot.features.chat.phone.caller_context import (
     CallerContext,
     CallerDetails,
     dealer_display,
+    language_name,
     mask,
     match_dealer,
     names_contradict,
@@ -48,6 +50,7 @@ from chatbot.features.chat.phone.handoff_target import (
     queue_hold_twiml,
     within_business_hours,
 )
+from chatbot.features.chat.phone.ivr_router import ivr_base_url
 from chatbot.features.chat.phone.kb_tool import dispatch_kb_search
 from chatbot.features.chat.phone.live_events import (
     AudioOut,
@@ -1583,7 +1586,13 @@ class PhoneBridge:
         today's "ticket_created". Anything else returns "ticket_created"
         exactly as before: queue off or no store, handoff off (no dial-status
         route for the retry ring to report to), no callback base, out of
-        hours (Task 4's after-hours path), or any failure.
+        hours, or any failure.
+
+        Task 4: out of hours with the AI-path after-hours flags on, a
+        non-urgent caller (or an urgent one with `phone_rsa_after_hours_bypass`
+        off) is redirected to the after-hours message + voicemail instead
+        (`_redirect_after_hours`), in the caller's known language. No visit
+        is created. The hours read is the same one; it fails open (in hours).
 
         Runs inline in pump() like the rest of _attempt_transfer, so every
         await is bounded by the same caps (the hours read by the resolve cap,
@@ -1612,10 +1621,15 @@ class PhoneBridge:
             # Same fail-open answer within_business_hours gives on its own errors.
             _log.warning("phone_queue_hours_check_failed", call_sid=call_sid, error=str(e))
             in_hours = True
-        if not in_hours:
-            return "ticket_created"
         handoff = self.handoff or {}
         urgent = handoff_priority(texts=[handoff.get("reason"), handoff.get("summary")]) == "urgent"
+        if not in_hours:
+            after_hours = ai_path_after_hours_twiml(
+                settings, ivr_base_url(settings), self._after_hours_language(), urgent
+            )
+            if after_hours is None:
+                return "ticket_created"
+            return await self._redirect_after_hours(call_sid, after_hours)
         root = base.rstrip("/")
         try:
             await asyncio.wait_for(
@@ -1642,6 +1656,40 @@ class PhoneBridge:
         if not ok:
             return "ticket_created"
         _log.info("phone_queue_entered_from_bridge", call_sid=call_sid, urgent=urgent)
+        self._transfer_dialed = True
+        return "transferring"
+
+    def _after_hours_language(self) -> str:
+        """"ms" when the caller's known start language (caller context: web
+        call-as persona or the contact's stored language) is Bahasa Melayu,
+        else "en". In-memory only: no lookup on the live path."""
+        known = self._caller_ctx.start_language if self._caller_ctx is not None else ""
+        return "ms" if known and language_name(known) == language_name("ms") else "en"
+
+    async def _redirect_after_hours(self, call_sid: str, twiml: str) -> str:
+        """Task 4: redirect the caller to the after-hours message + voicemail.
+        A queue visit that already exists for the call is closed as
+        `voicemail` (no-op without one); never creates one. Every await is
+        bounded by the redirect cap and fails open like the queue path."""
+        if self._call_queue is not None:
+            try:
+                await asyncio.wait_for(
+                    self._call_queue.close(call_sid, "voicemail"),
+                    timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+                )
+            except Exception as e:
+                _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
+        try:
+            ok = await asyncio.wait_for(
+                self._call_control.redirect(call_sid, twiml),
+                timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            _log.error("phone_after_hours_redirect_failed", call_sid=call_sid, error=str(e))
+            return "ticket_created"
+        if not ok:
+            return "ticket_created"
+        _log.info("phone_after_hours_voicemail_from_bridge", call_sid=call_sid)
         self._transfer_dialed = True
         return "transferring"
 

@@ -688,7 +688,10 @@ def test_menu_off_with_after_hours_and_voicemail_on_leaves_incoming_unchanged(cl
     client, _ = _client(_IvrLog(), settings=settings)
     res = client.post("/voice/phone/incoming")
     assert res.text == connect_stream_twiml("wss://example.ngrok.app/voice/phone/stream", None)
-    assert client.post("/voice/phone/ivr/voicemail").status_code == 404
+    # Task 4: the voicemail <Record action> route is served without the menu
+    # (signature-checked: unsigned -> 401); the menu routes are not.
+    assert client.post("/voice/phone/ivr/voicemail").status_code == 401
+    assert client.post("/voice/phone/ivr/menu").status_code == 404
 
 
 @pytest.mark.parametrize("call_status", ["completed", "canceled"])

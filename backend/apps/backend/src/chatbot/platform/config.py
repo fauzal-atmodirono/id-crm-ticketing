@@ -1544,9 +1544,13 @@ class Settings(BaseSettings):
     # IVR menu calls after the category choice. On -> outside the SOP office
     # hours (phone_ivr_* below) a non-RSA caller hears the bilingual
     # after-hours message (then voicemail, if phone_voicemail_ingest_enabled).
-    # Only reachable with phone_dtmf_menu_enabled: without the menu the call
-    # cannot be told apart from an RSA call, so the AI bridge keeps taking
-    # every call 24/7 exactly as today.
+    # Task 4: also on the AI path (menu off), together with
+    # phone_voicemail_ingest_enabled and the call queue (phone_queue_enabled):
+    # when a handoff finds nobody / rings out and the tenant's Chatwoot inbox
+    # working hours say closed, a non-urgent caller hears the after-hours
+    # message and leaves a voicemail instead of joining the queue. Urgent
+    # (breakdown/safety) callers still queue at night while
+    # phone_rsa_after_hours_bypass is on. Hours lookup failure -> in hours.
     phone_after_hours_enabled: bool = False
     # DEFAULT ON -- the only default-on flag in this programme, and deliberately
     # so. §8.1.6 requires roadside assistance 24/7, so when the after-hours path
@@ -1563,7 +1567,9 @@ class Settings(BaseSettings):
     # it into a Chatwoot conversation on the phone inbox with the recording
     # link, tagged `voicemail` (voicemail_ingest.py::ingest_voicemail). The
     # transcript is added when phone_recording_transcription_enabled is on.
-    # Only reachable with phone_dtmf_menu_enabled.
+    # Task 4: with the menu off, on -> only `/voice/phone/ivr/voicemail` is
+    # registered, used by the AI path's after-hours message (with
+    # phone_after_hours_enabled) and the call queue's max-wait voicemail.
     phone_voicemail_ingest_enabled: bool = False
     # **DOES NOT CURRENTLY GATE ANYTHING.** Task 6 (per-utterance transcript
     # flush when a human agent is on the call, vs today's fifteen-second cadence

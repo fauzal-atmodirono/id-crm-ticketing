@@ -6,6 +6,8 @@ shows nothing on a 403 / failure / timeout, and ignores stale answers. Cannot
 prove the vite build; only Cloud Build does.
 """
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -51,7 +53,7 @@ def test_card_uses_customer360_search_route_only(card, helper):
 def test_triggers_on_inbound_alert_and_softphone_accept():
     alerts, phone = _added(ALERTS), _added(PHONE)
     assert "showCustomerPopCard" in alerts
-    assert "import { showCustomerPopCard } from 'dashboard/helper/protonCustomerPopCard';" in alerts
+    assert "} from 'dashboard/helper/protonCustomerPopCard';" in alerts
     assert "showCustomerPopCard" in phone
     assert "import { showCustomerPopCard } from 'dashboard/helper/protonCustomerPopCard';" in phone
     # Accept, not ring: the call is wired inside accept().
@@ -103,3 +105,55 @@ def test_stale_response_is_ignored_by_request_token(helper):
 def test_mobile_is_shown_exactly_as_returned(card):
     assert "{{ contact.phone_number }}" in card
     assert "unmask" not in card.lower()
+
+
+# --- final review I5: once per conversation, never for the open one ---------
+
+
+def _claim_source(helper: str) -> str:
+    """The Set and `claimPopCardFor` from the helper, as standalone JS."""
+    start = helper.index("const popCardShownFor = new Set();")
+    end = helper.index("\n}\n", helper.index("export function claimPopCardFor")) + 3
+    return helper[start:end]
+
+
+def test_inbound_card_is_claimed_once_per_conversation(helper):
+    assert "const popCardShownFor = new Set();" in helper
+    assert "export function claimPopCardFor(conversationId, openConversationId)" in helper
+
+
+def test_inbound_trigger_checks_open_conversation_and_claim():
+    alerts = _added(ALERTS)
+    assert (
+        "import {\n  claimPopCardFor,\n  showCustomerPopCard,\n} from 'dashboard/helper/protonCustomerPopCard';"
+        in alerts
+    )
+    assert "store.getters.getSelectedChat" in alerts
+    assert "claimPopCardFor(conversation.id" in alerts
+    assert alerts.index("claimPopCardFor(conversation.id") < alerts.index("showCustomerPopCard({")
+
+
+def test_softphone_accept_trigger_is_unchanged():
+    phone = _added(PHONE)
+    assert "claimPopCardFor" not in phone
+    assert "getSelectedChat" not in phone
+    assert "showCustomerPopCard({\n      key: incoming.value?.from," in phone
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_claim_behaviour_under_node(helper, tmp_path):
+    script = _claim_source(helper).replace("export function", "function") + """
+const assert = (cond, msg) => { if (!cond) { console.error(msg); process.exit(1); } };
+assert(claimPopCardFor(5, null) === true, 'first message on 5 shows');
+assert(claimPopCardFor(5, null) === false, 'second message on 5 does not');
+assert(claimPopCardFor('5', 9) === false, 'id compared as text');
+assert(claimPopCardFor(7, 7) === false, 'open conversation: no card');
+assert(claimPopCardFor(7, null) === false, 'and none later for the one already open');
+assert(claimPopCardFor(8, 7) === true, 'another conversation still shows');
+assert(claimPopCardFor(null, null) === false, 'no id: no card');
+assert(claimPopCardFor(undefined, 3) === false, 'no id: no card');
+"""
+    path = tmp_path / "claim.mjs"
+    path.write_text(script)
+    result = subprocess.run(["node", str(path)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

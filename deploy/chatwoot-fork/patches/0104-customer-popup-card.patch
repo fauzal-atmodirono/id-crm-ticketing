@@ -15,9 +15,12 @@ Reads the existing Customer 360 search only (no new route), so data scope,
 PII masking and the customer360.view permission apply unchanged. Triggered by
 a new inbound message on a conversation assigned to the viewer or unassigned
 in one of their inboxes (useProtonInboundAlerts) and by Accept on a call
-(useProtonSoftphone). No search is made without a complete phone number. A
-refused (403), failed or slow lookup shows nothing and no error. An answer
-for an older trigger never replaces the card for a newer one.
+(useProtonSoftphone). The inbound trigger shows the card once per
+conversation per browser session, and never for the conversation the agent
+already has open; every accepted call shows one. No search is made without
+a complete phone number. A refused (403), failed or slow lookup shows
+nothing and no error. An answer for an older trigger never replaces the card
+for a newer one.
 
 Switched on per tenant with the customer_popup_card feature (off by default).
 
@@ -123,18 +126,21 @@ index 0000000..5c08426
 +  </div>
 +</template>
 diff --git a/app/javascript/dashboard/composables/useProtonInboundAlerts.js b/app/javascript/dashboard/composables/useProtonInboundAlerts.js
-index 45e0808..4c46829 100644
+index 45e0808..8c6fac4 100644
 --- a/app/javascript/dashboard/composables/useProtonInboundAlerts.js
 +++ b/app/javascript/dashboard/composables/useProtonInboundAlerts.js
-@@ -24,6 +24,7 @@ import { onScopeDispose, ref, watch } from 'vue';
+@@ -24,6 +24,10 @@ import { onScopeDispose, ref, watch } from 'vue';
  import { useMapGetter, useStore } from 'dashboard/composables/store';
  import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
  import Auth from 'dashboard/api/auth';
-+import { showCustomerPopCard } from 'dashboard/helper/protonCustomerPopCard';
++import {
++  claimPopCardFor,
++  showCustomerPopCard,
++} from 'dashboard/helper/protonCustomerPopCard';
  import { getMyAlertRules } from 'dashboard/api/protonAlerts';
  import {
    DEFAULT_ALERT_RULES,
-@@ -121,6 +122,21 @@ export function useProtonInboundAlerts() {
+@@ -121,6 +125,25 @@ export function useProtonInboundAlerts() {
      }
    };
  
@@ -146,6 +152,10 @@ index 45e0808..4c46829 100644
 +      ? Boolean(me.id) && assignee.id === me.id
 +      : !me.inboxIds.length || me.inboxIds.includes(conversation.inbox_id);
 +    if (!mine) return;
++    // Once per conversation per browser session, and never for the
++    // conversation the agent already has open (they can see who it is).
++    const open = store.getters.getSelectedChat;
++    if (!claimPopCardFor(conversation.id, open && open.id)) return;
 +    const sender = meta.sender || {};
 +    showCustomerPopCard({
 +      key: sender.phone_number || sender.identifier,
@@ -156,7 +166,7 @@ index 45e0808..4c46829 100644
    // Decide about one message. Returns true only when an alert actually fired.
    //
    // The key is claimed BEFORE the modality/scope checks, so "this module has
-@@ -131,6 +147,12 @@ export function useProtonInboundAlerts() {
+@@ -131,6 +154,12 @@ export function useProtonInboundAlerts() {
      if (!isAlertableCustomerMessage(message)) return false;
      const key = alertKey(NEW_INBOUND, conversation.id, message.id);
      if (!claimAlert(seen, key)) return false;
@@ -197,10 +207,10 @@ index d8d334e..67e2561 100644
    function reject() {
 diff --git a/app/javascript/dashboard/helper/protonCustomerPopCard.js b/app/javascript/dashboard/helper/protonCustomerPopCard.js
 new file mode 100644
-index 0000000..4d07bca
+index 0000000..75d7859
 --- /dev/null
 +++ b/app/javascript/dashboard/helper/protonCustomerPopCard.js
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,152 @@
 +// protonCustomerPopCard.js — OUR file. State, lookup and mounting for the
 +// customer pop-up card (RFP 3.3.2 / 4.45): a small card that appears when a new
 +// customer contacts us and when an agent accepts a call.
@@ -220,6 +230,12 @@ index 0000000..4d07bca
 +// not a complete phone number, and a '' key makes no request at all. A search on
 +// a short or empty string would match someone else's record, which is worse than
 +// no card.
++//
++// ONCE PER CONVERSATION (inbound trigger only). A customer who sends five
++// messages gets one card, not five, and none while the agent already has that
++// conversation open: claimPopCardFor() remembers every conversation it has
++// answered for, for the life of the page (a browser session). The softphone
++// Accept trigger does not go through it -- every accepted call shows a card.
 +//
 +// ONE CARD, NEWEST WINS. Every trigger takes a request token; an answer for an
 +// older trigger that arrives after a newer one started is dropped. Without this
@@ -244,6 +260,19 @@ index 0000000..4d07bca
 +  incidentCount: 0,
 +  conversationId: null,
 +});
++
++const popCardShownFor = new Set();
++
++// True the first time it is asked about a conversation (show the card), false
++// ever after. The conversation open on screen is claimed too, but returns
++// false: no card for it now, nor when its next message arrives.
++export function claimPopCardFor(conversationId, openConversationId) {
++  if (conversationId == null) return false;
++  const id = String(conversationId);
++  if (popCardShownFor.has(id)) return false;
++  popCardShownFor.add(id);
++  return openConversationId == null || String(openConversationId) !== id;
++}
 +
 +let requestToken = 0;
 +let hideTimer = null;

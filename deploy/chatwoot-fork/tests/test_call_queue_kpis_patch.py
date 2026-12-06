@@ -75,3 +75,26 @@ def test_mounted_next_to_the_placeholder_which_stays():
 def test_sorts_after_0034_which_it_builds_on():
     names = sorted(p.name for p in (FORK / "patches").glob("*.patch"))
     assert names.index("0034-reporting-extensions.patch") < names.index(P0102.name)
+
+
+def test_caption_says_what_each_abandoned_figure_counts():
+    """Final review (deferred line 63): the call log's abandoned-call rate keeps
+    each call's first-ring result, so it can differ from "Abandoned in queue".
+    A caption says what each counts, in plain words."""
+    s = " ".join(_added(SECTION).split())  # template text wraps freely
+    assert "from the moment it first rang an agent" in s
+    assert "hung up before anyone picked up" in s
+    assert "first ring only" in s and "can differ" in s
+    for word in ("API", "webhook", "PHONE_", "Twilio"):
+        assert word not in s.split("<template>", 1)[1], word
+    # Only once the figures are shown (not over the "switched off" sentence).
+    assert "<p v-if=\"state === 'ready'\"" in s
+
+
+def test_offered_and_waits_count_from_the_first_ring():
+    """Final review C1: a call is offered from its first ring, and the waits run
+    from that ring."""
+    s = _added(SECTION)
+    assert "Calls that rang an agent" in s
+    assert "within 20 seconds of the first ring" in s
+    assert "counted from the first ring" in s

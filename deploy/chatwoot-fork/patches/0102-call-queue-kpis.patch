@@ -4,6 +4,9 @@ Subject: [PATCH] call queue KPIs on the call-centre report
 Six cards from the optional `queue` block of /metrics/callcenter (offered,
 answered within 20 s, abandoned, average wait, longest wait, voicemail),
 totalled over the days returned. The wait cards cover answered calls only.
+A call is offered from its first ring, and waits run from that ring. A
+caption says what "Abandoned in queue" counts and why the separate
+abandoned-call rate (first ring only) can differ from it.
 The block being absent (queueing off) or failed shows a sentence, never
 zeros. ProtonCallCentrePlaceholder (0034) stays for the KPIs still missing.
 Hunk context for AgentReportsIndex.vue is the upstream file with 0034 applied.
@@ -28,10 +31,10 @@ diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentRep
  </template>
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
 new file mode 100644
-index 0000000..e1f7125
+index 0000000..980727f
 --- /dev/null
 +++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,152 @@
 +<script setup>
 +import { ref, computed, onMounted } from 'vue';
 +import { getCallCentre } from 'dashboard/api/protonMetrics';
@@ -113,27 +116,31 @@ index 0000000..e1f7125
 +    {
 +      title: 'Calls offered',
 +      value: String(t.offered),
-+      definition: 'Calls that reached the queue.',
++      definition: 'Calls that rang an agent, counted once from the first ring.',
 +    },
 +    {
 +      title: 'Answered within 20 seconds',
 +      value: fmtPct(t.withinTarget, t.offered),
-+      definition: 'Share of calls offered that an agent picked up within 20 seconds.',
++      definition:
++        'Share of calls offered that an agent picked up within 20 seconds of the first ring.',
 +    },
 +    {
 +      title: 'Abandoned in queue',
 +      value: fmtPct(t.abandoned, t.offered),
-+      definition: 'Share of calls offered where the caller hung up while waiting.',
++      definition:
++        'Share of calls offered where the caller hung up before anyone picked up.',
 +    },
 +    {
 +      title: 'Average wait',
 +      value: fmtSeconds(t.avgWait),
-+      definition: 'Time answered callers waited before an agent picked up, on average.',
++      definition:
++        'Time answered callers waited before an agent picked up, counted from the first ring, on average.',
 +    },
 +    {
 +      title: 'Longest wait',
 +      value: fmtSeconds(t.longestWait),
-+      definition: 'Time answered callers waited before an agent picked up, at the longest.',
++      definition:
++        'Time answered callers waited before an agent picked up, counted from the first ring, at the longest.',
 +    },
 +    {
 +      title: 'Sent to voicemail',
@@ -171,5 +178,12 @@ index 0000000..e1f7125
 +        <p class="text-xs text-n-slate-10 mt-1">{{ card.definition }}</p>
 +      </div>
 +    </div>
++    <p v-if="state === 'ready'" class="text-xs text-n-slate-10 mt-4">
++      Each call counts once, from the moment it first rang an agent.
++      "Abandoned in queue" is a caller who hung up before anyone picked up,
++      at any point while waiting. The separate abandoned-call rate for phone
++      handoffs looks at each call's first ring only, so the two figures can
++      differ.
++    </p>
 +  </div>
 +</template>

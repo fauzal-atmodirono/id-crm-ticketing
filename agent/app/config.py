@@ -204,6 +204,14 @@ class Settings(BaseSettings):
     # add dept_<slug> before escalate. Default off, byte-identical when unset.
     dept_suggestion_enabled: bool = False
 
+    # RFP 4.20 (app/services/media_notes.py): on an incoming WhatsApp message
+    # with attachments, post one private note per voice note / photo / video /
+    # PDF (transcript + English, or summary + likely issue + follow-up
+    # questions), written by the backend's POST /assist/describe-media. Needs
+    # PROTON_BACKEND_URL/KEY and the backend's ASSIST_MEDIA_DESCRIBE_ENABLED.
+    # Fail-open; default off, byte-identical when unset.
+    media_agent_notes_enabled: bool = False
+
     # FIX-46 / RFP 4.25 duplicate-case detection (app/services/duplicate_detection.py):
     # on conversation_created (and on conversation_updated once a vehicle
     # plate/chassis case field appears), find the customer's other OPEN cases

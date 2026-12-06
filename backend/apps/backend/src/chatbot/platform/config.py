@@ -851,6 +851,13 @@ class Settings(BaseSettings):
     # their Content-Length before the body is transferred; the rest are dropped
     # whole, video first and voice notes last (see assist/media_registry.py).
     assist_media_max_bytes: int = 14 * 1024 * 1024
+    # When True, POST /assist/describe-media is mounted: the agent service
+    # calls it to post one private note under each customer voice note, photo,
+    # video or PDF (transcript / English / likely issue / follow-up questions).
+    # Off = the route does not exist. Independent of
+    # `assist_media_understanding_enabled`; reuses `assist_media_max_bytes` as
+    # the per-attachment size ceiling.
+    assist_media_describe_enabled: bool = False
 
     # --- Ask Copilot (multi-turn agent) ------------------------------------
     # Model for the copilot tool-calling loop; defaults to the assist model.

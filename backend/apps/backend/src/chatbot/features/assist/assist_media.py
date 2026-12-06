@@ -260,7 +260,19 @@ def select_attachments(raw_messages: list[dict[str, Any]]) -> list[tuple[str, st
 
 
 async def fetch_attachment(data_url: str, file_type: str, max_bytes: int) -> FetchedMedia | None:
-    """Download one attachment, or None on any failure or rejection.
+    """Download one attachment, or None on any failure or rejection."""
+    media, _reason = await fetch_attachment_outcome(data_url, file_type, max_bytes)
+    return media
+
+
+async def fetch_attachment_outcome(
+    data_url: str, file_type: str, max_bytes: int
+) -> tuple[FetchedMedia | None, str | None]:
+    """Download one attachment: `(media, None)` or `(None, reason)`.
+
+    `reason` is "too_large" or "unreadable", so callers that must tell the two
+    apart (the agent-facing describe-media note) need not re-implement the
+    fetch and its SSRF-safe, credential-free client.
 
     `follow_redirects=True` is load-bearing rather than a nicety: with
     `ACTIVE_STORAGE_SERVICE=local` (what the tenant stacks run) Chatwoot hands
@@ -285,7 +297,7 @@ async def fetch_attachment(data_url: str, file_type: str, max_bytes: int) -> Fet
                 # customer to send, it just cannot go inline to Gemini. The
                 # transcript marker already reports that it exists.
                 _log.debug("assist_media_not_ingestible", file_type=file_type, mime=mime)
-                return None
+                return None, "unreadable"
             declared = response.headers.get("content-length")
             if declared and declared.isdigit() and int(declared) > max_bytes:
                 _log.warning(
@@ -294,7 +306,7 @@ async def fetch_attachment(data_url: str, file_type: str, max_bytes: int) -> Fet
                     bytes=int(declared),
                     max_bytes=max_bytes,
                 )
-                return None
+                return None, "too_large"
             data = await response.aread()
         if len(data) > max_bytes:
             # Reached only when the server sent no Content-Length to check.
@@ -304,11 +316,11 @@ async def fetch_attachment(data_url: str, file_type: str, max_bytes: int) -> Fet
                 bytes=len(data),
                 max_bytes=max_bytes,
             )
-            return None
-        return FetchedMedia(file_type=file_type, data=data, mime=mime or "")
+            return None, "too_large"
+        return FetchedMedia(file_type=file_type, data=data, mime=mime or ""), None
     except Exception:
         _log.warning("assist_media_fetch_failed", file_type=file_type, exc_info=True)
-        return None
+        return None, "unreadable"
 
 
 def apply_budget(fetched: list[FetchedMedia], max_bytes: int) -> list[FetchedMedia]:

@@ -19,6 +19,7 @@ from app.services import (
     duplicate_detection,
     escalation_replies,
     lifecycle,
+    media_notes,
     orchestrator,
     sync,
 )
@@ -88,6 +89,9 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
             escalation_replies.maybe_link_escalation_reply, payload
         )
         background_tasks.add_task(dept_suggestion.maybe_suggest_department, payload)
+        # RFP 4.20: private notes that transcribe voice notes and read
+        # photos/videos/PDFs. A separate task so it can never delay the bot.
+        background_tasks.add_task(media_notes.maybe_post_media_notes, payload)
         # P1: record whether the case arrived inside business hours. Dispatched
         # here rather than on conversation_updated because the requirement is
         # about ARRIVAL, and conversation_updated fires on every label write.

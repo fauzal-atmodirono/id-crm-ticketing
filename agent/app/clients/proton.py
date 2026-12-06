@@ -528,6 +528,34 @@ class ProtonConfigClient:
         text = str(draft or "").strip()
         return text or None
 
+    async def describe_media(
+        self, conversation_id: int | str, message_id: int | str
+    ) -> list[dict] | None:
+        """Notes for one message's attachments (POST /assist/describe-media).
+
+        The backend fetches the attachments itself from the Chatwoot API; only
+        ids are sent. None on any failure (including a 404 when the backend
+        flag is off) -- the caller posts nothing. Never logs the response.
+        """
+        try:
+            response = await self._client.post(
+                "/assist/describe-media",
+                json={
+                    "conversation_id": str(conversation_id),
+                    "message_id": str(message_id),
+                },
+                # Downloads + a Gemini call per attachment (video is slow).
+                timeout=self._slow_timeout,
+            )
+            response.raise_for_status()
+            notes = response.json()
+        except Exception as exc:
+            logger.debug("proton_config: describe_media failed: %s", type(exc).__name__)
+            return None
+        if not isinstance(notes, list):
+            return None
+        return [n for n in notes if isinstance(n, dict)]
+
     async def record_acknowledgement(
         self, conversation_id: int | str, actor: str, remark: str = ""
     ) -> bool:

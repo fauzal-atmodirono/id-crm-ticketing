@@ -108,6 +108,7 @@ from chatbot.platform.logger import configure_logging
 from chatbot.platform.metered_genai import (
     SURFACE_ASSIST_COPILOT,
     SURFACE_ASSIST_SUGGEST,
+    SURFACE_ASSIST_MEDIA_DESCRIBE,
     SURFACE_ASSIST_TRANSLATE,
     SURFACE_EMBED,
     build_metered_genai_client,
@@ -242,6 +243,34 @@ def _wire_assist(
         )
 
     return assist_router
+
+
+def _wire_media_describe(
+    app: FastAPI,
+    settings: Settings,
+    genai_client: object,
+    tenant_settings_store: object | None,
+) -> None:
+    """Mount POST /assist/describe-media only when its flag is on.
+
+    Unlike translate, a disabled call has no useful shape to return, and the
+    agent service treats a 404 as "nothing to do", so the route simply does
+    not exist while the flag is off.
+    """
+    if not settings.assist_media_describe_enabled:
+        return
+    from chatbot.features.assist.media_describe_router import (  # noqa: PLC0415
+        build_media_describe_router,
+    )
+
+    app.include_router(
+        build_media_describe_router(
+            settings,
+            with_surface(genai_client, SURFACE_ASSIST_MEDIA_DESCRIBE),  # type: ignore[arg-type]
+            ChatwootContextClient(settings),
+            tenant_settings_store,
+        )
+    )
 
 
 def _wire_copilot(
@@ -1669,6 +1698,8 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             authz_validator,
         )
     )
+
+    _wire_media_describe(app, settings, _assist_genai, _shared_tenant_settings_store)
 
     # --- Ask Copilot (multi-turn) ---
     _wire_copilot(

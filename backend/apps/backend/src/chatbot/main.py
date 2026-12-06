@@ -358,6 +358,32 @@ def _abandon_store_for(app: FastAPI, settings: Settings):
     return store
 
 
+def _call_queue_store_for(app: FastAPI, settings: Settings):
+    """Call queue store, or None when the flag is off or no URL is available.
+    An empty PHONE_QUEUE_DATABASE_URL reuses the abandoned-call URL. Built once
+    per app, shared by the chat router (writes) and metrics router (reads)."""
+    url = settings.phone_queue_database_url or settings.call_abandon_database_url
+    if not (settings.phone_queue_enabled and url):
+        return None
+    store = getattr(app.state, "call_queue_store", None)
+    if store is None:
+        from chatbot.features.chat.phone.call_queue import build_call_queue_store
+
+        store = build_call_queue_store(
+            url,
+            settings.reporting_timezone,
+            answer_target_seconds=settings.phone_queue_answer_target_seconds,
+            max_wait_seconds=settings.phone_queue_max_wait_seconds,
+        )
+        app.state.call_queue_store = store
+
+        @app.on_event("startup")
+        async def _init_call_queue_store() -> None:
+            await store.init()
+
+    return store
+
+
 def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
     """Wire QA-labelling router, dashboard read API, and metrics-scheduler shutdown."""
     qa_port = build_qa_label_port(settings)
@@ -373,7 +399,10 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
     app.include_router(build_metrics_anomaly_router(query_port, settings))
     app.include_router(
         build_metrics_insights_router(
-            query_port, settings, abandon_reader=_abandon_store_for(app, settings)
+            query_port,
+            settings,
+            abandon_reader=_abandon_store_for(app, settings),
+            queue_reader=_call_queue_store_for(app, settings),
         )
     )
 
@@ -910,6 +939,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             presence_fetcher=_routing_presence,
             call_control=_call_control,
             abandon_store=_abandon_store_for(app, settings),
+            call_queue=_call_queue_store_for(app, settings),
             hold_transfer=_hold_transfer,
             caller_context_service=_caller_context_service,
         )

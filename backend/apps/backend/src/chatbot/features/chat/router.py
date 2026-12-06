@@ -93,6 +93,7 @@ from chatbot.features.chat.twilio_signature import verify_twilio_signature
 
 if TYPE_CHECKING:
     from chatbot.features.chat.phone.abandon_store import AbandonRecorder
+    from chatbot.features.chat.phone.call_queue import CallQueueStore
     from chatbot.features.chat.phone.caller_context import CallerContextService
     from chatbot.features.chat.phone.call_control import CallControl
     from chatbot.features.chat.phone.hold_transfer import HoldTransferHook
@@ -418,6 +419,10 @@ _LiveFactory = Callable[..., AbstractAsyncContextManager[LiveSession]]
 # with nothing sensible to say -- e.g. a missing CallSid). This is the
 # action-URL response for a call already mid-<Dial>, so it must always be
 # valid TwiML, never an empty body.
+# Call queue status callback: a bare empty <Response/> is valid TwiML and
+# changes nothing about a call that has already ended.
+_QUEUE_STATUS_TWIML = "<Response/>"
+_QUEUE_TERMINAL_STATUSES = frozenset({"completed", "canceled", "busy", "failed", "no-answer"})
 _DIAL_HANGUP_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>'
 
 # Spoken on the live call when a transfer attempt goes unanswered (no-answer
@@ -538,6 +543,7 @@ class ChatRouter:
         abandon_store: AbandonRecorder | None = None,
         hold_transfer: HoldTransferHook | None = None,
         caller_context_service: CallerContextService | None = None,
+        call_queue: CallQueueStore | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         # 2026-11-09: None-defaulted like the collaborators below; main.py
@@ -549,6 +555,8 @@ class ChatRouter:
         self._hold_transfer = hold_transfer
         # FIX-16: None-defaulted (flag off) -> dial-status records nothing.
         self._abandon_store = abandon_store
+        # Call queue: None-defaulted (flag off) -> dial-status closes nothing.
+        self._call_queue = call_queue
         self._handoff_bridge = handoff_bridge
         self._human_agent_bridge = human_agent_bridge
         self._twilio_adapter = twilio_adapter
@@ -668,6 +676,18 @@ class ChatRouter:
             self.router.add_api_route(
                 "/webhooks/phone/dial-status",
                 self.phone_dial_status_webhook,
+                methods=["POST"],
+            )
+        # Call queue hang-up tracking. Same gating idea as the routes above:
+        # registered only when the tenant turned the queue on AND a store is
+        # wired, so a flag-off tenant keeps FastAPI's own 404.
+        if (
+            orchestrator._settings.phone_queue_enabled
+            and call_queue is not None
+        ):
+            self.router.add_api_route(
+                "/webhooks/phone/queue/status",
+                self.phone_queue_status_webhook,
                 methods=["POST"],
             )
         # Stage 2 of the softphone handoff. A SEPARATE PATH, not a query
@@ -2504,6 +2524,11 @@ class ChatRouter:
                 background_tasks.add_task(
                     self._enter_acw_best_effort, call_sid, params.get("DialCallSid") or None
                 )
+            # Call queue: a completed dial means an agent took the call, so
+            # the open queue visit (if any) ends as answered. Background +
+            # fail-open, no-op when no visit exists or the queue is off.
+            if self._call_queue is not None:
+                background_tasks.add_task(self._close_queue_visit, call_sid, "answered")
             return Response(content=_DIAL_HANGUP_TWIML, media_type="application/xml")
 
         _log.info("phone_dial_status_unanswered", call_sid=call_sid, status=status)
@@ -2585,6 +2610,42 @@ class ChatRouter:
         except Exception as e:
             _log.error("phone_hold_transfer_dial_hook_failed", call_sid=call_sid, error=str(e))
             return None
+
+    async def phone_queue_status_webhook(self, request: Request) -> Response:
+        """Twilio's call status callback for a caller in the queue. A terminal
+        status (`completed`/`canceled`/`busy`/`failed`/`no-answer`) on a visit
+        that is still open means the caller hung up while waiting, so it is
+        closed as abandoned. A visit already closed (answered, voicemail, ...)
+        is left untouched -- `close` returns False. Authenticated exactly like
+        `/webhooks/phone/dial-status` (signature over the public URL, no
+        query string; 401 when unsigned or no token is configured). Always
+        answers valid TwiML."""
+        settings = self.orchestrator._settings
+        token = settings.twilio_auth_token
+        if not token:
+            _log.warning("phone_queue_status_no_auth_token_configured")
+            raise HTTPException(status_code=401, detail="Queue status webhook not configured")
+        form = await request.form()
+        params = {k: str(v) for k, v in form.items()}
+        base = settings.twilio_webhook_base_url
+        verify_url = f"{base.rstrip('/')}{request.url.path}" if base else str(request.url)
+        signature = request.headers.get("X-Twilio-Signature")
+        if not verify_twilio_signature(token, verify_url, params, signature):
+            _log.warning("phone_queue_status_signature_invalid")
+            raise HTTPException(status_code=401, detail="Invalid signature")
+        call_sid = params.get("CallSid", "").strip()
+        status = params.get("CallStatus", "")
+        if call_sid and status in _QUEUE_TERMINAL_STATUSES:
+            await self._close_queue_visit(call_sid, "abandoned")
+        return Response(content=_QUEUE_STATUS_TWIML, media_type="application/xml")
+
+    async def _close_queue_visit(self, call_sid: str, outcome: str) -> None:
+        if self._call_queue is None:
+            return
+        try:
+            await self._call_queue.close(call_sid, outcome)  # type: ignore[arg-type]
+        except Exception as e:
+            _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
 
     async def _record_dial_outcome(self, call_sid: str, status: str) -> None:
         try:
@@ -2912,6 +2973,7 @@ def build_chat_router(
     abandon_store: AbandonRecorder | None = None,
     hold_transfer: HoldTransferHook | None = None,
     caller_context_service: CallerContextService | None = None,
+    call_queue: CallQueueStore | None = None,
 ) -> APIRouter:
     """Builds and returns the configured FastAPI router instance."""
     return ChatRouter(
@@ -2929,4 +2991,5 @@ def build_chat_router(
         abandon_store=abandon_store,
         hold_transfer=hold_transfer,
         caller_context_service=caller_context_service,
+        call_queue=call_queue,
     ).router

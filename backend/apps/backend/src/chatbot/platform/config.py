@@ -196,6 +196,16 @@ class Settings(BaseSettings):
     call_abandon_enabled: bool = False
     call_abandon_database_url: str = ""
 
+    # RFP 4.63/4.66 + B-IVR-09 call queue (data half): one row per caller put
+    # into the queue, hang-up tracking via a Twilio status callback, and a
+    # `queue` block on /metrics/callcenter. Default off. Empty database URL
+    # reuses call_abandon_database_url. Fail-open.
+    phone_queue_enabled: bool = False
+    phone_queue_database_url: str = ""
+    phone_queue_hold_seconds: int = 20
+    phone_queue_max_wait_seconds: int = 180
+    phone_queue_answer_target_seconds: int = 20
+
     # --- DMS/TSP integration shell (Package F) ---
     # Wires MockDmsClient into Customer 360's optional `dms` block. Phase 1
     # ships no real DMS adapter, so this is the ONLY thing that can put data

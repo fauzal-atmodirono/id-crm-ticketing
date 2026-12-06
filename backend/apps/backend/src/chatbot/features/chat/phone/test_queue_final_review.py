@@ -380,14 +380,18 @@ async def test_urgent_with_nobody_available_dials_rsa_at_once(store: CallQueueSt
     router = _router(store, _settings(phone_ivr_rsa_number="+60300000000"))
     await store.enter("CA9", urgent=True, now=_ago(30))  # well under max wait
 
+    tasks = BackgroundTasks()
     res = await router.phone_queue_retry_webhook(
         _signed_request(RETRY_PATH, {"CallSid": "CA9", "CallStatus": "in-progress"}),
-        BackgroundTasks(),
+        tasks,
     )
 
     body = res.body.decode()
     assert "<Number>+60300000000</Number>" in body
     assert f'action="{BASE}{DIAL_PATH}"' in body
+    visit = await store.get("CA9")
+    assert visit is not None and visit.outcome is None  # closed after the response
+    await tasks()
     visit = await store.get("CA9")
     assert visit is not None and visit.outcome == "timeout"
 

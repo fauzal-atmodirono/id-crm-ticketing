@@ -20,6 +20,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
@@ -38,6 +39,12 @@ from chatbot.features.chat.phone.ivr_prompts import (
 )
 from chatbot.features.chat.phone.test_handoff import _client as _handoff_client
 from chatbot.features.chat.phone.test_handoff import _DialLog, _FakeKnowledge, _FakeLive, _FakeLog
+from chatbot.features.chat.phone.test_queue_final_review import (
+    AGENT,
+    _router,
+    _signed_request,
+    _target_bridge,
+)
 from chatbot.features.chat.phone.twiml import (
     GOOGLE_VOICE_EN_US,
     GOOGLE_VOICE_MS_MY,
@@ -519,3 +526,89 @@ async def test_bridge_hours_failure_fails_open(
     cc.redirect.assert_awaited_once_with(
         "CA-BRIDGE", queue_hold_twiml(settings, f"{BASE}{RETRY_PATH}")
     )
+
+
+# --- re-review of the final fix wave: an out-of-hours FIRST ring -----------
+#
+# C1 opens the visit when the handoff first rings. AgentClientResolver has no
+# hours gate, so an out-of-hours softphone handoff can ring (and open a
+# visit). Its unanswered first ring must still take the after-hours decision,
+# not the queue loop.
+
+
+def _first_ring_router(store: CallQueueStore, settings: Settings, log: Any = None) -> Any:
+    return _router(store, settings, log=log or _DialLog())
+
+
+async def _ring_unanswered_after_bridge_dial(
+    store: CallQueueStore, settings_kw: dict[str, Any], *, urgent: bool = False, log: Any = None
+) -> tuple[str, Any, Any]:
+    bridge, _cc = _target_bridge(store, AGENT, **settings_kw)
+    bridge.handoff = {
+        "reason": "car broke down on the highway" if urgent else "wants a service booking",
+        "summary": "",
+    }
+    assert await bridge._attempt_transfer() == "transferring"
+    visit = await store.get("CA-BRIDGE")
+    assert visit is not None and visit.attempts == 0  # the first-ring visit
+    log = log or _DialLog()
+    router = _first_ring_router(store, _settings(**settings_kw), log)
+    tasks = BackgroundTasks()
+    res = await router.phone_dial_status_webhook(
+        _signed_request(DIAL_PATH, {"CallSid": "CA-BRIDGE", "DialCallStatus": "no-answer"}),
+        tasks,
+    )
+    await tasks()
+    return res.body.decode(), await store.get("CA-BRIDGE"), log
+
+
+@pytest.mark.usefixtures("after_hours")
+async def test_out_of_hours_first_ring_unanswered_gets_after_hours_voicemail(
+    store: CallQueueStore,
+) -> None:
+    flags = {"phone_after_hours_enabled": True, "phone_voicemail_ingest_enabled": True}
+    body, visit, log = await _ring_unanswered_after_bridge_dial(store, flags)
+
+    assert AFTER_HOURS_EN in body and "<Record" in body
+    assert QUEUE_BUSY_EN not in body
+    assert visit is not None and visit.outcome == "voicemail"
+    assert ("T-1", "[Handoff unanswered -- after_hours]", "open") in log.comments  # I6 kept
+
+
+@pytest.mark.usefixtures("after_hours")
+async def test_out_of_hours_first_ring_flags_off_gets_todays_apology(
+    store: CallQueueStore,
+) -> None:
+    body, visit, log = await _ring_unanswered_after_bridge_dial(store, {})
+
+    assert body == APOLOGY  # exactly the no-visit outcome
+    assert visit is not None and visit.outcome == "timeout"
+    assert ("T-1", "unanswered_handoff") in log.tags
+
+
+@pytest.mark.usefixtures("after_hours")
+async def test_urgent_out_of_hours_first_ring_with_bypass_keeps_queueing(
+    store: CallQueueStore,
+) -> None:
+    flags = {
+        "phone_after_hours_enabled": True,
+        "phone_voicemail_ingest_enabled": True,
+        "phone_rsa_after_hours_bypass": True,
+    }
+    body, visit, _log = await _ring_unanswered_after_bridge_dial(store, flags, urgent=True)
+
+    assert QUEUE_BUSY_EN in body and AFTER_HOURS_EN not in body
+    assert visit is not None and visit.outcome is None and visit.urgent is True
+
+
+async def test_in_hours_first_ring_unanswered_keeps_looping(
+    store: CallQueueStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(router_module, "within_business_hours", AsyncMock(return_value=True))
+    monkeypatch.setattr(bridge_module, "within_business_hours", AsyncMock(return_value=True))
+    flags = {"phone_after_hours_enabled": True, "phone_voicemail_ingest_enabled": True}
+    body, visit, log = await _ring_unanswered_after_bridge_dial(store, flags)
+
+    assert QUEUE_BUSY_EN in body and AFTER_HOURS_EN not in body
+    assert visit is not None and visit.outcome is None
+    assert log.comments == []

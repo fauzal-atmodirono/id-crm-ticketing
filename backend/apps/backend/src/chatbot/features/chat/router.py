@@ -129,14 +129,18 @@ _HOLD_HOOK_TIMEOUT_SECONDS = 3.0
 # Call queue (B-IVR-08 / FIX-60): cap on each queue-store read/write that sits
 # in front of TwiML for a live caller (fail open; named for the answered-close
 # it was first added for), and on the CRM/Twilio lookups the queue decisions
-# need. Same style as the hold hook cap above. Worst case with everything
-# hanging: dial-status ~8 s (hold hook 3 + get 2 + hours||priority||
-# hold-session 3; the enter + status callback run after the response),
-# retry ~12 s (get 2 + enter-if-missing 2 + bump 2 + ticket 3 + fan-out 3;
-# the timeout / urgent-nobody-available RSA path closes instead of ringing),
-# fan-out stage ~11 s (hold hook||context 3 + identities 3, then the
-# dial-status unanswered branch without its hold hook: get 2 + 3) -- inside
-# Twilio's ~15 s.
+# need. Same style as the hold hook cap above. Every queue-visit WRITE on a
+# live-call path (enter, status callback, the voicemail/timeout closes) runs
+# after the response as a background task; only the answered close stays
+# inline (it must land before the status callback's deferred abandon).
+# Worst case with everything hanging:
+# - dial-status ~8 s: hold hook 3 + get 2 + hours||priority||hold-session 3
+#   (no visit, or a visit still at its first ring);
+# - retry ~12 s: get 2 + enter-if-missing 2 + bump 2 + ticket 3 + fan-out 3
+#   (the max-wait and the urgent-nobody-available RSA endings add nothing);
+# - fan-out stage ~11 s: hold hook||context 3 + identities 3, then the
+#   dial-status unanswered branch without its hold hook (get 2 + 3), out of
+#   hours included -- all inside Twilio's ~15 s.
 _QUEUE_CLOSE_TIMEOUT_SECONDS = 2.0
 _QUEUE_LOOKUP_TIMEOUT_SECONDS = 3.0
 # Final review I3: cap on each of the fan-out stage's two CRM lookups
@@ -2917,13 +2921,51 @@ class ChatRouter:
             waited = (datetime.now(UTC) - visit.entered_at).total_seconds()
             if waited >= settings.phone_queue_max_wait_seconds:
                 return await self._end_queue_loop(call_sid, visit, params, background_tasks)
+            if visit.attempts == 0 and status not in _QUEUE_NO_ENTRY_STATUSES:
+                # Re-review of the final fix wave: a visit still at its FIRST
+                # ring (C1 opened it when the handoff started ringing) has not
+                # had the entry decision yet -- AgentClientResolver rings
+                # agents with no hours gate, so this can be an out-of-hours
+                # call. The SAME decision as a call with no visit; an ending
+                # closes the visit to match (after the response).
+                urgent, held, ending = await self._queue_entry_decision(
+                    call_sid, params, urgent_floor=visit.urgent, need_hold_session=False
+                )
+                if ending is not None:
+                    return self._queue_entry_ending(
+                        call_sid, params, ending, background_tasks, close_skipped=True
+                    )
             _log.info("phone_queue_ring_unanswered", call_sid=call_sid, status=status)
             return queue_hold_twiml(settings, retry_url)
         if status in _QUEUE_NO_ENTRY_STATUSES:
             return None
+        urgent, held, ending = await self._queue_entry_decision(call_sid, params)
+        if ending is not None:
+            return self._queue_entry_ending(call_sid, params, ending, background_tasks)
+        background_tasks.add_task(
+            self._enter_queue, call_sid, urgent=bool(urgent), hold_session=bool(held)
+        )
+        return queue_hold_twiml(settings, retry_url)
+
+    async def _queue_entry_decision(
+        self,
+        call_sid: str,
+        params: dict[str, str],
+        *,
+        urgent_floor: bool = False,
+        need_hold_session: bool = True,
+    ) -> tuple[bool, bool, str | None]:
+        """The queue's entry decision, shared by a call with no visit yet and
+        a visit still at its first ring. Returns `(urgent, hold_session,
+        ending)`; `ending` is None (queue / keep looping), the after-hours
+        TwiML (out of hours, Task 4 after-hours flags on), or "" (out of hours
+        and not urgent, nothing to say: today's apology path). Hours, priority
+        and the hold-session read run concurrently, each bounded; the hours
+        read fails open (in hours). `urgent_floor` keeps an urgent first-ring
+        visit urgent even when the conversation's priority is not written yet."""
+        settings = self.orchestrator._settings
         port = self.orchestrator._conversation_log_port
-        # Concurrent, each bounded: keeps this branch inside Twilio's budget.
-        in_hours, urgent, held = await asyncio.gather(
+        lookups: list[Any] = [
             self._queue_bounded(
                 within_business_hours(settings, port), True, "phone_queue_hours_failed", call_sid
             ),
@@ -2933,25 +2975,47 @@ class ChatRouter:
                 "phone_queue_priority_failed",
                 call_sid,
             ),
-            self._caller_has_hold_session(call_sid),
-        )
+        ]
+        if need_hold_session:
+            lookups.append(self._caller_has_hold_session(call_sid))
+        results = await asyncio.gather(*lookups)
+        in_hours = bool(results[0])
+        urgent = bool(results[1]) or urgent_floor
+        held = bool(results[2]) if need_hold_session else False
         if not in_hours:
-            after_hours = self._ai_path_after_hours_twiml(bool(urgent))
+            after_hours = self._ai_path_after_hours_twiml(urgent)
             if after_hours is not None:
-                # Re-entry only; a no-op (bounded, fail-open) without a visit.
-                await self._close_queue_visit(call_sid, "voicemail")
-                _log.info("phone_queue_after_hours_voicemail", call_sid=call_sid)
-                background_tasks.add_task(
-                    self._mark_unanswered_handoff, call_sid, "after_hours", params
-                )
-                return after_hours
+                return urgent, held, after_hours
         if not (in_hours or urgent):
-            _log.info("phone_queue_skipped_out_of_hours", call_sid=call_sid)
-            return None
-        background_tasks.add_task(
-            self._enter_queue, call_sid, urgent=bool(urgent), hold_session=bool(held)
-        )
-        return queue_hold_twiml(settings, retry_url)
+            return urgent, held, ""
+        return urgent, held, None
+
+    def _queue_entry_ending(
+        self,
+        call_sid: str,
+        params: dict[str, str],
+        ending: str,
+        background_tasks: BackgroundTasks,
+        *,
+        close_skipped: bool = False,
+    ) -> str | None:
+        """Act on an entry decision that ends the call instead of queueing.
+        The after-hours TwiML closes any visit as `voicemail` and (I6) leaves
+        the callback marker; "" is today's out-of-hours apology (None back to
+        the caller, which writes the marker itself), and with `close_skipped`
+        a first-ring visit is closed `timeout` to match. Every close runs
+        after the response (bounded, fail-open, a no-op without a visit)."""
+        if ending:
+            background_tasks.add_task(self._close_queue_visit, call_sid, "voicemail")
+            _log.info("phone_queue_after_hours_voicemail", call_sid=call_sid)
+            background_tasks.add_task(
+                self._mark_unanswered_handoff, call_sid, "after_hours", params
+            )
+            return ending
+        if close_skipped:
+            background_tasks.add_task(self._close_queue_visit, call_sid, "timeout")
+        _log.info("phone_queue_skipped_out_of_hours", call_sid=call_sid)
+        return None
 
     async def _open_first_ring_visit(
         self, call_sid: str, params: dict[str, str], ring_started_at: datetime
@@ -3070,7 +3134,10 @@ class ChatRouter:
     ) -> str:
         """The max wait has passed (or, final review I2, an urgent caller's
         retry found nobody available): end the loop, closing the visit first
-        (unless it is already closed -- a redelivery). In order:
+        (unless it is already closed -- a redelivery). The close runs after
+        the response (a background task, bounded and fail-open), so it never
+        sits in front of the TwiML; the next callback for this call comes a
+        ring or a recording later, long after it landed. In order:
 
         1. an urgent visit with `phone_ivr_rsa_number` set dials the RSA
            line, closed as `timeout` (action = the final dial-status route;
@@ -3092,7 +3159,7 @@ class ChatRouter:
         action_url = self._dial_status_action_url()
         if urgent and rsa and action_url:
             if close:
-                await self._close_queue_visit(call_sid, "timeout")
+                background_tasks.add_task(self._close_queue_visit, call_sid, "timeout")
             return dial_twiml(
                 HandoffTarget(kind="pstn", value=rsa),
                 action_url,
@@ -3104,10 +3171,10 @@ class ChatRouter:
             # Recorded as `voicemail` (not `timeout`): the report's "Sent to
             # voicemail" figure counts exactly these.
             if close:
-                await self._close_queue_visit(call_sid, "voicemail")
+                background_tasks.add_task(self._close_queue_visit, call_sid, "voicemail")
             return ivr.voicemail_twiml(settings, base, "en", "unselected", "no_answer")
         if close:
-            await self._close_queue_visit(call_sid, "timeout")
+            background_tasks.add_task(self._close_queue_visit, call_sid, "timeout")
         background_tasks.add_task(self._mark_unanswered_handoff, call_sid, "queue_timeout", params)
         return fallback_twiml(
             [

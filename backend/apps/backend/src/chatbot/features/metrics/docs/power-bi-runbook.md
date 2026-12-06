@@ -32,12 +32,25 @@ person. It holds `roles/bigquery.dataViewer` on dataset `proton_crm` only and
 script writes the key file to the path you give and prints only the path and key
 id. Hand that file to Proton through their secret channel, then delete your copy.
 
+**Read this before handing over the key.** `dataViewer` is granted on the whole
+`proton_crm` dataset, so this identity can read **every table in it, including raw
+conversation text with customer personal data**, not only the reporting views.
+Treat the key as PII-sensitive. **Rotate it at least every 90 days**: run
+`--revoke`, then `--apply` with a new `--key-out`, and give Proton the new file.
+
+**Recommended hardening (needs approval):** create a `proton_crm_reporting`
+dataset holding authorized views over `proton_crm`, and grant the reader only on
+that dataset. The reader then cannot touch the raw tables. This changes where the
+views live, so it needs a decision before it is built.
+
 **Mode and refresh.** **Import**, refreshed 4 times a day, which matches the
 backend metrics sync (`METRICS_SYNC_INTERVAL_HOURS`, default 6). The data in the
 report is therefore as old as the last refresh at worst; say so on the report's
 first page. Set the schedule in Power BI Service under the dataset's Settings,
 Scheduled refresh (for example 00:00, 06:00, 12:00, 18:00 Asia/Kuala_Lumpur), and
-enter the service-account key there as the dataset credential.
+set the dataset credential there. Try the service-account key first; if the
+Service's BigQuery connector does not accept the key, use the Proton-owned Google
+identity (OAuth) described in "Sign-in without a key file".
 
 ### Build steps (Proton's Windows owner)
 
@@ -64,8 +77,8 @@ credentials. Everything else in this section is unchanged.
 
 ### The views, and which RFP 4.55 cut each serves
 
-`proton_crm` defines **47 views** in `bigquery_schema.py`: 42 from `view_ddls`
-(40 always, plus `v_csat_by_agent` and `v_channel_anomaly_hourly`, which exist
+`proton_crm` defines **47 views** in `bigquery_schema.py`: 44 from `view_ddls`
+(42 unconditional plus 2 flagged: `v_csat_by_agent` and `v_channel_anomaly_hourly`, which exist
 only when `CSAT_BY_AGENT_ENABLED` / `ANOMALY_HOURLY_ENABLED` are on) and 3 from
 `ai_cost_view_ddls`. The dataset grant covers all of them, so the reader needs no
 change when one is added. The requirement named 19; the real number is 47.
@@ -222,8 +235,9 @@ DirectQuery instead only if live data matters more than report speed.
 
 Import mode needs a schedule.
 1. In Power BI Service, go to **Datasets** and find `proton-crm-reporting`.
-2. **Settings** then **Scheduled refresh**: enter the service-account key as the
-   credential, and add four refresh times a day to match the backend metrics
+2. **Settings** then **Scheduled refresh**: set the credential (try the
+   service-account key; if the Service's BigQuery connector does not accept it, use
+   the Proton-owned Google identity per "Sign-in without a key file"), and add four refresh times a day to match the backend metrics
    sync (default every 6 hours).
 3. If the dataset used DirectQuery, skip this step.
 

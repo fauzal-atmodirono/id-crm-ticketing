@@ -5,7 +5,10 @@
 # Creates service account proton-powerbi-reader and grants it only:
 #   roles/bigquery.dataViewer   on dataset proton_crm (this dataset, nothing else)
 #   roles/bigquery.jobUser      on project lv-playground-genai (needed to run queries)
-# It can read the reporting views; it cannot write, and it sees no other dataset.
+# WARNING: dataViewer on the dataset lets this identity read EVERY table in
+# proton_crm, including the raw conversations table (customer message text and
+# personal data), not only the reporting views. Treat the key as PII-sensitive.
+# Rotate it at least every 90 days: --revoke, then --apply with a new --key-out.
 #
 # Run it yourself (it needs IAM rights on the project). Order:
 #   bash scripts/ops/proton_powerbi_reader_2026-11-24.sh --dry-run --key-out ~/proton-pbi-key.json
@@ -46,7 +49,7 @@ while [ $# -gt 0 ]; do
     --revoke)  MODE="revoke" ;;
     --key-out) shift; KEY_OUT="${1:-}" ;;
     --key-out=*) KEY_OUT="${1#--key-out=}" ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
     *) echo "unknown argument: $1 (use --dry-run | --apply | --revoke, --key-out <path>)" >&2; exit 2 ;;
   esac
   shift
@@ -103,16 +106,26 @@ if [ "$MODE" = "revoke" ]; then
   [ "$answer" = "$SA_NAME" ] || { echo "not confirmed; nothing changed"; exit 1; }
   DRY=0
   # Each step tolerates "already gone" so a half-finished revoke can be re-run.
-  gcloud projects remove-iam-policy-binding "$PROJECT" --member="$MEMBER" --role="$JOBUSER_ROLE" >/dev/null 2>&1 \
-    && echo "removed ${JOBUSER_ROLE}" || echo "note: ${JOBUSER_ROLE} binding already absent (or SA gone)"
-  dataset_acl remove || echo "note: dataset access edit failed or entry already absent"
+  rerr="$(mktemp)"
+  if gcloud projects remove-iam-policy-binding "$PROJECT" --member="$MEMBER" --role="$JOBUSER_ROLE" --condition=None >/dev/null 2>"$rerr"; then
+    echo "removed ${JOBUSER_ROLE}"
+  elif grep -qiE 'not found|does not exist|not.*in the policy' "$rerr"; then
+    echo "note: ${JOBUSER_ROLE} binding was already absent"
+  else
+    echo "ERROR removing ${JOBUSER_ROLE} binding:" >&2; cat "$rerr" >&2; rm -f "$rerr"; exit 1
+  fi
+  rm -f "$rerr"
+  dataset_acl remove
   keys="$(gcloud iam service-accounts keys list --iam-account="$SA_EMAIL" --managed-by=user --format='value(name)' 2>/dev/null || true)"
   for k in $keys; do
     gcloud iam service-accounts keys delete "$k" --iam-account="$SA_EMAIL" --quiet \
       && echo "deleted key ${k##*/}"
   done
-  gcloud iam service-accounts delete "$SA_EMAIL" --quiet \
-    && echo "deleted ${SA_EMAIL}" || echo "note: service account already gone"
+  if ! gcloud iam service-accounts describe "$SA_EMAIL" >/dev/null 2>&1; then
+    echo "note: service account already gone"
+  else
+    gcloud iam service-accounts delete "$SA_EMAIL" --quiet && echo "deleted ${SA_EMAIL}"
+  fi
   echo "Revoked. Also delete any copy of the key file held by Proton."
   exit 0
 fi
@@ -130,8 +143,8 @@ if REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null)"; th
     "$REPO_ROOT"/*) echo "refusing: --key-out is inside the git repo ($REPO_ROOT). Use a path outside it." >&2; exit 2 ;;
   esac
 fi
-if [ -e "$KEY_OUT" ]; then
-  echo "refusing: $KEY_OUT already exists. Delete it or pick another path (keys are never overwritten)." >&2
+if [ -L "$KEY_OUT" ] || [ -e "$KEY_OUT" ]; then
+  echo "refusing: $KEY_OUT already exists or is a symlink (also if dangling). Pick a plain new path (keys are never overwritten)." >&2
   exit 2
 fi
 
@@ -185,4 +198,5 @@ echo "Key id   : $KEY_ID"
 echo
 echo "Next: hand that file to Proton through their secret channel (never email or chat),"
 echo "then delete your local copy:  rm -P \"$KEY_OUT\""
+echo "REMINDER: this identity can read EVERY table in ${DATASET}, including raw conversation text with customer personal data. Treat the key as PII-sensitive; rotate at least every 90 days."
 echo "Check: bq --project_id=${PROJECT} ls ${PROJECT}:${DATASET} works as the SA; any other dataset must be denied."

@@ -496,7 +496,7 @@ def _escalation_client(repo, *, pronet=None):
     return client, pic_store, dealer_store
 
 
-_PIC_BODY = {"pic_name": "n", "pic_email": "n@x"}
+_PIC_BODY = {"pic_name": "n", "pic_email": "n@x.com"}
 _DEALER_BODY = {"emails": ["a@b.c"]}
 
 

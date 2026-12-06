@@ -1,0 +1,43 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] AI performance: say so when a card's data failed to load
+
+AI vs Human Handling, AI Response Satisfaction and AI Escalation Reasons
+only showed zeros / dashes / "No escalations" when their backend view
+failed, because only the headline card read the block's "unavailable"
+status. Each of the three now carries the same caption, so a failed block
+is never read as no AI activity.
+---
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue
+index d7be608..1c5b2f4 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue
+@@ -274,6 +274,9 @@ const hasAnyData = computed(() =>
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           AI vs Human Handling
+         </h3>
++        <p v-if="unavailable('ai_vs_human')" class="text-xs text-n-ruby-11 mb-3">
++          Temporarily unavailable. The figures below are not real zeros.
++        </p>
+         <table class="w-full text-sm">
+           <tbody>
+             <tr v-for="r in aiVsHuman" :key="r.key">
+@@ -295,6 +298,9 @@ const hasAnyData = computed(() =>
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           AI Response Satisfaction (CSAT)
+         </h3>
++        <p v-if="unavailable('csat')" class="text-xs text-n-ruby-11 mb-3">
++          Temporarily unavailable. The figures below are not real zeros.
++        </p>
+         <div class="flex flex-wrap gap-4">
+           <ReportMetricCard
+             label="AI-resolved CSAT"
+@@ -323,6 +329,9 @@ const hasAnyData = computed(() =>
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           AI Escalation Reasons
+         </h3>
++        <p v-if="unavailable('escalation_reasons')" class="text-xs text-n-ruby-11 mb-3">
++          Temporarily unavailable. The figures below are not real zeros.
++        </p>
+         <table v-if="escalationReasons.length" class="w-full text-sm">
+           <tbody>
+             <tr v-for="r in escalationReasons" :key="r.label">

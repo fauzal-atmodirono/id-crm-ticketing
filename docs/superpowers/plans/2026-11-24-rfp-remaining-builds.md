@@ -106,7 +106,7 @@ Test commands used below:
 
 Rule: when the flag is on and `inbox_id` is given, an online agent is a candidate only if `role == "administrator"` or their id is in the member set. A `None` member set (the fetch failed) keeps today's behaviour, and the failure is logged as `routing_inbox_members_unavailable`.
 
-- [ ] **Step 1: Write the failing tests** in `test_inbox_membership.py`, using the existing fakes from `test_routing_fairshare.py`:
+- [x] **Step 1: Write the failing tests** in `test_inbox_membership.py`, using the existing fakes from `test_routing_fairshare.py`:
   - `test_skips_online_agent_not_in_inbox`: agents `[(1,"online","agent"), (2,"online","agent")]`, members `{2}` → `pick_agent("web", inbox_id=1) == 2`.
   - `test_administrator_counts_without_membership`: agents `[(7,"online","administrator")]`, members `set()` → `== 7`.
   - `test_no_member_online_returns_none`: agents `[(1,"online","agent")]`, members `{9}` → `is None`.
@@ -114,13 +114,13 @@ Rule: when the flag is on and `inbox_id` is given, an online agent is a candidat
   - `test_flag_off_or_no_inbox_id_is_unchanged`: flag off with members `{9}` → `1`; flag on with `inbox_id=None` → `1`.
   - `test_fanout_identities_exclude_non_members`: phone fan-out for a conversation in inbox 3 with members `{2}` rings only agent 2's softphone identity.
   - `test_member_ids_cached_within_ttl`: two calls within 60 s → one HTTP request (respx call count `== 1`).
-- [ ] **Step 2: Run them and see them fail.** Run `uv run pytest src/chatbot/features/routing/test_inbox_membership.py -q`. Expected: FAIL (`unexpected keyword argument 'inbox_id'`).
-- [ ] **Step 3: Implement.** Apply the membership filter to `online` *before* tiering, so all three tiers see the same filtered set. Callers:
+- [x] **Step 2: Run them and see them fail.** Run `uv run pytest src/chatbot/features/routing/test_inbox_membership.py -q`. Expected: FAIL (`unexpected keyword argument 'inbox_id'`).
+- [x] **Step 3: Implement.** Apply the membership filter to `online` *before* tiering, so all three tiers see the same filtered set. Callers:
   - The sweeper and `/routing/assign` get `inbox_id` from `assigner.resolve_inbox_id`.
   - The chat adapter reads the conversation's `inbox_id` (`GET /conversations/{id}`), falling back to `settings.chatwoot_inbox_id`.
   - The phone fan-out filters identities with the conversation's inbox, so it gets the same rule.
-- [ ] **Step 4: Run the new tests and the routing suite.** Run `uv run pytest src/chatbot/features/routing src/chatbot/features/chat/phone -q`. Expected: PASS, with no change to existing tests.
-- [ ] **Step 5: Commit.** `git commit -m "fix(routing): only auto-assign agents who are members of the conversation's inbox"`
+- [x] **Step 4: Run the new tests and the routing suite.** Run `uv run pytest src/chatbot/features/routing src/chatbot/features/chat/phone -q`. Expected: PASS, with no change to existing tests.
+- [x] **Step 5: Commit.** `git commit -m "fix(routing): only auto-assign agents who are members of the conversation's inbox"`
 
 ### Task 2: Call queue store, hang-up tracking and queue KPIs (item 2, data half)
 
@@ -142,7 +142,7 @@ Rule: when the flag is on and `inbox_id` is given, an online agent is a candidat
 - Settings: `phone_queue_enabled: bool = False`, `phone_queue_database_url: str = ""`, `phone_queue_hold_seconds: int = 20`, `phone_queue_max_wait_seconds: int = 180`, `phone_queue_answer_target_seconds: int = 20` (B-IVR-09).
 - Answered time = `close("answered")` time minus `entered_at`. A visit still open after `phone_queue_max_wait_seconds + 120` counts as `abandoned` in `daily_stats`, without a write.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `test_enter_is_idempotent` (two `enter` → one row, `attempts == 0`).
   - `test_close_is_idempotent` (second `close` returns False and does not change the outcome).
   - `test_daily_stats_counts_answered_within_target`: answered at 15 s and at 40 s with a 20 s target → `answered == 2`, `answered_within_target == 1`.
@@ -151,10 +151,10 @@ Rule: when the flag is on and `inbox_id` is given, an online agent is a candidat
   - `test_status_callback_rejects_bad_signature` (401).
   - `test_completed_dial_closes_visit_answered`: the existing dial-status `completed` branch closes an open visit as `answered`.
   - `test_callcenter_includes_queue_block`: `/metrics/callcenter?from&to` returns `queue` rows when the store is wired, and omits the block when it isn't.
-- [ ] **Step 2: Run and see them fail.** Run `uv run pytest src/chatbot/features/chat/phone/test_call_queue.py src/chatbot/features/metrics/test_callcenter_queue_block.py -q`. Expected: FAIL (module not found).
-- [ ] **Step 3: Implement.** Follow `abandon_store.py`'s shape: its own `DeclarativeBase`, `init()` creates the table, and the timezone is used for `day`. Register the status route only when `phone_queue_enabled`. It authenticates exactly like `/webhooks/phone/dial-status` and answers `<Response/>`.
-- [ ] **Step 4: Run and see them pass.** Same command, expected PASS. Then run `uv run pytest src/chatbot/features/chat -q`, expected PASS.
-- [ ] **Step 5: Commit.** `git commit -m "feat(phone): call queue visits, hang-up tracking and queue KPIs (RFP 4.63/4.66, B-IVR-09)"`
+- [x] **Step 2: Run and see them fail.** Run `uv run pytest src/chatbot/features/chat/phone/test_call_queue.py src/chatbot/features/metrics/test_callcenter_queue_block.py -q`. Expected: FAIL (module not found).
+- [x] **Step 3: Implement.** Follow `abandon_store.py`'s shape: its own `DeclarativeBase`, `init()` creates the table, and the timezone is used for `day`. Register the status route only when `phone_queue_enabled`. It authenticates exactly like `/webhooks/phone/dial-status` and answers `<Response/>`.
+- [x] **Step 4: Run and see them pass.** Same command, expected PASS. Then run `uv run pytest src/chatbot/features/chat -q`, expected PASS.
+- [x] **Step 5: Commit.** `git commit -m "feat(phone): call queue visits, hang-up tracking and queue KPIs (RFP 4.63/4.66, B-IVR-09)"`
 
 ### Task 3: Hold the caller and keep ringing, instead of hanging up (item 2, caller half)
 
@@ -183,7 +183,7 @@ Rule: when the flag is on and `inbox_id` is given, an online agent is a candidat
   - flag on and (in hours **or** urgent): `enter(urgent=<conversation priority == "urgent">)`, `set_status_callback(call_sid, <base>/webhooks/phone/queue/status)`, then return `queue_hold_twiml`;
   - flag off: byte-identical to today.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `test_unanswered_enters_queue_and_plays_busy_prompt`: the TwiML contains the `QUEUE_BUSY_EN` text, `<Play>` of `phone_hold_media_url`, and `<Redirect` to `/webhooks/phone/queue/retry`. The store has an open visit, and `set_status_callback` was awaited once.
   - `test_flag_off_unanswered_is_unchanged`: the response equals today's `fallback_twiml` apology.
   - `test_retry_rings_available_agents_with_final_action`: the response contains `<Client>` nouns and `action="…/webhooks/phone/dial-status"`.
@@ -192,10 +192,10 @@ Rule: when the flag is on and `inbox_id` is given, an online agent is a candidat
   - `test_bridge_no_target_in_hours_redirects_into_queue`: `resolve()` returns None, queue on, in hours → `call_control.redirect` receives `queue_hold_twiml`.
   - `test_out_of_hours_does_not_queue`: `within_business_hours` False and not urgent → no visit; the after-hours path in Task 4 takes over.
   - `test_urgent_timeout_dials_rsa_line`: an urgent visit past max wait with `phone_ivr_rsa_number="+60300000000"` → `<Number>+60300000000</Number>`.
-- [ ] **Step 2: Run and see them fail.** Run `uv run pytest src/chatbot/features/chat/phone/test_queue_loop.py -q`, expected FAIL.
-- [ ] **Step 3: Implement** the interfaces above. Keep every new await under the existing `_HOLD_HOOK_TIMEOUT_SECONDS`-style caps, so the webhook answers inside Twilio's 15 s.
-- [ ] **Step 4: Run and see them pass.** Run that file, then `uv run pytest src/chatbot/features/chat -q`, expected PASS.
-- [ ] **Step 5: Commit.** `git commit -m "feat(phone): hold the caller with the busy prompt and keep ringing agents (B-IVR-08, FIX-60)"`
+- [x] **Step 2: Run and see them fail.** Run `uv run pytest src/chatbot/features/chat/phone/test_queue_loop.py -q`, expected FAIL.
+- [x] **Step 3: Implement** the interfaces above. Keep every new await under the existing `_HOLD_HOOK_TIMEOUT_SECONDS`-style caps, so the webhook answers inside Twilio's 15 s.
+- [x] **Step 4: Run and see them pass.** Run that file, then `uv run pytest src/chatbot/features/chat -q`, expected PASS.
+- [x] **Step 5: Commit.** `git commit -m "feat(phone): hold the caller with the busy prompt and keep ringing agents (B-IVR-08, FIX-60)"`
 
 ### Task 4: Voicemail and after-hours on the AI phone path (item 3)
 
@@ -214,15 +214,15 @@ Rule: when the flag is on and `inbox_id` is given, an online agent is a candidat
   - **Not urgent:** speak the after-hours message (caller language first, then the other), then `voicemail_twiml(..., cat="unselected", reason="after_hours")`.
 - `lang` comes from the call's detected language when the bridge has one, else `"en"`.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `test_after_hours_non_urgent_gets_message_then_voicemail`: the TwiML contains `AFTER_HOURS_EN`, `AFTER_HOURS_MS` and `<Record action="…/voice/phone/ivr/voicemail?lang=en&cat=unselected&reason=after_hours"`.
   - `test_urgent_call_after_hours_skips_voicemail`: the result is `None`, and the unanswered branch enters the queue (visit `urgent=True`) instead of speaking the after-hours message.
   - `test_voicemail_route_registered_without_menu`: menu off and ingest on → POST `/voice/phone/ivr/voicemail` (signed) returns goodbye TwiML and schedules `ingest_voicemail` once; `/voice/phone/ivr/menu` returns 404.
   - `test_flags_off_unchanged`: both off → incoming and handoff TwiML are byte-identical to before.
-- [ ] **Step 2: Run and see them fail.** Run `uv run pytest src/chatbot/features/chat/phone/test_ai_path_after_hours.py -q`, expected FAIL.
-- [ ] **Step 3: Implement** per the interfaces.
-- [ ] **Step 4: Run and see them pass.** Run that file, then the IVR suites `uv run pytest src/chatbot/features/chat/phone -q`, expected PASS.
-- [ ] **Step 5: Commit.** `git commit -m "feat(phone): after-hours message and voicemail-to-case on the AI phone path (RFP 3.1.4, B-IVR-03)"`
+- [x] **Step 2: Run and see them fail.** Run `uv run pytest src/chatbot/features/chat/phone/test_ai_path_after_hours.py -q`, expected FAIL.
+- [x] **Step 3: Implement** per the interfaces.
+- [x] **Step 4: Run and see them pass.** Run that file, then the IVR suites `uv run pytest src/chatbot/features/chat/phone -q`, expected PASS.
+- [x] **Step 5: Commit.** `git commit -m "feat(phone): after-hours message and voicemail-to-case on the AI phone path (RFP 3.1.4, B-IVR-03)"`
 
 ### Task 5: Call queue KPIs on the reports (item 2, report half)
 
@@ -235,11 +235,11 @@ Rule: when the flag is on and `inbox_id` is given, an online agent is a candidat
 - Consumes: the `/metrics/callcenter` `queue` block (Task 2) through the existing `protonMetrics.js` call-centre getter.
 - Cards: **Calls offered**, **Answered within 20 seconds** (as %), **Abandoned in queue** (as %), **Average wait**, **Longest wait**, **Sent to voicemail**. Each card carries a one-line definition. When the block is absent, show "Queue figures start once call queueing is switched on."
 
-- [ ] **Step 1: Write the failing test.** `test_queue_cards_and_definitions` asserts the six titles, `queue` block access, no `v-html`, and the empty-state sentence in the added lines.
-- [ ] **Step 2: Run and see it fail.** Run `python3 -m pytest tests/test_call_queue_kpis_patch.py -q`, expected FAIL (patch missing).
-- [ ] **Step 3: Write the patch.**
-- [ ] **Step 4: Run the test and the chain.** Run `python3 -m pytest tests/test_call_queue_kpis_patch.py -q && sh tests/simulate_patch_chain.sh ProtonCallQueueSection.vue`. Expected: PASS / `ok 0102-…`.
-- [ ] **Step 5: Commit.** `git commit -m "feat(fork): call queue KPIs on the call-centre report (patch 0102)"`
+- [x] **Step 1: Write the failing test.** `test_queue_cards_and_definitions` asserts the six titles, `queue` block access, no `v-html`, and the empty-state sentence in the added lines.
+- [x] **Step 2: Run and see it fail.** Run `python3 -m pytest tests/test_call_queue_kpis_patch.py -q`, expected FAIL (patch missing).
+- [x] **Step 3: Write the patch.**
+- [x] **Step 4: Run the test and the chain.** Run `python3 -m pytest tests/test_call_queue_kpis_patch.py -q && sh tests/simulate_patch_chain.sh ProtonCallQueueSection.vue`. Expected: PASS / `ok 0102-…`.
+- [x] **Step 5: Commit.** `git commit -m "feat(fork): call queue KPIs on the call-centre report (patch 0102)"`
 
 ### Task 6: Show AI vs human, escalation reasons and AI satisfaction (item 7)
 
@@ -251,14 +251,14 @@ The fork section (patch `0083`) already renders all eight 4.56 titles. On 10 Nov
 - Test: `features/metrics/test_ai_performance_blocks.py` (backend) and/or `deploy/chatwoot-fork/tests/test_ai_performance_section.py` (extend).
 
 - [ ] **Step 1: Collect evidence (user-run, read-only).** On the VM, run `docker logs proton-backend 2>&1 | grep metrics_view_query_failed | tail`. Then `bq query --nouse_legacy_sql 'SELECT COUNT(*) FROM \`lv-playground-genai.proton_crm.v_ai_vs_human\`'` for each of the three views. Record which case applies: a view error, empty rows, or rows that the UI hides.
-- [ ] **Step 2: Write a failing test for the cause you found.** Examples:
+- [x] **Step 2: Write a failing test for the cause you found.** Examples:
   - `test_ai_vs_human_block_present_when_view_has_rows`: fake client rows → `blocks["ai_vs_human"]` non-empty.
   - `test_section_renders_block_with_zero_ai_cases`: added lines must not gate the card on `ai_resolved > 0`.
   - `test_csat_by_resolution_key_mapped`: `AI_PERFORMANCE_VIEWS` maps the satisfaction key to `v_csat_by_resolution`.
-- [ ] **Step 3: Run and see it fail.** Run the relevant backend or fork command, expected FAIL.
-- [ ] **Step 4: Fix the cause.** If it is a BigQuery view definition, change `bigquery_schema.py`; `ensure_views` recreates the view on the next boot.
-- [ ] **Step 5: Run the suite.** Run `uv run pytest src/chatbot/features/metrics -q` (and the fork test). Expected: PASS.
-- [ ] **Step 6: Commit.** `git commit -m "fix(metrics): AI vs human, escalation reasons and AI satisfaction reach the Bot report (RFP 4.56)"`
+- [x] **Step 3: Run and see it fail.** Run the relevant backend or fork command, expected FAIL.
+- [x] **Step 4: Fix the cause.** If it is a BigQuery view definition, change `bigquery_schema.py`; `ensure_views` recreates the view on the next boot.
+- [x] **Step 5: Run the suite.** Run `uv run pytest src/chatbot/features/metrics -q` (and the fork test). Expected: PASS.
+- [x] **Step 6: Commit.** `git commit -m "fix(metrics): AI vs human, escalation reasons and AI satisfaction reach the Bot report (RFP 4.56)"`
 
 ### Task 7: Customer pop-up card on a new contact and on call accept (item 8)
 
@@ -277,15 +277,15 @@ The fork section (patch `0083`) already renders all eight 4.56 titles. On 10 Nov
 - Buttons **Open conversation** and **Dismiss**. The card auto-hides after 20 s, and one card is shown at a time (the newest replaces the old one). When there is no match: "New customer — no earlier contact found". The vehicle and service sections say "Available once the dealer system is connected" (DMS is excluded from this plan).
 - Gated by the custom-feature key `customer_popup_card` (the existing switchboard pattern from patch `0084`/custom features), default off.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `test_card_uses_customer360_search_route_only`: the added lines call the existing getter, and contain no new `/admin/` path.
   - `test_triggers_on_inbound_alert_and_softphone_accept`.
   - `test_card_copy_and_no_raw_html`: the copy strings above are present, and there is no `v-html`.
   - `test_feature_gate_key`: `customer_popup_card` is present.
-- [ ] **Step 2: Run and see them fail.** Run `python3 -m pytest tests/test_customer_popup_card_patch.py -q`, expected FAIL.
-- [ ] **Step 3: Write the patch.** Register `customer_popup_card` in the backend custom-feature registry (`features/tenant_config`), with its test in that package.
-- [ ] **Step 4: Run the tests and the chain.** Run that test, then `sh tests/simulate_patch_chain.sh ProtonCustomerPopCard.vue`, `sh tests/simulate_patch_chain.sh useProtonInboundAlerts.js` and `sh tests/simulate_patch_chain.sh useProtonSoftphone.js`, then `uv run pytest src/chatbot/features/tenant_config -q`. Expected: all PASS / `ok`.
-- [ ] **Step 5: Commit.** `git commit -m "feat(fork): customer pop-up card on new contact and call accept (patch 0103, RFP 3.3.2/4.45)"`
+- [x] **Step 2: Run and see them fail.** Run `python3 -m pytest tests/test_customer_popup_card_patch.py -q`, expected FAIL.
+- [x] **Step 3: Write the patch.** Register `customer_popup_card` in the backend custom-feature registry (`features/tenant_config`), with its test in that package.
+- [x] **Step 4: Run the tests and the chain.** Run that test, then `sh tests/simulate_patch_chain.sh ProtonCustomerPopCard.vue`, `sh tests/simulate_patch_chain.sh useProtonInboundAlerts.js` and `sh tests/simulate_patch_chain.sh useProtonSoftphone.js`, then `uv run pytest src/chatbot/features/tenant_config -q`. Expected: all PASS / `ok`.
+- [x] **Step 5: Commit.** `git commit -m "feat(fork): customer pop-up card on new contact and call accept (patch 0103, RFP 3.3.2/4.45)"`
 
 ### Task 8: Email delivery problems: block bad addresses, flag failures (item 6)
 
@@ -300,17 +300,17 @@ The fork section (patch `0083`) already renders all eight 4.56 titles. On 10 Nov
 - Produces: `validate_email_address(addr: str) -> str | None` in `pic_admin_router.py`. It returns an error message or `None`. Regex `^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$`, and it rejects addresses listed in `EMAIL_BLOCKED_RECIPIENTS`. Add no new dependency (no DNS lookup; real failures are caught by the bounce handler).
 - A PUT with any invalid address returns 422 `{"detail": "<address>: <reason>"}` and writes nothing.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `test_put_pic_rejects_malformed_address` (`"pic@"` → 422, store unchanged).
   - `test_put_pic_rejects_blocked_address`.
   - `test_put_pic_accepts_valid_list`.
   - `test_send_failure_stamps_attribute_once`.
   - `test_in_flight_reports_bounced_and_send_failed`.
   - The fork test asserts the badge text "Email not delivered" and no `v-html`.
-- [ ] **Step 2: Run and see them fail.** Run `uv run pytest src/chatbot/features/chat/test_pic_address_validation.py src/chatbot/features/chat/test_in_flight_delivery_problem.py -q`, expected FAIL.
-- [ ] **Step 3: Implement**, plus write the patch.
-- [ ] **Step 4: Run the tests and the chain.** Run the backend files above, `python3 -m pytest tests/test_escalation_delivery_warning_patch.py -q`, and `sh tests/simulate_patch_chain.sh ProtonEscalationRouting`. Expected: PASS.
-- [ ] **Step 5: Commit.** `git commit -m "feat(escalation): reject bad addresses and flag undelivered escalation email (RFP 4.39)"`
+- [x] **Step 2: Run and see them fail.** Run `uv run pytest src/chatbot/features/chat/test_pic_address_validation.py src/chatbot/features/chat/test_in_flight_delivery_problem.py -q`, expected FAIL.
+- [x] **Step 3: Implement**, plus write the patch.
+- [x] **Step 4: Run the tests and the chain.** Run the backend files above, `python3 -m pytest tests/test_escalation_delivery_warning_patch.py -q`, and `sh tests/simulate_patch_chain.sh ProtonEscalationRouting`. Expected: PASS.
+- [x] **Step 5: Commit.** `git commit -m "feat(escalation): reject bad addresses and flag undelivered escalation email (RFP 4.39)"`
 - [ ] **Step 6: Live check (in Task 16's re-test).** Run CONV-031: reply from inbox 5 to `nobody@<unregistered domain>.invalid`. Expect the bounce note on the case within 10 minutes, and the badge on Overview. Confirm `BOUNCE_HANDLING_ENABLED=true` on the proton agent first.
 
 ### Task 9: Satisfaction survey on Messenger and Instagram (item 9)
@@ -325,14 +325,14 @@ The fork section (patch `0083`) already renders all eight 4.56 titles. On 10 Nov
 - Setting: `lifecycle_social_window_hours: int = 23`. Meta's standard reply window is 24 h; one hour of margin.
 - Rule: for `Channel::FacebookPage` and `Channel::Instagram`, post the survey only if the last *incoming* message is younger than the window. The time comes from `payload["messages"]` when present, else from `last_activity_at`. Otherwise skip, logging `lifecycle_survey_skipped_outside_social_window`, and close quietly. Every other channel is unchanged.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `test_facebook_resolve_inside_window_posts_survey`
   - `test_instagram_resolve_outside_window_skips_and_closes`
   - `test_whatsapp_unchanged_by_window`
-- [ ] **Step 2: Run and see them fail.** Run `cd agent && pytest tests/test_lifecycle_social_survey.py -q`, expected FAIL.
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run the tests and the suite.** Run `pytest tests/test_lifecycle_social_survey.py -q && pytest -q`, expected PASS.
-- [ ] **Step 5: Commit.** `git commit -m "feat(lifecycle): agent survey on Messenger/Instagram within Meta's reply window (B-SM-08)"`
+- [x] **Step 2: Run and see them fail.** Run `cd agent && pytest tests/test_lifecycle_social_survey.py -q`, expected FAIL.
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run the tests and the suite.** Run `pytest tests/test_lifecycle_social_survey.py -q && pytest -q`, expected PASS.
+- [x] **Step 5: Commit.** `git commit -m "feat(lifecycle): agent survey on Messenger/Instagram within Meta's reply window (B-SM-08)"`
 - Live proof waits on FIX-45 (Proton grants Meta page admin access). Record it as Blocked, not Pass, until then.
 
 ### Task 10: Tamil replies and four-language calls (item 4)
@@ -345,9 +345,9 @@ The code is built and gated (`translation_outbound_tamil_enabled`, `translate_ro
 - Create: `docs/testing/2026-11-24-four-language-call-script.md`. It holds 4 languages × 3 scenarios (warranty question, service booking handoff, breakdown), the expected AI behaviour, and where to read `phone_turn_timing` / `phone_call_timing`.
 - Test: `features/chat/test_translation_ta_set.py` (schema only: 30 rows, unique ids, `source_lang` in `{"en","ms"}`).
 
-- [ ] **Step 1: Write the schema test and see it fail.** Run `uv run pytest src/chatbot/features/chat/test_translation_ta_set.py -q`, expected FAIL.
-- [ ] **Step 2: Add the set and the script.** The schema test should PASS. The script needs `--dry-run`, which prints the rows without calling Gemini.
-- [ ] **Step 3: Commit.** `git commit -m "test(translate): Tamil reply evaluation set and runner; four-language call script"`
+- [x] **Step 1: Write the schema test and see it fail.** Run `uv run pytest src/chatbot/features/chat/test_translation_ta_set.py -q`, expected FAIL.
+- [x] **Step 2: Add the set and the script.** The schema test should PASS. The script needs `--dry-run`, which prints the rows without calling Gemini.
+- [x] **Step 3: Commit.** `git commit -m "test(translate): Tamil reply evaluation set and runner; four-language call script"`
 - [ ] **Step 4 (user and Proton):** run the script, and a Tamil-speaking Proton reviewer scores the CSV. Switch-on bar: average ≥ 4.0 with no row scored 1. If it passes, the user sets `TRANSLATION_OUTBOUND_TAMIL_ENABLED=true` in Task 16.
 - [ ] **Step 5 (user):** run the 12 calls from the script on the Proton number. Log Pass/Fail per call in the *Voice & Phone* tab (VOICE-002). Any wrong-language reply becomes its own systematic-debugging task with the timing logs attached. Don't fix it blind.
 
@@ -366,9 +366,9 @@ The data side exists (`features/metrics/docs/power-bi-runbook.md`, `proton-crm.p
   - Remove any step that uses a personal Google login.
 - Test: `features/metrics/test_powerbi_pbids.py`: `proton-crm.pbids` names dataset `proton_crm` and project `lv-playground-genai`, and contains no credentials.
 
-- [ ] **Step 1: Write the pbids test and see it fail.** Run `uv run pytest src/chatbot/features/metrics/test_powerbi_pbids.py -q`. Expected FAIL if the file still points at a demo dataset; otherwise PASS, and move on.
-- [ ] **Step 2: Fix the `.pbids`** if needed, and write the script and the runbook section.
-- [ ] **Step 3: Commit.** `git commit -m "ops(powerbi): read-only reader identity and Proton go-live runbook (RFP 4.55)"`
+- [x] **Step 1: Write the pbids test and see it fail.** Run `uv run pytest src/chatbot/features/metrics/test_powerbi_pbids.py -q`. Expected FAIL if the file still points at a demo dataset; otherwise PASS, and move on.
+- [x] **Step 2: Fix the `.pbids`** if needed, and write the script and the runbook section.
+- [x] **Step 3: Commit.** `git commit -m "ops(powerbi): read-only reader identity and Proton go-live runbook (RFP 4.55)"`
 - [ ] **Step 4 (user, Proton, Windows owner):** run the script, hand the key to Proton through their secret channel, build and publish the report from the runbook, and set the refresh. Pass = REP rows for 4.55 show today's numbers in Proton's Power BI.
 
 ### Task 12: Customers call us on WhatsApp, answered by the AI phone line (item 10, incoming)
@@ -507,7 +507,7 @@ This task posts one private note under each customer attachment:
   - Video beyond `assist_media_max_bytes` is skipped with a note.
 - Test: `features/assist/test_media_describe.py`, `agent/tests/test_media_notes.py`.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
   - Backend:
     - `test_voice_note_returns_transcript_and_english`: the stub Gemini returns Malay, `language == "ms"`, and `english` is non-empty.
     - `test_english_voice_note_has_no_translation`.
@@ -524,10 +524,10 @@ This task posts one private note under each customer attachment:
     - `test_backend_down_posts_nothing_and_does_not_raise`.
 
   Run them. Expected: FAIL.
-- [ ] **Step 2: Implement.** Expected: PASS.
+- [x] **Step 2: Implement.** Expected: PASS.
 
   Also run `agent/tests/test_media_registry_parity.py` and the backend parity test. Both should still PASS, because the registries are unchanged.
-- [ ] **Step 3: Commit.** `git commit -m "feat(assist): private notes that transcribe voice notes and read photos/videos for the agent (RFP 4.20)"`
+- [x] **Step 3: Commit.** `git commit -m "feat(assist): private notes that transcribe voice notes and read photos/videos for the agent (RFP 4.20)"`
 - [ ] **Step 4 (user).** Set three flags in Task 16:
   - `MEDIA_AGENT_NOTES_ENABLED=true`;
   - `ASSIST_MEDIA_DESCRIBE_ENABLED=true`;
@@ -559,7 +559,7 @@ WhatsApp rejects free text outside the recipient's 24-hour window (Twilio error 
 - Modify: `platform/config.py` + `example.env`: `whatsapp_template_sids_json: str = ""`. Empty keeps today's behaviour.
 - Test: `features/chat/test_whatsapp_templates.py`, `adapters/test_twilio_channel.py`.
 
-- [ ] **Step 1: Write the failing tests.**
+- [x] **Step 1: Write the failing tests.**
   - `test_send_template_posts_content_sid_and_variables_without_body`.
   - `test_pic_alert_uses_template_when_configured`.
   - `test_missing_template_falls_back_to_text_and_logs`.
@@ -569,8 +569,8 @@ WhatsApp rejects free text outside the recipient's 24-hour window (Twilio error 
   - `test_empty_config_is_byte_identical`.
 
   Run them. Expected: FAIL.
-- [ ] **Step 2: Implement.** Expected: PASS, and the whole `features/chat` and `agent/tests` suites still pass.
-- [ ] **Step 3: Commit.** `git commit -m "feat(whatsapp): send alerts and late case updates as approved templates (RFP 3.2.2, 4.33)"`
+- [x] **Step 2: Implement.** Expected: PASS, and the whole `features/chat` and `agent/tests` suites still pass.
+- [x] **Step 3: Commit.** `git commit -m "feat(whatsapp): send alerts and late case updates as approved templates (RFP 3.2.2, 4.33)"`
 - [ ] **Step 4 (user and Proton).**
   - Create the templates in the Twilio Content Template Builder from `whatsapp-templates.md` and submit them for Meta approval. Approval usually takes from minutes up to a day.
   - Put the approved SIDs in `WHATSAPP_TEMPLATE_SIDS_JSON` in Task 16.
@@ -719,20 +719,121 @@ Not touched:
   - env additions listed below.
 - Modify: `docs/superpowers/plans/2026-11-24-rfp-remaining-builds.md` (tick the boxes) and the tracker sheet's *Fix plan* and *RFP mapping* rows.
 
+> **As built (6 Dec, scripts only).** The script differs from the rc23 pattern in four ways:
+> - **Clean source.** It builds proton's backend and agent from a `git archive` tarball of one named commit, unpacked into a fresh build dir. It never builds from or writes to `/opt/platform`, which holds other merged work (Logisly UC1 for the default tenant).
+> - **Dropped-file gate.** It compares that tree with the code in proton's running containers. `--apply` stops if a file exists only in the running image (a VM-only change the new image would drop), unless `RC25_ALLOW_DROPPED=1`.
+> - **Image tags.** The images are tagged `platform-{backend,agent}:proton-rc25`. Only proton's `backend`/`agent`/`chatwoot-rails`/`chatwoot-sidekiq` are re-created. The shared `latest` tags are put back even on failure, and `--apply` checks that the aeon360 and default image ids are unchanged.
+> - **No env edits.** The script never writes `proton.env`. That includes `CHATWOOT_IMAGE`: the user sets it before `--apply`, and back before `--rollback`.
+>
+> The modes are `--dry-run` (the default), `--apply`, `--recreate` (re-read env after the user's edits) and `--rollback`. The header holds the exact Cloud Build line, the tarball commands and the env list. Env values are only ever reported as true/false/set/unset.
+
 Env additions for proton (the user edits `proton.env`):
-`ROUTING_INBOX_MEMBERSHIP_ENABLED=true`, `PHONE_QUEUE_ENABLED=true`, `PHONE_AFTER_HOURS_ENABLED=true`, `PHONE_VOICEMAIL_INGEST_ENABLED=true` (`PHONE_DTMF_MENU_ENABLED` stays `false`, per the 9 Nov decision), `PHONE_IVR_RSA_NUMBER=<Proton RSA line, from Proton>`, `LIFECYCLE_SOCIAL_WINDOW_HOURS=23`, `ASSIST_MEDIA_DESCRIBE_ENABLED=true`, `ASSIST_MEDIA_UNDERSTANDING_ENABLED=true` (backend) and `MEDIA_AGENT_NOTES_ENABLED=true` (agent), `WHATSAPP_TEMPLATE_SIDS_JSON=<approved SIDs from Task 15>`. `TRANSLATION_OUTBOUND_TAMIL_ENABLED=true` goes in only after Task 10 Step 4 passes. The custom feature `customer_popup_card` is switched on in the Custom features page. (6 Dec revision: the WhatsApp-call env vars and the `whatsapp_calling` feature are gone with Tasks 12–13. `PHONE_RECORDING_TWILIO_DELETE_ENABLED` ships earlier, in Task 17.)
+`ROUTING_INBOX_MEMBERSHIP_ENABLED=true`, `PHONE_QUEUE_ENABLED=true`, `PHONE_AFTER_HOURS_ENABLED=true`, `PHONE_VOICEMAIL_INGEST_ENABLED=true` (`PHONE_DTMF_MENU_ENABLED` stays `false`, per the 9 Nov decision), `PHONE_IVR_RSA_NUMBER=<Proton RSA line, from Proton>`, `LIFECYCLE_SOCIAL_WINDOW_HOURS=23`, `ASSIST_MEDIA_DESCRIBE_ENABLED=true`, `ASSIST_MEDIA_UNDERSTANDING_ENABLED=true` (backend) and `MEDIA_AGENT_NOTES_ENABLED=true` (agent), `WHATSAPP_TEMPLATE_SIDS_JSON=<approved SIDs from Task 15>`. `TRANSLATION_OUTBOUND_TAMIL_ENABLED=true` goes in only after Task 10 Step 4 passes. The custom feature `customer_popup_card` is switched on in the Custom features page. (6 Dec revision: the WhatsApp-call env vars and the `whatsapp_calling` feature are gone with Tasks 12–13. `PHONE_RECORDING_TWILIO_DELETE_ENABLED` ships earlier, in Task 17.) The complete list is in "Proton rc25 env additions" below.
 
 - [ ] **Step 1: Run the whole suites.** Run `cd backend/apps/backend && uv run pytest -q`, `cd agent && pytest -q`, and `cd deploy/chatwoot-fork && python3 -m pytest tests -q`. Expected: all PASS.
-- [ ] **Step 2: Cloud Build the rc25 image.** Run `gcloud builds submit deploy/chatwoot-fork/ --config deploy/chatwoot-fork/cloudbuild.yaml --substitutions _REGISTRY=<AR repo>,_TAG=v4.15.1-custom-rc25`. Expected: SUCCESS.
-- [ ] **Step 3: Deploy (user).** Run the script with `--dry-run`, then `--apply`, then the env edits. Expected: health 200, aeon360 untouched (image pins unchanged).
-- [ ] **Step 4: Re-test (user + Proton).** Run these test rows:
-  - Komang scenario: an agent who is not an inbox member never gets an automatic case.
-  - VOICE-009 and new queue rows: hold, hang up while on hold, answered after the second ring, max-wait voicemail.
-  - After-hours calls, urgent and not urgent.
-  - REP-019, C360-008, CONV-031, AI-006 and VOICE-002.
-  - New WhatsApp rows: a voice note, a photo, a video and a PDF, each getting its own note. (The WhatsApp call rows were dropped with Tasks 12–13.)
-  - Write the results to the tracker.
-- [ ] **Step 5: Commit** the deploy script and the ticked plan: `git commit -m "ops(proton): rc25 deploy — remaining RFP builds"`
+  - 6 Dec run: the agent passed (645) and the fork passed (171). The backend had **1 failure in 4609** (4606 passed, 2 skipped): `features/authz/test_scope_enforcement.py::test_department_scoped_manager_sees_only_their_pics_and_no_dealers`.
+  - The cause is Task 8's address validation, which now rejects the test's fixture address `n@x` (no domain suffix) with 422.
+  - Fix the fixture (for example `n@x.com`), then re-run before Step 3.
+- [ ] **Step 2: Cloud Build the rc25 image.** From a clean checkout of the commit you deploy, run `gcloud builds submit deploy/chatwoot-fork/ --config deploy/chatwoot-fork/cloudbuild.yaml --project lv-playground-genai --substitutions _REGISTRY=asia-southeast1-docker.pkg.dev/lv-playground-genai/proton-images,_TAG_SUFFIX=-rc25,_BUILD_SHA=$(git rev-parse --short HEAD)`. Expected: SUCCESS, pushing `proton-chatwoot:v4.15.1-custom-rc25`. (`cloudbuild.yaml` takes `_TAG_SUFFIX`, not `_TAG`.)
+  - Patch `0102`'s `AgentReportsIndex.vue` hunk applies to an upstream file, so `simulate_patch_chain.sh` can't check it. Only this build proves it.
+  - Task 5 also flagged two things to watch in the build log: lint on long definition strings, and whether the patch applies.
+- [ ] **Step 3: Deploy (user).** Make and copy the source tarball (script header, step B). Then:
+  1. `--dry-run`;
+  2. set `CHATWOOT_IMAGE` to the rc25 image;
+  3. `--apply`;
+  4. the env edits;
+  5. `--recreate`.
+
+  Expected: health 200, aeon360 untouched (image pins unchanged).
+- [ ] **Step 4: Re-test (user + Proton).** Run the rows in "Proton rc25 re-test" below, and write the results to the tracker.
+- [x] **Step 5: Commit** the deploy script and the ticked plan: `git commit -m "ops(proton): rc25 deploy script and env list — remaining RFP builds"`
+
+#### Proton rc25 env additions
+
+The user edits `/opt/platform/deploy/tenants/proton.env`; the script never does. Both services read the whole file (`env_file`), so one line serves the backend and the agent alike. After editing, run the script with `--recreate`.
+
+| Variable | Service | Need | Default | Proton value | Task |
+|---|---|---|---|---|---|
+| `CHATWOOT_IMAGE` | Chatwoot | required, **before** `--apply` | rc24 today | `…/proton-chatwoot:v4.15.1-custom-rc25` | 16 |
+| `ROUTING_INBOX_MEMBERSHIP_ENABLED` | backend | required | `false` | `true` | 1 |
+| `ROUTING_INBOX_MEMBERS_CACHE_SECONDS` | backend | optional | `60` | leave | 1 |
+| `PHONE_QUEUE_ENABLED` | backend | required | `false` | `true` | 2, 3 |
+| `PHONE_QUEUE_DATABASE_URL` | backend | optional (required if `CALL_ABANDON_DATABASE_URL` is empty) | empty = reuse `CALL_ABANDON_DATABASE_URL` | leave empty | 2 |
+| `PHONE_QUEUE_HOLD_SECONDS` | backend | optional | `20` | leave | 3 |
+| `PHONE_QUEUE_MAX_WAIT_SECONDS` | backend | optional | `180` | leave until Proton agrees the limit | 3 |
+| `PHONE_QUEUE_ANSWER_TARGET_SECONDS` | backend | optional | `20` | leave (B-IVR-09) | 2 |
+| `PHONE_QUEUE_HOLD_MEDIA_URL` | backend | optional | empty = busy prompt, then a pause | a ~20 s clip, once Proton supplies one | 3 |
+| `PHONE_AFTER_HOURS_ENABLED` | backend | required | `false` | `true` | 4 |
+| `PHONE_VOICEMAIL_INGEST_ENABLED` | backend | required | `false` | `true` | 3, 4 |
+| `PHONE_DTMF_MENU_ENABLED` | backend | keep | `false` | `false` (9 Nov: AI-first, no menu) | — |
+| `PHONE_RSA_AFTER_HOURS_BYPASS` | backend | required | `true` | `true` | 4 |
+| `PHONE_IVR_RSA_NUMBER` | backend | required | empty | Proton's RSA line (from Proton) | 3, 4 |
+| `ASSIST_MEDIA_DESCRIBE_ENABLED` | backend | required | `false` | `true` | 14 |
+| `ASSIST_MEDIA_UNDERSTANDING_ENABLED` | backend | required | `false` | `true` ("Suggest a reply") | 14 |
+| `MEDIA_AGENT_NOTES_ENABLED` | agent | required | `false` | `true` | 14 |
+| `LIFECYCLE_SOCIAL_WINDOW_HOURS` | agent | optional | `23` | leave | 9 |
+| `CRM_PUBLIC_URL` | backend | required before templates | empty (alert links show "-") | proton's public https CRM origin | 15 |
+| `WHATSAPP_TEMPLATE_SIDS_JSON` | backend | optional until Meta approves | empty = today's free text | `{"pic_alert": …, "sla_alert": …, "agent_unavailable_alert": …}` | 15 |
+| `TRANSLATION_OUTBOUND_TAMIL_ENABLED` | backend | gated | `false` | `true` only after the Task 10 review passes | 10 |
+| `BOUNCE_HANDLING_ENABLED` | agent | for the CONV-031 re-test | `false` | `true` (check it is on) | 8 |
+
+Not env: switch on **Customer pop-up card** (`customer_popup_card`) in the Custom features page.
+
+Dependencies between them (`--dry-run` and `--recreate` warn on each):
+- **After-hours.** On the AI phone path it needs `PHONE_QUEUE_ENABLED`, plus `PHONE_VOICEMAIL_INGEST_ENABLED` (the message asks for a voicemail).
+- **Queue prerequisites.** The queue needs `PHONE_HANDOFF_ENABLED=true` and a database URL; without one the queue silently stays off. It re-rings softphone agents only (`PHONE_AGENT_SOFTPHONE_ENABLED`).
+- **Urgent night calls.** These queue, then ring `PHONE_IVR_RSA_NUMBER`, only while `PHONE_RSA_AFTER_HOURS_BYPASS=true`. With the bypass off, an urgent caller is treated like any other after-hours caller.
+- **Working hours.** The AI path decides "after hours" from the Chatwoot **phone inbox's working hours**, not from the `PHONE_IVR_*` menu hours. Set them to match the spoken SOP hours.
+- **`dealer_alert`** stays out of `WHATSAPP_TEMPLATE_SIDS_JSON` and unsubmitted to Meta. It is reserved until dealer WhatsApp reminders are built. Set `CRM_PUBLIC_URL` before the templates.
+- **Media notes.** `MEDIA_AGENT_NOTES_ENABLED` does nothing without `ASSIST_MEDIA_DESCRIBE_ENABLED`.
+- **Tamil.** Switch it on only after the Task 10 Step 4 review passes (average ≥ 4.0, no row scored 1).
+
+Live as soon as the rc25 code runs, with no flag (safety fixes, by design):
+- Task 8: PIC/dealer address validation, the send-failed stamp and the "Email not delivered" badge.
+- Task 9: the Messenger/Instagram survey window (only where `LIFECYCLE_SURVEY_ENABLED` is on).
+- Task 6: the BigQuery view-setup fix and the "unavailable" caption.
+- Task 5: the call-queue cards' empty state.
+
+#### Proton rc25 re-test
+
+From the brief:
+- **Komang scenario:** an agent who is not an inbox member never gets an automatic case.
+- **VOICE-009 and the new queue rows:**
+  - hold;
+  - hang up while on hold (counted abandoned);
+  - answered after the second ring;
+  - max-wait voicemail.
+- **After-hours calls,** urgent and not urgent.
+- **REP-019, C360-008, CONV-031, AI-006 and VOICE-002.**
+  - REP-019: first run Task 6's read-only prod checks (`task-6-report.md`).
+  - CONV-031: confirm `BOUNCE_HANDLING_ENABLED=true` on the proton agent first (Task 8 Step 6).
+  - VOICE-002: the 12 calls in `docs/testing/2026-11-24-four-language-call-script.md`.
+- **New WhatsApp rows:** a voice note, a photo, a video and a PDF, each getting its own note, and the bot still replies.
+
+Added 6 Dec:
+- **Queue max wait with the DTMF menu off:** a caller nobody answers for `PHONE_QUEUE_MAX_WAIT_SECONDS` ends in voicemail. The voicemail becomes a case note, and the queue report counts it under "Sent to voicemail".
+- **Urgent after-hours call:** a breakdown call outside the phone inbox's working hours waits in the queue, then reaches the RSA line (`PHONE_IVR_RSA_NUMBER`), never voicemail.
+- **PIC WhatsApp alert link:** the CRM link in a PIC alert (template or text) opens the case on a phone, so it is a public address, not an internal one.
+- **Undelivered escalation email badge:** an escalation to a bad or bouncing address shows "Email not delivered", with the reason, on Escalation Routing → Overview, and the summary count goes up.
+- **Customer pop-up card:** it appears on a new inbound chat (assigned to the viewer, or unassigned in their inbox) and when a call is accepted in the softphone. It shows a masked number for a viewer without PII access.
+
+#### Build record (6 Dec run, `cd99dffc..f847a8a2` on `dev-yuda`)
+
+| Task | Commits | Notes |
+|---|---|---|
+| 1 | `b95efcae` | The IVR menu fan-out has no conversation, so it stays unfiltered. |
+| 2 | `bf5737a7`, `18892db5` | Answer time excludes talk time. |
+| 3 | `785c2d85`, `925f0c24`, `039da22b` | Max-wait voicemail records `voicemail`. New `PHONE_QUEUE_HOLD_MEDIA_URL`. |
+| 5 | `bd53e5b4` | Patch `0102`. |
+| 4 | `1e8396a8`, `080ff347` | |
+| 14 | `53dc2222` | PDFs included. |
+| 6 | `faa298e1` | Patch **`0103`** (caption). Step 1 (prod evidence) is still the user's. |
+| 7 | `d651f793` | Patch **`0104`** (the plan said `0103`). |
+| 8 | `112f3746`, `36d8ec99` | Patch **`0105`** (the plan said `0104`). |
+| 9 | `acd5281c`, `adc875af` | Live proof is Blocked on FIX-45. |
+| 15 | `d5a9ace7`, `b9127446` | Trimmed. New `CRM_PUBLIC_URL`. `dealer_alert` is reserved. |
+| 10 | `3b7a9e3f` | The phone path serves en/ms/zh only (see Dependencies). |
+| 11 | `87b21f06`, `f847a8a2` | Dataset-level read also exposes raw tables; disclosed in the runbook, user decision. |
 
 ---
 
@@ -740,8 +841,9 @@ Env additions for proton (the user edits `proton.env`):
 
 - RSA line number for after-hours urgent calls (Task 4/15).
 - A Tamil-speaking reviewer (Task 10).
+- **Spoken Tamil on calls: a scope question for Proton.** The phone path serves English, Bahasa Melayu and Chinese only; a Tamil caller is asked to repeat (`caller_context.build_language_instruction`). Task 10 covers Tamil *written* replies. If Proton expects spoken Tamil on the phone line, that needs its own new task.
 - A Power BI workspace, licence and a Windows machine owner (Task 11).
 - Meta page admin access for the live social survey proof (Task 9, FIX-45).
-- WhatsApp calling enabled on Proton's WhatsApp sender in Twilio and Meta (Tasks 12–13), and Proton's sign-off that agents may call customers on WhatsApp only after the customer grants permission.
-- Meta approval of the WhatsApp alert and case-update templates (Task 15), and Proton's sign-off on their wording.
-- Agreement on the hold wait limit (180 s default) and the hold music (`phone_hold_media_url`, currently Twilio's default).
+- Meta approval of the WhatsApp alert templates (`pic_alert`, `sla_alert`, `agent_unavailable_alert`; `dealer_alert` stays reserved and unsubmitted), and Proton's sign-off on their wording (Task 15).
+- Proton's public CRM address for `CRM_PUBLIC_URL`, so alert links open on a phone. It must be set before the templates (Task 15).
+- Agreement on the hold wait limit (180 s default) and a short queue hold clip, about 20 s, for `PHONE_QUEUE_HOLD_MEDIA_URL`. Without the clip a queued caller hears the busy prompt, then a pause. Agent-hold music (`phone_hold_media_url`, currently Twilio's default) is separate (Task 3).

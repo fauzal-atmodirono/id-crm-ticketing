@@ -191,7 +191,7 @@ class CallQueueStore:
                 row = await session.get(CallQueueVisit, call_sid)
                 if row is None or row.outcome is not None:
                     return False
-                waited = (now - _utc(row.entered_at)).total_seconds()  # type: ignore[operator]
+                waited = max(0.0, (now - _utc(row.entered_at)).total_seconds())  # type: ignore[operator]
                 result = await session.execute(
                     update(CallQueueVisit)
                     .where(
@@ -213,6 +213,9 @@ class CallQueueStore:
     async def daily_stats(
         self, start: date, end: date, now: datetime | None = None
     ) -> list[dict[str, Any]]:
+        """Per-day queue KPIs. `avg_queue_seconds` / `max_queue_seconds` cover
+        ANSWERED calls only (abandoned, voicemail and open visits are not in
+        them); reports should label them as answered-call waits."""
         now = now or datetime.now(UTC)
         # Over-fetch by a day each side, then bucket in the reporting tz.
         lo = datetime.combine(start - timedelta(days=1), datetime.min.time(), tzinfo=UTC)

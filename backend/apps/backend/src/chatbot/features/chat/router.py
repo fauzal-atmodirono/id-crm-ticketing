@@ -9,7 +9,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -2528,7 +2528,12 @@ class ChatRouter:
             # the open queue visit (if any) ends as answered. Background +
             # fail-open, no-op when no visit exists or the queue is off.
             if self._call_queue is not None:
-                background_tasks.add_task(self._close_queue_visit, call_sid, "answered")
+                background_tasks.add_task(
+                    self._close_queue_visit,
+                    call_sid,
+                    "answered",
+                    self._queue_pick_up_time(call_sid, params.get("DialCallDuration")),
+                )
             return Response(content=_DIAL_HANGUP_TWIML, media_type="application/xml")
 
         _log.info("phone_dial_status_unanswered", call_sid=call_sid, status=status)
@@ -2639,11 +2644,29 @@ class ChatRouter:
             await self._close_queue_visit(call_sid, "abandoned")
         return Response(content=_QUEUE_STATUS_TWIML, media_type="application/xml")
 
-    async def _close_queue_visit(self, call_sid: str, outcome: str) -> None:
+    @staticmethod
+    def _queue_pick_up_time(call_sid: str, raw_duration: str | None) -> datetime:
+        """When the agent picked up: now minus the dialed leg's talk time
+        (`DialCallDuration`). The dial-status callback fires when the dial
+        ENDS, so closing at "now" would count talk time as queue wait. A
+        missing, non-numeric or negative duration falls back to now."""
+        now = datetime.now(UTC)
+        try:
+            duration = int(str(raw_duration).strip())
+            if duration < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            _log.info("call_queue_answer_time_estimated", call_sid=call_sid)
+            return now
+        return now - timedelta(seconds=duration)
+
+    async def _close_queue_visit(
+        self, call_sid: str, outcome: str, at: datetime | None = None
+    ) -> None:
         if self._call_queue is None:
             return
         try:
-            await self._call_queue.close(call_sid, outcome)  # type: ignore[arg-type]
+            await self._call_queue.close(call_sid, outcome, at)  # type: ignore[arg-type]
         except Exception as e:
             _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
 

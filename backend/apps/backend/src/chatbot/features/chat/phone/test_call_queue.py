@@ -187,3 +187,45 @@ async def test_completed_dial_closes_visit_answered(store: CallQueueStore) -> No
     assert res.status_code == 200
     v = await store.get("CA9")
     assert v is not None and v.outcome == "answered"
+
+
+# --- answer time excludes the agent's talk time ------------------------------
+
+
+def _post_dial_completed(client: TestClient, settings: Settings, **extra: str) -> None:
+    params = {"CallSid": "CA9", "DialCallStatus": "completed", **extra}
+    sig = _sign(settings.twilio_auth_token, "http://testserver/webhooks/phone/dial-status", params)
+    res = client.post(
+        "/webhooks/phone/dial-status", data=params, headers={"X-Twilio-Signature": sig}
+    )
+    assert res.status_code == 200
+
+
+async def test_completed_dial_answer_time_excludes_talk_time(store: CallQueueStore) -> None:
+    client, settings = _handoff_client(_DialLog(), _settings(), call_queue=store)
+    await store.enter("CA9", urgent=False, now=datetime.now(UTC) - timedelta(seconds=100))
+    _post_dial_completed(client, settings, DialCallDuration="85")
+    v = await store.get("CA9")
+    assert v is not None and v.outcome == "answered"
+    assert v.answered_after_seconds == pytest.approx(15, abs=2)
+
+
+@pytest.mark.parametrize("dur", [None, "", "abc", "-5"])
+async def test_missing_dial_duration_falls_back_to_now(store: CallQueueStore, dur) -> None:
+    client, settings = _handoff_client(_DialLog(), _settings(), call_queue=store)
+    await store.enter("CA9", urgent=False, now=datetime.now(UTC) - timedelta(seconds=100))
+    _post_dial_completed(client, settings, **({} if dur is None else {"DialCallDuration": dur}))
+    v = await store.get("CA9")
+    assert v is not None and v.answered_after_seconds == pytest.approx(100, abs=2)
+
+
+async def test_answer_time_never_negative(store: CallQueueStore) -> None:
+    await store.enter("CA1", urgent=False, now=T0)
+    assert await store.close("CA1", "answered", T0 - timedelta(seconds=5)) is True
+    v = await store.get("CA1")
+    assert v is not None and v.answered_after_seconds == 0
+    client, settings = _handoff_client(_DialLog(), _settings(), call_queue=store)
+    await store.enter("CA9", urgent=False, now=datetime.now(UTC) - timedelta(seconds=10))
+    _post_dial_completed(client, settings, DialCallDuration="500")
+    v = await store.get("CA9")
+    assert v is not None and v.answered_after_seconds == 0

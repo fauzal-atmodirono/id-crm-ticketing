@@ -415,7 +415,9 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
                     del self._ticket_locks[key]
         return lock
 
-    async def _post_labels_union(self, conv_id: str, labels: list[str]) -> None:
+    async def _post_labels_union(
+        self, conv_id: str, labels: list[str], *, skip_on_read_failure: bool = False
+    ) -> None:
         """Apply a BATCH of labels in one POST without replacing the set.
 
         Whole-branch review fix (Important 9): ``create_ticket`` and
@@ -440,6 +442,11 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         anyway (today's exact behaviour, logged), never silently doing
         nothing. Serialised under the per-conversation lock like every
         other read-modify-write here (see ``_ticket_lock``).
+
+        ``skip_on_read_failure=True`` (``add_labels``, the L2 callback label)
+        takes ``add_ticket_tag``'s rule instead: nothing depends on that
+        label firing, so a failed read skips the write rather than risk
+        wiping the set. The default keeps the escalation callers' behaviour.
         """
         async with self._ticket_lock(conv_id):
             res = await self._request("GET", f"/conversations/{conv_id}/labels")
@@ -447,6 +454,8 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             if res is None:
                 if self._settings.chatwoot_enabled:
                     _log.error("chatwoot_labels_read_failed", conversation_id=conv_id)
+                if skip_on_read_failure:
+                    return
             else:
                 payload = res.get("payload") if isinstance(res, dict) else None
                 current = [str(x) for x in payload] if isinstance(payload, list) else []
@@ -1010,9 +1019,12 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             return False
 
     async def add_labels(self, conversation_id: str, labels: list[str]) -> None:
-        """Union ``labels`` into the conversation's set (never replaces). Never raises."""
+        """Union ``labels`` into the conversation's set (never replaces). If
+        the current set cannot be read the write is skipped (logged), as in
+        ``add_ticket_tag``: posting only ``labels`` would replace the whole
+        set. Never raises."""
         try:
-            await self._post_labels_union(conversation_id, labels)
+            await self._post_labels_union(conversation_id, labels, skip_on_read_failure=True)
         except Exception as e:  # noqa: BLE001 - best-effort write
             _log.warning("chatwoot_add_labels_failed", error=str(e))
 

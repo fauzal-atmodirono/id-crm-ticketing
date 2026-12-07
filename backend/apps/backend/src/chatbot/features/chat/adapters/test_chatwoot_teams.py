@@ -114,3 +114,25 @@ async def test_add_labels_never_raises() -> None:
 
     a._post_labels_union = boom  # type: ignore[method-assign]
     await a.add_labels("55", ["l2_callback"])
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_add_labels_skips_the_write_when_labels_cannot_be_read() -> None:
+    """Final review I3: Chatwoot's labels POST replaces the whole set, so a
+    write after a failed read would wipe every other label."""
+    respx.get(f"{BASE}/conversations/55/labels").respond(500)
+    post = respx.post(f"{BASE}/conversations/55/labels").respond(200, json={})
+    await _adapter().add_labels("55", ["l2_callback"])
+    assert post.call_count == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_add_labels_unions_with_the_current_set() -> None:
+    respx.get(f"{BASE}/conversations/55/labels").respond(200, json={"payload": ["vip"]})
+    post = respx.post(f"{BASE}/conversations/55/labels").respond(200, json={})
+    await _adapter().add_labels("55", ["l2_callback"])
+    assert [json.loads(c.request.content) for c in post.calls] == [
+        {"labels": ["vip", "l2_callback"]}
+    ]

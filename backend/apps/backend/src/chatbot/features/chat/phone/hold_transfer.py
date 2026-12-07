@@ -462,10 +462,13 @@ class HoldTransferController:
     async def _teardown(self, s: CallSession, *, end_caller: bool) -> list[int]:
         """End every agent leg and a ringing transfer, optionally the caller,
         drop the session. Returns the agents released (for ACW)."""
-        for leg in s.legs:
-            await self._cc.end_call(leg)
-        for leg in transfer_legs(s.transfer):
-            await self._cc.end_call(leg, ringing=True)
+        # One concurrent round: this runs inline on Twilio webhooks (hold/next,
+        # caller-status, conference leave), so the wait must not grow with the
+        # number of agent legs or ringing team legs.
+        await asyncio.gather(
+            *(self._cc.end_call(leg) for leg in s.legs),
+            *(self._cc.end_call(leg, ringing=True) for leg in transfer_legs(s.transfer)),
+        )
         if end_caller:
             await self._cc.end_call(s.caller_sid)
         await self._store.delete(s)
@@ -565,8 +568,8 @@ class HoldTransferController:
         # and this resume must not also act on the call.
         if not await self._store.save(s):
             raise _conflict()
-        for leg in ringing:
-            await self._cc.end_call(leg, ringing=True)
+        # Concurrently: a team ring may have many legs.
+        await asyncio.gather(*(self._cc.end_call(leg, ringing=True) for leg in ringing))
         if not await self._cc.redirect(s.caller_sid, self._room_twiml(s)):
             s.caller_state = "held"
             await self._store.save(s)
@@ -646,7 +649,9 @@ class HoldTransferController:
         s, new = await self._authorise(agent_id, call_sid)
         if s.transfer:
             raise HoldTransferError(409, "A transfer is already ringing")
-        to_ring = await self._who_to_ring(agent_id, target_agent_id, target_team_id)
+        to_ring = await self._who_to_ring(
+            agent_id, target_agent_id, target_team_id, on_call=set(s.legs.values())
+        )
         from_ = (
             self._settings.phone_handoff_caller_id.strip()
             or self._settings.twilio_phone_number.strip()
@@ -713,10 +718,17 @@ class HoldTransferController:
             raise HoldTransferError(422, "Cannot transfer to yourself")
 
     async def _who_to_ring(
-        self, agent_id: int, target_agent_id: int | None, target_team_id: int | None
+        self,
+        agent_id: int,
+        target_agent_id: int | None,
+        target_team_id: int | None,
+        *,
+        on_call: set[int],
     ) -> list[int]:
         """Eligibility re-checked now (fresh presence + registry), before the
-        call is touched: a refusal here leaves the bridge exactly as it was."""
+        call is touched: a refusal here leaves the bridge exactly as it was.
+        A team ring skips members already on this call (e.g. the L1 who
+        stayed on after a warm transfer)."""
         ringable_ids = [a["id"] for a in (await self._ringable(agent_id))[0]]
         if target_agent_id is not None:
             if target_agent_id not in ringable_ids:
@@ -726,7 +738,7 @@ class HoldTransferController:
         team = next((t for t in teams if t.id == target_team_id), None)
         if team is None:
             raise HoldTransferError(409, "That team is not available")
-        to_ring = [m for m in team.member_ids if m in ringable_ids]
+        to_ring = [m for m in team.member_ids if m in ringable_ids and m not in on_call]
         if not to_ring:
             raise HoldTransferError(409, "Nobody on that team is available")
         return to_ring
@@ -768,6 +780,15 @@ class HoldTransferController:
 
         # All at once: N members cost one Twilio round trip, not N.
         sids = await asyncio.gather(*(_ring_one(m) for m in to_ring), return_exceptions=True)
+        for m, sid in zip(to_ring, sids, strict=True):
+            if isinstance(sid, BaseException):
+                # Type only: the message may carry the dialled URL (caller number).
+                _log.error(
+                    "phone_transfer_ring_failed",
+                    caller_sid=s.caller_sid,
+                    agent_id=m,
+                    error_type=type(sid).__name__,
+                )
         targets = {
             sid: m for m, sid in zip(to_ring, sids, strict=True) if isinstance(sid, str) and sid
         }
@@ -933,6 +954,10 @@ class HoldTransferController:
         await self._retry(lambda: self._transfer_status_once(caller_sid, leg_sid, status), None)
 
     async def _transfer_status_once(self, caller_sid: str, leg_sid: str, status: str) -> Any:
+        # TODO(Task 4): for a team ring, ONE member's busy/no-answer/failed
+        # currently clears the whole transfer (today's single-target rule), so
+        # the other members' later answers get <Hangup/>. Task 4 removes only
+        # that leg from `targets` and acts when the last one ends.
         s = await self._store.get(caller_sid)
         if s is None or leg_sid not in transfer_legs(s.transfer):
             return None

@@ -1099,6 +1099,8 @@ def test_two_answers_same_moment_one_wins() -> None:
     assert loser_leg not in s.legs
     assert len(w.twilio.twiml_for(CALLER)) == 1  # caller moved exactly once
     assert w.twilio.statuses_for(loser_leg) == ["canceled"]
+    winner_leg = LEG_A if winner == 21 else LEG_B
+    assert w.twilio.statuses_for(winner_leg) == []  # the winner is never cancelled
 
 
 def test_legacy_transfer_shape_still_answers() -> None:
@@ -1182,3 +1184,115 @@ def test_run_job_without_job_or_crm_is_a_no_op() -> None:
     assert w.controller._crm.assigned == [("42", 21, 4)]
     assert w.controller._crm.labels == [("42", ["l2_callback"])]
     assert w.controller._crm.notes == [("42", "hi")]
+
+
+# --- fix round 1: concurrent leg ends, team-ring Resume / hang-up ----------
+
+
+def _slow_end_calls(w: _World, delay: float) -> list[tuple[str, bool]]:
+    """Make every end_call take `delay` seconds; returns the call log."""
+    import asyncio  # noqa: PLC0415
+
+    ended: list[tuple[str, bool]] = []
+
+    async def slow_end(call_sid: str, *, ringing: bool = False) -> bool:
+        ended.append((call_sid, ringing))
+        await asyncio.sleep(delay)
+        return True
+
+    w.controller._cc.end_call = slow_end  # type: ignore[method-assign]
+    return ended
+
+
+def test_teardown_and_resume_end_legs_concurrently() -> None:
+    """A webhook's wait must not grow with the team's size: every leg is ended
+    in one concurrent round, not one Twilio round trip per leg."""
+    import time  # noqa: PLC0415
+
+    delay = 0.2
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    ended = _slow_end_calls(w, delay)
+    t0 = time.monotonic()
+    released = _run(w.controller.on_caller_status(CALLER, "completed"))
+    elapsed = time.monotonic() - t0
+    assert sorted(ended) == sorted([(AGENT, False), (LEG_A, True), (LEG_B, True)])
+    assert released == [17]
+    assert elapsed < 2 * delay, elapsed  # sequential would be 3 x delay
+
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    ended = _slow_end_calls(w, delay)
+    t0 = time.monotonic()
+    assert _run(w.controller.resume(17, AGENT)) == {"state": "connected"}
+    elapsed = time.monotonic() - t0
+    assert sorted(ended) == [(LEG_A, True), (LEG_B, True)]
+    assert elapsed < 1.75 * delay, elapsed  # sequential would be 2 x delay
+
+
+def test_resume_cancels_every_team_leg() -> None:
+    from chatbot.features.chat.phone.hold_transfer import _HANGUP  # noqa: PLC0415
+
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    assert w.agent("resume", {"call_sid": AGENT}).status_code == 200
+    assert w.twilio.statuses_for(LEG_A) == ["canceled"]
+    assert w.twilio.statuses_for(LEG_B) == ["canceled"]
+    # A late answer from either cancelled leg joins nothing.
+    assert _run(w.controller.on_transfer_answer(CALLER, LEG_A)) == (_HANGUP, [], None)
+    assert w.controller._crm.assigned == []
+
+
+def test_caller_hangup_while_team_rings_cancels_every_leg() -> None:
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    res = w.twilio_post(
+        f"/webhooks/phone/caller-status?caller_sid={CALLER}",
+        {"CallSid": CALLER, "CallStatus": "completed"},
+    )
+    assert res.status_code == 200
+    assert w.twilio.statuses_for(LEG_A) == ["canceled"]
+    assert w.twilio.statuses_for(LEG_B) == ["canceled"]
+    assert w.twilio.statuses_for(AGENT) == ["completed"]
+    assert w.left == [17]
+    assert CALLER not in w.store._sessions.docs
+
+
+def test_team_transfer_skips_members_already_on_the_call() -> None:
+    """17 rings 21 warm; 21 answers and now owns the call with 17 still on it.
+    21 then rings a team that contains 17: 17 must not be rung again."""
+    from chatbot.features.chat.phone.team_directory import Team  # noqa: PLC0415
+
+    w = _team_world()
+    _run(w.controller.transfer(17, AGENT, 21, "warm"))
+    w.dial_status()
+    _run(w.controller.on_transfer_answer(CALLER, LEG_A))
+    w.controller._teams.result = [Team(5, "L2 Brakes", (17, 22))]  # type: ignore[union-attr]
+    w.twilio.created.clear()
+    res = _run(w.controller.transfer(21, LEG_A, target_team_id=5))
+    assert res["target_agent_ids"] == [22]
+    assert [_identity_and_query(c)[0] for c in w.twilio.created] == ["agent_22"]
+
+
+def test_team_ring_exception_is_logged_without_pii() -> None:
+    from structlog.testing import capture_logs  # noqa: PLC0415
+
+    w = _team_world()
+    real_create = w.controller._cc.create_client_call
+
+    async def flaky_create(**kwargs: Any) -> str | None:
+        if kwargs["to"].startswith("client:agent_22?"):
+            raise RuntimeError(f"boom for {kwargs['to']}")
+        return await real_create(**kwargs)
+
+    w.controller._cc.create_client_call = flaky_create  # type: ignore[method-assign]
+    with capture_logs() as logs:
+        res = _ring_team(w)
+    assert res["target_agent_ids"] == [21]
+    (failed,) = [e for e in logs if e["event"] == "phone_transfer_ring_failed"]
+    assert failed["agent_id"] == 22 and failed["error_type"] == "RuntimeError"
+    assert "+60123456700" not in repr(failed)  # the caller number never reaches the log

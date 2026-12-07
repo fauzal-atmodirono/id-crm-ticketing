@@ -54,3 +54,37 @@ async def test_team_directory_fail_open_returns_empty() -> None:
     crm.fail = False
     crm._teams, crm._members = [{"id": 1, "name": "L2"}], {1: [5]}
     assert await d.teams() == [Team(1, "L2", (5,))]  # failure was not cached
+
+
+class _NoneCrm(_Crm):
+    """Mimics the real adapter: failures come back as None, never raise."""
+
+    def __init__(self, teams, members, teams_none=False, none_for=()):
+        super().__init__(teams, members)
+        self.teams_none, self.none_for = teams_none, set(none_for)
+
+    async def list_teams(self):
+        self.list_teams_calls += 1
+        return None if self.teams_none else self._teams
+
+    async def list_team_member_ids(self, team_id):
+        return None if team_id in self.none_for else self._members.get(team_id, [])
+
+
+@pytest.mark.asyncio
+async def test_none_from_list_teams_returns_empty_and_is_not_cached() -> None:
+    crm = _NoneCrm([{"id": 1, "name": "L2"}], {1: [5]}, teams_none=True)
+    d = TeamDirectory(crm)
+    assert await d.teams() == []
+    crm.teams_none = False
+    assert await d.teams() == [Team(1, "L2", (5,))]
+    assert crm.list_teams_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_none_member_lookup_returns_empty_and_is_not_cached() -> None:
+    crm = _NoneCrm([{"id": 1, "name": "A"}, {"id": 2, "name": "B"}], {1: [5], 2: [6]}, none_for=[2])
+    d = TeamDirectory(crm)
+    assert await d.teams() == []
+    crm.none_for = set()
+    assert len(await d.teams()) == 2

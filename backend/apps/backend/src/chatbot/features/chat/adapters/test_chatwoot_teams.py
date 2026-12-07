@@ -56,6 +56,61 @@ async def test_assign_conversation_team_then_clear_assignee() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_list_teams_returns_empty_on_500() -> None:
+async def test_list_teams_returns_none_on_500_is_falsy() -> None:
     respx.get(f"{BASE}/teams").respond(500)
-    assert await _adapter().list_teams() == []
+    assert not await _adapter().list_teams()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_list_teams_returns_none_on_500() -> None:
+    respx.get(f"{BASE}/teams").respond(500)
+    assert await _adapter().list_teams() is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_list_team_member_ids_returns_none_on_500() -> None:
+    respx.get(f"{BASE}/teams/4/team_members").respond(500)
+    assert await _adapter().list_team_member_ids(4) is None
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_assign_conversation_assignee_only_single_post() -> None:
+    route = respx.post(f"{BASE}/conversations/55/assignments").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    assert await _adapter().assign_conversation("55", assignee_id=21, team_id=None) is True
+    assert [json.loads(c.request.content) for c in route.calls] == [{"assignee_id": 21}]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_assign_conversation_team_and_assignee_two_posts() -> None:
+    route = respx.post(f"{BASE}/conversations/55/assignments").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    assert await _adapter().assign_conversation("55", assignee_id=21, team_id=4) is True
+    assert [json.loads(c.request.content) for c in route.calls] == [
+        {"team_id": 4},
+        {"assignee_id": 21},
+    ]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_assign_conversation_false_when_first_post_fails() -> None:
+    respx.post(f"{BASE}/conversations/55/assignments").respond(500)
+    assert await _adapter().assign_conversation("55", assignee_id=21, team_id=4) is False
+
+
+@pytest.mark.asyncio
+async def test_add_labels_never_raises() -> None:
+    a = _adapter()
+
+    async def boom(*_a, **_k):
+        raise RuntimeError("x")
+
+    a._post_labels_union = boom  # type: ignore[method-assign]
+    await a.add_labels("55", ["l2_callback"])

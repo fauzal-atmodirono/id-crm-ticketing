@@ -955,12 +955,17 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             {"content": text, "message_type": "outgoing", "private": True},
         )
 
-    async def list_teams(self) -> list[dict[str, Any]]:
-        """Chatwoot teams as ``[{"id", "name"}]``. Fail-open: ``[]`` on any error."""
+    async def list_teams(self) -> list[dict[str, Any]] | None:
+        """Chatwoot teams as ``[{"id", "name"}]``.
+
+        ``None`` means the lookup FAILED (``_request`` swallows HTTP errors and
+        returns None); ``[]`` means Chatwoot really has no teams. Callers that
+        cache must tell the two apart. Never raises.
+        """
         try:
             data = await self._request("GET", "/teams")
             if not isinstance(data, list):
-                return []
+                return None
             return [
                 {"id": t["id"], "name": str(t.get("name") or "")}
                 for t in data
@@ -968,18 +973,18 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             ]
         except Exception as e:  # noqa: BLE001 - fail-open by contract
             _log.warning("chatwoot_list_teams_failed", error=str(e))
-            return []
+            return None
 
-    async def list_team_member_ids(self, team_id: int) -> list[int]:
-        """User ids on a team. Fail-open: ``[]`` on any error."""
+    async def list_team_member_ids(self, team_id: int) -> list[int] | None:
+        """User ids on a team. ``None`` = lookup failed, ``[]`` = genuinely empty."""
         try:
             data = await self._request("GET", f"/teams/{team_id}/team_members")
             if not isinstance(data, list):
-                return []
+                return None
             return [u["id"] for u in data if isinstance(u, dict) and isinstance(u.get("id"), int)]
         except Exception as e:  # noqa: BLE001 - fail-open by contract
             _log.warning("chatwoot_list_team_members_failed", team_id=team_id, error=str(e))
-            return []
+            return None
 
     async def assign_conversation(
         self, conversation_id: str, *, assignee_id: int | None, team_id: int | None
@@ -995,6 +1000,7 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             ok = True
             if team_id is not None:
                 ok = (await self._request("POST", path, {"team_id": team_id})) is not None
+            # The assignee POST is still attempted when the team POST failed.
             if team_id is not None or assignee_id is not None:
                 res = await self._request("POST", path, {"assignee_id": assignee_id})
                 ok = ok and res is not None
@@ -1004,8 +1010,11 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             return False
 
     async def add_labels(self, conversation_id: str, labels: list[str]) -> None:
-        """Union ``labels`` into the conversation's set (never replaces)."""
-        await self._post_labels_union(conversation_id, labels)
+        """Union ``labels`` into the conversation's set (never replaces). Never raises."""
+        try:
+            await self._post_labels_union(conversation_id, labels)
+        except Exception as e:  # noqa: BLE001 - best-effort write
+            _log.warning("chatwoot_add_labels_failed", error=str(e))
 
     def _pause_client(self) -> firestore.Client:
         # ONE client reused across pause reads/writes: the AI activity monitor

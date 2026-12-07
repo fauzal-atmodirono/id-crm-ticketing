@@ -3,7 +3,9 @@
 Why a cache: the softphone's transfer picker asks for the team list while a
 caller is on hold, so it must be fast; teams change rarely, so a short TTL
 (60 s) is plenty. Only successes are cached: a Chatwoot blip returns ``[]``
-(fail-open: the picker just shows no teams) and the next read retries instead
+(fail-open: the picker just shows no teams). The adapter signals failure
+with ``None`` (not ``[]``), and a single failed member lookup voids the whole
+read so a partial list is never cached and the next read retries instead
 of pinning an empty list for a minute. Teams with no members are hidden since
 ringing them can never connect.
 """
@@ -43,8 +45,16 @@ class TeamDirectory:
             return list(self._cached)
         try:
             out: list[Team] = []
-            for t in await self._crm.list_teams():
+            listed = await self._crm.list_teams()
+            if listed is None:
+                _log.warning("team_directory_teams_lookup_failed")
+                return []
+            for t in listed:
                 members = await self._crm.list_team_member_ids(t["id"])
+                if members is None:
+                    # A partial list would be cached as if complete; skip caching.
+                    _log.warning("team_directory_member_lookup_failed", team_id=t["id"])
+                    return []
                 if members:
                     out.append(Team(id=t["id"], name=t["name"], member_ids=tuple(members)))
             out.sort(key=lambda t: t.name.lower())

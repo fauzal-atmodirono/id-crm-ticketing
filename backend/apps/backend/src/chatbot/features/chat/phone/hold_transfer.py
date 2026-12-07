@@ -803,23 +803,7 @@ class HoldTransferController:
             if put_on_hold:
                 await self._back_in_room_after_refusal(s.caller_sid)
             raise
-        transfer: dict[str, Any] = {
-            "kind": "team" if target_team_id is not None else "agent",
-            "targets": targets,
-            "team_id": target_team_id,
-            "mode": mode,
-            "from_agent_id": agent_id,
-        }
-        if target_team_id is None:
-            # Rollback safety: the pre-team code reads only these two keys.
-            ((leg, target),) = targets.items()
-            transfer["target_agent_id"] = target
-            transfer["target_leg_sid"] = leg
-        if self._teams is not None:
-            transfer["rung_at"] = self._clock()  # the watchdog's clock (flag on)
-            if target_team_id is None:
-                transfer["callback_team_id"] = callback_team
-        s.transfer = transfer
+        s.transfer = self._transfer_record(targets, target_team_id, mode, agent_id, callback_team)
         if not await self._store.save(s):
             # Concurrently: a team ring may have many legs.
             await asyncio.gather(*(self._cc.end_call(leg, ringing=True) for leg in targets))
@@ -847,6 +831,33 @@ class HoldTransferController:
         if target_agent_id is not None:
             out["target_agent_id"] = target_agent_id
         return out
+
+    def _transfer_record(
+        self,
+        targets: dict[str, int],
+        target_team_id: int | None,
+        mode: str,
+        agent_id: int,
+        callback_team: int | None,
+    ) -> dict[str, Any]:
+        """The session's `transfer` while the legs ring (see CallSession)."""
+        transfer: dict[str, Any] = {
+            "kind": "team" if target_team_id is not None else "agent",
+            "targets": targets,
+            "team_id": target_team_id,
+            "mode": mode,
+            "from_agent_id": agent_id,
+        }
+        if target_team_id is None:
+            # Rollback safety: the pre-team code reads only these two keys.
+            ((leg, target),) = targets.items()
+            transfer["target_agent_id"] = target
+            transfer["target_leg_sid"] = leg
+        if self._teams is not None:
+            transfer["rung_at"] = self._clock()  # the watchdog's clock (flag on)
+            if target_team_id is None:
+                transfer["callback_team_id"] = callback_team
+        return transfer
 
     async def _back_in_room_after_refusal(self, caller_sid: str) -> None:
         """Flag on: a transfer refused after it put the caller on hold (no
@@ -890,7 +901,7 @@ class HoldTransferController:
             return None
         try:
             teams = await asyncio.wait_for(self._teams.teams(), timeout=_LOOKUP_TIMEOUT_SECONDS)
-        except Exception as e:  # noqa: BLE001 - fail-open: the transfer still rings
+        except Exception as e:  # fail-open: the transfer still rings
             _log.warning("phone_transfer_team_lookup_failed", error_type=type(e).__name__)
             return None
         return next((int(t.id) for t in teams if agent_id in t.member_ids), None)

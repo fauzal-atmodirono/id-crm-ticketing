@@ -160,7 +160,9 @@ async def test_assign_conversation_null_body_is_success() -> None:
     """Minor 1: Chatwoot answers `{"assignee_id": null}` with a JSON `null`
     body. A 2xx is a success whatever its body."""
     route = respx.post(f"{BASE}/conversations/55/assignments").mock(
-        return_value=httpx.Response(200, content=b"null", headers={"content-type": "application/json"})
+        return_value=httpx.Response(
+            200, content=b"null", headers={"content-type": "application/json"}
+        )
     )
     assert await _adapter().assign_conversation("55", assignee_id=None, team_id=4) is True
     assert route.call_count == 2

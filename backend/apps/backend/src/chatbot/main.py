@@ -926,6 +926,19 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             if settings.acw_enabled:
                 await _acw_controller.enter(agent_id)
 
+        # L2 team transfer: teams in the picker, team ringing, and the
+        # conversation reassigned to whoever answers. Off (or no Chatwoot
+        # adapter) = both None, and every transfer behaves exactly as before.
+        _team_directory = None
+        _team_crm = None
+        if settings.phone_team_transfer_enabled and chatwoot_client is not None:
+            from chatbot.features.chat.phone.team_directory import (  # noqa: PLC0415
+                TeamDirectory,
+            )
+
+            _team_directory = TeamDirectory(chatwoot_client)
+            _team_crm = chatwoot_client
+
         _hold_transfer = HoldTransferController(
             settings,
             call_control=_call_control,
@@ -934,6 +947,8 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             presence=_routing_presence,
             find_ticket=orchestrator._conversation_log_port.find_conversation_ticket,
             on_agent_leave=_hold_transfer_acw,
+            teams=_team_directory,
+            crm=_team_crm,
         )
         app.include_router(build_hold_transfer_webhooks_router(settings, _hold_transfer))
 

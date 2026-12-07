@@ -86,7 +86,10 @@ class _FakeCalls:
 
     def create(self, **kwargs: Any) -> Any:
         self._t.created.append(kwargs)
-        return SimpleNamespace(sid="CA77777777777777777777777777777777")
+        identity = str(kwargs.get("to", ""))[len("client:") :].split("?", 1)[0]
+        if identity in self._t.fail_create:
+            raise RuntimeError("twilio down")
+        return SimpleNamespace(sid=self._t.sids_for.get(identity, TARGET))
 
 
 class _FakeTwilio:
@@ -108,6 +111,10 @@ class _FakeTwilio:
         self.updates: list[tuple[str, dict[str, Any]]] = []
         self.created: list[dict[str, Any]] = []
         self.fail_updates = False
+        # L2 team ringing: one leg SID per identity, and identities whose
+        # ring fails. Both empty by default (every ring returns TARGET).
+        self.sids_for: dict[str, str] = {}
+        self.fail_create: set[str] = set()
         self.calls = _FakeCalls(self)
 
     def twiml_for(self, sid: str) -> list[str]:
@@ -160,7 +167,14 @@ class _World:
     """One app with the agent endpoints, the Twilio webhooks, and the real
     ChatRouter dial-status handler all sharing one controller."""
 
-    def __init__(self, settings: Settings | None = None, online: tuple[int, ...] = (23,)) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        online: tuple[int, ...] = (23,),
+        *,
+        teams: Any = None,
+        crm: Any = None,
+    ) -> None:
         self.settings = settings or _settings()
         self.twilio = _FakeTwilio()
         self.store = CallSessionStore(self.settings)
@@ -193,6 +207,8 @@ class _World:
             find_ticket=self.log.find_conversation_ticket,
             on_agent_leave=_on_leave,
             clock=lambda: self.now,
+            teams=teams,
+            crm=crm,
         )
         self.abandon = _AbandonSpy()
         self.acw = AsyncMock()
@@ -820,3 +836,349 @@ def test_team_transfer_requires_hold_transfer() -> None:
     assert Settings(_env_file=None).phone_team_transfer_enabled is False
     with pytest.raises(ValueError, match="PHONE_TEAM_TRANSFER_ENABLED"):
         Settings(_env_file=None, phone_team_transfer_enabled=True)
+
+
+# --- L2 team transfer: team-aware targets, team ringing, first answer wins --
+
+LEG_A = "CA21212121212121212121212121212121"  # rings agent 21
+LEG_B = "CA22222222222222222222222222222222"  # rings agent 22
+LEG_C = "CA23232323232323232323232323232323"  # rings agent 23
+
+
+class _FakeTeams:
+    def __init__(self) -> None:
+        from chatbot.features.chat.phone.team_directory import Team  # noqa: PLC0415
+
+        self.result = [Team(4, "L2 Support", (21, 22, 23))]
+
+    async def teams(self) -> list[Any]:
+        return list(self.result)
+
+
+class _FakeCrm:
+    def __init__(self) -> None:
+        self.assigned: list[tuple[str, int | None, int | None]] = []
+        self.labels: list[tuple[str, list[str]]] = []
+        self.notes: list[tuple[str, str]] = []
+
+    async def assign_conversation(
+        self, conversation_id: str, *, assignee_id: int | None, team_id: int | None
+    ) -> bool:
+        self.assigned.append((conversation_id, assignee_id, team_id))
+        return True
+
+    async def add_labels(self, conversation_id: str, labels: list[str]) -> None:
+        self.labels.append((conversation_id, labels))
+
+    async def add_private_note(self, ticket_id: str, text: str) -> None:
+        self.notes.append((ticket_id, text))
+
+
+class _LockedDictColl(_DictColl):
+    """Firestore's transaction makes `cas` atomic; model that, since the store
+    runs it on worker threads (asyncio.to_thread)."""
+
+    def __init__(self) -> None:
+        import threading  # noqa: PLC0415
+
+        super().__init__()
+        self._lock = threading.Lock()
+
+    def cas(self, doc_id: str, expected_version: int, data: dict[str, Any]) -> bool:
+        with self._lock:
+            return super().cas(doc_id, expected_version, data)
+
+
+def _team_world(**kw: Any) -> _World:
+    """Asker 17 (Aina). Team 4 = 21 Dina, 22 Eli (online, registered) and
+    23 Badrul (offline). 31 Chong is online and in no team."""
+    w = _World(teams=_FakeTeams(), crm=_FakeCrm(), **kw)
+    w.store._sessions = _LockedDictColl()
+    w.registry.registered_ids.return_value = {17, 21, 22, 23, 31}
+    w.presence.fetch_agents.return_value = [
+        AgentRecord(id=17, name="Aina", availability_status="online"),
+        AgentRecord(id=21, name="Dina", availability_status="online"),
+        AgentRecord(id=22, name="Eli", availability_status="online"),
+        AgentRecord(id=23, name="Badrul", availability_status="offline"),
+        AgentRecord(id=31, name="Chong", availability_status="online"),
+    ]
+    w.twilio.sids_for = {"agent_21": LEG_A, "agent_22": LEG_B, "agent_23": LEG_C}
+    return w
+
+
+def _run(coro: Any) -> Any:
+    import asyncio  # noqa: PLC0415
+
+    return asyncio.run(coro)
+
+
+def _ring_team(w: _World, mode: str = "cold") -> dict[str, Any]:
+    return _run(w.controller.transfer(17, AGENT, mode=mode, target_team_id=4))
+
+
+def _identity_and_query(create: dict[str, Any]) -> tuple[str, dict[str, list[str]]]:
+    to = create["to"][len("client:") :]
+    identity, _, query = to.partition("?")
+    return identity, parse_qs(query)
+
+
+def test_targets_grouped_by_team_with_callback_only_offline() -> None:
+    w = _team_world()
+    assert _run(w.controller.transfer_targets(17)) == {
+        "teams": [
+            {
+                "id": 4,
+                "name": "L2 Support",
+                "ringable_count": 2,
+                "members": [
+                    {"id": 21, "name": "Dina", "status": "ringable"},
+                    {"id": 22, "name": "Eli", "status": "ringable"},
+                    {"id": 23, "name": "Badrul", "status": "callback_only"},
+                ],
+            }
+        ],
+        "agents": [{"id": 31, "name": "Chong"}],
+    }
+    # The asker is excluded everywhere, including from their own team.
+    got = _run(w.controller.transfer_targets(21))
+    assert [m["id"] for m in got["teams"][0]["members"]] == [22, 23]
+    assert got["teams"][0]["ringable_count"] == 1
+    assert got["agents"] == [{"id": 17, "name": "Aina"}, {"id": 31, "name": "Chong"}]
+
+
+def test_targets_unchanged_without_team_directory() -> None:
+    w = _World()
+    got = _run(w.controller.transfer_targets(17))
+    assert isinstance(got, list)
+    assert got == [{"id": 23, "name": "Badrul"}]
+
+
+def test_team_transfer_rings_every_ringable_member() -> None:
+    w = _team_world()
+    res = _ring_team(w)
+    assert res == {
+        "state": "transferring",
+        "mode": "cold",
+        "target_agent_ids": [21, 22],
+        "team_id": 4,
+    }
+    rung = dict(_identity_and_query(c) for c in w.twilio.created)
+    assert set(rung) == {"agent_21", "agent_22"}  # offline 23 is not rung
+    for q in rung.values():
+        assert q["team_id"] == ["4"]
+        assert q["conversation_id"] == ["42"]
+        assert q["transferred_by"] == ["17"]
+    for c in w.twilio.created:
+        assert c["url"] == f"{BASE}/webhooks/phone/transfer/answer?caller_sid={CALLER}"
+        assert c["status_callback"] == f"{BASE}/webhooks/phone/transfer/status?caller_sid={CALLER}"
+        assert c["timeout"] == w.settings.phone_agent_ring_timeout_seconds
+    t = w.store._sessions.docs[CALLER]["transfer"]
+    assert t["kind"] == "team" and t["team_id"] == 4
+    assert t["targets"] == {LEG_A: 21, LEG_B: 22}
+    assert t["mode"] == "cold" and t["from_agent_id"] == 17
+    # A team ring has no single target: the legacy keys are left out.
+    assert "target_leg_sid" not in t and "target_agent_id" not in t
+
+
+def test_team_transfer_skips_members_that_fail_to_ring() -> None:
+    w = _team_world()
+    w.twilio.fail_create = {"agent_22"}
+    res = _ring_team(w)
+    assert res["target_agent_ids"] == [21]
+    assert w.store._sessions.docs[CALLER]["transfer"]["targets"] == {LEG_A: 21}
+
+
+def test_team_transfer_502_when_none_ring() -> None:
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    w = _team_world()
+    w.twilio.fail_create = {"agent_21", "agent_22"}
+    with pytest.raises(HoldTransferError) as e:
+        _ring_team(w)
+    assert (e.value.status_code, e.value.detail) == (502, "Could not ring that team")
+    # Caller stays on hold with L1 still on the line: Resume works.
+    assert w.store._sessions.docs[CALLER]["transfer"] is None
+    w.dial_status()
+    assert w.agent("resume", {"call_sid": AGENT}).status_code == 200
+
+
+def test_transfer_requires_exactly_one_target() -> None:
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    w = _team_world()
+    for kwargs in ({}, {"target_agent_id": 31, "target_team_id": 4}):
+        with pytest.raises(HoldTransferError) as e:
+            _run(w.controller.transfer(17, AGENT, **kwargs))
+        assert (e.value.status_code, e.value.detail) == (422, "Choose one agent or one team")
+    assert w.twilio.created == [] and w.twilio.updates == []
+
+
+def test_team_transfer_disabled_without_team_directory() -> None:
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    w = _World()
+    with pytest.raises(HoldTransferError) as e:
+        _run(w.controller.transfer(17, AGENT, target_team_id=4))
+    assert (e.value.status_code, e.value.detail) == (404, "Team transfer is disabled")
+    assert w.twilio.created == [] and w.twilio.updates == []
+
+
+def test_first_answer_wins_and_cancels_the_rest() -> None:
+    from chatbot.features.chat.phone.hold_transfer import (  # noqa: PLC0415
+        _HANGUP,
+        CallbackJob,
+    )
+
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    twiml, left, job = _run(w.controller.on_transfer_answer(CALLER, LEG_A))
+    assert "<Conference" in twiml and f"proton-{CALLER}" in twiml
+    assert w.twilio.statuses_for(LEG_B) == ["canceled"]  # the other ring stops
+    assert w.twilio.statuses_for(LEG_A) == []  # the winner is not touched
+    assert w.twilio.statuses_for(AGENT) == ["completed"]  # cold: L1 hung up
+    assert left == [17]
+    assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]  # caller into the room
+    assert job == CallbackJob("42", assignee_id=21, team_id=4, label=None, note=None)
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.transfer is None
+    assert s.owner_agent_id == 21 and s.legs == {LEG_A: 21}
+    assert s.last_transfer is not None
+    assert s.last_transfer["outcome"] == "answered" and s.last_transfer["agent_id"] == 21
+    assert s.last_transfer["at"] == w.now
+    # A late answer from the cancelled leg joins nothing.
+    assert _run(w.controller.on_transfer_answer(CALLER, LEG_B)) == (_HANGUP, [], None)
+
+
+def test_two_answers_same_moment_one_wins() -> None:
+    """Review Focus 1: both answers read the same session version before
+    either writes, so the CAS (not luck) decides. Exactly one joins the room,
+    the other is hung up, and only one assignment is made."""
+    import asyncio  # noqa: PLC0415
+
+    from chatbot.features.chat.phone.hold_transfer import _HANGUP  # noqa: PLC0415
+
+    w = _team_world(settings=_settings())
+    _ring_team(w, mode="warm")
+    w.dial_status()
+
+    real_get = w.store.get
+    state: dict[str, Any] = {"reads": 0, "gate": None}
+
+    async def gated_get(caller_sid: str) -> Any:
+        s = await real_get(caller_sid)
+        state["reads"] += 1
+        if state["reads"] <= 2:  # hold both first reads until both have read
+            if state["reads"] == 2:
+                state["gate"].set()
+            await state["gate"].wait()
+        return s
+
+    w.store.get = gated_get  # type: ignore[method-assign]
+
+    async def both() -> list[Any]:
+        state["gate"] = asyncio.Event()
+        return list(
+            await asyncio.gather(
+                w.controller.on_transfer_answer(CALLER, LEG_A),
+                w.controller.on_transfer_answer(CALLER, LEG_B),
+            )
+        )
+
+    results = asyncio.run(both())
+    assert state["reads"] >= 3  # the loser's CAS failed and it re-read
+    rooms = [r for r in results if "<Conference" in r[0]]
+    hangups = [r for r in results if r[0] == _HANGUP]
+    assert len(rooms) == 1 and len(hangups) == 1
+    jobs = [r[2] for r in results if r[2] is not None]
+    assert len(jobs) == 1
+    winner = jobs[0].assignee_id
+    loser_leg = LEG_B if winner == 21 else LEG_A
+    s = _run(real_get(CALLER))
+    assert s is not None and s.owner_agent_id == winner and s.transfer is None
+    assert loser_leg not in s.legs
+    assert len(w.twilio.twiml_for(CALLER)) == 1  # caller moved exactly once
+    assert w.twilio.statuses_for(loser_leg) == ["canceled"]
+
+
+def test_legacy_transfer_shape_still_answers() -> None:
+    """Review Focus 4: a session written by the pre-team code mid-deploy."""
+    w = _World()
+    legacy_owner_leg = "CA33333333333333333333333333333333"
+    w.store._sessions.docs[CALLER] = {
+        "caller_sid": CALLER,
+        "room": f"proton-{CALLER}",
+        "owner_agent_id": 3,
+        "legs": {legacy_owner_leg: 3},
+        "caller_state": "held",
+        "conversation_id": "42",
+        "caller_from": "+60123456700",
+        "transfer": {
+            "target_agent_id": 7,
+            "target_leg_sid": TARGET,
+            "mode": "cold",
+            "from_agent_id": 3,
+        },
+        "held_since": w.now,
+        "caller_moved_at": w.now,
+        "version": 1,
+    }
+    w.store._legs.docs[legacy_owner_leg] = {"caller_sid": CALLER}
+    res = w.twilio_post(f"/webhooks/phone/transfer/answer?caller_sid={CALLER}", {"CallSid": TARGET})
+    assert "<Conference" in res.text and f"proton-{CALLER}" in res.text
+    assert w.twilio.statuses_for(legacy_owner_leg) == ["completed"]
+    assert w.left == [3]
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.owner_agent_id == 7 and s.legs == {TARGET: 7}
+
+
+def test_agent_transfer_answer_assigns_conversation() -> None:
+    w = _team_world()
+    w.registry.registered_ids.return_value = {17, 7}
+    w.presence.fetch_agents.return_value = [
+        AgentRecord(id=17, name="Aina", availability_status="online"),
+        AgentRecord(id=7, name="Gita", availability_status="online"),
+    ]
+    res = w.agent("transfer", {"call_sid": AGENT, "target_agent_id": 7})
+    assert res.status_code == 200, res.text
+    assert res.json() == {
+        "state": "transferring",
+        "mode": "cold",
+        "target_agent_ids": [7],
+        "team_id": None,
+        "target_agent_id": 7,
+    }
+    t = w.store._sessions.docs[CALLER]["transfer"]
+    assert t["kind"] == "agent" and t["targets"] == {TARGET: 7} and t["team_id"] is None
+    # Rollback safety: the pre-team code can still finish this transfer.
+    assert t["target_agent_id"] == 7 and t["target_leg_sid"] == TARGET
+    w.dial_status()
+    res = w.twilio_post(f"/webhooks/phone/transfer/answer?caller_sid={CALLER}", {"CallSid": TARGET})
+    assert "<Conference" in res.text
+    # The job runs as a background task after the TwiML response.
+    assert w.controller._crm.assigned == [("42", 7, None)]
+    assert w.controller._crm.labels == [] and w.controller._crm.notes == []
+
+
+def test_transfer_response_and_side_effects_unchanged_without_team_directory() -> None:
+    """Flag off: the agent response is today's dict, byte for byte, and the
+    answer schedules no Chatwoot write."""
+    w = _World()
+    res = w.agent("transfer", {"call_sid": AGENT, "target_agent_id": 23})
+    assert res.content == b'{"state":"transferring","target_agent_id":23,"mode":"cold"}'
+    w.dial_status()
+    twiml, left, job = _run(w.controller.on_transfer_answer(CALLER, TARGET))
+    assert "<Conference" in twiml and left == [17] and job is None
+
+
+def test_run_job_without_job_or_crm_is_a_no_op() -> None:
+    from chatbot.features.chat.phone.hold_transfer import CallbackJob  # noqa: PLC0415
+
+    w = _team_world()
+    _run(w.controller.run_job(None))
+    assert w.controller._crm.assigned == []
+    job = CallbackJob("42", assignee_id=21, team_id=4, label="l2_callback", note="hi")
+    _run(w.controller.run_job(job))
+    assert w.controller._crm.assigned == [("42", 21, 4)]
+    assert w.controller._crm.labels == [("42", ["l2_callback"])]
+    assert w.controller._crm.notes == [("42", "hi")]

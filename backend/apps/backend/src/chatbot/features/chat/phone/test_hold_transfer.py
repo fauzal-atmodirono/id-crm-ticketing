@@ -2257,3 +2257,71 @@ def test_escalate_callback_when_nothing_can_be_checked_is_503() -> None:
         503,
         "Could not check the agent or team; try again",
     )
+
+
+@pytest.mark.parametrize("first", ["answer", "watchdog"])
+@pytest.mark.parametrize("mode", ["cold", "warm"])
+def test_call_state_watchdog_racing_a_late_answer_has_one_winner(mode: str, first: str) -> None:
+    """Minor 7 (permanent race guard): L1's poll runs the watchdog just as a
+    late answer arrives. Both read the same session before either writes;
+    `first` decides whose compare-and-set lands first. Exactly one acts, the
+    answering leg is never cancelled if it won, and the caller is moved
+    exactly once."""
+    import asyncio  # noqa: PLC0415
+
+    from chatbot.features.chat.phone.hold_transfer import _HANGUP  # noqa: PLC0415
+
+    w = _team_world()
+    _ring_team(w, mode=mode)
+    w.dial_status()
+    w.now += w.settings.phone_agent_ring_timeout_seconds + 16  # overdue
+    real_get, real_save = w.store.get, w.store.save
+    gate: dict[str, Any] = {"reads": 0}
+
+    async def gated_get(caller_sid: str) -> Any:
+        s = await real_get(caller_sid)
+        gate["reads"] += 1
+        if gate["reads"] <= 2:  # both first reads happen before any write
+            if gate["reads"] == 2:
+                gate["read"].set()
+            await gate["read"].wait()
+        return s
+
+    async def ordered_save(s: Any, dropped_legs: tuple[str, ...] = ()) -> bool:
+        lt = s.last_transfer or {}
+        who = {"answered": "answer", "unanswered": "watchdog"}.get(lt.get("outcome"))
+        if who is not None and who != first and not gate["saved"].is_set():
+            await gate["saved"].wait()  # the designated winner writes first
+        ok = await real_save(s, dropped_legs)
+        if who == first:
+            gate["saved"].set()
+        return ok
+
+    w.store.get = gated_get  # type: ignore[method-assign]
+    w.store.save = ordered_save  # type: ignore[method-assign]
+
+    async def race() -> list[Any]:
+        gate["read"], gate["saved"] = asyncio.Event(), asyncio.Event()
+        return list(
+            await asyncio.gather(
+                w.controller.call_state(17, AGENT),
+                w.controller.on_transfer_answer(CALLER, LEG_A),
+            )
+        )
+
+    (state, watchdog_job), (twiml, _left, answer_job) = asyncio.run(race())
+    assert len(w.twilio.twiml_for(CALLER)) == 1  # the caller is moved once
+    assert w.twilio.statuses_for(LEG_B) == ["canceled"]
+    s = _run(real_get(CALLER))
+    assert s is not None and s.transfer is None
+    if first == "answer":
+        assert "<Conference" in twiml and answer_job is not None and watchdog_job is None
+        assert w.twilio.statuses_for(LEG_A) == []  # the winner is never cancelled
+        assert s.owner_agent_id == 21 and s.last_transfer["outcome"] == "answered"
+        assert state["state"] == ("none" if mode == "cold" else "in_room")
+    else:
+        assert twiml == _HANGUP and answer_job is None
+        assert watchdog_job is not None and watchdog_job.team_id == 4
+        assert w.twilio.statuses_for(LEG_A) == ["canceled"]
+        assert s.owner_agent_id == 17 and s.last_transfer["outcome"] == "unanswered"
+        assert state["state"] == "in_room"

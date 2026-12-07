@@ -7,11 +7,13 @@ caller is on hold, so it must be fast; teams change rarely, so a short TTL
 with ``None`` (not ``[]``), and a single failed member lookup voids the whole
 read so a partial list is never cached and the next read retries instead
 of pinning an empty list for a minute. Teams with no members are hidden since
-ringing them can never connect.
+ringing them can never connect. The member lookups run concurrently, so a
+read costs two Chatwoot round trips however many teams there are.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -49,8 +51,10 @@ class TeamDirectory:
             if listed is None:
                 _log.warning("team_directory_teams_lookup_failed")
                 return []
-            for t in listed:
-                members = await self._crm.list_team_member_ids(t["id"])
+            all_members = await asyncio.gather(
+                *(self._crm.list_team_member_ids(t["id"]) for t in listed)
+            )
+            for t, members in zip(listed, all_members, strict=True):
                 if members is None:
                     # A partial list would be cached as if complete; skip caching.
                     _log.warning("team_directory_member_lookup_failed", team_id=t["id"])

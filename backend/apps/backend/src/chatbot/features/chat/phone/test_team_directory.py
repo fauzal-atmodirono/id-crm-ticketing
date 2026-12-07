@@ -88,3 +88,41 @@ async def test_none_member_lookup_returns_empty_and_is_not_cached() -> None:
     assert await d.teams() == []
     crm.none_for = set()
     assert len(await d.teams()) == 2
+
+
+class _SlowCrm(_Crm):
+    """Each member lookup takes `delay` seconds."""
+
+    def __init__(self, teams, members, delay, none_for=()):
+        super().__init__(teams, members)
+        self.delay, self.none_for = delay, set(none_for)
+
+    async def list_team_member_ids(self, team_id):
+        import asyncio  # noqa: PLC0415
+
+        await asyncio.sleep(self.delay)
+        return None if team_id in self.none_for else self._members.get(team_id, [])
+
+
+@pytest.mark.asyncio
+async def test_member_lookups_run_concurrently() -> None:
+    """Minor 5: N teams cost one Chatwoot round trip, not N."""
+    import time  # noqa: PLC0415
+
+    delay = 0.1
+    teams = [{"id": i, "name": f"T{i}"} for i in range(1, 5)]
+    crm = _SlowCrm(teams, {i: [i * 10] for i in range(1, 5)}, delay)
+    t0 = time.monotonic()
+    got = await TeamDirectory(crm).teams()
+    elapsed = time.monotonic() - t0
+    assert [t.id for t in got] == [1, 2, 3, 4]
+    assert elapsed < 2 * delay, elapsed  # sequential would be 4 x delay
+
+
+@pytest.mark.asyncio
+async def test_concurrent_member_lookup_none_still_voids_the_read() -> None:
+    crm = _SlowCrm([{"id": 1, "name": "A"}, {"id": 2, "name": "B"}], {1: [5], 2: [6]}, 0.01, [1])
+    d = TeamDirectory(crm)
+    assert await d.teams() == []
+    crm.none_for = set()
+    assert len(await d.teams()) == 2  # the failure was not cached

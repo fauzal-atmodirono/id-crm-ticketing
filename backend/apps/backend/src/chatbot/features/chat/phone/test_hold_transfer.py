@@ -1581,13 +1581,15 @@ def test_escalate_callback_to_team_while_held() -> None:
 
 
 def test_escalate_callback_names_fall_back_to_ids() -> None:
+    """Presence down: a target still known from the team directory is
+    accepted, and the names fall back to ids."""
     w = _team_world()
     w.presence.fetch_agents.side_effect = RuntimeError("chatwoot down")
-    _out, job = _run(w.controller.escalate_callback(17, AGENT, target_team_id=9))
-    assert job.note == "L2 callback requested by Agent #17 for Team #9."
-    _out, job = _run(w.controller.escalate_callback(17, AGENT, target_agent_id=99))
-    assert (job.assignee_id, job.team_id) == (99, None)
-    assert job.note == "L2 callback requested by Agent #17 for Agent #99."
+    _out, job = _run(w.controller.escalate_callback(17, AGENT, target_team_id=4))
+    assert job.note == "L2 callback requested by Agent #17 for L2 Support."
+    _out, job = _run(w.controller.escalate_callback(17, AGENT, target_agent_id=21))
+    assert (job.assignee_id, job.team_id) == (21, 4)
+    assert job.note == "L2 callback requested by Agent #17 for Agent #21."
 
 
 def test_escalate_callback_requires_conversation() -> None:
@@ -2223,3 +2225,35 @@ def test_transfer_conflict_cancels_legs_concurrently(monkeypatch: pytest.MonkeyP
     elapsed = time.monotonic() - t0
     assert sorted(ended) == [(LEG_A, True), (LEG_B, True)]
     assert elapsed < 1.75 * delay, elapsed  # sequential would be 2 x delay
+
+
+def test_escalate_callback_rejects_an_unknown_target() -> None:
+    """Minor 3: an id that is neither a team, a team member nor a known agent
+    is refused before any Chatwoot write is queued."""
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    w = _team_world()
+    for kwargs in ({"target_team_id": 9}, {"target_agent_id": 99}):
+        with pytest.raises(HoldTransferError) as e:
+            _run(w.controller.escalate_callback(17, AGENT, **kwargs))
+        assert (e.value.status_code, e.value.detail) == (422, "Unknown agent or team")
+    # A known agent in no team (presence list) is accepted.
+    out, _job = _run(w.controller.escalate_callback(17, AGENT, target_agent_id=31))
+    assert out == {"state": "escalated", "assignee_id": 31, "team_id": None}
+    assert w.twilio.updates == [] and w.store._sessions.docs == {}
+
+
+def test_escalate_callback_when_nothing_can_be_checked_is_503() -> None:
+    """Minor 3: with both lookups failed the target cannot be checked: a
+    retryable 503, not a claim that the id is unknown."""
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    w = _team_world()
+    w.presence.fetch_agents.side_effect = RuntimeError("chatwoot down")
+    w.controller._teams.result = []  # type: ignore[union-attr]
+    with pytest.raises(HoldTransferError) as e:
+        _run(w.controller.escalate_callback(17, AGENT, target_agent_id=21))
+    assert (e.value.status_code, e.value.detail) == (
+        503,
+        "Could not check the agent or team; try again",
+    )

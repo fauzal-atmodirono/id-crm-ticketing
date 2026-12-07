@@ -991,7 +991,9 @@ class HoldTransferController:
         """L1's "Escalate for callback": the job a no-answer would make,
         without ringing anyone. The call is untouched -- nothing rung, redirected or
         saved (a not-yet-converted call stays a plain `<Dial>` bridge). The
-        caller schedules `run_job` with the returned job."""
+        target must be a known team, team member or presence agent (422
+        "Unknown agent or team"; 503 if neither lookup answered). The caller
+        schedules `run_job` with the returned job."""
         if (target_agent_id is None) == (target_team_id is None):
             raise HoldTransferError(422, "Choose one agent or one team")
         if self._crm is None:
@@ -1000,6 +1002,19 @@ class HoldTransferController:
         if not s.conversation_id:
             raise HoldTransferError(409, "No conversation is linked to this call")
         reason = reason.strip()[:_REASON_MAX_CHARS]
+        # An agent request, not a Twilio webhook: resolve the names now so the
+        # response can say which team gets the callback, and refuse an id
+        # that is no team, team member or known agent.
+        names, teams = await self._lookup()
+        if not names and not teams:
+            raise HoldTransferError(503, "Could not check the agent or team; try again")
+        known = (
+            any(t.id == target_team_id for t in teams)
+            if target_team_id is not None
+            else target_agent_id in names or any(target_agent_id in t.member_ids for t in teams)
+        )
+        if not known:
+            raise HoldTransferError(422, "Unknown agent or team")
         job = CallbackJob(
             s.conversation_id,
             assignee_id=target_agent_id,
@@ -1009,9 +1024,7 @@ class HoldTransferController:
             from_agent_id=agent_id,
             note_tail="." + (f" Reason: {reason}" if reason else ""),
         )
-        # An agent request, not a Twilio webhook: resolve the names now so the
-        # response can say which team gets the callback.
-        job = _resolve_job(job, *await self._lookup())
+        job = _resolve_job(job, names, teams)
         # The reason is free text typed by L1: it goes to Chatwoot only.
         _log.info(
             "phone_call_escalated_for_callback",

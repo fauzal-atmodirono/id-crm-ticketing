@@ -304,7 +304,7 @@ class Device {{
 }}
 const calls = [];
 let caps = {{}}; let targetsReply = {{ agents: [] }}; let transferReply = {{}};
-let stateReplies = []; let escalateError = null;
+let stateReplies = []; let escalateError = null; let transferError = null;
 const fetchAgentVoiceToken = async () => ({{ token: 't' }});
 const sendSoftphoneHeartbeat = async () => ({{}});
 const unregisterSoftphone = async () => ({{}});
@@ -312,7 +312,11 @@ const fetchCallCapabilities = async () => caps;
 const holdCall = async sid => {{ calls.push(['hold', sid]); return {{ state: 'held' }}; }};
 const resumeCall = async sid => {{ calls.push(['resume', sid]); return {{ state: 'connected' }}; }};
 const fetchTransferTargets = async () => targetsReply;
-const transferCall = async (...a) => {{ calls.push(['transfer', ...a]); return transferReply; }};
+const transferCall = async (...a) => {{
+  calls.push(['transfer', ...a]);
+  if (transferError) throw transferError;
+  return transferReply;
+}};
 const escalateCallback = async (...a) => {{
   calls.push(['escalate', ...a]);
   if (escalateError) throw escalateError;
@@ -419,6 +423,30 @@ stateReplies = [{{ state: 'in_room', ringing_agent_ids: [], team_id: null,
   last_transfer: {{ outcome: 'unanswered', agent_id: null, at: 2 }} }}];
 await tick();
 eq(ctl.notice.value, {json.dumps(NOBODY_ANSWERED)}, 'missing callback key');
+""",
+    "transfer_error_syncs_from_call_state": f"""
+const {{ ctl }} = await start({ON});
+transferError = Object.assign(new Error('x'), {{ status: 502, detail: 'Could not ring that team' }});
+stateReplies = [{{ state: 'in_room', ringing_agent_ids: [], team_id: null, last_transfer: null }}];
+await ctl.transfer({{ targetTeamId: 7, name: 'L2 Support' }}, 'cold');
+eq(calls.filter(c => c[0] === 'state').length, 1, 'asked once');
+eq([ctl.held.value, ctl.transferring.value], [false, false], 'back with the caller');
+eq(ctl.error.value, 'That did not work. Please try again.', 'error kept');
+eq(polls().length, 0, 'no poll');
+// The caller stayed on hold: the panel shows held (so Resume), and polls.
+stateReplies = [{{ state: 'held', ringing_agent_ids: [], team_id: null, last_transfer: null }}];
+await ctl.transfer({{ targetTeamId: 7, name: 'L2 Support' }}, 'cold');
+eq(calls.filter(c => c[0] === 'state').length, 2, 'asked once more');
+eq([ctl.held.value, ctl.transferring.value], [true, false], 'held, Resume offered');
+eq(polls().length, 1, 'polling while held');
+""",
+    "flag_off_transfer_error_asks_nothing": f"""
+const {{ ctl }} = await start({OFF});
+transferError = new Error('x');
+await ctl.transfer(5, 'cold');
+eq(calls.filter(c => c[0] === 'state').length, 0, 'no state request');
+eq([ctl.held.value, ctl.transferring.value], [false, false], 'today');
+eq(polls().length, 0, 'no poll');
 """,
     "person_warm_answered_stays_connected": f"""
 const {{ ctl }} = await start({ON});

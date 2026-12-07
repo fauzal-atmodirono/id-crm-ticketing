@@ -997,10 +997,13 @@ def test_team_transfer_502_when_none_ring() -> None:
     with pytest.raises(HoldTransferError) as e:
         _ring_team(w)
     assert (e.value.status_code, e.value.detail) == (502, "Could not ring that team")
-    # Caller stays on hold with L1 still on the line: Resume works.
-    assert w.store._sessions.docs[CALLER]["transfer"] is None
-    w.dial_status()
-    assert w.agent("resume", {"call_sid": AGENT}).status_code == 200
+    # I5: the refusal came after the transfer put the caller on hold, so the
+    # caller is put back in the room with L1 (as Resume would), not left on
+    # hold behind a panel with no Resume.
+    doc = w.store._sessions.docs[CALLER]
+    assert doc["transfer"] is None and doc["caller_state"] == "conference"
+    assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]
+    assert "<Conference" in w.dial_status().text
 
 
 def test_transfer_requires_exactly_one_target() -> None:
@@ -2134,3 +2137,89 @@ def test_flag_on_cas_loop_gives_up_after_three_seconds(monkeypatch: pytest.Monke
     assert _run(w.controller.on_transfer_answer(CALLER, LEG_A)) == (ht._HANGUP, [], None)
     assert ht._CAS_DEADLINE_SECONDS == 3.0
     assert coll.cas_calls == 3  # tries at t=1, 2, 3 s, then gives up
+
+
+def test_transfer_conflict_after_hold_puts_the_caller_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """I5: the session changed while the legs rang (409). The legs are
+    cancelled and the caller, put on hold by this transfer, is back in the
+    room with L1."""
+    w = _team_world()
+    w.agent("hold", {"call_sid": AGENT})
+    w.dial_status()
+    assert w.agent("resume", {"call_sid": AGENT}).status_code == 200
+    real_ring = w.controller._ring
+
+    async def ring_then_someone_writes(*a: Any, **k: Any) -> dict[str, int]:
+        out = await real_ring(*a, **k)
+        w.store._sessions.docs[CALLER]["version"] += 1  # a concurrent writer
+        return out
+
+    monkeypatch.setattr(w.controller, "_ring", ring_then_someone_writes)
+    moved = len(w.twilio.twiml_for(CALLER))
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    with pytest.raises(HoldTransferError) as e:
+        _ring_team(w)
+    assert e.value.status_code == 409
+    assert w.twilio.statuses_for(LEG_A) == ["canceled"]
+    assert w.twilio.statuses_for(LEG_B) == ["canceled"]
+    twiml = w.twilio.twiml_for(CALLER)
+    assert len(twiml) == moved + 2  # to hold by the transfer, then back
+    assert "<Conference" in twiml[-1]
+    doc = w.store._sessions.docs[CALLER]
+    assert doc["transfer"] is None and doc["caller_state"] == "conference"
+
+
+def test_refused_transfer_leaves_a_caller_l1_had_held_on_hold() -> None:
+    """I5: L1 had already put the caller on hold; the refused transfer did
+    not, so the caller stays on hold (Resume is still offered)."""
+    w = _team_world()
+    w.agent("hold", {"call_sid": AGENT})
+    w.dial_status()
+    w.twilio.fail_create = {"agent_21", "agent_22"}
+    moved = len(w.twilio.twiml_for(CALLER))
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    with pytest.raises(HoldTransferError) as e:
+        _ring_team(w)
+    assert e.value.status_code == 502
+    assert len(w.twilio.twiml_for(CALLER)) == moved
+    assert w.store._sessions.docs[CALLER]["caller_state"] == "held"
+
+
+def test_flag_off_refused_transfer_keeps_the_caller_on_hold() -> None:
+    """I5 regression guard: flag off, today's behaviour exactly -- the caller
+    stays on hold with L1, who can Resume."""
+    w = _World()
+    w.twilio.fail_create = {"agent_23"}
+    res = w.agent("transfer", {"call_sid": AGENT, "target_agent_id": 23})
+    assert res.status_code == 502
+    assert w.twilio.twiml_for(CALLER) == []
+    assert w.store._sessions.docs[CALLER]["caller_state"] == "held"
+    assert HOLD_URL in w.dial_status().text
+    assert w.agent("resume", {"call_sid": AGENT}).status_code == 200
+
+
+def test_transfer_conflict_cancels_legs_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Minor 4: the 409 path cancels every rung leg in one concurrent round."""
+    import time  # noqa: PLC0415
+
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    delay = 0.2
+    w = _team_world()
+    real_ring = w.controller._ring
+
+    async def ring_then_someone_writes(*a: Any, **k: Any) -> dict[str, int]:
+        out = await real_ring(*a, **k)
+        w.store._sessions.docs[CALLER]["version"] += 1
+        return out
+
+    monkeypatch.setattr(w.controller, "_ring", ring_then_someone_writes)
+    ended = _slow_end_calls(w, delay)
+    t0 = time.monotonic()
+    with pytest.raises(HoldTransferError):
+        _ring_team(w)
+    elapsed = time.monotonic() - t0
+    assert sorted(ended) == [(LEG_A, True), (LEG_B, True)]
+    assert elapsed < 1.75 * delay, elapsed  # sequential would be 2 x delay

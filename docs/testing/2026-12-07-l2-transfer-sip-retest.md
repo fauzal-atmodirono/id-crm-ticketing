@@ -31,6 +31,7 @@ Mark each row Pass or Fail. Note the call time so the logs can be found.
 | 5c | Repeat row 5 transferring to a colleague who is in no team (listed under "Other colleagues"), who does not answer. | Same return to L1. The panel says exactly "Nobody answered — you're back with the caller." No assignment, label or note is made; the case stays with L1. Log `phone_transfer_no_team_for_callback`. | |
 | 5d | Repeat row 5 on a call with no linked conversation. | Same return to L1. The panel says "Nobody answered — you're back with the caller." No assignment is made. Log `phone_transfer_no_conversation_for_callback`. | |
 | 6 | L1 transfers to "L2 Support" and presses Resume while it rings. | Every leg is cancelled. L1 is back with the caller. No callback label, note or assignment is made. | |
+| 6b | Observe only (it cannot be forced on demand; backend tests cover it): a transfer refused after the caller was put on hold, for example Twilio refusing every ring. | L1 sees an error. The caller is back with L1 (not left on hold music), and the panel shows the call as connected. If the caller could not be moved back, the panel shows the call as held and Resume works. | |
 | 7 | L1 uses "Escalate for callback" on an offline L2 member (then on the team row). | Conversation assigned to that member (or to the team, assignee cleared), `l2_callback` label and private note (with L1's reason, if typed). Call without a linked conversation gives 409 "No conversation is linked to this call". | |
 | 8 | The customer hangs up while on hold during a transfer. | Ringing legs stop and the session is removed. No callback is created (no label, note or assignment). Log `phone_held_call_caller_ended`. | |
 | 8b | L1 has already left (hung up) while L2 rings, and nobody answers. | The caller hears the apology and the call ends. The callback assignment (`l2_callback` label, private note, assignment) is still made. Log `phone_transfer_unanswered`. | |
@@ -72,6 +73,7 @@ Log events (from `hold_transfer.py` and `caller_context.py`):
 | `phone_transfer_assign_failed`, `phone_transfer_assign_incomplete`, `phone_transfer_label_failed`, `phone_transfer_note_failed` | Best-effort Chatwoot writes that failed (the call itself is unaffected) |
 | `phone_transfer_caller_return_failed`, `phone_transfer_caller_rejoin_failed` | Caller could not be returned to L1 |
 | `phone_held_call_caller_ended` | Caller hung up while held |
+| `phone_transfer_refusal_unhold_failed` / `phone_transfer_refusal_unhold_conflict` | A refused transfer could not put the caller back with L1; the caller stays on hold and Resume works |
 | `hold_transfer_webhook_signature_invalid` | Webhook URL does not match `TWILIO_WEBHOOK_BASE_URL` |
 
 If the watchdog fires often, a Twilio status callback is being lost: check the

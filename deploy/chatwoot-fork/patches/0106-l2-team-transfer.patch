@@ -25,7 +25,8 @@ connected).
 
 With it off the picker, every request body and the absence of any poll are
 exactly today's. Errors from call actions now carry `status` and `detail`;
-the message is unchanged.
+the message is unchanged. With it on, a refused transfer reads call/state
+once and shows held/transferring as the backend has them.
 
 diff --git a/app/javascript/dashboard/api/protonVoice.js b/app/javascript/dashboard/api/protonVoice.js
 index a309b76..ef80d08 100644
@@ -418,7 +419,7 @@ index 67e2561..124bdc5 100644
      muted.value = false;
      resetCallExtras();
      call = null;
-@@ -236,38 +276,178 @@ export function useProtonSoftphone() {
+@@ -236,38 +276,207 @@ export function useProtonSoftphone() {
      try {
        const caps = await fetchCallCapabilities();
        callExtras.canHoldTransfer.value = !!caps?.hold_transfer;
@@ -480,6 +481,11 @@ index 67e2561..124bdc5 100644
 +        callExtras.ringingLabel.value = ringingLabelFor(t, res.target_agent_ids);
 +        startStatePoll();
 +      }
++    } else if (callExtras.teamTransfer.value && call && callExtras.error.value) {
++      // A refused transfer may have put the caller on hold first (the
++      // backend then tries to put them back with L1). Ask once and show
++      // what it says, so the panel never shows "Hold" with no Resume.
++      await syncCallStateOnce();
 +    }
 +  };
 +
@@ -567,6 +573,30 @@ index 67e2561..124bdc5 100644
 +    callExtras.transferring.value = false;
 +    callExtras.ringingLabel.value = '';
 +    ringingTarget = null;
++  }
++
++  // After a refused transfer: one read, then held/transferring as the
++  // backend has them (held or ringing keeps the poll going, as Hold does).
++  async function syncCallStateOnce() {
++    const sid = callSid();
++    let res = null;
++    try {
++      res = await fetchCallState(sid);
++    } catch {
++      return; // unknown: leave the panel as it is
++    }
++    if (!res || !call || callSid() !== sid || callExtras.busy.value) return;
++    if (res.state === 'held' || res.state === 'transferring') {
++      callExtras.held.value = true;
++      callExtras.transferring.value = res.state === 'transferring';
++      startStatePoll();
++    } else if (res.state === 'in_room') {
++      stopStatePoll();
++      callExtras.held.value = false;
++      callExtras.transferring.value = false;
++      callExtras.ringingLabel.value = '';
++      ringingTarget = null;
++    }
 +  }
 +
 +  async function pollCallState() {

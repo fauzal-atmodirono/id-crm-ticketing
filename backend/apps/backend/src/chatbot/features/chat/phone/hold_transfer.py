@@ -790,12 +790,19 @@ class HoldTransferController:
         if self._teams is not None and target_agent_id is not None:
             callback_team = await self._first_team_of(target_agent_id)
 
+        # Whether THIS transfer put the caller on hold (vs. L1's own Hold).
+        put_on_hold = new or s.caller_state == "conference"
         if new:
             await self._convert(s, call_sid)
         elif s.caller_state == "conference":
             await self._caller_to_hold(s)
 
-        targets = await self._ring(s, agent_id, to_ring, target_team_id, from_)
+        try:
+            targets = await self._ring(s, agent_id, to_ring, target_team_id, from_)
+        except HoldTransferError:
+            if put_on_hold:
+                await self._back_in_room_after_refusal(s.caller_sid)
+            raise
         transfer: dict[str, Any] = {
             "kind": "team" if target_team_id is not None else "agent",
             "targets": targets,
@@ -814,8 +821,10 @@ class HoldTransferController:
                 transfer["callback_team_id"] = callback_team
         s.transfer = transfer
         if not await self._store.save(s):
-            for leg in targets:
-                await self._cc.end_call(leg, ringing=True)
+            # Concurrently: a team ring may have many legs.
+            await asyncio.gather(*(self._cc.end_call(leg, ringing=True) for leg in targets))
+            if put_on_hold:
+                await self._back_in_room_after_refusal(s.caller_sid)
             raise _conflict()
         _log.info(
             "phone_call_transfer_ringing",
@@ -838,6 +847,28 @@ class HoldTransferController:
         if target_agent_id is not None:
             out["target_agent_id"] = target_agent_id
         return out
+
+    async def _back_in_room_after_refusal(self, caller_sid: str) -> None:
+        """Flag on: a transfer refused after it put the caller on hold (no
+        ring accepted, or a 409 on the final write) puts them back with L1,
+        as Resume does -- otherwise L1's panel shows "Hold" with no Resume.
+        Re-reads, so a 409's newer state is respected: nothing happens if the
+        caller is no longer held, a transfer rings, or nobody is left in the
+        room. Best-effort: on any miss the caller stays on hold (the hold
+        loop and Resume still work). Flag off: today's behaviour, untouched."""
+        if self._teams is None:
+            return
+        s = await self._store.get(caller_sid)
+        if s is None or s.transfer or s.caller_state != "held" or not s.legs:
+            return
+        self._mark_in_room(s)
+        if not await self._store.save(s):
+            _log.info("phone_transfer_refusal_unhold_conflict", caller_sid=caller_sid)
+            return
+        if not await self._cc.redirect(s.caller_sid, self._room_twiml(s)):
+            s.caller_state = "held"
+            await self._store.save(s)
+            _log.error("phone_transfer_refusal_unhold_failed", caller_sid=caller_sid)
 
     def _check_transfer_request(
         self, agent_id: int, target_agent_id: int | None, mode: str, target_team_id: int | None

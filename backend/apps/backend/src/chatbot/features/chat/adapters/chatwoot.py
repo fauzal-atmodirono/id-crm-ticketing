@@ -955,6 +955,58 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             {"content": text, "message_type": "outgoing", "private": True},
         )
 
+    async def list_teams(self) -> list[dict[str, Any]]:
+        """Chatwoot teams as ``[{"id", "name"}]``. Fail-open: ``[]`` on any error."""
+        try:
+            data = await self._request("GET", "/teams")
+            if not isinstance(data, list):
+                return []
+            return [
+                {"id": t["id"], "name": str(t.get("name") or "")}
+                for t in data
+                if isinstance(t, dict) and isinstance(t.get("id"), int)
+            ]
+        except Exception as e:  # noqa: BLE001 - fail-open by contract
+            _log.warning("chatwoot_list_teams_failed", error=str(e))
+            return []
+
+    async def list_team_member_ids(self, team_id: int) -> list[int]:
+        """User ids on a team. Fail-open: ``[]`` on any error."""
+        try:
+            data = await self._request("GET", f"/teams/{team_id}/team_members")
+            if not isinstance(data, list):
+                return []
+            return [u["id"] for u in data if isinstance(u, dict) and isinstance(u.get("id"), int)]
+        except Exception as e:  # noqa: BLE001 - fail-open by contract
+            _log.warning("chatwoot_list_team_members_failed", team_id=team_id, error=str(e))
+            return []
+
+    async def assign_conversation(
+        self, conversation_id: str, *, assignee_id: int | None, team_id: int | None
+    ) -> bool:
+        """Assign a conversation to a team and/or agent. Best-effort: never raises.
+
+        The team goes first, then the assignee, as two POSTs: with a team and
+        ``assignee_id=None`` the second POST sends ``{"assignee_id": null}`` to
+        clear any previous assignee. Returns True only if every POST succeeded.
+        """
+        path = f"/conversations/{conversation_id}/assignments"
+        try:
+            ok = True
+            if team_id is not None:
+                ok = (await self._request("POST", path, {"team_id": team_id})) is not None
+            if team_id is not None or assignee_id is not None:
+                res = await self._request("POST", path, {"assignee_id": assignee_id})
+                ok = ok and res is not None
+            return ok
+        except Exception as e:  # noqa: BLE001 - fail-open by contract
+            _log.warning("chatwoot_assign_conversation_failed", error=str(e))
+            return False
+
+    async def add_labels(self, conversation_id: str, labels: list[str]) -> None:
+        """Union ``labels`` into the conversation's set (never replaces)."""
+        await self._post_labels_union(conversation_id, labels)
+
     def _pause_client(self) -> firestore.Client:
         # ONE client reused across pause reads/writes: the AI activity monitor
         # checks many sessions per refresh, and a client per call is a

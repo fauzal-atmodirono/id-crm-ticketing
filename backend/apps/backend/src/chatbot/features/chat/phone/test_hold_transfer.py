@@ -808,3 +808,15 @@ def test_dial_status_hook_times_out_and_fails_open(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(w.controller, "caller_twiml_after_dial", _slow)
     res = w.dial_status()
     assert "<Hangup/>" in res.text and "<never/>" not in res.text
+
+
+def test_l2_callback_label_rejects_escalate() -> None:
+    assert Settings(_env_file=None).phone_l2_callback_label == "l2_callback"
+    with pytest.raises(ValueError, match="PHONE_L2_CALLBACK_LABEL"):
+        Settings(_env_file=None, phone_l2_callback_label=" Escalate ")
+
+
+def test_team_transfer_requires_hold_transfer() -> None:
+    assert Settings(_env_file=None).phone_team_transfer_enabled is False
+    with pytest.raises(ValueError, match="PHONE_TEAM_TRANSFER_ENABLED"):
+        Settings(_env_file=None, phone_team_transfer_enabled=True)

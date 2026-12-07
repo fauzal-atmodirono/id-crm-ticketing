@@ -702,6 +702,14 @@ class Settings(BaseSettings):
     # The call moves into a Twilio Conference only when an agent first presses
     # Hold or Transfer -- see features/chat/phone/hold_transfer.py.
     phone_hold_transfer_enabled: bool = False
+    # L1 -> L2 team transfer: an agent on a live call can ring a whole Chatwoot
+    # team (e.g. "L2 Support"). Default off -> every response and side effect
+    # is unchanged. DEPENDS ON phone_hold_transfer_enabled (validator below).
+    phone_team_transfer_enabled: bool = False
+    # Label stamped on a conversation when nobody on the chosen team answers
+    # (a callback is owed). Must NOT be "escalate": that label triggers the
+    # email escalation flow (validator below).
+    phone_l2_callback_label: str = "l2_callback"
     # What the caller hears on hold, looped. Placeholder: a Twilio-hosted
     # public hold track until Proton supplies its own recording (an https
     # mp3/wav Twilio can fetch). Blank = silence.
@@ -1803,6 +1811,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 "PHONE_HOLD_TRANSFER_ENABLED requires PHONE_AGENT_SOFTPHONE_ENABLED=true: "
                 "hold and transfer act on a call an agent answered in the softphone."
+            )
+        if self.phone_l2_callback_label.strip().lower() == "escalate":
+            raise ValueError(
+                "PHONE_L2_CALLBACK_LABEL must not be 'escalate': that label triggers "
+                "the email escalation flow."
+            )
+        if self.phone_team_transfer_enabled and not self.phone_hold_transfer_enabled:
+            raise ValueError(
+                "PHONE_TEAM_TRANSFER_ENABLED requires PHONE_HOLD_TRANSFER_ENABLED=true: "
+                "team transfer extends the hold/transfer controls."
             )
         if self.phone_agent_softphone_enabled and not self.phone_handoff_enabled:
             raise ValueError(

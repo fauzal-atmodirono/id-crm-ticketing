@@ -330,8 +330,16 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         )
 
     async def _request(
-        self, method: str, path: str, payload: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        null_ok: bool = False,
     ) -> dict[str, Any] | None:
+        """The JSON body, ``{}`` for an empty one, None on any failure.
+        ``null_ok``: a 2xx whose body is JSON ``null`` (Chatwoot's answer to
+        ``{"assignee_id": null}``) is ``{}`` too, not the failure None."""
         if not self._settings.chatwoot_enabled:
             _log.info("chatwoot_disabled_skipping_request", path=path)
             return None
@@ -351,7 +359,8 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             async with httpx.AsyncClient() as client:
                 res = await client.request(method, url, json=payload, headers=headers, timeout=10.0)
                 res.raise_for_status()
-                return res.json() if res.content else {}
+                body = res.json() if res.content else {}
+                return {} if body is None and null_ok else body
         except Exception as e:
             _log.error("chatwoot_request_failed", method=method, path=path, error=str(e))
             return None
@@ -1008,10 +1017,13 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         try:
             ok = True
             if team_id is not None:
-                ok = (await self._request("POST", path, {"team_id": team_id})) is not None
+                res = await self._request("POST", path, {"team_id": team_id}, null_ok=True)
+                ok = res is not None
             # The assignee POST is still attempted when the team POST failed.
             if team_id is not None or assignee_id is not None:
-                res = await self._request("POST", path, {"assignee_id": assignee_id})
+                res = await self._request(
+                    "POST", path, {"assignee_id": assignee_id}, null_ok=True
+                )
                 ok = ok and res is not None
             return ok
         except Exception as e:  # noqa: BLE001 - fail-open by contract

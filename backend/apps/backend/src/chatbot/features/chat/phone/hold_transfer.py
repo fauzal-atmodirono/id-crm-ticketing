@@ -66,7 +66,12 @@ caller is moved back into the room with them (if that redirect fails, the
 next hold segment's `hold/next` sees `conference` and brings them in), else
 today's apology + hang-up. Only then -- and only if at least one leg really
 went unanswered -- a callback `CallbackJob` is made (team: the team, assignee
-cleared; agent: that agent and their first team), run in the background.
+cleared; agent: that agent and their first team), run in the background. A
+callback needs a team: an agent target in no team is not L2, so its no-answer
+makes no job (the case stays where it is). The agent's first team is looked
+up by `transfer()` -- an agent request -- and kept in the transfer record as
+`callback_team_id`, so no Twilio webhook ever waits on Chatwoot for it.
+`last_transfer.callback` (flag on) says whether a job was really made.
 Any other end of a listed leg (`completed`: e.g. an answer that gave up and
 hung up; `canceled`, unexpected since our own cancels clear `targets` first)
 ends that leg the same way but is not a no-answer: if no leg really went
@@ -83,8 +88,8 @@ WATCHDOG recovers it: the ring is stamped `rung_at`, and once ring timeout +
 `_WATCHDOG_GRACE_SECONDS` have passed with legs still listed, the next hold
 segment (`hold/next`) or L1's panel poll (`call_state`) cancels the rest and
 finishes the transfer as unanswered -- CAS-guarded, so exactly once. Callback
-names (and an agent target's team) are looked up by `run_job` in the
-background, never inside a Twilio webhook.
+names are looked up by `run_job` in the background, never inside a Twilio
+webhook.
 
 Resume is L1 cancelling the transfer: every leg is cancelled and no job is
 made. "Escalate for callback" makes the same kind of job without ringing,
@@ -247,12 +252,13 @@ class CallSession:
     # While ringing: {"kind": "agent"|"team", "targets": {leg_sid: agent_id},
     # "team_id", "mode", "from_agent_id", "no_answer"?: True once a leg ended
     # no-answer/busy/failed, "rung_at"?: epoch, flag on only (the watchdog's
-    # clock)} -- an agent ring also keeps the legacy
+    # clock), "callback_team_id"?: an agent ring's first team or None, flag on
+    # only} -- an agent ring also keeps the legacy
     # {target_agent_id, target_leg_sid} so a rollback to the previous code can
     # still finish it. Read it through `transfer_legs()`.
     transfer: dict[str, Any] | None = None
     # {"outcome": "answered"|"unanswered"|"canceled", "agent_id": int|None,
-    #  "at": epoch}
+    #  "at": epoch, "callback"?: bool (flag on: a callback job was made)}
     last_transfer: dict[str, Any] | None = None
     held_since: float = 0.0  # epoch seconds the caller was last put on hold
     caller_moved_at: float = 0.0  # epoch seconds of our last caller redirect
@@ -774,6 +780,12 @@ class HoldTransferController:
         )
         if not from_:
             raise HoldTransferError(503, "No caller id configured for transfers")
+        # Flag on, agent ring: their first team, read now (an agent request)
+        # so the no-answer webhook never waits on Chatwoot. None = no team =
+        # no callback if nobody answers.
+        callback_team: int | None = None
+        if self._teams is not None and target_agent_id is not None:
+            callback_team = await self._first_team_of(target_agent_id)
 
         if new:
             await self._convert(s, call_sid)
@@ -795,6 +807,8 @@ class HoldTransferController:
             transfer["target_leg_sid"] = leg
         if self._teams is not None:
             transfer["rung_at"] = self._clock()  # the watchdog's clock (flag on)
+            if target_team_id is None:
+                transfer["callback_team_id"] = callback_team
         s.transfer = transfer
         if not await self._store.save(s):
             for leg in targets:
@@ -834,6 +848,18 @@ class HoldTransferController:
             raise HoldTransferError(404, "Team transfer is disabled")
         if target_agent_id == agent_id:
             raise HoldTransferError(422, "Cannot transfer to yourself")
+
+    async def _first_team_of(self, agent_id: int) -> int | None:
+        """The first team (directory order, as `_resolve_job` picks it) that
+        `agent_id` belongs to, or None. Bounded; any failure is None."""
+        if self._teams is None:
+            return None
+        try:
+            teams = await asyncio.wait_for(self._teams.teams(), timeout=_LOOKUP_TIMEOUT_SECONDS)
+        except Exception as e:  # noqa: BLE001 - fail-open: the transfer still rings
+            _log.warning("phone_transfer_team_lookup_failed", error_type=type(e).__name__)
+            return None
+        return next((int(t.id) for t in teams if agent_id in t.member_ids), None)
 
     async def _who_to_ring(
         self,
@@ -1157,6 +1183,8 @@ class HoldTransferController:
         s.owner_agent_id = target
         s.transfer = None
         s.last_transfer = {"outcome": "answered", "agent_id": target, "at": self._clock()}
+        if self._teams is not None:
+            s.last_transfer["callback"] = False
         self._mark_in_room(s)
         dropped: tuple[str, ...] = ()
         if t.get("mode") == "cold":
@@ -1252,7 +1280,11 @@ class HoldTransferController:
         the caller's own webhook (hold/next) returns the TwiML instead of a
         REST redirect. Returns the job, None, or _RETRY."""
         s.transfer = None
+        job = self._callback_job(s, t, outcome)
         s.last_transfer = {"outcome": outcome, "agent_id": None, "at": self._clock()}
+        if self._teams is not None:
+            # What L1's panel says: "assigned to L2" only if a job was made.
+            s.last_transfer["callback"] = job is not None
         back = bool(s.legs) and self._teams is not None and s.caller_state == "held"
         if back:
             self._mark_in_room(s)
@@ -1266,7 +1298,7 @@ class HoldTransferController:
         await asyncio.gather(*(self._cc.end_call(leg, ringing=True) for leg in cancel), *moves)
         if not s.legs:
             await self._store.delete(s)
-        return self._callback_job(s, t, outcome)
+        return job
 
     async def _return_caller(self, s: CallSession) -> None:
         if not await self._cc.redirect(s.caller_sid, self._room_twiml(s)):
@@ -1277,18 +1309,26 @@ class HoldTransferController:
     def _callback_job(self, s: CallSession, t: dict[str, Any], outcome: str) -> CallbackJob | None:
         """The no-answer callback, still to resolve (names are looked up by
         `run_job`, off the webhook). Team ring: the team, assignee cleared.
-        Agent ring: that agent (their team is found when resolving)."""
+        Agent ring: that agent and the first team `transfer()` recorded for
+        them. No team (an agent in none, a failed lookup, or a session from
+        before `callback_team_id`) = not L2 = no job."""
         if outcome != "unanswered" or self._crm is None:
             return None
         if not s.conversation_id:
             _log.info("phone_transfer_no_conversation_for_callback", caller_sid=s.caller_sid)
             return None
-        team = t.get("team_id") if t.get("kind") == "team" else None
-        agent = None if team is not None else next(iter(transfer_legs(t).values()), None)
+        if t.get("kind") == "team":
+            team, agent = t.get("team_id"), None
+        else:
+            team = t.get("callback_team_id")
+            agent = next(iter(transfer_legs(t).values()), None)
+        if team is None:
+            _log.info("phone_transfer_no_team_for_callback", caller_sid=s.caller_sid)
+            return None
         return CallbackJob(
             s.conversation_id,
             assignee_id=agent,
-            team_id=team,
+            team_id=int(team),
             label=self._settings.phone_l2_callback_label,
             note=None,
             from_agent_id=int(t["from_agent_id"]),

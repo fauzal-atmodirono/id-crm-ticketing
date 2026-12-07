@@ -26,8 +26,10 @@ Mark each row Pass or Fail. Note the call time so the logs can be found.
 | 2 | L1 holds, then transfers to a named agent (L2-A). L2-A answers. | L2-A is connected to the caller. Conversation is reassigned to L2-A. Log `phone_call_transferred`. | |
 | 3 | L1 transfers to "L2 Support"; only L2-A answers. | Both members ring; first answer wins, the other leg is cancelled. Conversation reassigned to L2-A. | |
 | 4 | L1 transfers to "L2 Support"; L2-A and L2-B answer at the same moment. | One member gets the caller, the other leg is cancelled and not connected. Conversation is assigned to whoever won. No duplicate or stuck legs. | |
-| 5 | L1 transfers to "L2 Support"; nobody answers. | Caller returns to L1 on its own within about T + a few seconds (up to T + 15 s is acceptable, the watchdog). Conversation gets label `l2_callback`, a private note, and is assigned to the team with no assignee. Log `phone_transfer_unanswered`. | |
-| 5b | Repeat row 5 transferring to a single named agent who does not answer. | Same return to L1. Conversation assigned to that person and their first team, with `l2_callback` label and note. | |
+| 5 | L1 transfers to "L2 Support"; nobody answers. | Caller returns to L1 on its own within about T + a few seconds (up to T + 15 s is acceptable, the watchdog). L1's panel says "L2 didn't answer — you're back with the caller. Case assigned to L2 for a callback." Conversation gets label `l2_callback`, a private note, and is assigned to the team with no assignee. Log `phone_transfer_unanswered`. | |
+| 5b | Repeat row 5 transferring to a single named agent (a member of a team) who does not answer. | Same return to L1 and the same panel text. Conversation assigned to that person and their first team, with `l2_callback` label and note. | |
+| 5c | Repeat row 5 transferring to a colleague who is in no team (listed under "Other colleagues"), who does not answer. | Same return to L1. The panel says exactly "Nobody answered — you're back with the caller." No assignment, label or note is made; the case stays with L1. Log `phone_transfer_no_team_for_callback`. | |
+| 5d | Repeat row 5 on a call with no linked conversation. | Same return to L1. The panel says "Nobody answered — you're back with the caller." No assignment is made. Log `phone_transfer_no_conversation_for_callback`. | |
 | 6 | L1 transfers to "L2 Support" and presses Resume while it rings. | Every leg is cancelled. L1 is back with the caller. No callback label, note or assignment is made. | |
 | 7 | L1 uses "Escalate for callback" on an offline L2 member (then on the team row). | Conversation assigned to that member (or to the team, assignee cleared), `l2_callback` label and private note (with L1's reason, if typed). Call without a linked conversation gives 409 "No conversation is linked to this call". | |
 | 8 | The customer hangs up while on hold during a transfer. | Ringing legs stop and the session is removed. No callback is created (no label, note or assignment). Log `phone_held_call_caller_ended`. | |
@@ -60,7 +62,9 @@ Log events (from `hold_transfer.py` and `caller_context.py`):
 | `phone_call_transfer_ringing` | Legs started ringing |
 | `phone_call_transferred` | Someone answered |
 | `phone_transfer_leg_unanswered` | One leg ended no-answer, busy or failed |
-| `phone_transfer_unanswered` | Nobody answered; caller returned to L1, callback made |
+| `phone_transfer_unanswered` | Nobody answered; caller returned to L1 (a callback is made only for a team-linked target with a linked conversation) |
+| `phone_transfer_no_team_for_callback` | Nobody answered a colleague in no team; no callback made |
+| `phone_transfer_team_lookup_failed` | The target's team could not be read at transfer time; the transfer still rang, with no callback if nobody answers |
 | `phone_transfer_watchdog_expired` | A lost no-answer update was recovered (T + 15 s) |
 | `phone_transfer_answer_stale` | A late answer from a losing or cancelled leg, ignored |
 | `phone_transfer_ring_failed` | A leg could not be started |

@@ -16,7 +16,10 @@ says "Ringing {team} (n)…" / "Ringing {name}…" and polls call/state every
 2000 ms while a transfer rings or the caller is held, stopping on any other
 state, on Resume, on call end and on unmount. An unanswered transfer that
 put L1 back with the caller says "L2 didn't answer — you're back with the
-caller. Case assigned to L2 for a callback."; a canceled one clears quietly;
+caller. Case assigned to L2 for a callback." when the backend made the
+callback job (last_transfer.callback, true only for a team-linked target with
+a linked conversation), else "Nobody answered — you're back with the
+caller."; a canceled one clears quietly;
 an answered one behaves as today (cold: "Call transferred"; warm: L1 stays
 connected).
 
@@ -366,7 +369,7 @@ index 67e2561..124bdc5 100644
  }
  
  export function useProtonSoftphoneCallControls() {
-@@ -58,6 +70,24 @@ export function useProtonSoftphoneCallControls() {
+@@ -58,6 +70,25 @@ export function useProtonSoftphoneCallControls() {
  
  const HEARTBEAT_MS = 30000;
  
@@ -375,6 +378,7 @@ index 67e2561..124bdc5 100644
 +const STATE_POLL_MS = 2000;
 +const L2_UNANSWERED =
 +  "L2 didn't answer — you're back with the caller. Case assigned to L2 for a callback.";
++const NOBODY_ANSWERED = "Nobody answered — you're back with the caller.";
 +
 +// "Ringing L2 Support (3)…" for a team (how many legs still ring), "Ringing
 +// Ravi…" for one person; '' (today's text) when the picker gave no name.
@@ -391,7 +395,7 @@ index 67e2561..124bdc5 100644
  export function useProtonSoftphone() {
    const status = ref('idle'); // idle | registering | ready | ringing | in-call | error
    const incoming = ref(null); // { conversationId, from, reason, summary }
-@@ -68,6 +98,13 @@ export function useProtonSoftphone() {
+@@ -68,6 +99,13 @@ export function useProtonSoftphone() {
    let call = null;
    let heartbeatTimer = null;
    let elapsedTimer = null;
@@ -405,7 +409,7 @@ index 67e2561..124bdc5 100644
  
    function startElapsed() {
      elapsed.value = 0;
-@@ -137,6 +174,8 @@ export function useProtonSoftphone() {
+@@ -137,6 +175,8 @@ export function useProtonSoftphone() {
    // a misclick and leaves the agent unsure whether they missed something.
    function endWith(finalStatus) {
      stopElapsed();
@@ -414,7 +418,7 @@ index 67e2561..124bdc5 100644
      muted.value = false;
      resetCallExtras();
      call = null;
-@@ -236,38 +275,175 @@ export function useProtonSoftphone() {
+@@ -236,38 +276,178 @@ export function useProtonSoftphone() {
      try {
        const caps = await fetchCallCapabilities();
        callExtras.canHoldTransfer.value = !!caps?.hold_transfer;
@@ -553,8 +557,11 @@ index 67e2561..124bdc5 100644
 +    // Back with the caller. Only a transfer that was ringing in this panel
 +    // can have gone unanswered: an older outcome seen after a plain hold is
 +    // not news. `answered` (warm: L1 stays on) and `canceled` say nothing.
++    // "Assigned to L2" only when the backend really made the callback job
++    // (a team-linked target, a linked conversation); otherwise no claim.
 +    if (wasTransferring && res.last_transfer?.outcome === 'unanswered') {
-+      callExtras.notice.value = L2_UNANSWERED;
++      callExtras.notice.value =
++        res.last_transfer.callback === true ? L2_UNANSWERED : NOBODY_ANSWERED;
 +    }
 +    callExtras.held.value = false;
 +    callExtras.transferring.value = false;

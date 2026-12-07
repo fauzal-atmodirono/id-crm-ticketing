@@ -36,6 +36,7 @@ needs_node = pytest.mark.skipif(NODE is None, reason="node not installed")
 UNANSWERED = (
     "L2 didn't answer — you're back with the caller. Case assigned to L2 for a callback."
 )
+NOBODY_ANSWERED = "Nobody answered — you're back with the caller."
 
 
 def _build(patches: list[Path]) -> Path:
@@ -125,6 +126,9 @@ def test_exact_copy(tree):
     assert "`Ringing ${name} (${count})…`" in sp
     assert "`Ringing ${name}…`" in sp
     assert UNANSWERED in sp
+    assert NOBODY_ANSWERED in sp
+    # Final review I2: "assigned to L2" only when the backend made the job.
+    assert "res.last_transfer.callback === true" in sp
     assert "v-html" not in panel
 
 
@@ -388,7 +392,7 @@ eq(polls().length, 1, 'one poll');
 stateReplies = [
   {{ state: 'transferring', ringing_agent_ids: [3, 4], team_id: 7, last_transfer: null }},
   {{ state: 'in_room', ringing_agent_ids: [], team_id: null,
-     last_transfer: {{ outcome: 'unanswered', agent_id: null, at: 1 }} }},
+     last_transfer: {{ outcome: 'unanswered', agent_id: null, at: 1, callback: true }} }},
 ];
 await tick();
 eq(ctl.ringingLabel.value, 'Ringing L2 Support (2)…', 'live count');
@@ -398,6 +402,23 @@ eq(ctl.notice.value, {json.dumps(UNANSWERED)}, 'unanswered copy');
 eq([ctl.held.value, ctl.transferring.value], [false, false], 'cleared');
 eq(polls().length, 0, 'poll stopped');
 eq(calls.filter(c => c[0] === 'state').map(c => c[1]), [SID, SID], 'state asked with own sid');
+""",
+    "unanswered_without_callback_says_nobody_answered": f"""
+const {{ ctl }} = await start({ON});
+transferReply = {{ state: 'transferring', mode: 'cold', target_agent_ids: [31], team_id: null, target_agent_id: 31 }};
+await ctl.transfer({{ targetAgentId: 31, name: 'Chong' }}, 'cold');
+stateReplies = [{{ state: 'in_room', ringing_agent_ids: [], team_id: null,
+  last_transfer: {{ outcome: 'unanswered', agent_id: null, at: 1, callback: false }} }}];
+await tick();
+eq(ctl.notice.value, {json.dumps(NOBODY_ANSWERED)}, 'no job: no L2 claim');
+eq([ctl.held.value, ctl.transferring.value], [false, false], 'cleared');
+// A backend that does not report `callback` never claims an assignment.
+transferReply = {{ state: 'transferring', mode: 'cold', target_agent_ids: [3], team_id: 7 }};
+await ctl.transfer({{ targetTeamId: 7, name: 'L2 Support' }}, 'cold');
+stateReplies = [{{ state: 'in_room', ringing_agent_ids: [], team_id: null,
+  last_transfer: {{ outcome: 'unanswered', agent_id: null, at: 2 }} }}];
+await tick();
+eq(ctl.notice.value, {json.dumps(NOBODY_ANSWERED)}, 'missing callback key');
 """,
     "person_warm_answered_stays_connected": f"""
 const {{ ctl }} = await start({ON});

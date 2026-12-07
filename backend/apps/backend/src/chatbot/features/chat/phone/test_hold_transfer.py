@@ -1406,15 +1406,20 @@ def test_agent_ring_unanswered_assigns_that_agent() -> None:
     assert s is not None and s.transfer is None and s.caller_state == "conference"
 
 
-def test_agent_ring_unanswered_outside_any_team_has_no_team() -> None:
+def test_agent_ring_unanswered_outside_any_team_makes_no_callback() -> None:
+    """I2: a colleague in no team is not L2. Nobody answered: the caller is
+    back with L1, the case stays where it is (no reassignment, no label)."""
     w = _team_world()
     _run(w.controller.transfer(17, AGENT, 31))
+    assert w.store._sessions.docs[CALLER]["transfer"]["callback_team_id"] is None
     w.dial_status()
-    job = _status(w, TARGET, "busy")
-    assert job is not None and job.assignee_id == 31
-    assigned, _labels, notes = _ran(w, job)
-    assert assigned == [("42", 31, None)]
-    assert notes == [("42", "L2 callback requested by Aina for Chong (transfer not answered).")]
+    assert _status(w, TARGET, "busy") is None
+    assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]  # back with L1
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.last_transfer is not None
+    assert s.last_transfer["outcome"] == "unanswered" and s.last_transfer["callback"] is False
+    crm = w.controller._crm
+    assert crm.assigned == [] and crm.labels == [] and crm.notes == []
 
 
 def test_canceled_last_leg_returns_caller_without_callback() -> None:
@@ -1667,7 +1672,12 @@ def test_call_state_reports_transferring_then_unanswered() -> None:
     assert watchdog_job is None
     assert got["state"] == "in_room" and got["ringing_agent_ids"] == []
     assert got["team_id"] is None
-    assert got["last_transfer"] == {"outcome": "unanswered", "agent_id": None, "at": w.now}
+    assert got["last_transfer"] == {
+        "outcome": "unanswered",
+        "agent_id": None,
+        "at": w.now,
+        "callback": True,
+    }
     # Someone else's leg on this call.
     from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
 
@@ -2031,3 +2041,74 @@ def test_flag_off_transfer_keeps_a_plain_number_unchanged() -> None:
     w.agent("transfer", {"call_sid": AGENT, "target_agent_id": 23})
     (create,) = w.twilio.created
     assert _identity_and_query(create)[1]["caller"] == ["+60123456700"]
+
+
+def test_agent_ring_team_is_resolved_at_transfer_time() -> None:
+    """I2: the agent target's first team is looked up by the transfer request
+    (an agent request), so the no-answer webhook never calls Chatwoot."""
+    w = _team_world()
+    _run(w.controller.transfer(17, AGENT, 21))
+    assert w.store._sessions.docs[CALLER]["transfer"]["callback_team_id"] == 4
+    w.dial_status()
+    w.controller._teams.result = []  # type: ignore[union-attr]  # would find no team now
+    job = _status(w, LEG_A, "no-answer")
+    assert job is not None and (job.assignee_id, job.team_id) == (21, 4)
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.last_transfer is not None
+    assert s.last_transfer["callback"] is True
+
+
+def test_agent_ring_team_lookup_failure_rings_without_callback() -> None:
+    """I2: a failed team lookup never blocks the transfer; with no team known
+    a no-answer makes no callback."""
+    w = _team_world()
+
+    async def boom() -> list[Any]:
+        raise RuntimeError("chatwoot down")
+
+    w.controller._teams.teams = boom  # type: ignore[union-attr, method-assign]
+    res = _run(w.controller.transfer(17, AGENT, 21))
+    assert res["state"] == "transferring"
+    assert w.store._sessions.docs[CALLER]["transfer"]["callback_team_id"] is None
+    w.dial_status()
+    assert _status(w, LEG_A, "no-answer") is None
+
+
+def test_last_transfer_callback_flag() -> None:
+    """I2: `callback` is true only when a job was really made."""
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    _status(w, LEG_A, "no-answer")
+    assert _status(w, LEG_B, "no-answer") is not None
+    assert _run(w.store.get(CALLER)).last_transfer["callback"] is True
+    # No linked conversation: no job, so no callback.
+    w = _team_world()
+    w.log.found = None
+    _ring_team(w)
+    w.dial_status()
+    _status(w, LEG_A, "no-answer")
+    assert _status(w, LEG_B, "no-answer") is None
+    assert _run(w.store.get(CALLER)).last_transfer["callback"] is False
+    # Canceled, and answered: no callback either.
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    _status(w, LEG_A, "canceled")
+    _status(w, LEG_B, "canceled")
+    assert _run(w.store.get(CALLER)).last_transfer["callback"] is False
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    _run(w.controller.on_transfer_answer(CALLER, LEG_A))
+    assert _run(w.store.get(CALLER)).last_transfer["callback"] is False
+
+
+def test_flag_off_last_transfer_and_transfer_record_unchanged() -> None:
+    """I2 regression guard: flag off, no new keys are stored."""
+    w = _World()
+    _run(w.controller.transfer(17, AGENT, 23))
+    assert "callback_team_id" not in w.store._sessions.docs[CALLER]["transfer"]
+    w.dial_status()
+    _status(w, TARGET, "no-answer")
+    assert set(w.store._sessions.docs[CALLER]["last_transfer"]) == {"outcome", "agent_id", "at"}

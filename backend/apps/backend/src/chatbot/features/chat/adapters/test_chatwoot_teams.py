@@ -87,14 +87,30 @@ async def test_assign_conversation_assignee_only_single_post() -> None:
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_assign_conversation_team_and_assignee_two_posts() -> None:
+async def test_assign_conversation_person_first_then_team() -> None:
+    """Minor 2: with a person, the person is assigned first and the team
+    second. Team first would let Chatwoot's team auto-assign notify a random
+    member before the real assignee lands."""
     route = respx.post(f"{BASE}/conversations/55/assignments").mock(
         return_value=httpx.Response(200, json={})
     )
     assert await _adapter().assign_conversation("55", assignee_id=21, team_id=4) is True
     assert [json.loads(c.request.content) for c in route.calls] == [
-        {"team_id": 4},
         {"assignee_id": 21},
+        {"team_id": 4},
+    ]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_assign_conversation_team_post_still_made_when_person_post_fails() -> None:
+    route = respx.post(f"{BASE}/conversations/55/assignments").mock(
+        side_effect=[httpx.Response(500), httpx.Response(200, json={})]
+    )
+    assert await _adapter().assign_conversation("55", assignee_id=21, team_id=4) is False
+    assert [json.loads(c.request.content) for c in route.calls] == [
+        {"assignee_id": 21},
+        {"team_id": 4},
     ]
 
 

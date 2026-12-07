@@ -1007,25 +1007,36 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
     async def assign_conversation(
         self, conversation_id: str, *, assignee_id: int | None, team_id: int | None
     ) -> bool:
-        """Assign a conversation to a team and/or agent. Best-effort: never raises.
+        """Assign a conversation to an agent and/or a team. Best-effort: never raises.
 
-        The team goes first, then the assignee, as two POSTs: with a team and
-        ``assignee_id=None`` the second POST sends ``{"assignee_id": null}`` to
-        clear any previous assignee. Returns True only if every POST succeeded.
+        Up to two POSTs, in an order that keeps Chatwoot's team auto-assign
+        from picking (and notifying) a random member:
+
+        - a person (the answered flow, an agent callback, an escalation to a
+          person): the person FIRST, then the team. The team POST keeps an
+          assignee who is a member of the team.
+        - a team only (the team callback): the team first, then
+          ``{"assignee_id": null}`` to clear any assignee, auto-assigned or
+          previous.
+
+        Each POST is attempted even if the other failed. Returns True only if
+        every POST succeeded (a 2xx, whatever its body).
         """
         path = f"/conversations/{conversation_id}/assignments"
+
+        async def _post(body: dict[str, Any]) -> bool:
+            return (await self._request("POST", path, body, null_ok=True)) is not None
+
         try:
-            ok = True
-            if team_id is not None:
-                res = await self._request("POST", path, {"team_id": team_id}, null_ok=True)
-                ok = res is not None
-            # The assignee POST is still attempted when the team POST failed.
-            if team_id is not None or assignee_id is not None:
-                res = await self._request(
-                    "POST", path, {"assignee_id": assignee_id}, null_ok=True
-                )
-                ok = ok and res is not None
-            return ok
+            if assignee_id is not None:
+                ok = await _post({"assignee_id": assignee_id})
+                if team_id is not None:
+                    ok = await _post({"team_id": team_id}) and ok
+                return ok
+            if team_id is None:
+                return True
+            ok = await _post({"team_id": team_id})
+            return await _post({"assignee_id": None}) and ok
         except Exception as e:  # noqa: BLE001 - fail-open by contract
             _log.warning("chatwoot_assign_conversation_failed", error=str(e))
             return False

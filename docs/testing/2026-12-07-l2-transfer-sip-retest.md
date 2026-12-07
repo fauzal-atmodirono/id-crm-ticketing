@@ -30,7 +30,8 @@ Mark each row Pass or Fail. Note the call time so the logs can be found.
 | 5b | Repeat row 5 transferring to a single named agent who does not answer. | Same return to L1. Conversation assigned to that person and their first team, with `l2_callback` label and note. | |
 | 6 | L1 transfers to "L2 Support" and presses Resume while it rings. | Every leg is cancelled. L1 is back with the caller. No callback label, note or assignment is made. | |
 | 7 | L1 uses "Escalate for callback" on an offline L2 member (then on the team row). | Conversation assigned to that member (or to the team, assignee cleared), `l2_callback` label and private note (with L1's reason, if typed). Call without a linked conversation gives 409 "No conversation is linked to this call". | |
-| 8 | The caller hangs up while on hold during a transfer. | Ringing legs stop. No stuck session. If no member answered, the conversation still gets the callback assignment. Log `phone_held_call_caller_ended`. | |
+| 8 | The customer hangs up while on hold during a transfer. | Ringing legs stop and the session is removed. No callback is created (no label, note or assignment). Log `phone_held_call_caller_ended`. | |
+| 8b | L1 has already left (hung up) while L2 rings, and nobody answers. | The caller hears the apology and the call ends. The callback assignment (`l2_callback` label, private note, assignment) is still made. Log `phone_transfer_unanswered`. | |
 | 9 | A ringing leg is cut off (Twilio `canceled` or `completed`) with no member returning no-answer, busy or failed. | Caller returns to L1 with no callback assignment. | |
 | 10 | Flag check: set `PHONE_TEAM_TRANSFER_ENABLED=false` on the test tenant and open the picker. | Flat list of agents only, as before. | |
 

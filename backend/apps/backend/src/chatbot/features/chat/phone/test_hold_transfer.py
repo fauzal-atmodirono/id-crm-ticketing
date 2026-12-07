@@ -2112,3 +2112,25 @@ def test_flag_off_last_transfer_and_transfer_record_unchanged() -> None:
     w.dial_status()
     _status(w, TARGET, "no-answer")
     assert set(w.store._sessions.docs[CALLER]["last_transfer"]) == {"outcome", "agent_id", "at"}
+
+
+def test_flag_on_cas_loop_gives_up_after_three_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """I4: the answer webhook's worst case is the CAS deadline plus Twilio and
+    Firestore time, well under Twilio's 15 s: the deadline is 3 s."""
+    from types import SimpleNamespace as NS  # noqa: PLC0415
+
+    from chatbot.features.chat.phone import hold_transfer as ht  # noqa: PLC0415
+
+    w = _team_world()
+    coll = _ConflictingColl()
+    coll.docs = w.store._sessions.docs
+    w.store._sessions = coll
+    _ring_team(w)
+    w.dial_status()
+    ticks = iter(range(1000))  # each read of the clock = one more second
+    monkeypatch.setattr(ht, "time", NS(monotonic=lambda: float(next(ticks)), time=ht.time.time))
+    coll.conflict = True
+    coll.cas_calls = 0
+    assert _run(w.controller.on_transfer_answer(CALLER, LEG_A)) == (ht._HANGUP, [], None)
+    assert ht._CAS_DEADLINE_SECONDS == 3.0
+    assert coll.cas_calls == 3  # tries at t=1, 2, 3 s, then gives up

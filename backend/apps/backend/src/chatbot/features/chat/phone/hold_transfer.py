@@ -183,8 +183,11 @@ _ENDED = frozenset({"completed", "canceled", "failed", "busy", "no-answer"})
 _SILENT_SEGMENT_SECONDS = 60
 _WEBHOOK_RETRIES = 3
 # Flag on: CAS loops retry until this much time has passed, not a count (see
-# the module docstring). Flag off keeps _WEBHOOK_RETRIES exactly.
-_CAS_DEADLINE_SECONDS = 5.0
+# the module docstring). Flag off keeps _WEBHOOK_RETRIES exactly. 3 s keeps
+# the answer webhook's worst case (this deadline, plus the winner's Twilio
+# round -- end_call/redirect, up to ~5 s -- plus Firestore time) well under
+# Twilio's 15 s.
+_CAS_DEADLINE_SECONDS = 3.0
 _CAS_BACKOFF_SECONDS = (0.01, 0.05)  # jittered pause between attempts
 # A ring still listed this long after its timeout lost a status: recover it.
 _WATCHDOG_GRACE_SECONDS = 15

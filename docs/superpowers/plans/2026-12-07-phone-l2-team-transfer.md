@@ -332,7 +332,7 @@ def test_non_number_sip_or_client_stays_unknown(raw):
 - Create: `docs/testing/2026-12-07-l2-transfer-sip-retest.md`
 - Modify: this plan (tick the boxes)
 
-- [ ] **Step 1: Write the re-test document** from the spec's "Testing and go-live" section. It covers:
+- [x] **Step 1: Write the re-test document** from the spec's "Testing and go-live" section. It covers:
   - **Prerequisites:**
     - the trunk terminates into Twilio Programmable Voice with our voice webhook (not Elastic SIP Trunking to a PBX);
     - the webhook URL equals `TWILIO_WEBHOOK_BASE_URL`;
@@ -348,12 +348,12 @@ def test_non_number_sip_or_client_stays_unknown(raw):
     - escalate for callback to an offline member;
     - the caller hanging up while on hold during a transfer.
   - **Where to read** the logged `From` format and `phone_call_transfer_*` log lines.
-- [ ] **Step 2: Run the whole suites.**
+- [x] **Step 2: Run the whole suites.**
   - Backend: `GOOGLE_API_KEY=test-key-not-real uv run pytest -q`.
   - Agent: `cd agent && .venv/bin/python -m pytest -q`.
   - Fork: `cd deploy/chatwoot-fork && python3 -m pytest tests -q`.
 
   Expected: all pass.
-- [ ] **Step 3: Commit** with `docs(phone): L2 transfer go-live and SIP re-test`.
+- [x] **Step 3: Commit** with `docs(phone): L2 transfer go-live and SIP re-test`.
 
 The deploy to Proton (Cloud Build rc26, the env edit and `--recreate`) is the user's and happens after this plan.

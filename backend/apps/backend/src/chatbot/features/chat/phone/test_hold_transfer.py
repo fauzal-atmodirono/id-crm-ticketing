@@ -26,6 +26,7 @@ from chatbot.features.chat.phone.hold_transfer import (
     CallSessionStore,
     HoldTransferController,
     build_hold_transfer_webhooks_router,
+    transfer_legs,
 )
 from chatbot.features.chat.phone.softphone_router import build_softphone_router
 from chatbot.features.chat.phone.test_handoff import _client as _handoff_client
@@ -1296,3 +1297,375 @@ def test_team_ring_exception_is_logged_without_pii() -> None:
     (failed,) = [e for e in logs if e["event"] == "phone_transfer_ring_failed"]
     assert failed["agent_id"] == 22 and failed["error_type"] == "RuntimeError"
     assert "+60123456700" not in repr(failed)  # the caller number never reaches the log
+
+
+# --- Task 4: no answer -> back to L1 + callback; Resume; escalate; state ---
+
+
+def _status(w: _World, leg: str, status: str) -> Any:
+    return _run(w.controller.on_transfer_status(CALLER, leg, status))
+
+
+def _aisyah(w: _World) -> None:
+    """Asker 17 is called Aisyah in these tests (the note names L1)."""
+    w.presence.fetch_agents.return_value = [
+        AgentRecord(id=17, name="Aisyah", availability_status="online"),
+        *[a for a in w.presence.fetch_agents.return_value if a.id != 17],
+    ]
+
+
+def test_one_leg_unanswered_while_others_ring_does_nothing() -> None:
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    assert _status(w, LEG_A, "no-answer") is None
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.caller_state == "held" and s.last_transfer is None
+    assert s.transfer is not None and transfer_legs(s.transfer) == {LEG_B: 22}
+    assert w.twilio.twiml_for(CALLER) == []  # caller still on hold
+    # The other member can still answer.
+    twiml, _left, job = _run(w.controller.on_transfer_answer(CALLER, LEG_B))
+    assert "<Conference" in twiml and job is not None and job.assignee_id == 22
+
+
+def test_all_unanswered_returns_caller_to_l1_and_queues_callback() -> None:
+    from chatbot.features.chat.phone.hold_transfer import CallbackJob  # noqa: PLC0415
+
+    w = _team_world()
+    _aisyah(w)
+    _ring_team(w)
+    w.dial_status()
+    assert _status(w, LEG_A, "no-answer") is None
+    job = _status(w, LEG_B, "busy")
+    assert job == CallbackJob(
+        "42",
+        None,
+        4,
+        "l2_callback",
+        "L2 callback requested by Aisyah for L2 Support (transfer not answered).",
+    )
+    (twiml,) = w.twilio.twiml_for(CALLER)
+    assert "<Conference" in twiml and f"proton-{CALLER}" in twiml  # back with L1
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.transfer is None and s.caller_state == "conference"
+    assert s.legs == {AGENT: 17}
+    assert s.last_transfer is not None and s.last_transfer["outcome"] == "unanswered"
+    assert w.twilio.statuses_for(AGENT) == []  # L1 is never hung up
+    # A late status for a leg that already ended changes nothing.
+    assert _status(w, LEG_A, "no-answer") is None
+    assert len(w.twilio.twiml_for(CALLER)) == 1
+
+
+def test_unanswered_after_l1_left_apology_and_callback() -> None:
+    """Review Focus 2: L1 hung up while the team rang; nobody answered. The
+    caller hears the apology (never stranded) and the callback is queued."""
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    w.twilio_post(
+        f"/webhooks/phone/conference-status?caller_sid={CALLER}",
+        {"CallSid": AGENT, "StatusCallbackEvent": "participant-leave"},
+    )
+    assert w.twilio.twiml_for(CALLER) == []  # still waiting for the team
+    assert _status(w, LEG_A, "failed") is None
+    job = _status(w, LEG_B, "no-answer")
+    (twiml,) = w.twilio.twiml_for(CALLER)
+    assert "<Say" in twiml and "<Hangup/>" in twiml
+    assert CALLER not in w.store._sessions.docs
+    assert job is not None and (job.assignee_id, job.team_id) == (None, 4)
+    assert job.note == "L2 callback requested by Aina for L2 Support (transfer not answered)."
+
+
+def test_agent_ring_unanswered_assigns_that_agent() -> None:
+    from chatbot.features.chat.phone.hold_transfer import CallbackJob  # noqa: PLC0415
+
+    w = _team_world()
+    _run(w.controller.transfer(17, AGENT, 21))
+    w.dial_status()
+    job = _status(w, LEG_A, "no-answer")
+    assert job == CallbackJob(
+        "42",
+        21,
+        4,
+        "l2_callback",
+        "L2 callback requested by Aina for Dina (transfer not answered).",
+    )
+    assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.transfer is None and s.caller_state == "conference"
+
+
+def test_agent_ring_unanswered_outside_any_team_has_no_team() -> None:
+    w = _team_world()
+    _run(w.controller.transfer(17, AGENT, 31))
+    w.dial_status()
+    job = _status(w, TARGET, "busy")
+    assert job is not None and (job.assignee_id, job.team_id) == (31, None)
+    assert job.note == "L2 callback requested by Aina for Chong (transfer not answered)."
+
+
+def test_canceled_last_leg_returns_caller_without_callback() -> None:
+    """Ruling 1: only no-answer/busy/failed mean "nobody answered". A
+    `canceled` we did not cause still frees the caller, but makes no job."""
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    assert _status(w, LEG_A, "canceled") is None
+    assert _status(w, LEG_B, "canceled") is None
+    assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.transfer is None and s.caller_state == "conference"
+    assert s.last_transfer is not None and s.last_transfer["outcome"] == "canceled"
+    # One real no-answer among the ended legs is enough for the callback.
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    assert _status(w, LEG_A, "no-answer") is None
+    job = _status(w, LEG_B, "canceled")
+    assert job is not None and job.team_id == 4
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.last_transfer is not None
+    assert s.last_transfer["outcome"] == "unanswered"
+
+
+def test_canceled_last_leg_after_l1_left_still_apologises() -> None:
+    w = _team_world()
+    _run(w.controller.transfer(17, AGENT, 21))
+    w.dial_status()
+    w.twilio_post(
+        f"/webhooks/phone/conference-status?caller_sid={CALLER}",
+        {"CallSid": AGENT, "StatusCallbackEvent": "participant-leave"},
+    )
+    assert _status(w, LEG_A, "canceled") is None
+    (twiml,) = w.twilio.twiml_for(CALLER)
+    assert "<Say" in twiml and "<Hangup/>" in twiml
+    assert CALLER not in w.store._sessions.docs
+
+
+def test_all_legs_unanswered_at_once_returns_caller_exactly_once() -> None:
+    """Every leg shares one ring timeout, so their statuses arrive together.
+    The CAS serialises them: exactly one acts, once."""
+    import asyncio  # noqa: PLC0415
+
+    from chatbot.features.chat.phone.team_directory import Team  # noqa: PLC0415
+
+    w = _team_world()
+    members = tuple(range(40, 48))
+    w.controller._teams.result = [Team(4, "L2 Support", members)]  # type: ignore[union-attr]
+    w.registry.registered_ids.return_value = {17, *members}
+    w.presence.fetch_agents.return_value = [
+        AgentRecord(id=17, name="Aina", availability_status="online"),
+        *[AgentRecord(id=m, name=f"M{m}", availability_status="online") for m in members],
+    ]
+    w.twilio.sids_for = {f"agent_{m}": f"CA{m:032d}" for m in members}
+    _ring_team(w)
+    w.dial_status()
+
+    async def all_at_once() -> list[Any]:
+        return list(
+            await asyncio.gather(
+                *(
+                    w.controller.on_transfer_status(CALLER, f"CA{m:032d}", "no-answer")
+                    for m in members
+                )
+            )
+        )
+
+    jobs = [j for j in asyncio.run(all_at_once()) if j is not None]
+    assert len(jobs) == 1 and jobs[0].team_id == 4
+    assert len(w.twilio.twiml_for(CALLER)) == 1
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.transfer is None and s.caller_state == "conference"
+
+
+def test_status_webhook_schedules_the_callback_job() -> None:
+    w = _team_world()
+    _run(w.controller.transfer(17, AGENT, 21))
+    w.dial_status()
+    res = w.twilio_post(
+        f"/webhooks/phone/transfer/status?caller_sid={CALLER}",
+        {"CallSid": LEG_A, "CallStatus": "no-answer"},
+    )
+    assert res.status_code == 200
+    crm = w.controller._crm
+    assert crm.assigned == [("42", 21, 4)]
+    assert crm.labels == [("42", ["l2_callback"])]
+    assert crm.notes == [("42", "L2 callback requested by Aina for Dina (transfer not answered).")]
+
+
+def test_unanswered_without_conversation_makes_no_job() -> None:
+    w = _team_world()
+    w.log.found = None
+    _ring_team(w)
+    w.dial_status()
+    _status(w, LEG_A, "no-answer")
+    assert _status(w, LEG_B, "no-answer") is None
+    assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]  # never depends on it
+
+
+def test_unanswered_flag_off_keeps_caller_on_hold() -> None:
+    """Ruling 2: with no team directory the caller stays on hold with L1, as
+    today, and no job is made."""
+    w = _World()
+    _run(w.controller.transfer(17, AGENT, 23))
+    w.dial_status()
+    assert _status(w, TARGET, "no-answer") is None
+    assert w.twilio.twiml_for(CALLER) == []
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.transfer is None and s.caller_state == "held"
+
+
+def test_resume_cancels_all_legs_without_callback() -> None:
+    """Review Focus 3: Resume is L1 cancelling the transfer."""
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    assert _run(w.controller.resume(17, AGENT)) == {"state": "connected"}
+    assert w.twilio.statuses_for(LEG_A) == ["canceled"]
+    assert w.twilio.statuses_for(LEG_B) == ["canceled"]
+    moved = len(w.twilio.twiml_for(CALLER))
+    assert _status(w, LEG_A, "canceled") is None
+    assert _status(w, LEG_B, "canceled") is None
+    assert len(w.twilio.twiml_for(CALLER)) == moved  # no further redirect
+    assert w.controller._crm.assigned == []
+
+
+def test_escalate_callback_to_offline_member() -> None:
+    from chatbot.features.chat.phone.hold_transfer import CallbackJob  # noqa: PLC0415
+
+    w = _team_world()
+    out, job = _run(
+        w.controller.escalate_callback(17, AGENT, target_agent_id=23, reason="  brake noise  ")
+    )
+    assert out == {"state": "escalated", "assignee_id": 23, "team_id": 4}
+    assert job == CallbackJob(
+        "42", 23, 4, "l2_callback", "L2 callback requested by Aina for Badrul. Reason: brake noise"
+    )
+    # The call is untouched: nothing rung, nothing redirected, nothing saved.
+    assert w.twilio.created == [] and w.twilio.updates == []
+    assert w.store._sessions.docs == {} and w.store._legs.docs == {}
+
+
+def test_escalate_callback_to_team_while_held() -> None:
+    w = _team_world()
+    w.agent("hold", {"call_sid": AGENT})
+    w.dial_status()
+    before = dict(w.store._sessions.docs[CALLER])
+    n_updates = len(w.twilio.updates)
+    out, job = _run(w.controller.escalate_callback(17, AGENT, target_team_id=4, reason="x" * 300))
+    assert out == {"state": "escalated", "assignee_id": None, "team_id": 4}
+    assert job.note == "L2 callback requested by Aina for L2 Support. Reason: " + "x" * 200
+    assert w.store._sessions.docs[CALLER] == before
+    assert len(w.twilio.updates) == n_updates and w.twilio.created == []
+
+
+def test_escalate_callback_names_fall_back_to_ids() -> None:
+    w = _team_world()
+    w.presence.fetch_agents.side_effect = RuntimeError("chatwoot down")
+    _out, job = _run(w.controller.escalate_callback(17, AGENT, target_team_id=9))
+    assert job.note == "L2 callback requested by Agent #17 for Team #9."
+    _out, job = _run(w.controller.escalate_callback(17, AGENT, target_agent_id=99))
+    assert (job.assignee_id, job.team_id) == (99, None)
+    assert job.note == "L2 callback requested by Agent #17 for Agent #99."
+
+
+def test_escalate_callback_requires_conversation() -> None:
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    w = _team_world()
+    w.log.found = None
+    with pytest.raises(HoldTransferError) as e:
+        _run(w.controller.escalate_callback(17, AGENT, target_agent_id=23))
+    assert (e.value.status_code, e.value.detail) == (409, "No conversation is linked to this call")
+    assert w.twilio.updates == [] and w.store._sessions.docs == {}
+
+
+def test_escalate_callback_requires_one_target() -> None:
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    w = _team_world()
+    for kwargs in ({}, {"target_agent_id": 23, "target_team_id": 4}):
+        with pytest.raises(HoldTransferError) as e:
+            _run(w.controller.escalate_callback(17, AGENT, **kwargs))
+        assert (e.value.status_code, e.value.detail) == (422, "Choose one agent or one team")
+    assert w.twilio.updates == []
+
+
+def test_escalate_callback_disabled_without_crm() -> None:
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    w = _World()
+    with pytest.raises(HoldTransferError) as e:
+        _run(w.controller.escalate_callback(17, AGENT, target_agent_id=23))
+    assert (e.value.status_code, e.value.detail) == (404, "Team transfer is disabled")
+
+
+def test_escalate_callback_on_a_colleagues_call_is_refused() -> None:
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    w = _team_world()
+    with pytest.raises(HoldTransferError) as e:
+        _run(w.controller.escalate_callback(22, AGENT, target_agent_id=23))
+    assert e.value.status_code == 403
+
+
+def test_callback_job_swallows_chatwoot_failure() -> None:
+    """Review Focus 5: a Chatwoot failure is logged, the other writes still run,
+    and the background task returns normally."""
+    from structlog.testing import capture_logs  # noqa: PLC0415
+
+    from chatbot.features.chat.phone.hold_transfer import CallbackJob  # noqa: PLC0415
+
+    w = _team_world()
+    crm = w.controller._crm
+
+    async def boom(*_a: Any, **_k: Any) -> bool:
+        raise RuntimeError("chatwoot 500")
+
+    crm.assign_conversation = boom
+    job = CallbackJob("42", None, 4, "l2_callback", "note")
+    with capture_logs() as logs:
+        assert _run(w.controller.run_job(job)) is None
+    assert any(e["event"] == "phone_transfer_assign_failed" for e in logs)
+    assert crm.labels == [("42", ["l2_callback"])] and crm.notes == [("42", "note")]
+
+
+def test_call_state_reports_transferring_then_unanswered() -> None:
+    w = _team_world()
+    w.agent("hold", {"call_sid": AGENT})
+    w.dial_status()
+    assert _run(w.controller.call_state(17, AGENT)) == {
+        "state": "held",
+        "ringing_agent_ids": [],
+        "team_id": None,
+        "last_transfer": None,
+    }
+    _ring_team(w)
+    assert _run(w.controller.call_state(17, AGENT)) == {
+        "state": "transferring",
+        "ringing_agent_ids": [21, 22],
+        "team_id": 4,
+        "last_transfer": None,
+    }
+    _status(w, LEG_A, "no-answer")
+    assert _run(w.controller.call_state(17, AGENT))["ringing_agent_ids"] == [22]
+    _status(w, LEG_B, "no-answer")
+    got = _run(w.controller.call_state(17, AGENT))
+    assert got["state"] == "in_room" and got["ringing_agent_ids"] == []
+    assert got["team_id"] is None
+    assert got["last_transfer"] == {"outcome": "unanswered", "agent_id": None, "at": w.now}
+    # Someone else's leg on this call.
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    with pytest.raises(HoldTransferError) as e:
+        _run(w.controller.call_state(22, AGENT))
+    assert (e.value.status_code, e.value.detail) == (403, "Not your call")
+
+
+def test_call_state_none_for_unknown_leg() -> None:
+    w = _team_world()
+    assert _run(w.controller.call_state(17, AGENT)) == {"state": "none"}
+    assert _run(w.controller.call_state(17, "CA00000000000000000000000000000000")) == {
+        "state": "none"
+    }
+    assert w.twilio.updates == []

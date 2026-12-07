@@ -144,6 +144,7 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 
 from chatbot.features.chat.phone.agent_token import agent_identity
+from chatbot.features.chat.phone.caller_context import usable_caller_id
 from chatbot.features.chat.phone.twiml import (
     GOOGLE_VOICE_EN_US,
     GOOGLE_VOICE_MS_MY,
@@ -600,7 +601,10 @@ class HoldTransferController:
             legs={call_sid: agent_id},
             caller_state="held",
             conversation_id=str(conversation_id),
-            caller_from=str(leg.get("from") or ""),
+            # E.164 or "" (unknown caller, no `caller` parameter for L2), as
+            # the first handoff reads it: over SIP `From` is a SIP URI, which
+            # L2's pop-up card cannot look up.
+            caller_from=usable_caller_id(leg.get("from")) or "",
         )
         return s, True
 

@@ -1999,3 +1999,35 @@ def test_flag_off_keeps_three_cas_attempts() -> None:
     with pytest.raises(HoldTransferError) as e:
         _run(w.controller.resume(17, AGENT))
     assert e.value.status_code == 409 and coll.cas_calls == 1  # Resume: one try, as today
+
+
+# --- final review fix wave -------------------------------------------------
+
+
+def test_transfer_sends_a_sip_from_to_l2_as_a_number() -> None:
+    """I1: over SIP the agent leg's From is a SIP URI. L2's pop-up card only
+    takes a number, so the transfer carries the normalised caller id."""
+    w = _team_world()
+    w.twilio.legs[AGENT]["from_"] = "sip:+60123456701@trunk.example;transport=tls"
+    _ring_team(w)
+    for create in w.twilio.created:
+        assert _identity_and_query(create)[1]["caller"] == ["+60123456701"]
+    assert w.store._sessions.docs[CALLER]["caller_from"] == "+60123456701"
+
+
+def test_transfer_with_an_unusable_from_sends_no_caller() -> None:
+    """I1: a From that is not a number (anonymous SIP user) is today's unknown
+    caller: no `caller` parameter at all."""
+    w = _team_world()
+    w.twilio.legs[AGENT]["from_"] = "sip:anonymous@trunk.example"
+    _ring_team(w)
+    for create in w.twilio.created:
+        assert "caller" not in _identity_and_query(create)[1]
+
+
+def test_flag_off_transfer_keeps_a_plain_number_unchanged() -> None:
+    """I1 regression guard: flag off, an E.164 From reaches L2 as before."""
+    w = _World()
+    w.agent("transfer", {"call_sid": AGENT, "target_agent_id": 23})
+    (create,) = w.twilio.created
+    assert _identity_and_query(create)[1]["caller"] == ["+60123456700"]

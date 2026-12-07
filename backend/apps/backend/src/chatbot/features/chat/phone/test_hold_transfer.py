@@ -2325,3 +2325,21 @@ def test_call_state_watchdog_racing_a_late_answer_has_one_winner(mode: str, firs
         assert w.twilio.statuses_for(LEG_A) == ["canceled"]
         assert s.owner_agent_id == 17 and s.last_transfer["outcome"] == "unanswered"
         assert state["state"] == "in_room"
+
+
+def test_without_leg_keeps_the_rest_of_a_team_ring() -> None:
+    """Minor 8 regression guard: only a team ring (no legacy keys) can have
+    legs left after one ends; an agent ring has exactly one leg."""
+    from chatbot.features.chat.phone.hold_transfer import _without_leg  # noqa: PLC0415
+
+    t = {"kind": "team", "targets": {LEG_A: 21, LEG_B: 22, LEG_C: 23}, "team_id": 4}
+    assert _without_leg(t, {LEG_B: 22, LEG_C: 23}, no_answer=True) == {
+        "kind": "team",
+        "targets": {LEG_B: 22, LEG_C: 23},
+        "team_id": 4,
+        "no_answer": True,
+    }
+    w = _team_world()
+    _run(w.controller.transfer(17, AGENT, 21))
+    agent_ring = w.store._sessions.docs[CALLER]["transfer"]
+    assert len(agent_ring["targets"]) == 1 and "target_leg_sid" in agent_ring

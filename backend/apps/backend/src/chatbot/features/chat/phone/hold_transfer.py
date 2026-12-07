@@ -304,13 +304,13 @@ def transfer_legs(t: dict[str, Any] | None) -> dict[str, int]:
 
 
 def _without_leg(t: dict[str, Any], rest: dict[str, int], no_answer: bool) -> dict[str, Any]:
-    """`t` with only the `rest` legs still ringing. Legacy keys, if present,
-    keep naming a leg that still rings (rollback safety)."""
+    """`t` with only the `rest` legs (never empty) still ringing. Only a team
+    ring can have legs left after one ends, and a team ring never carries the
+    legacy single-target keys (an agent ring, the only shape with them, has
+    exactly one leg), so there are none to keep in step here."""
     out = {**t, "targets": dict(rest)}
     if no_answer:
         out["no_answer"] = True
-    if "target_leg_sid" in out and out["target_leg_sid"] not in rest:
-        out["target_leg_sid"], out["target_agent_id"] = next(iter(rest.items()))
     return out
 
 

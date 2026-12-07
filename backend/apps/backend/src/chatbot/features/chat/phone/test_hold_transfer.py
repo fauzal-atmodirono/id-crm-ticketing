@@ -1306,6 +1306,13 @@ def _status(w: _World, leg: str, status: str) -> Any:
     return _run(w.controller.on_transfer_status(CALLER, leg, status))
 
 
+def _ran(w: _World, job: Any) -> tuple[list[Any], list[Any], list[Any]]:
+    """Run `job` as the background task would; what Chatwoot received."""
+    _run(w.controller.run_job(job))
+    crm = w.controller._crm
+    return crm.assigned, crm.labels, crm.notes
+
+
 def _aisyah(w: _World) -> None:
     """Asker 17 is called Aisyah in these tests (the note names L1)."""
     w.presence.fetch_agents.return_value = [
@@ -1329,20 +1336,24 @@ def test_one_leg_unanswered_while_others_ring_does_nothing() -> None:
 
 
 def test_all_unanswered_returns_caller_to_l1_and_queues_callback() -> None:
-    from chatbot.features.chat.phone.hold_transfer import CallbackJob  # noqa: PLC0415
-
     w = _team_world()
     _aisyah(w)
     _ring_team(w)
     w.dial_status()
     assert _status(w, LEG_A, "no-answer") is None
     job = _status(w, LEG_B, "busy")
-    assert job == CallbackJob(
+    assert job is not None
+    assert (job.conversation_id, job.assignee_id, job.team_id, job.label) == (
         "42",
         None,
         4,
         "l2_callback",
-        "L2 callback requested by Aisyah for L2 Support (transfer not answered).",
+    )
+    # Names are resolved by the background job, off the webhook's path.
+    assert _ran(w, job) == (
+        [("42", None, 4)],
+        [("42", ["l2_callback"])],
+        [("42", "L2 callback requested by Aisyah for L2 Support (transfer not answered).")],
     )
     (twiml,) = w.twilio.twiml_for(CALLER)
     assert "<Conference" in twiml and f"proton-{CALLER}" in twiml  # back with L1
@@ -1373,22 +1384,22 @@ def test_unanswered_after_l1_left_apology_and_callback() -> None:
     assert "<Say" in twiml and "<Hangup/>" in twiml
     assert CALLER not in w.store._sessions.docs
     assert job is not None and (job.assignee_id, job.team_id) == (None, 4)
-    assert job.note == "L2 callback requested by Aina for L2 Support (transfer not answered)."
+    assert _ran(w, job)[2] == [
+        ("42", "L2 callback requested by Aina for L2 Support (transfer not answered).")
+    ]
 
 
 def test_agent_ring_unanswered_assigns_that_agent() -> None:
-    from chatbot.features.chat.phone.hold_transfer import CallbackJob  # noqa: PLC0415
-
     w = _team_world()
     _run(w.controller.transfer(17, AGENT, 21))
     w.dial_status()
     job = _status(w, LEG_A, "no-answer")
-    assert job == CallbackJob(
-        "42",
-        21,
-        4,
-        "l2_callback",
-        "L2 callback requested by Aina for Dina (transfer not answered).",
+    assert job is not None and job.assignee_id == 21
+    # The agent's team is looked up by the background job, with the names.
+    assert _ran(w, job) == (
+        [("42", 21, 4)],
+        [("42", ["l2_callback"])],
+        [("42", "L2 callback requested by Aina for Dina (transfer not answered).")],
     )
     assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]
     s = _run(w.store.get(CALLER))
@@ -1400,8 +1411,10 @@ def test_agent_ring_unanswered_outside_any_team_has_no_team() -> None:
     _run(w.controller.transfer(17, AGENT, 31))
     w.dial_status()
     job = _status(w, TARGET, "busy")
-    assert job is not None and (job.assignee_id, job.team_id) == (31, None)
-    assert job.note == "L2 callback requested by Aina for Chong (transfer not answered)."
+    assert job is not None and job.assignee_id == 31
+    assigned, _labels, notes = _ran(w, job)
+    assert assigned == [("42", 31, None)]
+    assert notes == [("42", "L2 callback requested by Aina for Chong (transfer not answered).")]
 
 
 def test_canceled_last_leg_returns_caller_without_callback() -> None:
@@ -1634,23 +1647,24 @@ def test_call_state_reports_transferring_then_unanswered() -> None:
     w = _team_world()
     w.agent("hold", {"call_sid": AGENT})
     w.dial_status()
-    assert _run(w.controller.call_state(17, AGENT)) == {
+    assert _run(w.controller.call_state(17, AGENT))[0] == {
         "state": "held",
         "ringing_agent_ids": [],
         "team_id": None,
         "last_transfer": None,
     }
     _ring_team(w)
-    assert _run(w.controller.call_state(17, AGENT)) == {
+    assert _run(w.controller.call_state(17, AGENT))[0] == {
         "state": "transferring",
         "ringing_agent_ids": [21, 22],
         "team_id": 4,
         "last_transfer": None,
     }
     _status(w, LEG_A, "no-answer")
-    assert _run(w.controller.call_state(17, AGENT))["ringing_agent_ids"] == [22]
+    assert _run(w.controller.call_state(17, AGENT))[0]["ringing_agent_ids"] == [22]
     _status(w, LEG_B, "no-answer")
-    got = _run(w.controller.call_state(17, AGENT))
+    got, watchdog_job = _run(w.controller.call_state(17, AGENT))
+    assert watchdog_job is None
     assert got["state"] == "in_room" and got["ringing_agent_ids"] == []
     assert got["team_id"] is None
     assert got["last_transfer"] == {"outcome": "unanswered", "agent_id": None, "at": w.now}
@@ -1664,8 +1678,324 @@ def test_call_state_reports_transferring_then_unanswered() -> None:
 
 def test_call_state_none_for_unknown_leg() -> None:
     w = _team_world()
-    assert _run(w.controller.call_state(17, AGENT)) == {"state": "none"}
-    assert _run(w.controller.call_state(17, "CA00000000000000000000000000000000")) == {
-        "state": "none"
-    }
+    assert _run(w.controller.call_state(17, AGENT)) == ({"state": "none"}, None)
+    assert _run(w.controller.call_state(17, "CA00000000000000000000000000000000")) == (
+        {"state": "none"},
+        None,
+    )
     assert w.twilio.updates == []
+
+
+# --- Task 4 fix round 1: answer vs timeouts, watchdog, time-bounded CAS ----
+
+
+class _ConflictingColl(_LockedDictColl):
+    """Every compare-and-set loses while `conflict` is on; counts attempts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conflict = False
+        self.cas_calls = 0
+
+    def cas(self, doc_id: str, expected_version: int, data: dict[str, Any]) -> bool:
+        self.cas_calls += 1
+        if self.conflict:
+            return False
+        return super().cas(doc_id, expected_version, data)
+
+
+def _big_team_world(n: int) -> tuple[_World, list[str]]:
+    from chatbot.features.chat.phone.team_directory import Team  # noqa: PLC0415
+
+    w = _team_world()
+    members = tuple(range(40, 40 + n))
+    w.controller._teams.result = [Team(4, "L2 Support", members)]  # type: ignore[union-attr]
+    w.registry.registered_ids.return_value = {17, *members}
+    w.presence.fetch_agents.return_value = [
+        AgentRecord(id=17, name="Aina", availability_status="online"),
+        *[AgentRecord(id=m, name=f"M{m}", availability_status="online") for m in members],
+    ]
+    w.twilio.sids_for = {f"agent_{m}": f"CA{m:032d}" for m in members}
+    _ring_team(w)
+    w.dial_status()
+    return w, [f"CA{m:032d}" for m in members]
+
+
+@pytest.mark.parametrize("n", [4, 8])
+def test_answer_wins_against_simultaneous_timeouts(n: int) -> None:
+    """I1: the answer must not lose N-1 CAS rounds to the other legs' timeout
+    statuses and be hung up, leaving its leg listed forever."""
+    import asyncio  # noqa: PLC0415
+
+    w, legs = _big_team_world(n)
+    winner, others = legs[0], legs[1:]
+
+    async def race() -> list[Any]:
+        return list(
+            await asyncio.gather(
+                *(w.controller.on_transfer_status(CALLER, leg, "no-answer") for leg in others),
+                w.controller.on_transfer_answer(CALLER, winner),
+            )
+        )
+
+    *statuses, (twiml, _left, job) = asyncio.run(race())
+    assert "<Conference" in twiml and f"proton-{CALLER}" in twiml
+    assert statuses == [None] * (n - 1)  # no callback: someone answered
+    assert job is not None and job.assignee_id == 40 and job.note is None
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.transfer is None and s.owner_agent_id == 40
+    assert s.last_transfer is not None and s.last_transfer["outcome"] == "answered"
+    assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]  # caller joined L2
+    assert w.twilio.statuses_for(winner) == []
+    # No leg is left ringing: each other leg either ended on its own (its
+    # status landed first) or was cancelled by the winning answer.
+    for leg in others:
+        assert w.twilio.statuses_for(leg) in ([], ["canceled"])
+
+
+def test_completed_status_for_a_listed_leg_ends_it() -> None:
+    """An answer that gave up (<Hangup/>) leaves its leg listed; the leg's
+    `completed` must end it, without counting as a no-answer."""
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    assert _status(w, LEG_A, "completed") is None
+    s = _run(w.store.get(CALLER))
+    assert s is not None and transfer_legs(s.transfer) == {LEG_B: 22}
+    assert "no_answer" not in s.transfer
+    job = _status(w, LEG_B, "no-answer")
+    assert job is not None and job.team_id == 4
+    assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]
+    # Only completed/canceled: the caller returns, no callback.
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    assert _status(w, LEG_A, "completed") is None
+    assert _status(w, LEG_B, "canceled") is None
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.last_transfer is not None
+    assert s.last_transfer["outcome"] == "canceled" and s.caller_state == "conference"
+
+
+def test_resume_racing_a_status_still_resumes() -> None:
+    """Resume reads, a status writes first; Resume re-reads (flag on) instead
+    of answering 409, and cancels the leg still ringing."""
+    import asyncio  # noqa: PLC0415
+
+    w = _team_world()
+    _ring_team(w)
+    w.dial_status()
+    real_auth = w.controller._authorise
+    status_done = asyncio.Event()
+    seen = {"n": 0}
+
+    async def auth(agent_id: int, call_sid: str) -> Any:
+        out = await real_auth(agent_id, call_sid)
+        seen["n"] += 1
+        if seen["n"] == 1:
+            await status_done.wait()  # resume holds a stale version
+        return out
+
+    w.controller._authorise = auth  # type: ignore[method-assign]
+
+    async def status() -> Any:
+        r = await w.controller.on_transfer_status(CALLER, LEG_A, "no-answer")
+        status_done.set()
+        return r
+
+    async def both() -> list[Any]:
+        return list(await asyncio.gather(w.controller.resume(17, AGENT), status()))
+
+    resumed, job = asyncio.run(both())
+    assert resumed == {"state": "connected"} and job is None
+    assert seen["n"] >= 2  # resume re-read after its CAS lost
+    assert w.twilio.statuses_for(LEG_B) == ["canceled"]
+    assert w.twilio.statuses_for(LEG_A) == []  # it ended on its own
+    (twiml,) = w.twilio.twiml_for(CALLER)
+    assert "<Conference" in twiml
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.transfer is None and s.caller_state == "conference"
+
+
+def _lose_status_then_recover(
+    w: _World, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_ConflictingColl, list[Any]]:
+    """A status that exhausts its deadline: its leg stays listed."""
+    from structlog.testing import capture_logs  # noqa: PLC0415
+
+    from chatbot.features.chat.phone import hold_transfer as ht  # noqa: PLC0415
+
+    coll = _ConflictingColl()
+    coll.docs = w.store._sessions.docs
+    w.store._sessions = coll
+    _ring_team(w)
+    w.dial_status()
+    monkeypatch.setattr(ht, "_CAS_DEADLINE_SECONDS", 0.05)
+    coll.conflict = True
+    with capture_logs() as logs:
+        assert _status(w, LEG_A, "no-answer") is None
+        assert _status(w, LEG_B, "no-answer") is None
+    coll.conflict = False
+    s = _run(w.store.get(CALLER))
+    assert s is not None and transfer_legs(s.transfer) == {LEG_A: 21, LEG_B: 22}
+    return coll, logs
+
+
+def test_status_gives_up_with_context_then_hold_loop_watchdog_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = _team_world()
+    _coll, logs = _lose_status_then_recover(w, monkeypatch)
+    gave_up = [e for e in logs if e["event"] == "hold_transfer_webhook_gave_up_after_conflicts"]
+    assert {(e["caller_sid"], e["leg_sid"]) for e in gave_up} == {(CALLER, LEG_A), (CALLER, LEG_B)}
+    # Not yet overdue: the hold loop carries on, nothing fires.
+    w.now += w.settings.phone_agent_ring_timeout_seconds + 14
+    res = w.twilio_post(f"/webhooks/phone/hold/next?caller_sid={CALLER}", {"CallSid": CALLER})
+    assert HOLD_URL in res.text and w.twilio.statuses_for(LEG_A) == []
+    # Overdue: the next hold segment returns the caller to L1, once.
+    w.now += 2
+    res = w.twilio_post(f"/webhooks/phone/hold/next?caller_sid={CALLER}", {"CallSid": CALLER})
+    assert "<Conference" in res.text and f"proton-{CALLER}" in res.text
+    assert w.twilio.statuses_for(LEG_A) == ["canceled"]
+    assert w.twilio.statuses_for(LEG_B) == ["canceled"]
+    assert w.twilio.twiml_for(CALLER) == []  # moved by this response, not REST
+    crm = w.controller._crm
+    assert crm.assigned == [("42", None, 4)]  # the job ran in the background
+    assert crm.notes == [
+        ("42", "L2 callback requested by Aina for L2 Support (transfer not answered).")
+    ]
+    s = _run(w.store.get(CALLER))
+    assert s is not None and s.transfer is None and s.caller_state == "conference"
+    assert s.last_transfer is not None and s.last_transfer["outcome"] == "unanswered"
+    # Exactly once: a later segment / late statuses change nothing.
+    w.twilio_post(f"/webhooks/phone/hold/next?caller_sid={CALLER}", {"CallSid": CALLER})
+    assert _status(w, LEG_A, "canceled") is None
+    assert len(crm.assigned) == 1 and w.twilio.statuses_for(LEG_A) == ["canceled"]
+
+
+def test_hold_loop_watchdog_apologises_when_l1_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    w = _team_world()
+    _lose_status_then_recover(w, monkeypatch)
+    w.twilio_post(
+        f"/webhooks/phone/conference-status?caller_sid={CALLER}",
+        {"CallSid": AGENT, "StatusCallbackEvent": "participant-leave"},
+    )
+    w.now += w.settings.phone_agent_ring_timeout_seconds + 16
+    res = w.twilio_post(f"/webhooks/phone/hold/next?caller_sid={CALLER}", {"CallSid": CALLER})
+    assert "<Say" in res.text and "<Hangup/>" in res.text
+    assert CALLER not in w.store._sessions.docs
+    assert w.controller._crm.assigned == [("42", None, 4)]
+
+
+def test_call_state_watchdog_recovers_exactly_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    w = _team_world()
+    _lose_status_then_recover(w, monkeypatch)
+    state, job = _run(w.controller.call_state(17, AGENT))
+    assert state["state"] == "transferring" and job is None  # not overdue yet
+    w.now += w.settings.phone_agent_ring_timeout_seconds + 16
+    state, job = _run(w.controller.call_state(17, AGENT))
+    assert state["state"] == "in_room" and state["ringing_agent_ids"] == []
+    assert state["last_transfer"]["outcome"] == "unanswered"
+    assert job is not None and (job.assignee_id, job.team_id) == (None, 4)
+    (twiml,) = w.twilio.twiml_for(CALLER)  # one REST move back to L1
+    assert "<Conference" in twiml
+    assert w.twilio.statuses_for(LEG_A) == ["canceled"]
+    assert w.twilio.statuses_for(LEG_B) == ["canceled"]
+    state, again = _run(w.controller.call_state(17, AGENT))
+    assert state["state"] == "in_room" and again is None
+    assert len(w.twilio.twiml_for(CALLER)) == 1
+
+
+def test_watchdog_ignores_flag_off_and_legacy_shapes() -> None:
+    w = _World()
+    _run(w.controller.transfer(17, AGENT, 23))
+    w.dial_status()
+    assert "rung_at" not in w.store._sessions.docs[CALLER]["transfer"]
+    w.now += 600  # well past any ring timeout, inside the hold cap
+    res = w.twilio_post(f"/webhooks/phone/hold/next?caller_sid={CALLER}", {"CallSid": CALLER})
+    assert HOLD_URL in res.text and w.twilio.statuses_for(TARGET) == []
+    assert w.store._sessions.docs[CALLER]["transfer"] is not None
+    # Flag on, but a session written before the deploy (no `rung_at`).
+    w = _team_world()
+    _run(w.controller.transfer(17, AGENT, 21))
+    w.dial_status()
+    doc = w.store._sessions.docs[CALLER]
+    assert doc["transfer"]["rung_at"] == w.now  # flag on: stamped at ring time
+    doc["transfer"] = {
+        "target_agent_id": 21,
+        "target_leg_sid": LEG_A,
+        "mode": "cold",
+        "from_agent_id": 17,
+    }
+    w.now += 600
+    res = w.twilio_post(f"/webhooks/phone/hold/next?caller_sid={CALLER}", {"CallSid": CALLER})
+    assert HOLD_URL in res.text and w.twilio.statuses_for(LEG_A) == []
+    state, job = _run(w.controller.call_state(17, AGENT))
+    assert state["state"] == "transferring" and job is None
+
+
+def test_apology_branch_runs_once_for_a_duplicate_final_status() -> None:
+    """Minor 1: two deliveries of the last leg's status, both read before
+    either acts. The CAS lets one apologise and queue the job."""
+    import asyncio  # noqa: PLC0415
+
+    w = _team_world()
+    _run(w.controller.transfer(17, AGENT, 21))
+    w.dial_status()
+    w.twilio_post(
+        f"/webhooks/phone/conference-status?caller_sid={CALLER}",
+        {"CallSid": AGENT, "StatusCallbackEvent": "participant-leave"},
+    )
+    real_get = w.store.get
+    state: dict[str, Any] = {"reads": 0, "gate": None}
+
+    async def gated_get(caller_sid: str) -> Any:
+        s = await real_get(caller_sid)
+        state["reads"] += 1
+        if state["reads"] <= 2:
+            if state["reads"] == 2:
+                state["gate"].set()
+            await state["gate"].wait()
+        return s
+
+    w.store.get = gated_get  # type: ignore[method-assign]
+
+    async def both() -> list[Any]:
+        state["gate"] = asyncio.Event()
+        return list(
+            await asyncio.gather(
+                w.controller.on_transfer_status(CALLER, LEG_A, "no-answer"),
+                w.controller.on_transfer_status(CALLER, LEG_A, "no-answer"),
+            )
+        )
+
+    jobs = [j for j in asyncio.run(both()) if j is not None]
+    assert len(jobs) == 1
+    (twiml,) = w.twilio.twiml_for(CALLER)
+    assert "<Say" in twiml and "<Hangup/>" in twiml
+    assert CALLER not in w.store._sessions.docs
+
+
+def test_flag_off_keeps_three_cas_attempts() -> None:
+    """Minor 2: without a team directory every webhook keeps today's budget."""
+    from chatbot.features.chat.phone.hold_transfer import _HANGUP  # noqa: PLC0415
+
+    w = _World()
+    coll = _ConflictingColl()
+    coll.docs = w.store._sessions.docs
+    w.store._sessions = coll
+    _run(w.controller.transfer(17, AGENT, 23))
+    w.dial_status()
+    coll.conflict = True
+    coll.cas_calls = 0
+    assert _status(w, TARGET, "no-answer") is None
+    assert coll.cas_calls == 3
+    coll.cas_calls = 0
+    assert _run(w.controller.on_transfer_answer(CALLER, TARGET)) == (_HANGUP, [], None)
+    assert coll.cas_calls == 3
+    coll.cas_calls = 0
+    from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+    with pytest.raises(HoldTransferError) as e:
+        _run(w.controller.resume(17, AGENT))
+    assert e.value.status_code == 409 and coll.cas_calls == 1  # Resume: one try, as today

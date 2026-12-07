@@ -760,3 +760,23 @@ def test_flow_does_not_ask_a_recognised_caller_who_they_are() -> None:
     text = build_caller_instruction(_ctx([AHMAD]), lookup_tool=False)
     assert "identify the caller" not in text
     assert "never ask a recognised caller who they are" in text
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("sip:+60123456789@proton.pstn.twilio.com", "+60123456789"),
+        ("sips:+60123456789@carrier.example;transport=tls", "+60123456789"),
+        ("sip:0123456789@10.0.0.5:5060", "+60123456789"),
+        ("<sip:+60123456789@host>", "+60123456789"),
+    ],
+)
+def test_sip_uri_caller_is_read(raw, expected):
+    assert usable_caller_id(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw", ["sip:anonymous@host", "sip:reception@pbx.local", "sip:@host", "client:agent_3"]
+)
+def test_non_number_sip_or_client_stays_unknown(raw):
+    assert usable_caller_id(raw) is None

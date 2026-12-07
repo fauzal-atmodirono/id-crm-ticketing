@@ -181,15 +181,28 @@ def normalise_mobile(raw: str | None) -> str | None:  # noqa: PLR0911 -- one ret
 def usable_caller_id(raw: str | None) -> str | None:
     """Twilio's ``From`` as E.164 when it is a real number, else None.
 
-    A browser/softphone call (``client:...``), a SIP URI and a withheld
-    number all mean "we do not know who this is" -- the assistant asks.
+    A browser/softphone call (``client:...``) and a withheld number mean "we
+    do not know who this is" -- the assistant asks. SIP trunking carriers send
+    ``From`` as a SIP URI (``sip:+60123456789@host;transport=tls``, optionally
+    in ``<>``): the user part is read when it is a phone number, and a
+    non-numeric user (``anonymous``, an extension name) stays unknown.
     """
     if not raw:
         return None
     text = str(raw).strip()
+    if text.startswith("<") and text.endswith(">"):
+        text = text[1:-1].strip()
     lowered = text.lower()
-    if lowered.startswith(("client:", "sip:")) or lowered in _WITHHELD:
+    if lowered.startswith("client:") or lowered in _WITHHELD:
         return None
+    if lowered.startswith(("sip:", "sips:")):
+        rest = text.split(":", 1)[1]
+        if "@" not in rest:
+            return None
+        user = rest.split("@", 1)[0].split(";", 1)[0].strip()
+        if not re.fullmatch(r"\+?[\d\s().-]+", user):
+            return None
+        return normalise_mobile(user)
     return normalise_mobile(text)
 
 

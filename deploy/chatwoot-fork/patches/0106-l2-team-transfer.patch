@@ -14,7 +14,8 @@ callback"; a refusal shows the backend's own reason (e.g. 409 "No
 conversation is linked to this call"). While a transfer rings the panel
 says "Ringing {team} (n)…" / "Ringing {name}…" and polls call/state every
 2000 ms while a transfer rings or the caller is held, stopping on any other
-state, on Resume, on call end and on unmount. An unanswered transfer that
+state, on Resume, on call end and on unmount (each request gives up after
+5 s, so a hung one never blocks the next). An unanswered transfer that
 put L1 back with the caller says "L2 didn't answer — you're back with the
 caller. Case assigned to L2 for a callback." when the backend made the
 callback job (last_transfer.callback, true only for a team-linked target with
@@ -370,7 +371,7 @@ index 67e2561..124bdc5 100644
  }
  
  export function useProtonSoftphoneCallControls() {
-@@ -58,6 +70,25 @@ export function useProtonSoftphoneCallControls() {
+@@ -58,6 +70,41 @@ export function useProtonSoftphoneCallControls() {
  
  const HEARTBEAT_MS = 30000;
  
@@ -393,10 +394,26 @@ index 67e2561..124bdc5 100644
 +  return `Ringing ${name}…`;
 +}
 +
++// A call/state request that has not answered in 5 s is given up (the next
++// tick asks again), so a hung request never blocks the poll.
++const STATE_REQUEST_TIMEOUT_MS = 5000;
++function fetchCallStateWithin(sid) {
++  let timer = null;
++  const timeout = new Promise((_, reject) => {
++    timer = window.setTimeout(
++      () => reject(new Error('call/state timed out')),
++      STATE_REQUEST_TIMEOUT_MS
++    );
++  });
++  return Promise.race([fetchCallState(sid), timeout]).finally(() =>
++    window.clearTimeout(timer)
++  );
++}
++
  export function useProtonSoftphone() {
    const status = ref('idle'); // idle | registering | ready | ringing | in-call | error
    const incoming = ref(null); // { conversationId, from, reason, summary }
-@@ -68,6 +99,13 @@ export function useProtonSoftphone() {
+@@ -68,6 +115,13 @@ export function useProtonSoftphone() {
    let call = null;
    let heartbeatTimer = null;
    let elapsedTimer = null;
@@ -410,7 +427,7 @@ index 67e2561..124bdc5 100644
  
    function startElapsed() {
      elapsed.value = 0;
-@@ -137,6 +175,8 @@ export function useProtonSoftphone() {
+@@ -137,6 +191,8 @@ export function useProtonSoftphone() {
    // a misclick and leaves the agent unsure whether they missed something.
    function endWith(finalStatus) {
      stopElapsed();
@@ -419,7 +436,7 @@ index 67e2561..124bdc5 100644
      muted.value = false;
      resetCallExtras();
      call = null;
-@@ -236,38 +276,207 @@ export function useProtonSoftphone() {
+@@ -236,38 +292,212 @@ export function useProtonSoftphone() {
      try {
        const caps = await fetchCallCapabilities();
        callExtras.canHoldTransfer.value = !!caps?.hold_transfer;
@@ -528,6 +545,9 @@ index 67e2561..124bdc5 100644
 +    if (statePollTimer) window.clearInterval(statePollTimer);
 +    statePollTimer = null;
 +    statePollGeneration += 1;
++    // A request still out belongs to the old generation: never let it
++    // block the next poll (or the next call's).
++    statePollInFlight = false;
 +  }
 +
 +  function startStatePoll() {
@@ -581,7 +601,7 @@ index 67e2561..124bdc5 100644
 +    const sid = callSid();
 +    let res = null;
 +    try {
-+      res = await fetchCallState(sid);
++      res = await fetchCallStateWithin(sid);
 +    } catch {
 +      return; // unknown: leave the panel as it is
 +    }
@@ -606,11 +626,13 @@ index 67e2561..124bdc5 100644
 +    statePollInFlight = true;
 +    let res = null;
 +    try {
-+      res = await fetchCallState(sid);
++      res = await fetchCallStateWithin(sid);
 +    } catch {
-+      res = null; // a missed poll: the next tick asks again
++      res = null; // a missed poll or a timeout: the next tick asks again
 +    } finally {
-+      statePollInFlight = false;
++      // Only this generation's flag: a stop already cleared it, and a newer
++      // poll's request may be out now.
++      if (generation === statePollGeneration) statePollInFlight = false;
 +    }
 +    // Dropped: no answer, the call ended or changed, the poll was restarted
 +    // or stopped meanwhile, or an agent action is running (its result wins).

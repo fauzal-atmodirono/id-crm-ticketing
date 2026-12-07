@@ -284,12 +284,18 @@ reply = {{ ok: false, status: 409,
 # --- useProtonSoftphone.js under node: poll lifecycle ---------------------
 
 _SP_STUBS = f"""
-const timers = new Map(); let nextTimer = 1;
+const timers = new Map(); const timeouts = new Map(); let nextTimer = 1;
 globalThis.window = {{
   setInterval: (fn, ms) => {{ const id = nextTimer++; timers.set(id, {{ fn, ms }}); return id; }},
   clearInterval: id => {{ timers.delete(id); }},
-  setTimeout: () => 0,
+  // Recorded, never fired on their own: a test fires them with fire(ms).
+  setTimeout: (fn, ms) => {{ const id = nextTimer++; timeouts.set(id, {{ fn, ms }}); return id; }},
+  clearTimeout: id => {{ timeouts.delete(id); }},
 }};
+const fire = ms => {{
+  for (const [id, t] of [...timeouts]) if (t.ms === ms) {{ timeouts.delete(id); t.fn(); }}
+}};
+let hangState = false;
 const ref = v => ({{ value: v }});
 const watch = () => {{}};
 const unmounts = [];
@@ -322,7 +328,10 @@ const escalateCallback = async (...a) => {{
   if (escalateError) throw escalateError;
   return {{ state: 'escalated' }};
 }};
-const fetchCallState = async (...a) => {{ calls.push(['state', ...a]); return stateReplies.shift(); }};
+const fetchCallState = (...a) => {{
+  calls.push(['state', ...a]);
+  return hangState ? new Promise(() => {{}}) : Promise.resolve(stateReplies.shift());
+}};
 const showCustomerPopCard = () => {{}};
 const SID = '{SID}';
 const flush = () => new Promise(r => setTimeout(r, 0));
@@ -522,6 +531,36 @@ await ctl.hold();
 eq(polls().length, 1, 'never two polls');
 await ctl.resume();
 eq(polls().length, 0, 'cleared on resume');
+""",
+    "hung_poll_times_out_after_5s": f"""
+const {{ ctl }} = await start({ON});
+await ctl.hold();
+hangState = true;
+polls()[0].fn();  // never answers; not awaited
+await flush();
+eq(calls.filter(c => c[0] === 'state').length, 1, 'one request in flight');
+await tick();
+eq(calls.filter(c => c[0] === 'state').length, 1, 'no second request while in flight');
+fire(5000);
+await flush();
+hangState = false;
+stateReplies = [{{ state: 'held', ringing_agent_ids: [], team_id: null, last_transfer: null }}];
+await tick();
+eq(calls.filter(c => c[0] === 'state').length, 2, 'asked again after the timeout');
+eq(ctl.held.value, true, 'still held');
+""",
+    "hung_poll_does_not_carry_past_a_stop": f"""
+const {{ ctl }} = await start({ON});
+await ctl.hold();
+hangState = true;
+polls()[0].fn();  // never answers; not awaited
+await flush();
+await ctl.resume();  // stops the poll
+hangState = false;
+await ctl.hold();    // a new poll
+stateReplies = [{{ state: 'held', ringing_agent_ids: [], team_id: null, last_transfer: null }}];
+await tick();
+eq(calls.filter(c => c[0] === 'state').length, 2, 'the new poll is not blocked');
 """,
     "poll_failure_keeps_polling": f"""
 const {{ ctl }} = await start({ON});

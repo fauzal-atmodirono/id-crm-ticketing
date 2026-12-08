@@ -13,7 +13,9 @@ day-grain views below for what that means for the period-scoped pages.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
+from typing import Any
 
 from google.cloud import bigquery
 
@@ -1062,6 +1064,98 @@ def view_ddls(
         )
 
     return ddls
+
+
+def view_ddls_for_settings(settings: Any) -> dict[str, str]:
+    """`view_ddls` with the tenant's own settings.
+
+    The one place the settings -> DDL arguments mapping lives: `ensure_views`
+    builds the live views from it, and the query adapter derives its report
+    queries from the same DDL (`windowed_aggregate_sql`). Two copies of this
+    argument list could drift (a time zone applied to the views but not to the
+    window), and that is the kind of drift this module has been bitten by.
+    """
+    return view_ddls(
+        settings.bigquery_project_id,
+        settings.bigquery_dataset,
+        settings.bigquery_conversations_table,
+        settings.resolution_sla_targets_json,
+        # P4: UTC unless the tenant deliberately changed it. Note this
+        # RE-CREATES every view -- switching the zone re-buckets all history
+        # on the next ensure_views() run, which is why it is an operator
+        # decision, not a deploy-time default.
+        settings.reporting_timezone,
+        # `first_response_target_minutes` is skipped deliberately: there is no
+        # setting for it (checked -- `config.py` has no such field), so it
+        # keeps its 120-minute default rather than being invented here.
+        csat_by_agent_enabled=settings.csat_by_agent_enabled,
+        csat_ranking_min_samples=settings.csat_ranking_min_samples,
+        # P8 task 9: `v_kb_coverage` prints the floor that was in force in its
+        # `coverage_basis` column, so a coverage trend cannot be read across a
+        # floor change without noticing.
+        kb_score_floor=settings.kb_score_floor,
+        anomaly_hourly_enabled=settings.anomaly_hourly_enabled,
+        anomaly_hourly_zscore_k=settings.anomaly_hourly_zscore_k,
+        anomaly_hourly_min_baseline=settings.anomaly_hourly_min_baseline,
+    )
+
+
+# ---------------------------------------------------------------------------
+# The day-keyed aggregate views, read without their day grain
+# ---------------------------------------------------------------------------
+#
+# P4 gave these nine views a leading `day` column so a period could filter
+# them. Their measures are rates, averages and quantiles, which cannot be
+# summed back across days, so neither "SELECT * FROM <view>" (one row per day,
+# and a `day` key the row types do not have) nor a SUM-based re-bucket is a
+# correct read. The correct read is the view's own aggregate without the day
+# grain, optionally restricted to a date window -- and the only way to keep
+# that in step with the view is to derive it from the view's DDL rather than
+# write it out a second time.
+DATED_AGGREGATE_VIEWS: tuple[str, ...] = (
+    "v_dept_pic_performance",
+    "v_sla_achievement",
+    "v_reopen_rate",
+    "v_resolution_time",
+    "v_nps_by_agent",
+    "v_tasks_per_agent",
+    "v_first_response_by_channel",
+    "v_resolution_sla_buckets",
+    "v_dealer_escalation",
+)
+
+_DAY_SELECT = re.compile(
+    r"^CREATE OR REPLACE VIEW `[^`]+` AS SELECT (?P<day>DATE\([^()]*\)) AS day, "
+)
+
+
+def windowed_aggregate_sql(ddl: str, *, window: bool) -> str:
+    """A day-keyed view's aggregate, without the day grain.
+
+    `window=False` is the all-time aggregate: the view as it was before P4.
+    `window=True` adds `<the view's date expression> BETWEEN @start AND @end`
+    (DATE parameters the caller binds), ANDed onto any WHERE the view already
+    has. The date expression is the view's own, so a view keyed on
+    `resolved_at` or `dealer_escalated_at`, and the reporting time zone, carry
+    over unchanged.
+
+    Raises ValueError for a DDL that is not of the shape
+    `SELECT DATE(...) AS day, ... GROUP BY day, ...`: guessing at another
+    shape is how a report ends up silently wrong.
+    """
+    head = _DAY_SELECT.match(ddl)
+    if head is None or ddl.count(" GROUP BY day, ") != 1 or ddl.count(" WHERE ") > 1:
+        raise ValueError("not a day-keyed aggregate view DDL")
+    day_expr = head.group("day")
+    sql = "SELECT " + ddl[head.end() :]
+    sql = sql.replace(" GROUP BY day, ", " GROUP BY ")
+    if window:
+        predicate = f"{day_expr} BETWEEN @start AND @end"
+        if " WHERE " in sql:
+            sql = sql.replace(" WHERE ", f" WHERE {predicate} AND ")
+        else:
+            sql = sql.replace(" GROUP BY ", f" WHERE {predicate} GROUP BY ")
+    return sql
 
 
 # ---------------------------------------------------------------------------

@@ -349,7 +349,7 @@ def test_the_view_does_not_exist_unless_the_flag_is_on() -> None:
 
 def test_the_flag_and_both_tunables_reach_the_view_builder_from_settings() -> None:
     """A tunable `ensure_views` never forwards does nothing at any value."""
-    source = inspect.getsource(sync.ensure_views)
+    source = inspect.getsource(sync.view_ddls_for_settings)  # what ensure_views builds from
     assert "anomaly_hourly_enabled=settings.anomaly_hourly_enabled" in source
     assert "anomaly_hourly_zscore_k=settings.anomaly_hourly_zscore_k" in source
     assert "anomaly_hourly_min_baseline=settings.anomaly_hourly_min_baseline" in source

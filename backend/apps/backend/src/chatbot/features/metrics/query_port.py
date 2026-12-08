@@ -452,6 +452,11 @@ class CaseAgingRow:
     created_at: datetime | None
     age_days: float | None
     bucket_label: str
+    # Both on the live view (P3 added case_state, P4 day) but missing here,
+    # so every row failed to build and Case Aging rendered empty; `day` is
+    # also what a period filters this row-per-case view on.
+    case_state: str = "unknown"
+    day: date | None = None
 
 
 @dataclass(frozen=True)

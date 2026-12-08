@@ -30,6 +30,8 @@ _LIFECYCLE_TIMING_KEYS = (
     "idle_close_grace_minutes",
     "idle_close_out_of_hours_grace_minutes",
     "confirm_grace_minutes",
+    # Hand-back: resolve an assigned conversation idle this long (0 = never).
+    "assigned_idle_resolve_minutes",
 )
 
 _LIFECYCLE_MESSAGE_KEYS = (
@@ -280,7 +282,7 @@ class ProtonConfigClient:
     ) -> dict[str, Any] | None:
         """Per-inbox lifecycle timing overrides, or None. Fail-open.
 
-        Reads the four timing keys from the row for *inbox_id* in the cached
+        Reads the timing keys from the row for *inbox_id* in the cached
         GET /kb/inboxes response (shares the same fetch/TTL as the mode + message
         resolvers, so no extra HTTP round-trip). Each value is an int when set,
         else None (inherit the agent's env default). Returns None when no row

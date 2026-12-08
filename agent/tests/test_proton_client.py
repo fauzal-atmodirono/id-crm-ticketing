@@ -472,7 +472,8 @@ _TIMING_INBOXES = {
     "inboxes": [
         {"inbox_id": 10, "assistant_id": "asst-abc",
          "idle_warn_minutes": 12, "idle_close_grace_minutes": 3,
-         "idle_close_out_of_hours_grace_minutes": 0, "confirm_grace_minutes": 8},
+         "idle_close_out_of_hours_grace_minutes": 0, "confirm_grace_minutes": 8,
+         "assigned_idle_resolve_minutes": 45},
         {"inbox_id": 20, "assistant_id": "asst-xyz"},  # no timing keys
         {"inbox_id": 30, "idle_warn_minutes": "bad"},  # non-int -> None
     ]
@@ -490,6 +491,7 @@ async def test_lifecycle_timing_full_row():
         "idle_close_grace_minutes": 3,
         "idle_close_out_of_hours_grace_minutes": 0,
         "confirm_grace_minutes": 8,
+        "assigned_idle_resolve_minutes": 45,
         "idle_warning_message": None,
         "idle_close_message": None,
         "resolution_prompt_message": None,
@@ -512,6 +514,7 @@ async def test_lifecycle_timing_row_without_keys_is_all_none():
         "idle_close_grace_minutes": None,
         "idle_close_out_of_hours_grace_minutes": None,
         "confirm_grace_minutes": None,
+        "assigned_idle_resolve_minutes": None,
         "idle_warning_message": None,
         "idle_close_message": None,
         "resolution_prompt_message": None,

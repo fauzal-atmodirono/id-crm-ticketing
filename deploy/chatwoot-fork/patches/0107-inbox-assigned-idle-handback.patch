@@ -1,0 +1,47 @@
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue b/app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue
+index fab691b..12e2969 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue
+@@ -41,6 +41,15 @@ const INACTIVITY_FIELDS = [
+     label: 'Resolution-confirm grace (min)',
+     placeholder: '10',
+   },
++  // Hand-back: an agent-assigned chat with no messages from either side for
++  // this long is resolved, so the customer's next message goes to the AI again.
++  // Applies even when inactivity & auto-close is off. 0 = never; empty = the
++  // tenant default.
++  {
++    key: 'assigned_idle_resolve_minutes',
++    label: 'Return chat to AI after agent idle (min) — 0 = never',
++    placeholder: 'Tenant default',
++  },
+ ];
+ 
+ export default {
+@@ -88,6 +97,7 @@ export default {
+         idle_close_grace_minutes: null,
+         idle_close_out_of_hours_grace_minutes: null,
+         confirm_grace_minutes: null,
++        assigned_idle_resolve_minutes: null,
+       },
+     };
+   },
+@@ -157,6 +167,8 @@ export default {
+             idle_close_out_of_hours_grace_minutes:
+               t.idle_close_out_of_hours_grace_minutes ?? null,
+             confirm_grace_minutes: t.confirm_grace_minutes ?? null,
++            assigned_idle_resolve_minutes:
++              t.assigned_idle_resolve_minutes ?? null,
+           };
+           this.inactivityEnabled = t.inactivity_enabled ?? true;
+           this.idleWarningMessage = t.idle_warning_message ?? '';
+@@ -207,6 +219,9 @@ export default {
+           confirm_grace_minutes: this.normalizeTiming(
+             this.timing.confirm_grace_minutes
+           ),
++          assigned_idle_resolve_minutes: this.normalizeTiming(
++            this.timing.assigned_idle_resolve_minutes
++          ),
+           idle_warning_message: this.idleWarningMessage.trim() || null,
+           idle_close_message: this.idleCloseMessage.trim() || null,
+           resolution_prompt_message: this.resolutionPromptMessage.trim() || null,

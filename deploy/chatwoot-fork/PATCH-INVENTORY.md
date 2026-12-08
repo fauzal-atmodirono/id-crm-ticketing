@@ -133,6 +133,7 @@
 | 0104 | customer pop-up card on a new contact and when a call is accepted | 4 file(s)<br>`app/javascript/dashboard/components/proton/ProtonCustomerPopCard.vue` (new)<br>`app/javascript/dashboard/composables/useProtonInboundAlerts.js`<br>`app/javascript/dashboard/composables/useProtonSoftphone.js`<br>`app/javascript/dashboard/helper/protonCustomerPopCard.js` (new) | +261 / -0 | low |
 | 0105 | Escalation Routing: flag escalation email that was not delivered | 1 file(s)<br>`app/javascript/dashboard/views/escalationRouting/OverviewTab.vue` | +20 / -0 | low |
 | 0106 | softphone: L2 team transfer picker, escalate for callback and live transfer state | 3 file(s)<br>`app/javascript/dashboard/api/protonVoice.js`<br>`app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue`<br>`app/javascript/dashboard/composables/useProtonSoftphone.js` | +378 / -21 | low |
+| 0107 | inbox Business Hours: "Return chat to AI after agent idle" field (per-inbox `assigned_idle_resolve_minutes`) | 1 file(s)<br>`app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue` | +15 / -0 | low |
 
 ## What the totals mean for pricing the fork
 

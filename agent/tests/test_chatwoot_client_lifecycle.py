@@ -24,6 +24,19 @@ async def test_list_conversations_passes_params_and_returns_json():
 
 
 @respx.mock
+async def test_list_conversations_passes_the_page():
+    route = respx.get(f"{BASE}/api/v1/accounts/1/conversations").mock(
+        return_value=httpx.Response(200, json={"data": {"payload": []}})
+    )
+    client = _client()
+    await client.list_conversations(status="open", assignee_type="all", page=3)
+    assert route.calls.last.request.url.params["page"] == "3"
+    await client.list_conversations(status="open", assignee_type="all")
+    assert "page" not in route.calls.last.request.url.params
+    await client.aclose()
+
+
+@respx.mock
 async def test_get_inbox_returns_json():
     respx.get(f"{BASE}/api/v1/accounts/1/inboxes/5").mock(
         return_value=httpx.Response(200, json={"id": 5, "channel_type": "Channel::Email"})

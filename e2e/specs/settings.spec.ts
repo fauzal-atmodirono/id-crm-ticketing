@@ -11,6 +11,7 @@ import type { Page } from '@playwright/test';
 import { expect } from '../lib/fixtures';
 import { Api } from '../lib/api';
 import { ACCOUNT_ID, FLAGS, INBOX, KEY_PREFIX, RUN_ID, TEST_PREFIX } from '../lib/env';
+import { macroNoteState } from '../lib/macro-note';
 import { restoring } from '../lib/roundtrip';
 import { manual, trackerModule, type Ctx } from '../lib/tracker';
 import { bodyText, expectNoError, insertCanned, openApp, openConversation, settle } from '../lib/ui';
@@ -171,8 +172,21 @@ trackerModule('Settings', {
       await data.assertSendable(conv.id);
       Api.must(await api.cw(`macros/${id}/execute`, { method: 'POST', body: { conversation_ids: [conv.id] } }), 'run macro');
       await expect.poll(async () => (Api.must(await api.cw(`conversations/${conv.id}/labels`), 'labels').payload as string[]).includes(label), { timeout: 30_000 }).toBeTruthy();
-      const msgs = Api.must(await api.cw(`conversations/${conv.id}/messages`), 'messages').payload as any[];
-      expect(msgs.some(m => m.private && String(m.content).includes(`macro ran ${RUN_ID}`)), 'private note action').toBeTruthy();
+      // The macro runs in a background job, action by action: the label can be
+      // visible before the note step has committed (9 Dec: read 41 ms early).
+      // Poll for the note too, and treat a public copy as a hard fail -- that
+      // would be a reply to the customer, not a note.
+      const marker = `macro ran ${RUN_ID}`;
+      await expect
+        .poll(async () => macroNoteState(Api.must(await api.cw(`conversations/${conv.id}/messages`), 'messages').payload, marker), {
+          message: 'private note action',
+          timeout: 30_000,
+        })
+        .not.toBe('missing');
+      expect(
+        macroNoteState(Api.must(await api.cw(`conversations/${conv.id}/messages`), 'messages').payload, marker),
+        'macro note must be private (a public copy would reach the customer)',
+      ).toBe('private');
       await openConversation(page, conv.id);
       await expect(page.getByText(label).first()).toBeVisible();
       ev.add(`[TEST] macro ran: label ${label} added and private note posted (no teams exist, so no team action)`);

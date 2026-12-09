@@ -23,8 +23,8 @@
       "evidence": "In-note player cannot play the 13 recordings from 20 Aug-9 Nov: their archive notes have no author, so /calls/<id>/recording?message_id= answers 404. Recordings since 15 Nov play. Fix owed"
     },
     "SET-011": {
-      "result": "Fail",
-      "evidence": "Macro ran and added the label, but its 'add private note' step did not produce a private note (Chatwoot queued SendReplyJob for it). Under investigation"
+      "result": "Pass",
+      "evidence": "Both actions applied (proven from the 9 Dec proton logs; FIX-81): the macro job added the label, then created the note as message 2704, outgoing + private: true. The test read the messages once, 41 ms before the note committed (test bug, now polled). SendReplyJob is queued for every Chatwoot message and does nothing for a private note; nothing went to the customer"
     },
     "SET-005": {
       "result": "Fail",

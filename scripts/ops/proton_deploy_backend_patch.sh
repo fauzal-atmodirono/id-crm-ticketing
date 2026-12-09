@@ -83,6 +83,13 @@ verify() {
   done
   rm -rf "$W2"
   for rel in $FILES; do
+    # main.py builds the whole app on import (clients, schedulers): compile it
+    # instead of importing a second copy inside the running container.
+    if [ "$rel" = "main.py" ]; then
+      docker exec proton-backend python -m py_compile "$pk/$rel" \
+        && echo "  compiles: chatbot.main" || { echo "  COMPILE FAIL: chatbot.main"; ok=1; }
+      continue
+    fi
     case "$rel" in *.py) m="chatbot.${rel%.py}"; m="${m//\//.}"
       docker exec proton-backend python -c "import importlib;importlib.import_module('$m')" 2>/dev/null \
         && echo "  imports: $m" || { echo "  IMPORT FAIL: $m"; ok=1; };; esac

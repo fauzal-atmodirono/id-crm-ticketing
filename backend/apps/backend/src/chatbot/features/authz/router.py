@@ -1,11 +1,25 @@
 """`/authz` API router — self-permission check + roles-admin CRUD.
 
-Consumes Task 1-4's models/repository/identity/deps. Read-only endpoints
-(`/permissions`, `/check`, `/roles`) require only a valid Chatwoot access
-token (any authenticated user may inspect their own permissions or the role
-catalog); the roles-admin write endpoints are gated behind the `roles.manage`
-permission via `require_permission`, which is itself default-preserving (see
-deps.py docstring).
+Consumes Task 1-4's models/repository/identity/deps. The caller's-own reads
+(`/permissions`, `/check`, `/me/scope`) require only a valid Chatwoot access
+token: they are how the SPA gates its nav for every user. Everything about
+OTHER roles -- the role catalogue (`GET /roles`), members, grants, scopes --
+and every roles-admin write is gated behind `roles.manage` via
+`require_permission`, which is itself default-preserving (see deps.py
+docstring). FIX-84: `GET /roles` used to need only a session, so any agent
+could enumerate the role catalogue; nothing outside the Roles admin page
+reads it.
+
+FIX-83: roles can be renamed (`PATCH /roles/{id}`) and deleted
+(`DELETE /roles/{id}`). The built-in roles (`seed.SYSTEM_ROLE_IDS`) can be
+neither; a role with members cannot be deleted; names stay unique. Neither
+write touches the Chatwoot role mirror, and that is deliberate rather than an
+omission: the mirror is one Chatwoot CustomRole per USER, named
+`RBAC user {id}` and holding that user's resolved native keys -- no Chatwoot
+object carries a role's id or name. A rename changes no grant, and only a
+memberless role can be deleted, so no user's resolved set moves and the
+resync every grant/assign edit runs would be a no-op over an empty member
+list.
 """
 
 from __future__ import annotations
@@ -28,10 +42,16 @@ from chatbot.features.authz.deps import (
     require_permission,
     resolve_actor,
 )
+from chatbot.features.authz.repository import (
+    RoleInUseError,
+    RoleNameTakenError,
+    RoleNotFoundError,
+)
 from chatbot.features.authz.seed import (
     ALL_NATIVE_KEYS,
     NATIVE_CONVERSATION_KEYS,
     PERMISSION_REGISTRY,
+    SYSTEM_ROLE_IDS,
 )
 from chatbot.features.chat.audit_events import EVENT_ROLE_CHANGE, record_event
 
@@ -49,6 +69,13 @@ class CreateRoleBody(BaseModel):
     id: str
     name: str
     description: str = ""
+
+
+class UpdateRoleBody(BaseModel):
+    """PATCH: an omitted field is left alone. The id is permanent."""
+
+    name: str | None = None
+    description: str | None = None
 
 
 class AssignRoleBody(BaseModel):
@@ -129,19 +156,27 @@ def build_authz_router(
     async def check(permission: str, perms: set[str] = Depends(_effective_permissions)) -> dict:
         return {"allowed": permission in perms}
 
-    @router.get("/roles")
-    async def list_roles(user_id: int = Depends(_caller_user_id)) -> dict:  # noqa: ARG001 — auth-gating dependency, value unused
-        roles = await repo.list_roles()
-        return {
-            "roles": [{"id": r.id, "name": r.name, "description": r.description} for r in roles]
-        }
-
-    # The actor-returning variant: same gate, but the write endpoints below
-    # also learn WHO is calling so the audit trail names a real user.
     manage_roles = require_permission(
         "roles.manage", repo=repo, validator=validator, settings=settings
     )
+    # The actor-returning variant: same gate, but the write endpoints below
+    # also learn WHO is calling so the audit trail names a real user.
     caller = resolve_actor(validator=validator, settings=settings)
+
+    def _role_payload(role) -> dict:
+        return {
+            "id": role.id,
+            "name": role.name,
+            "description": role.description,
+            "system": role.id in SYSTEM_ROLE_IDS,
+        }
+
+    # FIX-84: an admin read. The only SPA caller is the Roles & Permissions
+    # page (itself gated on roles.manage); per-user nav gating reads
+    # /permissions above.
+    @router.get("/roles", dependencies=[Depends(manage_roles)])
+    async def list_roles() -> dict:
+        return {"roles": [_role_payload(r) for r in await repo.list_roles()]}
 
     async def _audit_role(
         actor: Actor, role_id: str, before: dict | None, after: dict | None, remarks: str
@@ -268,6 +303,75 @@ def build_authz_router(
         await _audit_role(
             actor, body.id, {}, {"name": body.name, "description": body.description}, "role created"
         )
+        return {"ok": True}
+
+    def _refuse_built_in(role_id: str, verb: str) -> None:
+        if role_id in SYSTEM_ROLE_IDS:
+            raise HTTPException(
+                status_code=409,
+                detail=f"The {role_id} role is built-in and cannot be {verb}.",
+            )
+
+    @router.patch("/roles/{role_id}", dependencies=[Depends(manage_roles)])
+    async def rename_role(
+        role_id: str, body: UpdateRoleBody, actor: Actor = Depends(caller)
+    ) -> dict:
+        name = body.name.strip() if body.name is not None else None
+        description = body.description.strip() if body.description is not None else None
+        if name == "":
+            raise HTTPException(status_code=400, detail="A role needs a name.")
+        if name is None and description is None:
+            raise HTTPException(
+                status_code=400, detail="Nothing to change: send name or description."
+            )
+        current = await repo.get_role(role_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail=f"Unknown role: {role_id}")
+        _refuse_built_in(role_id, "renamed")
+        before = {"name": current.name, "description": current.description}
+        try:
+            role = await repo.rename_role(role_id, name, description)
+        except RoleNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Unknown role: {role_id}") from exc
+        except RoleNameTakenError as exc:
+            raise HTTPException(
+                status_code=409, detail=f'Another role is already called "{name}".'
+            ) from exc
+        after = {"name": role.name, "description": role.description}
+        if after != before:
+            await _audit_role(actor, role_id, before, after, "role renamed")
+        return {"ok": True, "role": _role_payload(role)}
+
+    @router.delete("/roles/{role_id}", dependencies=[Depends(manage_roles)])
+    async def delete_role(role_id: str, actor: Actor = Depends(caller)) -> dict:
+        current = await repo.get_role(role_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail=f"Unknown role: {role_id}")
+        _refuse_built_in(role_id, "deleted")
+        # Snapshot for the audit row before the grants and scope go with it.
+        # Best-effort like _members/_perms: it must not block the delete.
+        before: dict = {"name": current.name, "description": current.description}
+        perms = await _perms(role_id)
+        if perms is not None:
+            before.update(perms)
+        try:
+            before["scope"] = (await repo.get_role_scope(role_id)).to_dict()
+        except Exception:
+            _log.warning("audit_role_snapshot_failed", role_id=role_id)
+        try:
+            await repo.delete_role(role_id)
+        except RoleNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Unknown role: {role_id}") from exc
+        except RoleInUseError as exc:
+            plural = "" if exc.members == 1 else "s"
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"The role still has {exc.members} member{plural}. "
+                    "Remove them before deleting it."
+                ),
+            ) from exc
+        await _audit_role(actor, role_id, before, {}, "role deleted")
         return {"ok": True}
 
     @router.post("/roles/{role_id}/assign", dependencies=[Depends(manage_roles)])

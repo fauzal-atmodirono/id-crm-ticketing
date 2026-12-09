@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from chatbot.features.authz.data_scope import (
@@ -21,9 +22,90 @@ from chatbot.features.authz.db import (
 )
 
 
+class RoleNotFoundError(LookupError):
+    pass
+
+
+class RoleInUseError(Exception):
+    """The role still has members, so it cannot be deleted."""
+
+    def __init__(self, members: int) -> None:
+        super().__init__(f"role has {members} member(s)")
+        self.members = members
+
+
+class RoleNameTakenError(Exception):
+    pass
+
+
 class AuthzRepository:
     def __init__(self, session_maker: async_sessionmaker) -> None:
         self._sm = session_maker
+
+    # --- role rename / delete (FIX-83) ------------------------------------
+
+    async def get_role(self, role_id: str) -> Role | None:
+        async with self._sm() as session:
+            return await session.get(Role, role_id)
+
+    async def rename_role(self, role_id: str, name: str | None, description: str | None) -> Role:
+        """Set a role's display name and/or description (None = keep).
+
+        Names are unique case- and whitespace-insensitively, checked in the
+        same session as the write. The id never changes: it is what
+        role_permissions/user_roles/role_scopes reference and what the audit
+        trail's `role:<id>` target names.
+        """
+        async with self._sm() as session:
+            role = await session.get(Role, role_id)
+            if role is None:
+                raise RoleNotFoundError(role_id)
+            if name is not None:
+                clash = (
+                    await session.execute(
+                        select(Role.id).where(
+                            func.lower(func.trim(Role.name)) == name.strip().lower(),
+                            Role.id != role_id,
+                        )
+                    )
+                ).first()
+                if clash is not None:
+                    raise RoleNameTakenError(name)
+                role.name = name
+            if description is not None:
+                role.description = description
+            await session.commit()
+            return role
+
+    async def delete_role(self, role_id: str) -> None:
+        """Delete a memberless role with its permission grants and data scope.
+
+        The member check and the deletes share one transaction, so a role that
+        gained a member after a caller's own check is still refused
+        (RoleInUseError) rather than leaving user_roles rows pointing at
+        nothing. A membership inserted concurrently after the count trips the
+        user_roles -> roles foreign key on Postgres and is reported the same
+        way.
+        """
+        async with self._sm() as session:
+            role = await session.get(Role, role_id)
+            if role is None:
+                raise RoleNotFoundError(role_id)
+            members = (
+                await session.execute(
+                    select(func.count()).select_from(UserRole).where(UserRole.role_id == role_id)
+                )
+            ).scalar_one()
+            if members:
+                raise RoleInUseError(members)
+            await session.execute(delete(RolePermission).where(RolePermission.role_id == role_id))
+            await session.execute(delete(RoleScope).where(RoleScope.role_id == role_id))
+            await session.delete(role)
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise RoleInUseError(1) from exc
 
     # --- data scopes (Wave 2 Task 28) -------------------------------------
 

@@ -24,8 +24,16 @@ __all__ = [
     "NATIVE_CONVERSATION_KEYS",
     "NATIVE_PERMISSION_REGISTRY",
     "PERMISSION_REGISTRY",
+    "SYSTEM_ROLE_IDS",
     "seed_defaults",
 ]
+
+# The roles `seed_defaults` creates on every boot. Built-in: the router refuses
+# to rename or delete them (FIX-83). A deleted one would come back on the next
+# boot's re-seed with the default permission set, silently undoing whatever an
+# operator had tuned; and `administrator` is also what the bootstrap-admin
+# setting assigns and what data_scope.UNSCOPABLE_ROLE_IDS exempts.
+SYSTEM_ROLE_IDS: frozenset[str] = frozenset({"administrator", "agent"})
 
 PERMISSION_REGISTRY: dict[str, str] = {
     "knowledge.edit": "Edit Knowledge Base content",

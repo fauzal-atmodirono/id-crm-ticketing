@@ -1454,31 +1454,31 @@ class Settings(BaseSettings):
     # change on sync failure -- that trades a visible retry for a silent data
     # loss.
     taxonomy_admin_enabled: bool = False
-    # Task 3's Chatwoot custom-attribute push, split out of the flag above and
-    # DEFAULT-OFF BECAUSE IT IS KNOWN-WRONG FOR A PROVISIONED TENANT. It was
-    # dormant only while the store was empty; now that startup seeds the store,
-    # the first operator save would fire it, and
-    # `features/taxonomy/chatwoot_sync.py` derives:
-    #   - case_category from LEVEL-1 nodes -- the three case types plus the
-    #     neutral "Case divisions" root -- where Chatwoot holds the 8 DIVISION
-    #     labels (the `l1_options or l2_options` fallback never fires now that
-    #     level 1 is non-empty);
-    #   - case_detail from BARE level-4 labels ("Rejected", "Others") where
-    #     Chatwoot holds full "Division: Subcategory: Detail" strings;
-    #   - attribute_display_name from the attribute KEY, which would rename the
-    #     conversation-sidebar labels to "case_category"/"case_detail".
-    # Fork patch 0050 filters each attribute's options by prefix against its
-    # parent's selected value, so overwriting case_category with case types
-    # kills the sidebar cascade for every agent and strands every conversation
-    # already stamped case_category="Sales" outside its attribute's allowed
-    # values.
+    # Task 3's Chatwoot custom-attribute push, split out of the flag above.
+    # On -> every save/retire on the taxonomy admin page rewrites the
+    # case_category / case_subcategory / case_detail / case_type list values
+    # from the store's ACTIVE nodes, so agents see the change on their next
+    # page load.
     #
-    # `chatwoot-config/provision_case_taxonomy.py` (run 2026-08-08) is what
-    # provisioned the live definitions and remains the supported way to update
-    # them. Correcting the derivation means reproducing that script's exact
-    # formats -- including how the case-collapsed "Charging: Public Charging:
-    # others" spelling is handled -- which is a design task, not a flag flip.
-    # Do not turn this on to "make the picker update".
+    # FIX-76 (TAX-002) rewrote `features/taxonomy/chatwoot_sync.py` to write
+    # exactly what fork patch 0050's prefix cascade reads and what
+    # `chatwoot-config/provision_case_taxonomy.py` provisioned: "Division",
+    # "Division: Category", "Division: Category: Detail". Before that it wrote
+    # the case TYPES into case_category and bare detail labels into
+    # case_detail (killing the cascade), renamed the sidebar labels, and
+    # PATCHed by key where Chatwoot wants the id -- which is why this was
+    # pinned off. For the seeded Appendix A taxonomy the new output is
+    # byte-identical to the live pickers except one detail the store cannot
+    # hold ("Charging: Public Charging: Others", case-collapsed into "...:
+    # others" at seed time). It never writes an empty list, so a failed
+    # Firestore read cannot wipe the pickers.
+    #
+    # Still default-off: turning it on changes the live pickers on the next
+    # save. Run the dry run first, inside the backend container:
+    #   python -m chatbot.features.taxonomy.chatwoot_sync          # read-only
+    #   python -m chatbot.features.taxonomy.chatwoot_sync --apply  # one-off
+    # Retired values a conversation still carries stay displayed through fork
+    # patch 0109 -- deploy that image before (or with) turning this on.
     taxonomy_chatwoot_sync_enabled: bool = False
     # Task 5: gates GET /admin/taxonomy/coverage (active categories with no
     # mapped department; dept_* slugs no category maps to). Off = that endpoint

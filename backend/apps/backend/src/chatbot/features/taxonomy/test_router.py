@@ -166,13 +166,10 @@ def _client_for(settings) -> TestClient:
 async def test_saving_a_node_does_not_push_to_chatwoot_while_the_sync_flag_is_off(
     settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The seeded store must not be allowed to overwrite the live pickers.
+    """With the flag off, a save never touches the live pickers.
 
-    `chatwoot_sync.py` derives case_category from level-1 nodes (case types +
-    the neutral divisions root) and case_detail from bare level-4 labels, while
-    Chatwoot holds the 8 division labels and full "Division: Subcategory:
-    Detail" strings. Firing it on the first operator save would break fork
-    patch 0050's cascade for every agent.
+    Enabling the sync changes every agent's sidebar options, so it is an
+    explicit per-tenant decision (preview it with the module's dry run first).
     """
     spy = _SyncSpy()
     recorder = _LogRecorder()

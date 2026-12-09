@@ -28,23 +28,22 @@ _log = structlog.get_logger(__name__)
 
 
 _SYNC_SKIPPED_DETAIL = (
-    "Chatwoot custom-attribute sync is disabled; the store was updated but the "
-    "Chatwoot pickers were not. Update them with "
-    "chatwoot-config/provision_case_taxonomy.py."
+    "Chatwoot custom-attribute sync is disabled (TAXONOMY_CHATWOOT_SYNC_ENABLED); "
+    "the store was updated but the agents' Case Category pickers were not. "
+    "Preview with `python -m chatbot.features.taxonomy.chatwoot_sync`, then "
+    "enable the flag or run it once with --apply."
 )
 
 
 async def _maybe_sync_to_chatwoot(store: TaxonomyStore, settings: Settings, reason: str) -> None:
     """Push the store into Chatwoot's pickers -- only when explicitly enabled.
 
-    TAXONOMY_CHATWOOT_SYNC_ENABLED is default-off because `chatwoot_sync.py`
-    derives `case_category` from level-1 nodes (the case types plus the neutral
-    divisions root) and `case_detail` from bare level-4 labels, while the live
-    definitions provisioned by `chatwoot-config/provision_case_taxonomy.py`
-    hold the 8 division labels and full "Division: Subcategory: Detail"
-    strings. Firing it would overwrite both and break fork patch 0050's
-    conversation-sidebar cascade for every agent. The sync was harmless only
-    while the store was empty; startup seeding removed that accident.
+    TAXONOMY_CHATWOOT_SYNC_ENABLED stays default-off because enabling it
+    changes what every agent's conversation sidebar offers on the next save.
+    Since FIX-76 the sync writes the same "Division" / "Division: Category" /
+    "Division: Category: Detail" strings fork patch 0050's cascade filters on
+    (see `chatwoot_sync.py`); before that it wrote case types and bare detail
+    labels and would have broken the cascade, which is why this gate exists.
 
     The skip is logged rather than silent: an operator who saves a category and
     then finds the agent picker unchanged needs to see WHY in the backend log

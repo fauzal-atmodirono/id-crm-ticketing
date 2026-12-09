@@ -47,7 +47,24 @@ export const FLAGS = {
   // (routed to live agents, escalation/PIC notifications) that the run can
   // neither tag nor sweep. Opt in with `--allow-console-handoff`.
   allowConsoleHandoff: process.env.E2E_ALLOW_CONSOLE_HANDOFF === '1',
+  // Off by default: ESC-002/003/004, SLA-001, ROLE-001, KNOW-008, SET-001 and
+  // AUD-001 change a LIVE setting to a [TEST] value, prove it saved (API and
+  // page after a reload), then put the original back in a finally block and
+  // prove that too. Opt in with `--allow-config-roundtrip`.
+  allowConfigRoundtrip: process.env.E2E_ALLOW_CONFIG_ROUNDTRIP === '1',
+  // Off by default: ESC-011/013 escalate a [TEST] dealer case with a
+  // back-dated escalation time so the dealer ladder, which must be in DRY RUN
+  // (the test refuses otherwise), logs the step it would send. The case is
+  // resolved and its labels removed afterwards. `--allow-ladder-dry-run`.
+  allowLadderDryRun: process.env.E2E_ALLOW_LADDER_DRY_RUN === '1',
 };
+
+// Optional second browser profile signed in as a TRUE agent (agent role, not a
+// platform superadmin: a superadmin holds every permission by design). Rows
+// that need a second person (mentions, assignment notifications, status seen
+// by a supervisor, masking for a role without pii.view) run only when it is
+// set: `npm run e2e -- --agent-profile ~/.cache/proton-e2e-softphone-profile`.
+export const AGENT_PROFILE_DIR = process.env.E2E_AGENT_PROFILE ?? '';
 
 // Every record the run creates carries this tag in its name, key or slug so
 // cleanup (per worker and again in global teardown) can find exactly the

@@ -1,12 +1,21 @@
 // Tracker tab: Roles & Permissions. Read-only: the suite never creates,
 // edits, assigns or deletes a role on prod.
+//
+// ROLE-001 under `--allow-config-roundtrip` stays undone on purpose: the
+// backend can create a role (POST /authz/roles) but has no way to delete or
+// rename one (features/authz/router.py has no DELETE /authz/roles/{id}), so a
+// [TEST] role would stay listed on prod for good. It is reported Blocked.
 import { expect } from '../lib/fixtures';
 import { Api } from '../lib/api';
+import { FLAGS } from '../lib/env';
 import { manual, trackerModule } from '../lib/tracker';
 import { expectNoError, openApp, sidebarItem } from '../lib/ui';
 
 trackerModule('Roles & Permissions', {
-  'ROLE-001': manual('creating a [TEST] role is a role change the suite must not make on prod'),
+  'ROLE-001': FLAGS.allowConfigRoundtrip
+    ? async ({ ev }) =>
+        ev.blocked('the backend has no role delete (no DELETE /authz/roles/{id}), so a created [TEST] role could never be removed from prod; not created')
+    : manual('creating a [TEST] role is a role change the suite must not make on prod'),
   'ROLE-002': manual('assigning a role and logging in as that test agent in a second window'),
   'ROLE-003': manual('editing a role’s permissions and checking from the test agent’s login'),
 

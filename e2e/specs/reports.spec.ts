@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import { expect } from '../lib/fixtures';
 import { Api } from '../lib/api';
 import { ACCOUNT_ID } from '../lib/env';
+import { expectCsatInReport, ratedTestConversation } from '../lib/customer';
 import { manual, trackerModule } from '../lib/tracker';
 import { bodyText, expectNoError, openApp } from '../lib/ui';
 
@@ -84,11 +85,15 @@ trackerModule('Reports', {
     await ev.shot(page, { fullPage: true });
   },
 
-  'REP-005': async ({ page, ev }) => {
-    const text = await report(page, 'csat');
-    ev.add(`CSAT report loads; ${/No (records|responses)/i.test(text) ? 'no responses in range' : 'responses listed'}`);
-    await ev.shot(page, { fullPage: true });
-    ev.handOff('the [TEST] rating from CONV-026 is given on the handset survey link, so it cannot be checked here');
+  'REP-005': async ({ page, api, data, ev }) => {
+    // The one non-read-only Reports row: it makes its own rated [TEST]
+    // conversation (API inbox, resolved, rated 5 by the customer on the public
+    // survey page; swept with the run's [TEST] contact), so it never depends
+    // on CONV-026 having run first.
+    const rated = await ratedTestConversation({ page, api, data, ev });
+    ev.add(await expectCsatInReport(page, rated));
+    await expectNoError(page);
+    await ev.shot(page);
   },
 
   'REP-006': async ({ page, ev }) => {

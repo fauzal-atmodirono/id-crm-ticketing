@@ -1,6 +1,18 @@
 // Tracker tab: Conversations.
 import { expect } from '../lib/fixtures';
 import { Api } from '../lib/api';
+import { agentNotification, agentNotificationSettings, agentProfileConfigured, attachShot, withAgent } from '../lib/agent';
+import {
+  closeGallery,
+  expectAudioPlays,
+  expectCsatInReport,
+  expectImageOpensInGallery,
+  expectVideoLoads,
+  extraShot,
+  incomingMedia,
+  media,
+  ratedTestConversation,
+} from '../lib/customer';
 import { FLAGS, INBOX, KEY_PREFIX, RUN_ID, TEST_PREFIX } from '../lib/env';
 import { manual, trackerModule } from '../lib/tracker';
 import { bodyText, chatTurn, consoleTab, insertCanned, openApp, openContactPanel, openConsole, openConversation, revealInPanel, settle } from '../lib/ui';
@@ -197,6 +209,77 @@ trackerModule('Conversations', {
   'CONV-007': manual('the reply must reach the test handset and the test mailbox thread (the suite never sends WhatsApp or email)'),
 
   'CONV-008': async ({ page, api, data, ev }) => {
+    if (agentProfileConfigured()) {
+      // Window B (--agent-profile): the @mention targets ONLY the test agent
+      // (a true agent and a member of the API inbox), so the bell and the
+      // Mentions list are checked as that person and no colleague is notified.
+      await withAgent(async agent => {
+        expect(agent.me.id, 'the agent window is a different person').not.toBe((await api.me()).id);
+        const conv = await data.conversation([`${TEST_PREFIX} please help with my booking`]);
+        await data.assertSendable(conv.id);
+        await openConversation(page, conv.id);
+        await page.getByText('Private Note', { exact: true }).click();
+        const editor = page.locator('.ProseMirror').first();
+        await editor.click();
+        const first = agent.me.name.split(' ')[0];
+        await page.keyboard.type(`@${first}`);
+        const option = page.locator('.mention--box li, .mention--box button').filter({ hasText: first }).first();
+        await expect(option, `mention picker offers ${agent.me.name}`).toBeVisible({ timeout: 15_000 });
+        await option.click();
+        await page.keyboard.type(' please check this case [TEST]');
+        if (!(await editor.innerText()).includes(`@${first}`)) {
+          await editor.fill('');
+          throw new Error('the mention picker did not pick the test agent; nothing was sent');
+        }
+        await page.getByRole('button', { name: /Add Note/i }).click();
+        // Chatwoot's mention markup: [@name](mention://user/<id>/<name>).
+        const mentions = (m: any) => m.private && String(m.content).includes(`mention://user/${agent.me.id}/`);
+        await expect.poll(async () => (await messages(api, conv.id)).filter(mentions).length, { timeout: 20_000 }).toBeGreaterThan(0);
+        const msgs = await messages(api, conv.id);
+        const note = msgs.filter(mentions).pop();
+        expect(note.private, 'note is private').toBe(true);
+        // A private note is an outgoing message with private=true; anything the
+        // customer would receive is an outgoing message with private=false.
+        // The inbox's AI bot posts its own disclaimer when a conversation opens
+        // (sender agent_bot); only a public message from a person, or one
+        // carrying the note's text, would mean the note leaked to the customer.
+        const publicOut = msgs.filter(m => m.message_type === 1 && !m.private);
+        // The disclaimer comes from the "Proton AI Bot" user, so tell it apart
+        // by author: a leak is a public message by the note's author or one
+        // carrying the note's text.
+        const leaked = publicOut.filter(m => (note.sender?.id != null && m.sender?.id === note.sender.id)
+          || String(m.content ?? '').includes('please check this case'));
+        expect(leaked.length, 'nothing sent to the customer').toBe(0);
+        if (publicOut.length) ev.add(`public messages: ${publicOut.length}, none by the note's author or with its text (${publicOut.map(m => m.sender?.name ?? 'system').join(', ')})`);
+        ev.add(`private note ${note.id} with an @mention of agent ${agent.me.id} saved; no outgoing non-private message (customer got nothing)`);
+        await attachShot(page, 'CONV-008-admin-note.png');
+
+        const t0 = Date.now();
+        let notif: any;
+        try {
+          await expect
+            .poll(async () => (notif = await agentNotification(agent.api, 'conversation_mention', conv.id)) ?? null, { timeout: 60_000 })
+            .not.toBeNull();
+        } catch {
+          throw new Error(`the agent has no conversation_mention notification for conversation ${conv.id} after 60 s; ${await agentNotificationSettings(agent.api, 'conversation_mention')}`);
+        }
+        ev.add(`agent (role agent) has a conversation_mention notification ${notif.id} after ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+        const listed = Api.must(await agent.api.cw('conversations?conversation_type=mention&assignee_type=all&status=all'), 'agent mentions list').data.payload as any[];
+        expect(listed.some(c => c.id === conv.id), 'listed in the agent’s mentions (API)').toBeTruthy();
+        await openApp(agent.page, 'mentions/conversations');
+        const inMentionsView = () =>
+          agent.page.evaluate(id => {
+            const store = (document.querySelector('#app') as any)?.__vue_app__?.config?.globalProperties?.$store;
+            const all: any[] | undefined = store?.getters?.getAllConversations;
+            return Array.isArray(all) ? all.some(c => c.id === id) : null;
+          }, conv.id);
+        await expect.poll(inMentionsView, { timeout: 30_000, message: 'the agent’s Mentions view lists the conversation' }).toBe(true);
+        await expect(agent.page.locator('.conversation').first(), 'Mentions view shows a row').toBeVisible();
+        ev.add('the agent’s Mentions view lists the conversation');
+        await ev.shot(agent.page);
+      });
+      return;
+    }
     // The @mention targets ONLY the signed-in person, so no colleague is
     // notified by a test.
     const me = await api.me();
@@ -230,39 +313,70 @@ trackerModule('Conversations', {
   'CONV-009': async ({ page, api, data, ev }) => {
     const conv = await data.conversation([`${TEST_PREFIX} can you send the brochure?`]);
     const contact = await data.testContact();
-    const code = KEY_PREFIX;
-    Api.must(
-      await api.cw('canned_responses', { method: 'POST', body: { short_code: code, content: '[TEST] Hello {{contact.name}}' } }),
+    // Run-keyed short code (swept by the run cleanup too), distinct from other
+    // rows' canned responses so "/<code>" offers exactly this one.
+    const code = `${KEY_PREFIX}c9`;
+    const canned = Api.must(
+      await api.cw('canned_responses', { method: 'POST', body: { short_code: code, content: `Hello {{contact.name}}, [TEST] ${RUN_ID}` } }),
       'create canned response',
     );
-    await openConversation(page, conv.id);
-    const editor = page.locator('.ProseMirror').first();
-    await editor.click();
-    await insertCanned(page, code);
-    // Chatwoot capitalises each word of {{contact.name}} when it fills it in.
-    await expect(editor).toContainText(new RegExp(contact.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'));
-    ev.add('canned response inserted with {{contact.name}} filled in');
-    // The page has more than one file input (the first takes images only, one
-    // at a time); use the composer's, which accepts PDFs, and attach the files
-    // one by one unless it allows several at once.
-    const files = [
-      { name: 'test-image.png', mimeType: 'image/png', buffer: PNG_1PX },
-      { name: 'test-doc.pdf', mimeType: 'application/pdf', buffer: TINY_PDF },
-    ];
-    const input = page.locator('input[type="file"]:not([accept]), input[type="file"][accept*="pdf"]').first();
-    if ((await input.getAttribute('multiple')) !== null) await input.setInputFiles(files);
-    else for (const f of files) await input.setInputFiles(f);
-    await page.waitForTimeout(1500);
-    await ev.shot(page);
-    await data.assertSendable(conv.id);
-    await page.getByRole('button', { name: /^Send/ }).first().click();
-    await expect
-      .poll(async () => (await messages(api, conv.id)).filter(m => m.message_type === 1 && (m.attachments?.length ?? 0) > 0).length, { timeout: 30_000 })
-      .toBeGreaterThan(0);
-    const sent = (await messages(api, conv.id)).filter(m => m.message_type === 1 && m.attachments?.length).pop();
-    ev.add(`outgoing message ${sent.id} with ${sent.attachments.length} attachment(s), status ${sent.status}`);
-    expect(sent.status).not.toBe('failed');
-    ev.handOff('delivery and preview on the real test handset (the suite only uses the API inbox)');
+    try {
+      const listed = (Api.must(await api.cw(`canned_responses?search=${encodeURIComponent(code)}`), 'search canned responses') as any[]) ?? [];
+      expect(listed.some(c => c.id === canned.id), 'new canned response found by its short code').toBe(true);
+      ev.add(`canned response ${canned.id} "/${code}" created and found by search`);
+
+      // UI half: "/" + short code in the reply composer inserts it with the
+      // contact's name filled in. It is NOT sent: the composer is cleared.
+      await openConversation(page, conv.id);
+      const editor = page.locator('.ProseMirror').first();
+      await editor.click();
+      await insertCanned(page, code);
+      await expect(editor, 'canned text inserted').toContainText(`[TEST] ${RUN_ID}`);
+      const draft = (await editor.innerText()).replace(/\s+/g, ' ').trim();
+      expect(draft, 'no raw {{contact.name}} left').not.toContain('{{');
+      // Chatwoot capitalises each word of {{contact.name}} when it fills it in.
+      expect(draft, 'contact name substituted').toMatch(new RegExp(`Hello ${contact.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i'));
+      ev.add(`"/${code}" picked in the composer: inserted "Hello <contact name>, [TEST] <run id>" ({{contact.name}} substituted, not sent)`);
+      await extraShot(page, 'CONV-009-canned-inserted.png');
+      await editor.fill('');
+      await expect(editor, 'composer cleared (canned text not sent)').not.toContainText(RUN_ID);
+
+      // Attachments: a real image and a PDF through the composer, sent on the
+      // run's own API-inbox conversation.
+      await editor.click();
+      await page.keyboard.type(`${TEST_PREFIX} brochure attached`);
+      // The page has more than one file input (the first takes images only, one
+      // at a time); use the composer's, which accepts PDFs, and attach the files
+      // one by one unless it allows several at once.
+      const photo = media('photo');
+      const files = [
+        { name: photo.name, mimeType: photo.mimeType, buffer: photo.buffer },
+        { name: `${KEY_PREFIX}-brochure.pdf`, mimeType: 'application/pdf', buffer: TINY_PDF },
+      ];
+      const input = page.locator('input[type="file"]:not([accept]), input[type="file"][accept*="pdf"]').first();
+      if ((await input.getAttribute('multiple')) !== null) await input.setInputFiles(files);
+      else for (const f of files) await input.setInputFiles(f);
+      await page.waitForTimeout(1500);
+      await data.assertSendable(conv.id);
+      await page.getByRole('button', { name: /^Send/ }).first().click();
+      await expect
+        .poll(async () => (await messages(api, conv.id)).filter(m => m.message_type === 1 && (m.attachments?.length ?? 0) > 0).length, { timeout: 30_000 })
+        .toBeGreaterThan(0);
+      const sent = (await messages(api, conv.id)).filter(m => m.message_type === 1 && m.attachments?.length).pop();
+      ev.add(`outgoing message ${sent.id} with ${sent.attachments.length} attachment(s) (${sent.attachments.map((a: any) => a.file_type).join(', ')}), status ${sent.status}`);
+      expect(sent.status).not.toBe('failed');
+      expect(sent.attachments.some((a: any) => a.file_type === 'image'), 'an image attachment was sent').toBe(true);
+
+      // The sent image previews in the agent UI: rendered, and opens the gallery.
+      ev.add(await expectImageOpensInGallery(page, sent.id, { keepOpen: true }));
+      await ev.shot(page);
+      await closeGallery(page);
+    } finally {
+      await api.cw(`canned_responses/${canned.id}`, { method: 'DELETE' });
+    }
+    const left = ((await api.cw('canned_responses')).data ?? []) as any[];
+    expect(left.some(c => c.id === canned.id), 'canned response deleted').toBe(false);
+    ev.add(`canned response ${canned.id} deleted`);
   },
 
   'CONV-010': async ({ page, api, ev }) => {
@@ -359,6 +473,71 @@ trackerModule('Conversations', {
   },
 
   'CONV-014': async ({ page, api, data, ev }) => {
+    if (agentProfileConfigured()) {
+      // Window B (--agent-profile): the [TEST] conversation is assigned to the
+      // test agent only, so the assignment notification lands with that person.
+      await withAgent(async agent => {
+        const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        expect(agent.me.id, 'the agent window is a different person').not.toBe((await api.me()).id);
+        const conv = await data.conversation([`${TEST_PREFIX} assignment check`]);
+        // Chatwoot sends no assignment notification for a pending conversation.
+        if (Api.must(await api.cw(`conversations/${conv.id}`), 'get').status !== 'open') {
+          Api.must(await api.cw(`conversations/${conv.id}/toggle_status`, { method: 'POST', body: { status: 'open' } }), 'open');
+        }
+        Api.must(await api.cw(`conversations/${conv.id}/assignments`, { method: 'POST', body: { assignee_id: agent.me.id } }), 'assign agent');
+        // Only a team the agent belongs to: assigning a team the assignee is
+        // not in makes Chatwoot drop the assignee and possibly auto-assign a
+        // real team member.
+        const teams = Api.must(await api.cw('teams'), 'teams') as any[];
+        let team: any;
+        for (const t of teams) {
+          const members = await api.cw(`teams/${t.id}/team_members`);
+          if (members.ok && (members.data as any[]).some(u => u.id === agent.me.id)) {
+            team = t;
+            break;
+          }
+        }
+        if (team) Api.must(await api.cw(`conversations/${conv.id}/assignments`, { method: 'POST', body: { team_id: team.id } }), 'assign team');
+        else ev.add(teams.length ? `team part skipped: the test agent is in none of the ${teams.length} team(s) (another team would unassign them and could auto-assign a real colleague)` : 'team part skipped: no teams exist');
+        Api.must(await api.cw(`conversations/${conv.id}/toggle_priority`, { method: 'POST', body: { priority: 'high' } }), 'priority');
+        const after = Api.must(await api.cw(`conversations/${conv.id}`), 'get');
+        expect(after.meta?.assignee?.id, 'assignee (API)').toBe(agent.me.id);
+        if (team) expect(after.meta?.team?.id, 'team (API)').toBe(team.id);
+        expect(after.priority, 'priority (API)').toBe('high');
+        const assignedLine = new RegExp(`Assigned to ${esc(agent.me.name)}`, 'i');
+        await expect
+          .poll(async () => (await messages(api, conv.id)).filter(m => m.message_type === 2).map(m => String(m.content)).join('\n'), { timeout: 30_000, message: 'assignment activity message' })
+          .toMatch(assignedLine);
+        ev.add(`assigned to agent ${agent.me.id}${team ? ` and team "${team.name}"` : ''}, priority high; activity message logged`);
+        await openConversation(page, conv.id);
+        await expect(page.getByText(assignedLine).first(), 'assignment activity line').toBeVisible({ timeout: 30_000 });
+        await openContactPanel(page);
+        await expect(page.getByText(agent.me.name, { exact: true }).first(), 'assignee shown in the conversation panel').toBeVisible();
+        ev.add('admin page: activity line and assignee shown');
+        await attachShot(page, 'CONV-014-admin-conversation.png');
+
+        const t0 = Date.now();
+        let notif: any;
+        try {
+          await expect
+            .poll(async () => (notif = await agentNotification(agent.api, 'conversation_assignment', conv.id)) ?? null, { timeout: 60_000 })
+            .not.toBeNull();
+        } catch {
+          throw new Error(`the agent has no conversation_assignment notification for conversation ${conv.id} after 60 s; ${await agentNotificationSettings(agent.api, 'conversation_assignment')}`);
+        }
+        ev.add(`agent (role agent) has a conversation_assignment notification ${notif.id} after ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+        await openApp(agent.page, 'inbox-view');
+        const shown = await agent.page
+          .getByText(TEST_PREFIX)
+          .first()
+          .waitFor({ state: 'visible', timeout: 20_000 })
+          .then(() => true)
+          .catch(() => false);
+        ev.add(`agent's My Inbox ${shown ? 'shows' : 'does not visibly show'} the [TEST] conversation`);
+        await ev.shot(agent.page);
+      });
+      return;
+    }
     const conv = await data.conversation([`${TEST_PREFIX} assignment check`]);
     const me = await api.me();
     Api.must(await api.cw(`conversations/${conv.id}/assignments`, { method: 'POST', body: { assignee_id: me.id } }), 'assign');
@@ -484,13 +663,22 @@ trackerModule('Conversations', {
   },
 
   'CONV-026': async ({ page, api, data, ev }) => {
-    const conv = await data.conversation([`${TEST_PREFIX} thanks, all sorted`]);
-    Api.must(await api.cw(`conversations/${conv.id}/toggle_status`, { method: 'POST', body: { status: 'resolved' } }), 'resolve');
-    await expect.poll(async () => (await messages(api, conv.id)).some(m => m.content_type === 'input_csat'), { timeout: 30_000 }).toBeTruthy();
-    ev.add('resolving posted the CSAT survey message');
-    await openConversation(page, conv.id);
+    // Resolve a [TEST] conversation on the API inbox, then rate it 5 as the
+    // customer on Chatwoot's public survey page (lib/customer.ts).
+    const rated = await ratedTestConversation({ page, api, data, ev });
+    // The survey message now carries the customer's answer.
+    const survey = (await messages(api, rated.conversationId)).find(m => m.id === rated.surveyMessageId);
+    expect(Number(survey?.content_attributes?.submitted_values?.csat_survey_response?.rating), 'survey message holds rating 5').toBe(5);
+    ev.add(await expectCsatInReport(page, rated));
+    await extraShot(page, 'CONV-026-csat-report.png');
+    // The agent sees the rating on the survey bubble in the conversation.
+    await openConversation(page, rated.conversationId);
+    const bubble = page.locator(`#message${rated.surveyMessageId}`);
+    await bubble.scrollIntoViewIfNeeded();
+    await expect(bubble.locator('dl'), 'survey bubble shows the submitted rating').toBeVisible({ timeout: 30_000 });
+    if (rated.feedback) await expect(bubble, 'survey bubble shows the feedback').toContainText(rated.feedback);
+    ev.add(`conversation view: survey bubble ${rated.surveyMessageId} shows the rating${rated.feedback ? ' and feedback' : ''}`);
     await ev.shot(page);
-    ev.handOff('the 5-star rating is given by the customer on the handset survey link');
   },
 
   'CONV-027': async ({ page, api, ev }) => {
@@ -504,7 +692,28 @@ trackerModule('Conversations', {
   },
 
   'CONV-028': manual('15-20 MB files sent from the test handset and test mailbox'),
-  'CONV-029': manual('a voice note, photo and video sent from the test handset'),
+  'CONV-029': async ({ page, api, data, ev }) => {
+    // The customer sends a voice note, a photo and a video (no text, like a
+    // handset does) into a [TEST] conversation on the API inbox; the agent
+    // view must render and play each one. Fixtures: e2e/fixtures.
+    const conv = await data.conversation([`${TEST_PREFIX} sending a voice note, a photo and a video of the noise`]);
+    const voice = await incomingMedia(api, data, conv.id, media('voice'), { voice: true });
+    const photo = await incomingMedia(api, data, conv.id, media('photo'));
+    const video = await incomingMedia(api, data, conv.id, media('video'));
+    for (const [m, type] of [[voice, 'audio'], [photo, 'image'], [video, 'video']] as const) {
+      expect(m.message_type, `message ${m.id} is incoming (customer)`).toBe(0);
+      expect(m.attachments?.[0]?.file_type, `message ${m.id} attachment type`).toBe(type);
+    }
+    ev.add(`[TEST] conv ${conv.id} (API inbox): customer messages ${voice.id} (voice note, audio), ${photo.id} (photo, image), ${video.id} (video) posted with attachments`);
+    await openConversation(page, conv.id);
+    ev.add(await expectAudioPlays(page, voice.id));
+    ev.add(await expectVideoLoads(page, video.id));
+    ev.add(await expectImageOpensInGallery(page, photo.id, { keepOpen: true }));
+    await extraShot(page, 'CONV-029-photo-gallery.png');
+    await closeGallery(page);
+    await page.locator(`#message${voice.id}`).scrollIntoViewIfNeeded();
+    await ev.shot(page);
+  },
 
   'CONV-030': async ({ page, api, data, ev }) => {
     const conv = await data.conversation([

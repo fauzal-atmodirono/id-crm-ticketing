@@ -2,10 +2,17 @@
 // scenarios and tools, each deleted in the test (and swept again at the end).
 // The live Proton assistant, inbox AI modes and lifecycle messages are never
 // changed.
+//
+// With `--allow-config-roundtrip`, KNOW-008 maps a [TEST] assistant to an
+// ORPHAN inbox only (one the backend still lists but Chatwoot has deleted,
+// proton: 4), proves the persona resolves for that inbox, and puts the
+// original mapping back. No live inbox's assistant or mode is touched.
 import type { Page } from '@playwright/test';
 import { expect } from '../lib/fixtures';
 import { Api } from '../lib/api';
-import { KEY_PREFIX, RUN_ID, TEST_PREFIX } from '../lib/env';
+import { FLAGS, KEY_PREFIX, RUN_ID, TEST_PREFIX } from '../lib/env';
+import { kbInboxRow, orphanInbox, restoring } from '../lib/roundtrip';
+import type { Ctx } from '../lib/tracker';
 
 // Test KB content is deliberately meaningless, so it can never answer a real
 // customer: a run-scoped marker, no product, warranty or dealer wording.
@@ -37,6 +44,78 @@ async function copilot(api: Api, assistantId: string, question: string) {
     method: 'POST',
     body: { conversation_id: 'playground', thread: [{ role: 'user', content: question }], assistant_id: assistantId },
   });
+}
+
+type Mapping = { assistant_id: string; mode: string; source: string } | null;
+
+async function readMapping(api: Api, inboxId: number): Promise<Mapping> {
+  const r = await kbInboxRow(api, inboxId);
+  return r ? { assistant_id: String(r.assistant_id), mode: r.mode, source: r.source } : null;
+}
+
+/** Put a mapping back as it was: a stored override, or none (cleared). */
+async function writeMapping(api: Api, inboxId: number, m: Mapping): Promise<void> {
+  const body = m && m.source === 'override' ? { assistant_id: m.assistant_id, mode: m.mode } : { assistant_id: null, mode: null };
+  Api.must(await api.be(`/kb/inboxes/${inboxId}`, { method: 'PUT', body }), `save inbox ${inboxId} mapping`);
+}
+
+async function know008RoundTrip({ page, api, ev }: Ctx): Promise<void> {
+  const orphan = await orphanInbox(api);
+  if (!orphan) return ev.blocked('no unused inbox to map: every inbox listed is a live Chatwoot inbox, and mapping one changes its bot');
+  const id = Number(orphan.inbox_id);
+  const original = await readMapping(api, id);
+  if (original?.source === 'override' && !(await api.be(`/kb/assistants/${encodeURIComponent(original.assistant_id)}`)).ok) {
+    return ev.blocked(`inbox ${id}'s stored mapping points at an assistant that no longer exists, so it could not be put back after the test`);
+  }
+  ev.add(`inbox ${id} (${orphan.source === 'scratch' || /scratch inbox/.test(orphan.name ?? '') ? 'a [TEST] scratch API inbox made for this run: no agents, no conversations, deleted by the run cleanup' : 'kept by the backend, deleted in Chatwoot: no conversation can reach it'}); its mapping read and kept`);
+  const line = `E2E-ZZ-${RUN_ID}`;
+  const a = await newAssistant(api, 'Inbox persona');
+  try {
+    Api.must(
+      await api.be(`/kb/assistants/${a.id}`, {
+        method: 'PUT',
+        body: { config: { instructions: `You are a test assistant. End every reply with exactly: ${line}`, temperature: 0.2, language: 'en' } },
+      }),
+      'save [TEST] persona',
+    );
+    await restoring(ev, `inbox ${id} assistant mapping`, { original, read: () => readMapping(api, id), write: m => writeMapping(api, id, m) }, async () => {
+      Api.must(await api.be(`/kb/inboxes/${id}`, { method: 'PUT', body: { assistant_id: a.id, mode: 'suggest' } }), 'map [TEST] assistant');
+      const back = await readMapping(api, id);
+      expect([back?.assistant_id, back?.mode], 'mapping API read-back').toEqual([a.id, 'suggest']);
+      ev.add('mapping saved: [TEST] assistant, mode Suggest (API read-back)');
+
+      // The agent's persona path (ProtonConfigClient._resolve_assistant):
+      // the /kb/inboxes row's assistant_id, then /kb/assistants/<id>.config.
+      const asst = Api.must(await api.be(`/kb/assistants/${encodeURIComponent(back!.assistant_id)}`), 'resolved assistant');
+      const cfg = asst.config ?? asst.assistant?.config ?? {};
+      expect(String(cfg.instructions ?? ''), 'persona resolved for the inbox').toContain(line);
+      ev.add('the agent-bot persona path (inbox row, then its assistant) resolves the [TEST] instructions');
+      // The copilot with only the inbox id picks the inbox's assistant.
+      const r = await api.be('/assist/copilot', {
+        method: 'POST',
+        body: { conversation_id: 'playground', thread: [{ role: 'user', content: 'How often should I service my X50?' }], inbox_id: id },
+      });
+      expect(r.status, 'copilot for the inbox').toBe(200);
+      expect(String(r.data?.answer ?? ''), 'reply follows the inbox assistant persona').toContain(line);
+      ev.add('copilot for that inbox (no assistant id given) answered in the [TEST] persona');
+
+      await openApp(page, kb('inboxes'));
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await settle(page);
+      // The page names live inboxes and shows only the id for orphans.
+      const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const cell = new RegExp(`^\\s*(${id}${orphan.name ? `|${esc(orphan.name)}` : ''})\\s*$`);
+      const row = page.locator('tbody tr').filter({ has: page.locator('td:first-child', { hasText: cell }) }).first();
+      await expect(row, `inbox ${id} row after reload`).toBeVisible({ timeout: 30_000 });
+      await expect(row.locator('select').first(), 'assistant shown for the inbox').toHaveValue(a.id);
+      await ev.shot(page);
+      ev.add(`after reload Knowledge > Inboxes shows the [TEST] assistant on inbox ${id}`);
+    });
+  } finally {
+    const del = await api.be(`/kb/assistants/${a.id}`, { method: 'DELETE' });
+    if (!del.ok && del.status !== 404) throw new Error(`[TEST] assistant not deleted (HTTP ${del.status}); the sweep retries`);
+    ev.add('[TEST] assistant deleted');
+  }
 }
 
 trackerModule('Knowledge', {
@@ -196,7 +275,7 @@ trackerModule('Knowledge', {
     await ev.shot(page);
   },
 
-  'KNOW-008': async ({ page, api, ev }) => {
+  'KNOW-008': FLAGS.allowConfigRoundtrip ? know008RoundTrip : async ({ page, api, ev }) => {
     await openApp(page, kb('inboxes'));
     const rows = Api.must(await api.be('/kb/inboxes'), 'kb inboxes').inboxes as any[];
     ev.add(rows.map(r => `inbox ${r.inbox_id}: ${r.assistant_name ?? r.assistant_id ?? 'default'} / ${r.mode}`).join(', '));

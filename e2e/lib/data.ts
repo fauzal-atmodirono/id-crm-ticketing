@@ -210,6 +210,12 @@ const SWEEPERS: Sweeper[] = [
     remove: (api, i) => del(api, 'be', `/rsa/incidents/${encodeURIComponent(i.id)}`),
   },
   {
+    name: 'scratch inboxes',
+    where: `Settings > Inboxes, "${TEST_PREFIX}"`,
+    find: async api => ((await api.cw('inboxes')).data?.payload ?? []).filter((i: any) => named(i.name)),
+    remove: (api, i) => del(api, 'cw', `inboxes/${i.id}`),
+  },
+  {
     name: 'taxonomy nodes',
     where: `Case taxonomy, key "${KEY_PREFIX}_"`,
     find: async api => {
@@ -239,7 +245,12 @@ export async function sweep(api: Api, log: (line: string) => void = console.log)
       let n = 0;
       for (const item of await s.find(api)) if (await s.remove(api, item)) n += 1;
       if (n) log(`[e2e cleanup] removed ${n} ${s.name} (run ${RUN_ID})`);
-      const left = (await s.find(api)).length;
+      let left = (await s.find(api)).length;
+      // Chatwoot deletes an inbox in a background job: give it a moment.
+      for (let i = 0; left && n && s.name === 'scratch inboxes' && i < 10; i++) {
+        await new Promise(r => setTimeout(r, 3_000));
+        left = (await s.find(api)).length;
+      }
       if (left) leftovers.push(`${left} ${s.name}: ${s.where}`);
     } catch (e) {
       leftovers.push(`${s.name}: could not check (${(e as Error).message.slice(0, 120)}): ${s.where}`);

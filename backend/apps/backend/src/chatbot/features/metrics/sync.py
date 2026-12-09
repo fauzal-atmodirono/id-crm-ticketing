@@ -23,11 +23,13 @@ from chatbot.features.metrics.bigquery_schema import (
     ai_cost_view_ddls,
     view_ddls_for_settings,
 )
+from chatbot.features.metrics.faq_schema import FAQ_FEEDBACK_SCHEMA
 from chatbot.features.metrics.mapping import (
     ConversationRow,
     apply_working_hours,
     map_chatwoot_conversation_to_row,
 )
+from chatbot.features.metrics.qa_schema import QA_LABELS_SCHEMA, qa_view_ddls
 
 if TYPE_CHECKING:
     from chatbot.platform.config import Settings
@@ -334,8 +336,49 @@ def ensure_views(settings: Settings) -> None:
                 client.query(ddl).result()
         except Exception as e:
             _log.warning("ai_cost_views_failed", error=str(e))
+    _ensure_quality_and_feedback(client, settings)
     if failed_views:
-        raise RuntimeError(f"ensure_views: {len(failed_views)} view(s) failed: {', '.join(failed_views)}")
+        raise RuntimeError(
+            f"ensure_views: {len(failed_views)} view(s) failed: {', '.join(failed_views)}"
+        )
+
+
+def _ensure_quality_and_feedback(client: Any, settings: Settings) -> None:
+    """FIX-82: the tables behind manual QA labels and FAQ ratings, and the two
+    QA views the Reports Quality block reads.
+
+    Until 10 Dec nothing on a QA_PROVIDER=noop tenant created them: the QA
+    adapter only builds `qa_labels`/`v_quality`/`v_call_qa` when it is the
+    active provider, and no code path created `faq_feedback` at all. On proton
+    that meant a 404 on `v_quality` on every Reports load and every FAQ rating
+    dropped at insert time. Creating them here, empty, is harmless when the
+    provider stays off: the Quality block reads an empty view instead of an
+    error.
+
+    Best-effort like the AI-cost views: a failure is logged and never fails the
+    sync job, and each view is only attempted after its table exists.
+    """
+    project, dataset = settings.bigquery_project_id, settings.bigquery_dataset
+    qa_table = getattr(settings, "bigquery_qa_labels_table", "qa_labels")
+    faq_table = getattr(settings, "bigquery_faq_feedback_table", "faq_feedback")
+    for table, schema in ((qa_table, QA_LABELS_SCHEMA), (faq_table, FAQ_FEEDBACK_SCHEMA)):
+        try:
+            client.create_table(
+                bigquery.Table(f"{project}.{dataset}.{table}", schema=schema), exists_ok=True
+            )
+        except Exception as e:
+            _log.warning("ensure_table_failed", table=table, error=str(e))
+            if table == qa_table:
+                qa_table = ""
+    if not qa_table:
+        return
+    for name, ddl in qa_view_ddls(
+        project, dataset, qa_table, settings.bigquery_conversations_table
+    ).items():
+        try:
+            client.query(ddl).result()
+        except Exception as e:
+            _log.warning("ensure_view_failed", view=name, error=str(e))
 
 
 def run_sync(

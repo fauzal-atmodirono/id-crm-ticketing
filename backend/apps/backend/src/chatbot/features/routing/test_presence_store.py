@@ -335,6 +335,7 @@ async def test_the_store_is_append_only_and_exposes_no_update_method():
         "append",
         "since",
         "latest",
+        "recent",
         "elapsed_in_current_status",
         "time_in_status_since",
         "stamp_alert",
@@ -511,6 +512,22 @@ async def test_stamp_alert_reads_a_bounded_number_of_documents_regardless_of_his
 
 
 @pytest.mark.asyncio
+async def test_recent_returns_the_newest_events_first_and_reads_only_that_many():
+    with patch("chatbot.features.routing.presence_store.firestore.Client", autospec=True) as C:
+        client = _FakeFirestoreClient()
+        C.return_value = client
+        store = _store()
+        for minute in range(30):
+            await store.append(_event(f"s{minute}", _dt(8, minute), previous=None))
+        client.stream_log.clear()
+
+        events = await store.recent(AGENT, 3)
+
+        assert [e.status for e in events] == ["s29", "s28", "s27"]
+        assert client.stream_log == [3]
+
+
+@pytest.mark.asyncio
 async def test_a_store_outage_fails_open_rather_than_raising():
     with patch("chatbot.features.routing.presence_store.firestore.Client", autospec=True) as C:
         C.side_effect = RuntimeError("firestore down")
@@ -518,6 +535,7 @@ async def test_a_store_outage_fails_open_rather_than_raising():
 
         assert await store.latest(AGENT) is None
         assert await store.since(AGENT, _dt(0)) == []
+        assert await store.recent(AGENT, 10) == []
         assert await store.elapsed_in_current_status(AGENT, _dt(1)) is None
         assert await store.time_in_status_since(AGENT, _dt(0), _dt(1)) == {}
         # None of these may raise, including the write path and the alert stamp.

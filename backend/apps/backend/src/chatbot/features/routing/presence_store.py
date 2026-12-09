@@ -295,6 +295,32 @@ class PresenceEventStore:
             _log.error("presence_store_latest_failed", agent_id=agent_id, error=str(e))
             return None
 
+    async def recent(self, agent_id: int, limit: int) -> list[PresenceEvent]:
+        """`agent_id`'s newest `limit` events, newest first; `[]` on an outage.
+
+        Same bounded query (and index) as `latest()`, just a caller-chosen
+        depth. For a reader that must look past the latest event -- ACW's
+        timeout looks back through presence-poller observations to the
+        `acw` event they landed on top of (FIX-77) -- without streaming the
+        agent's whole history.
+        """
+        try:
+
+            def _query() -> list[PresenceEvent]:
+                docs = (
+                    self._collection()
+                    .where("agent_id", "==", agent_id)
+                    .order_by("at", direction=firestore.Query.DESCENDING)
+                    .limit(limit)
+                    .stream()
+                )
+                return [e for e in (_from_document(d) for d in docs) if e is not None]
+
+            return await asyncio.to_thread(_query)
+        except Exception as e:
+            _log.error("presence_store_recent_failed", agent_id=agent_id, error=str(e))
+            return []
+
     async def elapsed_in_current_status(self, agent_id: int, now: datetime) -> timedelta | None:
         """How long `agent_id` has been in its current (latest) status as of `now`.
 

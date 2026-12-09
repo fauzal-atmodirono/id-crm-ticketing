@@ -36,7 +36,9 @@ Two mechanisms both rely on that same derived check, per the task brief's
 - ``expire_if_due(agent_id)`` -- call this from anywhere that is about to
   look at one agent's status (e.g. before assigning them new work): if
   they've been in ``acw`` longer than ``settings.acw_timeout_seconds``,
-  it exits them for you and returns ``True``.
+  it exits them -- back to the status they had before the call -- and
+  returns ``True``. "In ``acw``" includes an ACW period the presence
+  poller's observations have landed on top of (FIX-77; see its docstring).
 - ``sweep()`` -- the explicit belt: iterates every Chatwoot agent (via the
   injected ``_PresenceProbe.fetch_agents``) and calls ``expire_if_due`` on
   each. ``start_acw_sweeper`` (bottom of this file) puts it on the presence
@@ -59,7 +61,9 @@ import structlog
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from chatbot.features.routing.custom_status import (
+    SYSTEM_MANAGED_KEYS,
     build_custom_status_store,
+    catalogue_key_for,
 )
 from chatbot.features.routing.presence import AgentRecord, PresenceFetcher
 from chatbot.features.routing.presence_store import (
@@ -75,13 +79,27 @@ _log = structlog.get_logger(__name__)
 # The seeded catalogue key entered automatically on call-end (task-2
 # report). Never chosen by an agent directly.
 ACW_STATUS_KEY = "acw"
-# Where a manual/auto exit lands. "available" is the sole routable, native
-# "online" status in the seeded catalogue -- the ordinary resting state.
+# Where a manual exit lands, and where the auto exit lands when there is no
+# pre-call status to restore (FIX-77: see `expire_if_due`). "available" is
+# the sole routable, native "online" status in the seeded catalogue -- the
+# ordinary resting state.
 ACW_EXIT_STATUS_KEY = "available"
 # The one native value that means "gone for the day" -- see enter()'s
 # docstring for why this specific value (not any custom-status key) is
 # checked.
 _OFFLINE = "offline"
+# FIX-77: how far back `expire_if_due` looks for the `acw` event that
+# presence-poller observations landed on top of. The poller appends only on a
+# change, so each poll event is one real flip -- this is dozens of logins and
+# logouts deep -- and the read happens only for an agent Chatwoot currently
+# reports `busy` whose latest event is a poll (see `expire_if_due`).
+_ACW_LOOKBACK_EVENTS = 100
+# Native values the poller may observe while ACW's stored `busy` is still in
+# place: `busy` (agent present) and `offline` (auto_offline: no browser
+# presence for 20 s). Anything else -- `online` -- means the stored
+# availability was changed in Chatwoot itself, so ACW is already over.
+_CONSISTENT_WITH_ACW = frozenset({"busy", _OFFLINE})
+_POLL = "poll"
 
 
 class _AssigneeResolver(Protocol):
@@ -109,9 +127,11 @@ class _StatusCatalogue(Protocol):
 
 
 class _PresenceReader(Protocol):
-    """The one `PresenceEventStore` method the timeout check depends on."""
+    """The two `PresenceEventStore` methods the timeout check depends on."""
 
     async def latest(self, agent_id: int) -> PresenceEvent | None: ...
+
+    async def recent(self, agent_id: int, limit: int) -> list[PresenceEvent]: ...
 
 
 class _PresenceProbe(Protocol):
@@ -225,30 +245,105 @@ class ACWController:
         return ok
 
     async def leave(
-        self, agent_id: int, *, source: str = "agent", now: datetime | None = None
+        self,
+        agent_id: int,
+        *,
+        source: str = "agent",
+        now: datetime | None = None,
+        key: str = ACW_EXIT_STATUS_KEY,
     ) -> bool:
-        """Exit ACW back to `available`. `source` distinguishes an agent's
-        own action (default) from the auto-exit timeout (`expire_if_due`
-        passes `source="system"`)."""
-        return await self._custom_status_store.set_status(
-            agent_id, ACW_EXIT_STATUS_KEY, source=source, now=now
-        )
+        """Exit ACW to `key` (default `available`). `source` distinguishes an
+        agent's own action (default) from the auto-exit timeout
+        (`expire_if_due` passes `source="system"` and the status the agent
+        had before the call)."""
+        return await self._custom_status_store.set_status(agent_id, key, source=source, now=now)
 
-    async def expire_if_due(self, agent_id: int, *, now: datetime | None = None) -> bool:
-        """Derived timeout check: True (and auto-exits) when `agent_id`'s
-        LATEST presence event is `acw` and has been running longer than
-        `settings.acw_timeout_seconds`. Computed fresh from the stored
-        event timestamp every call -- see the module docstring for why this
-        is what makes ACW's timeout survive a process restart.
+    async def expire_if_due(
+        self, agent_id: int, *, now: datetime | None = None, observed: str | None = None
+    ) -> bool:
+        """Derived timeout check: True (and auto-exits) when `agent_id` is
+        still in an ACW period that has run longer than
+        `settings.acw_timeout_seconds`. Computed fresh from the stored event
+        timestamp every call -- see the module docstring for why this is what
+        makes ACW's timeout survive a process restart.
+
+        **Still in ACW (FIX-77).** Usually the latest event is the `acw` one.
+        But the presence poller appends what it *observes* on top of it:
+        Chatwoot reports `offline` for an auto_offline agent with no browser
+        presence for 20 s (closed tab, sleeping laptop, network blip), then
+        `busy` again when they return -- ACW's own stored availability.
+        Neither changes what Chatwoot has stored, so that ACW period is still
+        in force; checking only "latest is `acw`" left those agents on
+        Chatwoot `busy` -- the catalogue's "Busy (On Call)" -- for good
+        (proton, agent 9, 9 Dec). So when the latest event is such a poll
+        observation, this looks back past poll events to the last DELIBERATE
+        write (agent/admin/system): if that is `acw`, ACW is still running.
+        A deliberate write after it (the agent picked a status) or a polled
+        `online` (the stored value was changed in Chatwoot itself) ends the
+        search with nothing to do -- a status someone chose is never
+        overwritten.
+
+        **Never while offline.** Chatwoot's `offline` is the same for "no
+        browser" and "chose Offline in Chatwoot's own menu", so a masked ACW
+        is exited only once the agent is seen again as `busy` (their next
+        login, at the next sweep tick). `observed` is that live status when
+        the caller already has it (the sweep does); otherwise it is fetched,
+        and a failed fetch waits for the next tick. The ordinary path (latest
+        event is `acw`) makes no such check, exactly as before.
+
+        **Where it lands.** The status from before the call: the `acw`
+        event's `previous`, mapped to a catalogue key (`online` ->
+        `available`). A system-managed value there (`offline`, a second
+        `acw`) or none at all lands on `available`, as before; so does a
+        restore Chatwoot refuses (e.g. a status since removed).
         """
         now = now or datetime.now(UTC)
-        latest = await self._presence_store.latest(agent_id)
-        if latest is None or latest.status != ACW_STATUS_KEY:
+        acw_event = await self._acw_in_force(agent_id, observed)
+        if acw_event is None:
             return False
-        elapsed_seconds = (now - latest.at).total_seconds()
+        elapsed_seconds = (now - acw_event.at).total_seconds()
         if elapsed_seconds < self._settings.acw_timeout_seconds:
             return False
+        resume = _resume_key(acw_event.previous)
+        if await self.leave(agent_id, source="system", now=now, key=resume):
+            return True
+        if resume == ACW_EXIT_STATUS_KEY:
+            return False
+        _log.warning("acw_restore_previous_failed", agent_id=agent_id, key=resume)
         return await self.leave(agent_id, source="system", now=now)
+
+    async def _acw_in_force(self, agent_id: int, observed: str | None) -> PresenceEvent | None:
+        """The `acw` event `agent_id` is still in, or None (`expire_if_due`)."""
+        latest = await self._presence_store.latest(agent_id)
+        if latest is None:
+            return None
+        if latest.status == ACW_STATUS_KEY:
+            return latest
+        if latest.source != _POLL or latest.status not in _CONSISTENT_WITH_ACW:
+            return None
+        if not await self._seen_busy(agent_id, observed):
+            return None
+        return await self._open_acw_event(agent_id)
+
+    async def _seen_busy(self, agent_id: int, observed: str | None) -> bool:
+        if observed is None:
+            try:
+                observed = await self._presence_fetcher.fetch_agent_availability(agent_id)
+            except Exception as e:
+                _log.error("acw_availability_check_failed", agent_id=agent_id, error=str(e))
+                return False
+        return observed == "busy"
+
+    async def _open_acw_event(self, agent_id: int) -> PresenceEvent | None:
+        """The `acw` event still in force under a run of poll observations,
+        or None (see `expire_if_due`). Bounded by `_ACW_LOOKBACK_EVENTS`."""
+        for event in await self._presence_store.recent(agent_id, _ACW_LOOKBACK_EVENTS):
+            if event.source == _POLL:
+                if event.status in _CONSISTENT_WITH_ACW:
+                    continue
+                return None
+            return event if event.status == ACW_STATUS_KEY else None
+        return None
 
     async def sweep(self, *, now: datetime | None = None) -> int:
         """Belt-and-braces sweep: check every known Chatwoot agent for an
@@ -265,11 +360,22 @@ class ACWController:
         exited = 0
         for agent in agents:
             try:
-                if await self.expire_if_due(agent.id, now=now):
+                if await self.expire_if_due(agent.id, now=now, observed=agent.availability_status):
                     exited += 1
             except Exception as e:
                 _log.error("acw_sweep_agent_failed", agent_id=agent.id, error=str(e))
         return exited
+
+
+def _resume_key(previous: str | None) -> str:
+    """What ACW's timeout restores: the status from before the call (see
+    `expire_if_due`), never a system-managed one."""
+    if not previous:
+        return ACW_EXIT_STATUS_KEY
+    key = catalogue_key_for(previous)
+    if key in SYSTEM_MANAGED_KEYS:
+        return ACW_EXIT_STATUS_KEY
+    return key
 
 
 def build_acw_controller(settings: Settings, assigner: _AssigneeResolver) -> ACWController:

@@ -1,6 +1,6 @@
 # Patch inventory — deploy/chatwoot-fork/patches/
 
-**105 patches**, applied in shell-glob (numeric) order by
+**107 patches**, applied in shell-glob (numeric) order by
 `deploy/chatwoot-fork/Dockerfile` at image build time. Pinned upstream:
 **v4.15.1** (`UPSTREAM_VERSION`).
 
@@ -134,11 +134,12 @@
 | 0105 | Escalation Routing: flag escalation email that was not delivered | 1 file(s)<br>`app/javascript/dashboard/views/escalationRouting/OverviewTab.vue` | +20 / -0 | low |
 | 0106 | softphone: L2 team transfer picker, escalate for callback and live transfer state | 3 file(s)<br>`app/javascript/dashboard/api/protonVoice.js`<br>`app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue`<br>`app/javascript/dashboard/composables/useProtonSoftphone.js` | +378 / -21 | low |
 | 0107 | inbox Business Hours: "Return chat to AI after agent idle" field (per-inbox `assigned_idle_resolve_minutes`) | 1 file(s)<br>`app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue` | +15 / -0 | low |
+| 0108 | Roles & Permissions: rename and delete a role; Cases list gated on cases.view | 4 file(s)<br>`app/javascript/dashboard/api/protonAdmin.js`<br>`app/javascript/dashboard/components-next/sidebar/Sidebar.vue`<br>`app/javascript/dashboard/routes/dashboard/dashboard.routes.js`<br>`app/javascript/dashboard/views/ProtonRolesPermissionsPage.vue` | +229 / -10 | upstream-owned |
 
 ## What the totals mean for pricing the fork
 
-- **105 patches** in the series.
-- **62** modify at least one upstream-owned file, so each one
+- **107 patches** in the series.
+- **64** modify at least one upstream-owned file, so each one
   is exposed to every upstream release.
 - **43** touch only files this series created, so upstream cannot
   conflict with them textually.

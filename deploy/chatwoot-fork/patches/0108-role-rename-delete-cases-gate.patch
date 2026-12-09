@@ -1,0 +1,367 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] Roles & Permissions: rename and delete a role; Cases list gated on cases.view
+
+FIX-83 (ROLE-001/ROLE-005). The Roles & Permissions page can now rename a
+role (name and description; the id stays) and delete one, through the new
+backend PATCH/DELETE /authz/roles/:id (features/authz/router.py, both
+behind roles.manage). Built-in roles (`system: true` on GET /authz/roles:
+administrator, agent) show a "Built-in" badge and no buttons. Delete is
+refused while the role has members: the button says "Remove its N members
+first" instead of failing, and the backend answers 409 for the same case.
+Deleting asks for confirmation in the page's existing modal style. Both
+buttons wait while the page has unsaved changes.
+
+FIX-84 (RBAC-004). The Cases list was reachable by administrators only: its
+route carried meta.permissions ['administrator'] and its sidebar entry
+borrowed the admin-only `customer360.view`, so agents who hold `cases.view`
+never saw it. The sidebar now gates on `cases.view` (the key the backend's
+custom-feature registry names for the "cases" surface, granted to the
+default agent role), and the route accepts the same Chatwoot roles as the
+conversation routes. The page reads Chatwoot's own /conversations, which
+already returns only the conversations the signed-in user may see, so an
+agent sees exactly what their conversation list shows them.
+
+Backend: features/authz/router.py (rename/delete, GET /authz/roles now needs
+roles.manage), features/authz/repository.py, features/authz/seed.py
+(SYSTEM_ROLE_IDS).
+---
+diff --git a/app/javascript/dashboard/api/protonAdmin.js b/app/javascript/dashboard/api/protonAdmin.js
+index fbae998..931b9ed 100644
+--- a/app/javascript/dashboard/api/protonAdmin.js
++++ b/app/javascript/dashboard/api/protonAdmin.js
+@@ -110,6 +110,23 @@ export function createRole({ id, name, description = '' }) {
+   });
+ }
+ 
++// FIX-83: PATCH /authz/roles/:id { name, description } and DELETE
++// /authz/roles/:id. The backend refuses (409) a built-in role (`system` on
++// the listRoles rows), a name another role already uses, and deleting a
++// role that still has members; its `detail` becomes the error message.
++export function renameRole(roleId, { name, description }) {
++  return adminRequest(`/authz/roles/${encodeURIComponent(roleId)}`, {
++    method: 'PATCH',
++    body: { name, description },
++  });
++}
++
++export function deleteRole(roleId) {
++  return adminRequest(`/authz/roles/${encodeURIComponent(roleId)}`, {
++    method: 'DELETE',
++  });
++}
++
+ export async function permissionRegistry() {
+   const data = await adminRequest('/authz/permission-registry');
+   return Array.isArray(data.permissions) ? data.permissions : [];
+diff --git a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+index 52c3d71..2077c6f 100644
+--- a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
++++ b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+@@ -655,11 +655,13 @@ const menuItems = computed(() => {
+         ]
+       : []),
+     // Cases list — reads Chatwoot conversation data directly (see
+-    // dashboard/api/protonCases.js), so there's no backend require_permission
+-    // route to match the way RSA/SLA/escalation have one. Gate on
+-    // `customer360.view`, the nearest fitting existing permission: both are
+-    // read-only CRM case-lookup surfaces for the same operator cohort.
+-    ...(protonHasFeature('cases') && protonHasPermission('customer360.view')
++    // dashboard/api/protonCases.js), so Chatwoot's own conversation
++    // visibility scopes what each user sees. FIX-84: gated on `cases.view`,
++    // the key the backend's custom-feature registry names for this surface
++    // and which features/authz/seed.py grants to the default `agent` role
++    // (it used to borrow the admin-only `customer360.view`, which hid the
++    // page from every agent).
++    ...(protonHasFeature('cases') && protonHasPermission('cases.view')
+       ? [
+           {
+             name: 'ProtonCases',
+diff --git a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+index 971f571..ea86683 100644
+--- a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
++++ b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+@@ -113,10 +113,25 @@ export default {
+           meta: { permissions: ['administrator', 'agent'] },
+         },
+         {
++          // FIX-84: Chatwoot's role check is only a coarse pre-filter here;
++          // the gate is the RBAC permission `cases.view` (sidebar entry), and
++          // the data is Chatwoot's own /conversations, which already returns
++          // only what this user may see. So anyone who can open conversations
++          // may open the page: the same list Chatwoot's conversation routes
++          // accept, so a user on an RBAC-mirrored custom role (no `agent`
++          // permission) is not bounced either.
+           path: 'proton/cases',
+           name: 'proton_cases',
+           component: () => import('../../views/ProtonCasesPage.vue'),
+-          meta: { permissions: ['administrator'] },
++          meta: {
++            permissions: [
++              'administrator',
++              'agent',
++              'conversation_manage',
++              'conversation_unassigned_manage',
++              'conversation_participating_manage',
++            ],
++          },
+         },
+         {
+           path: 'proton/alert-preferences',
+diff --git a/app/javascript/dashboard/views/ProtonRolesPermissionsPage.vue b/app/javascript/dashboard/views/ProtonRolesPermissionsPage.vue
+index 6e47685..2392db7 100644
+--- a/app/javascript/dashboard/views/ProtonRolesPermissionsPage.vue
++++ b/app/javascript/dashboard/views/ProtonRolesPermissionsPage.vue
+@@ -42,6 +42,8 @@ import {
+   roleUsers,
+   assignRole,
+   unassignRole,
++  renameRole,
++  deleteRole,
+ } from 'dashboard/api/protonAdmin';
+ import {
+   listAccountAgents,
+@@ -143,6 +145,11 @@ const PERMISSION_GROUPS = [
+ 
+ const LOCKOUT_KEY = 'roles.manage';
+ 
++// FIX-83: the backend flags built-in roles (`system: true` on GET
++// /authz/roles) and refuses to rename or delete them. These ids are the
++// fallback for a backend that predates the flag; the backend stays the gate.
++const BUILT_IN_ROLE_IDS = ['administrator', 'agent'];
++
+ const slugify = value =>
+   value
+     .toLowerCase()
+@@ -181,6 +188,12 @@ export default {
+       saveReport: null,
+       lockoutPromptOpen: false,
+       unsavedPrompt: null,
++      renaming: false,
++      renameName: '',
++      renameDescription: '',
++      savingRename: false,
++      deletePromptOpen: false,
++      deletingRole: false,
+       conversationScopes: CONVERSATION_SCOPES,
+       nativeToggles: NATIVE_TOGGLES,
+     };
+@@ -192,6 +205,20 @@ export default {
+     selectedRole() {
+       return this.roles.find(r => r.id === this.selectedRoleId) || null;
+     },
++    selectedRoleBuiltIn() {
++      const role = this.selectedRole;
++      return !!role && (role.system === true || BUILT_IN_ROLE_IDS.includes(role.id));
++    },
++    // Delete is refused server-side (409) while anyone holds the role; the
++    // button says so up front rather than failing on click.
++    deleteBlockedReason() {
++      if (this.isDirty) return 'Save or discard your changes first.';
++      const members = this.baseMembers.length;
++      if (members) {
++        return `Remove its ${members} member${members === 1 ? '' : 's'} first.`;
++      }
++      return '';
++    },
+     currentUserId() {
+       const uid = currentUserUid();
+       if (!uid) return null;
+@@ -438,6 +465,8 @@ export default {
+       this.memberQuery = '';
+       this.manualMemberId = '';
+       this.saveReport = null;
++      this.renaming = false;
++      this.deletePromptOpen = false;
+     },
+     selectRole(roleId) {
+       if (roleId === this.selectedRoleId) return;
+@@ -641,6 +670,63 @@ export default {
+       }
+       this.saving = false;
+     },
++    startRename() {
++      if (!this.selectedRole) return;
++      this.renameName = this.selectedRole.name;
++      this.renameDescription = this.selectedRole.description || '';
++      this.renaming = true;
++    },
++    async submitRename() {
++      const name = this.renameName.trim();
++      if (!name) {
++        useAlert('A role needs a name.');
++        return;
++      }
++      const roleId = this.selectedRoleId;
++      const taken = this.roles.some(
++        r => r.id !== roleId && r.name.trim().toLowerCase() === name.toLowerCase()
++      );
++      if (taken) {
++        useAlert(`Another role is already called "${name}".`);
++        return;
++      }
++      this.savingRename = true;
++      try {
++        await renameRole(roleId, {
++          name,
++          description: this.renameDescription.trim(),
++        });
++        this.roles = await listRoles();
++        this.renaming = false;
++        useAlert('Role renamed.');
++      } catch (err) {
++        useAlert('Failed to rename role: ' + (err.message || String(err)));
++      } finally {
++        this.savingRename = false;
++      }
++    },
++    requestDelete() {
++      if (this.deleteBlockedReason) {
++        useAlert(this.deleteBlockedReason);
++        return;
++      }
++      this.deletePromptOpen = true;
++    },
++    async confirmDelete() {
++      const roleId = this.selectedRoleId;
++      this.deletingRole = true;
++      try {
++        await deleteRole(roleId);
++        this.deletePromptOpen = false;
++        await this.load();
++        useAlert('Role deleted.');
++      } catch (err) {
++        this.deletePromptOpen = false;
++        useAlert('Failed to delete role: ' + (err.message || String(err)));
++      } finally {
++        this.deletingRole = false;
++      }
++    },
+     onNewRoleIdInput(event) {
+       this.newRoleIdTouched = true;
+       this.newRoleId = event.target.value;
+@@ -808,11 +894,81 @@ export default {
+           v-if="selectedRole"
+           class="flex flex-col flex-1 gap-4 min-w-0 max-w-[56rem]"
+         >
+-          <div>
+-            <h2 class="text-base font-medium text-n-slate-12">{{ selectedRole.name }}</h2>
+-            <p class="mt-1 text-sm text-n-slate-11">
+-              {{ selectedRole.description || 'No description.' }}
++          <div
++            v-if="renaming"
++            class="flex flex-col gap-2 p-4 border rounded-xl border-n-weak"
++          >
++            <label class="text-xs text-n-slate-11" for="rename-role-name">Name</label>
++            <input
++              id="rename-role-name"
++              v-model="renameName"
++              type="text"
++              class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++            />
++            <label class="text-xs text-n-slate-11" for="rename-role-description">
++              Description
++            </label>
++            <input
++              id="rename-role-description"
++              v-model="renameDescription"
++              type="text"
++              class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++            />
++            <p class="text-xs text-n-slate-10">
++              The id <span class="font-mono">{{ selectedRole.id }}</span> stays
++              the same; only the name people see changes.
+             </p>
++            <div class="flex gap-2">
++              <button
++                type="button"
++                :disabled="savingRename"
++                class="px-3 py-2 text-sm font-medium text-white rounded-lg bg-n-brand hover:opacity-90 disabled:opacity-50"
++                @click="submitRename"
++              >
++                {{ savingRename ? 'Saving…' : 'Save name' }}
++              </button>
++              <button
++                type="button"
++                class="px-3 py-2 text-sm rounded-lg text-n-slate-11 hover:bg-n-alpha-black1"
++                @click="renaming = false"
++              >
++                Cancel
++              </button>
++            </div>
++          </div>
++          <div v-else class="flex flex-wrap items-start justify-between gap-3">
++            <div>
++              <h2 class="text-base font-medium text-n-slate-12">
++                {{ selectedRole.name }}
++                <span
++                  v-if="selectedRoleBuiltIn"
++                  class="ml-2 px-2 py-0.5 text-xs font-normal rounded-md bg-n-alpha-black2 text-n-slate-11"
++                >
++                  Built-in
++                </span>
++              </h2>
++              <p class="mt-1 text-sm text-n-slate-11">
++                {{ selectedRole.description || 'No description.' }}
++              </p>
++            </div>
++            <div v-if="!selectedRoleBuiltIn" class="flex gap-2">
++              <button
++                type="button"
++                class="px-3 py-2 text-sm rounded-lg text-n-slate-11 hover:bg-n-alpha-black1"
++                @click="startRename"
++              >
++                Rename
++              </button>
++              <button
++                type="button"
++                :title="deleteBlockedReason"
++                class="px-3 py-2 text-sm rounded-lg text-n-ruby-11 hover:bg-n-ruby-2"
++                :class="deleteBlockedReason ? 'opacity-50' : ''"
++                @click="requestDelete"
++              >
++                Delete role
++              </button>
++            </div>
+           </div>
+ 
+           <div
+@@ -1194,6 +1350,39 @@ export default {
+       </div>
+     </div>
+ 
++    <!-- ── Delete-role confirmation (FIX-83) ────────────────────────── -->
++    <div
++      v-if="deletePromptOpen && selectedRole"
++      class="fixed inset-0 z-50 flex items-center justify-center p-6 bg-black/50"
++    >
++      <div class="flex flex-col w-full max-w-md gap-3 p-6 border rounded-xl border-n-weak bg-n-solid-2">
++        <h3 class="text-base font-medium text-n-slate-12">
++          Delete “{{ selectedRole.name }}”?
++        </h3>
++        <p class="text-sm text-n-slate-11">
++          Nobody holds this role. Deleting it also removes its permissions and
++          data scope. This cannot be undone; the audit log keeps a record.
++        </p>
++        <div class="flex justify-end gap-2 mt-2">
++          <button
++            type="button"
++            class="px-3 py-2 text-sm rounded-lg text-n-slate-11 hover:bg-n-alpha-black1"
++            @click="deletePromptOpen = false"
++          >
++            Cancel
++          </button>
++          <button
++            type="button"
++            :disabled="deletingRole"
++            class="px-3 py-2 text-sm font-medium text-white rounded-lg bg-n-ruby-9 hover:opacity-90 disabled:opacity-50"
++            @click="confirmDelete"
++          >
++            {{ deletingRole ? 'Deleting…' : 'Delete role' }}
++          </button>
++        </div>
++      </div>
++    </div>
++
+     <!-- ── Unsaved-changes prompt ──────────────────────────────────── -->
+     <div
+       v-if="unsavedPrompt"

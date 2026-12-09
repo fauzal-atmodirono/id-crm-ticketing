@@ -33,6 +33,9 @@ after 15 idle minutes. Tests navigate all the time, and each test also
 refreshes the shared idle stamp, so the session stays alive while the run is
 going.
 
+Full proof run (all flags, live calls, publish, clean-up, last result): see
+`docs/runbooks/e2e-tracker-proof-run.md`.
+
 Optional flags, off by default:
 
 | Flag | Effect |

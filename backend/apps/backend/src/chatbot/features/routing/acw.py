@@ -91,9 +91,10 @@ _OFFLINE = "offline"
 # FIX-77: how far back `expire_if_due` looks for the `acw` event that
 # presence-poller observations landed on top of. The poller appends only on a
 # change, so each poll event is one real flip -- this is dozens of logins and
-# logouts deep -- and the read happens only for an agent Chatwoot currently
-# reports `busy` whose latest event is a poll (see `expire_if_due`).
-_ACW_LOOKBACK_EVENTS = 100
+# logouts deep (proton's stranded agent had 16 by the next day) -- and the
+# read happens only for an agent Chatwoot currently reports `busy` whose
+# latest event is a poll (see `expire_if_due`), at most once per sweep tick.
+_ACW_LOOKBACK_EVENTS = 50
 # Native values the poller may observe while ACW's stored `busy` is still in
 # place: `busy` (agent present) and `offline` (auto_offline: no browser
 # presence for 20 s). Anything else -- `online` -- means the stored

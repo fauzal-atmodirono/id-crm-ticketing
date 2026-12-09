@@ -17,7 +17,8 @@ can open. This router makes those recordings playable inside the conversation
   404. `?message_id=<id>` resolves ONE archive note instead (the in-note
   player, fork patch 0095: a conversation can hold several calls): that
   message, read from this conversation's own list, must be a private archive
-  note authored by the backend's identity, and its objects are proven exactly
+  note authored by the backend's identity (or a legacy author-less outgoing
+  one, FIX-80), and its objects are proven exactly
   as above (`recording_access.resolve_note_recording`); anything else is 404.
   `play_url` is a backend path carrying a <=5-minute HMAC token. The token
   is signed, not encrypted: the object path inside it is readable, the bucket

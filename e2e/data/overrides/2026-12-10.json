@@ -132,7 +132,7 @@
     },
     "ESC-013": {
       "result": "Needs manual",
-      "evidence": "the on-duty check (ESCALATION_PRESENCE_CHECK_ENABLED) is off on proton and only adds online colleagues to the PIC email of a real escalation; no dry-run or API-visible effect exists"
+      "evidence": "the on-duty check (ESCALATION_PRESENCE_CHECK_ENABLED, on for proton) only adds online colleagues to the PIC email of a real escalation; it never assigns or tells the sender, and no dry-run or API-visible effect exists. Needs every team agent Offline and a real escalation"
     },
     "ROLE-001": {
       "result": "Blocked",

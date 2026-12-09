@@ -449,13 +449,13 @@ trackerModule('Escalation Routing', {
   },
 
   // The on-duty check (backend escalation_notifier._pic_recipients, gated by
-  // ESCALATION_PRESENCE_CHECK_ENABLED, off on proton) only WIDENS the PIC
+  // ESCALATION_PRESENCE_CHECK_ENABLED, on for proton) only WIDENS the PIC
   // email leg of a real escalation send with online colleagues; it never
   // assigns, never tells the sender anything, and the ladder dry run does not
   // consult it. Nothing a dry run or an API shows, so it stays manual.
   'ESC-013': FLAGS.allowLadderDryRun
     ? manual(
-        'no dry-run or API-visible effect exists: the on-duty check (ESCALATION_PRESENCE_CHECK_ENABLED, off on proton) only adds online colleagues to the PIC email of a REAL escalation send; needs the flag on, every team agent Offline and a real escalation',
+        'no dry-run or API-visible effect exists: the on-duty check (ESCALATION_PRESENCE_CHECK_ENABLED, on for proton) only adds online colleagues to the PIC email of a REAL escalation send; needs every team agent Offline and a real escalation',
       )
     : manual('every agent of the target team set Offline, then an escalation (would change real agents’ status)'),
 });

@@ -39,7 +39,7 @@ Rows that are Blocked or Needs manual by design:
 | --- | --- |
 | ROLE-001 | The backend has no role delete. |
 | ESC-011 | The ladder only scans `SLA_INBOX_IDS` (3,5). |
-| ESC-013 | The on-duty check is off on proton. |
+| ESC-013 | The on-duty check is on, but it only widens the PIC email of a real escalation; no dry run can show it. |
 | SET-001 | The run doesn't touch language or auto-resolve. |
 
 ## Before you start

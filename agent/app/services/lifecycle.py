@@ -475,6 +475,20 @@ async def _reopen(conversation_id: int) -> None:
         logger.exception("lifecycle: failed to reopen conversation %s", conversation_id)
 
 
+async def abandon_survey(conversation_id: int) -> None:
+    """The customer wrote something that is not a 1-5 rating while a survey
+    was waiting: they are back with a new enquiry, not answering it. End the
+    survey without recording a response (it was never answered) and hand the
+    conversation back to the bot's lifecycle (ACTIVE), so the idle warn/close
+    and resolution prompts run for the new enquiry."""
+    logger.info(
+        "lifecycle: survey abandoned for conversation %s (new message, no rating)",
+        conversation_id,
+    )
+    await lifecycle_store.transition(conversation_id, ACTIVE)
+    await _mirror_state(conversation_id, ACTIVE)
+
+
 async def handle_lifecycle_reply(
     conversation_id: int,
     text: str,

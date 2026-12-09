@@ -1,0 +1,103 @@
+diff --git a/agent/app/services/lifecycle.py b/agent/app/services/lifecycle.py
+index 90e0cce5..38a1cdc7 100644
+--- a/agent/app/services/lifecycle.py
++++ b/agent/app/services/lifecycle.py
+@@ -475,6 +475,20 @@ async def _reopen(conversation_id: int) -> None:
+         logger.exception("lifecycle: failed to reopen conversation %s", conversation_id)
+ 
+ 
++async def abandon_survey(conversation_id: int) -> None:
++    """The customer wrote something that is not a 1-5 rating while a survey
++    was waiting: they are back with a new enquiry, not answering it. End the
++    survey without recording a response (it was never answered) and hand the
++    conversation back to the bot's lifecycle (ACTIVE), so the idle warn/close
++    and resolution prompts run for the new enquiry."""
++    logger.info(
++        "lifecycle: survey abandoned for conversation %s (new message, no rating)",
++        conversation_id,
++    )
++    await lifecycle_store.transition(conversation_id, ACTIVE)
++    await _mirror_state(conversation_id, ACTIVE)
++
++
+ async def handle_lifecycle_reply(
+     conversation_id: int,
+     text: str,
+diff --git a/agent/app/services/orchestrator.py b/agent/app/services/orchestrator.py
+index 705a82fe..aea7a2ef 100644
+--- a/agent/app/services/orchestrator.py
++++ b/agent/app/services/orchestrator.py
+@@ -241,6 +241,23 @@ async def _maybe_handle_lifecycle_reply(payload: dict) -> None:
+         )
+         return
+ 
++    if state == lifecycle.AWAITING_SURVEY and lifecycle.parse_rating(
++        payload.get("content") or ""
++    ) is None:
++        # No 1-5 rating in it, so it is not an answer to the survey: the
++        # customer is back with something new ("Hi"). Swallowing it as an
++        # unparsed rating answered them with "Thank you for your feedback!" and
++        # the AI never saw it (proton 9 Dec). Chatwoot has already moved the
++        # resolved conversation to `pending`, so end the survey quietly and let
++        # the message fall through to the bot path below.
++        try:
++            await lifecycle.abandon_survey(conversation_id)
++        except Exception:
++            logger.debug(
++                "orchestrator: abandoning the survey failed for %s", conversation_id,
++                exc_info=True,
++            )
++        return
+     if state in (lifecycle.AWAITING_RESOLUTION, lifecycle.AWAITING_SURVEY):
+         text = payload.get("content") or ""
+         inbox_id: int | None = (payload.get("conversation") or {}).get("inbox_id")
+diff --git a/agent/app/services/sync.py b/agent/app/services/sync.py
+index 212ff3f0..b8cbe899 100644
+--- a/agent/app/services/sync.py
++++ b/agent/app/services/sync.py
+@@ -433,6 +433,31 @@ async def maybe_escalate(payload: dict) -> None:
+     await _maybe_notify_escalation(conversation_id, labels)
+ 
+ 
++def _arrival_time(created: object) -> datetime:
++    """When the customer's message arrived, in UTC.
++
++    Chatwoot's webhooks are not consistent about `created_at`: some send epoch
++    seconds (a number, or a number in a string), and message_created has been
++    seen sending ISO-8601 ("2026-12-09T07:42:22.004Z", proton 9 Dec). Both are
++    read; anything unreadable falls back to now rather than skipping the stamp.
++    """
++    if isinstance(created, (int, float)):
++        return datetime.fromtimestamp(float(created), tz=timezone.utc)
++    if isinstance(created, str) and created.strip():
++        text = created.strip()
++        try:
++            return datetime.fromtimestamp(float(text), tz=timezone.utc)
++        except ValueError:
++            pass
++        try:
++            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
++        except ValueError:
++            logger.warning("maybe_stamp_business_hours: unreadable created_at %r", text)
++        else:
++            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
++    return datetime.now(timezone.utc)
++
++
+ async def maybe_stamp_business_hours(payload: dict) -> None:
+     """Handle a Chatwoot `message_created` event: on the FIRST inbound customer
+     message, record whether the case arrived inside the inbox's configured
+@@ -483,12 +508,7 @@ async def maybe_stamp_business_hours(payload: dict) -> None:
+         inbox_id = conversation.get("inbox_id")
+         inbox = (await chatwoot.get_inbox(inbox_id)) or {} if inbox_id is not None else {}
+ 
+-        created = payload.get("created_at")
+-        arrived_at = (
+-            datetime.fromtimestamp(float(created), tz=timezone.utc)
+-            if isinstance(created, (int, float, str))
+-            else datetime.now(timezone.utc)
+-        )
++        arrived_at = _arrival_time(payload.get("created_at"))
+ 
+         tz_name = inbox.get("timezone") or "UTC"
+         try:

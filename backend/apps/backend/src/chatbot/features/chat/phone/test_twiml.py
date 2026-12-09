@@ -193,3 +193,18 @@ def test_connect_stream_twiml_carries_escaped_parameters_inside_stream() -> None
         "<Parameter name=\"caller_sig\" value='a\"&lt;b'/>"
         "</Stream>"
     ) in xml
+
+
+def test_phone_ai_waits_for_the_answer_before_handing_off() -> None:
+    """Regression guard for the 2026-12-09 proton call (conversation 299): the
+    AI asked "Would you like me to help you schedule an appointment at your
+    usual dealer?" and called request_human_handoff in the same turn, so the
+    caller's "Yes" landed on the queue message. It cannot book anything
+    itself, so it must offer the agent instead and wait for the answer."""
+    from chatbot.features.chat.router import _HANDOFF_GUARDRAILS
+
+    g = _HANDOFF_GUARDRAILS.lower()
+    assert "cannot book" in g
+    assert "never offer to do it yourself" in g
+    assert "wait for their answer" in g
+    assert "never ask the caller a question and call a tool in the same turn" in g

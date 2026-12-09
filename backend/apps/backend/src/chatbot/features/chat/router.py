@@ -552,6 +552,12 @@ _HANDOFF_GUARDRAILS = (
     "have actually called kb_search for it. Hand off ONLY when the caller explicitly "
     "asks for a human, when it is a complaint or a sensitive matter, or when kb_search "
     "genuinely returned nothing useful. "
+    "You cannot book service appointments or make any change for the caller; a "
+    "human agent does that, so never offer to do it yourself (never say 'would you "
+    "like me to schedule...'). When the caller needs an appointment, ask whether they "
+    "would like to be connected to an agent who can book it, WAIT FOR THEIR ANSWER, "
+    "and call request_human_handoff only after they agree. Never ask the caller a "
+    "question and call a tool in the same turn. "
 )
 
 _UNANSWERED_HANDOFF_APOLOGY_EN = (

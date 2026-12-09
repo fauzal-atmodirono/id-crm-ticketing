@@ -11,13 +11,20 @@ from chatbot.features.chat.adapters.inbox_timing_store import (
 )
 
 
-def test_timing_keys_are_the_four_lifecycle_fields():
+def test_timing_keys_are_the_lifecycle_fields():
     assert TIMING_KEYS == (
         "idle_warn_minutes",
         "idle_close_grace_minutes",
         "idle_close_out_of_hours_grace_minutes",
         "confirm_grace_minutes",
+        "assigned_idle_resolve_minutes",
     )
+
+
+async def test_assigned_idle_resolve_minutes_roundtrips_including_zero():
+    store = InMemoryInboxTimingStore()
+    await store.set(3, {"assigned_idle_resolve_minutes": 0})
+    assert await store.get(3) == {"assigned_idle_resolve_minutes": 0}
 
 
 def test_inmemory_satisfies_port():

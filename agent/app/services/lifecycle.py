@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+from datetime import datetime
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -473,6 +475,20 @@ async def _reopen(conversation_id: int) -> None:
         logger.exception("lifecycle: failed to reopen conversation %s", conversation_id)
 
 
+async def abandon_survey(conversation_id: int) -> None:
+    """The customer wrote something that is not a 1-5 rating while a survey
+    was waiting: they are back with a new enquiry, not answering it. End the
+    survey without recording a response (it was never answered) and hand the
+    conversation back to the bot's lifecycle (ACTIVE), so the idle warn/close
+    and resolution prompts run for the new enquiry."""
+    logger.info(
+        "lifecycle: survey abandoned for conversation %s (new message, no rating)",
+        conversation_id,
+    )
+    await lifecycle_store.transition(conversation_id, ACTIVE)
+    await _mirror_state(conversation_id, ACTIVE)
+
+
 async def handle_lifecycle_reply(
     conversation_id: int,
     text: str,
@@ -533,6 +549,63 @@ async def handle_lifecycle_reply(
         return
 
 
+_SOCIAL_CHANNELS = ("Channel::FacebookPage", "Channel::Instagram")
+
+
+def _to_epoch(value) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+    return None
+
+
+def _newest_incoming(messages) -> float | None:
+    incoming: list[float] = []
+    for m in messages if isinstance(messages, list) else []:
+        if not isinstance(m, dict) or m.get("message_type") not in (0, "incoming"):
+            continue
+        t = _to_epoch(m.get("created_at"))
+        if t is not None:
+            incoming.append(t)
+    return max(incoming) if incoming else None
+
+
+async def _last_customer_time(payload: dict, conversation_id: int) -> tuple[float | None, str | None]:
+    """Epoch of the customer's newest incoming message, plus a note on a failed fetch.
+
+    The webhook carries only the conversation's LAST message, usually the
+    agent's own reply, and last_activity_at is bumped by agent activity. So when
+    the payload holds no incoming message, read the real history; only then fall
+    back to last_activity_at (fail-open)."""
+    found = _newest_incoming(payload.get("messages"))
+    if found is not None:
+        return found, None
+    note = None
+    try:
+        data = await get_chatwoot_client().get_messages(conversation_id)
+        if isinstance(data, dict):
+            data = data.get("payload")
+        found = _newest_incoming(data)
+        if found is not None:
+            return found, None
+    except Exception:
+        note = "fetch_failed"
+        logger.warning(
+            "lifecycle: could not fetch messages for conversation %s (reason=fetch_failed)",
+            conversation_id,
+        )
+    return _to_epoch(payload.get("last_activity_at")), note
+
+
 async def on_human_resolved(payload: dict) -> None:
     """When a human resolves a conversation, post the agent-performance survey.
 
@@ -562,6 +635,26 @@ async def on_human_resolved(payload: dict) -> None:
         return  # lifecycle already owns the ending
 
     inbox_id: int | None = payload.get("inbox_id")
+    channel_type = await _inbox_channel(inbox_id)
+    if channel_type in _SOCIAL_CHANNELS:
+        last, _ = await _last_customer_time(payload, conversation_id)
+        window = settings.lifecycle_social_window_hours * 3600
+        reason = None
+        if last is None:
+            reason = "no_incoming_time"
+        elif time.time() - last >= window:
+            reason = "outside_window"
+        if reason:
+            # Meta rejects a send outside its reply window (or one we cannot
+            # prove is inside it): drop only the survey and end the lifecycle.
+            logger.info(
+                "lifecycle_survey_skipped_outside_social_window conversation=%s channel=%s reason=%s",
+                conversation_id,
+                channel_type,
+                reason,
+            )
+            await _close_quietly(conversation_id)
+            return
     msgs = await _fetch_assistant_messages(inbox_id)
     timing = await _fetch_lifecycle_timing(inbox_id)
     await _post(

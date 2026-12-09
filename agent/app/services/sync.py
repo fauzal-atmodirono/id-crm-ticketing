@@ -433,6 +433,31 @@ async def maybe_escalate(payload: dict) -> None:
     await _maybe_notify_escalation(conversation_id, labels)
 
 
+def _arrival_time(created: object) -> datetime:
+    """When the customer's message arrived, in UTC.
+
+    Chatwoot's webhooks are not consistent about `created_at`: some send epoch
+    seconds (a number, or a number in a string), and message_created has been
+    seen sending ISO-8601 ("2026-12-09T07:42:22.004Z", proton 9 Dec). Both are
+    read; anything unreadable falls back to now rather than skipping the stamp.
+    """
+    if isinstance(created, (int, float)):
+        return datetime.fromtimestamp(float(created), tz=timezone.utc)
+    if isinstance(created, str) and created.strip():
+        text = created.strip()
+        try:
+            return datetime.fromtimestamp(float(text), tz=timezone.utc)
+        except ValueError:
+            pass
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            logger.warning("maybe_stamp_business_hours: unreadable created_at %r", text)
+        else:
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc)
+
+
 async def maybe_stamp_business_hours(payload: dict) -> None:
     """Handle a Chatwoot `message_created` event: on the FIRST inbound customer
     message, record whether the case arrived inside the inbox's configured
@@ -483,12 +508,7 @@ async def maybe_stamp_business_hours(payload: dict) -> None:
         inbox_id = conversation.get("inbox_id")
         inbox = (await chatwoot.get_inbox(inbox_id)) or {} if inbox_id is not None else {}
 
-        created = payload.get("created_at")
-        arrived_at = (
-            datetime.fromtimestamp(float(created), tz=timezone.utc)
-            if isinstance(created, (int, float, str))
-            else datetime.now(timezone.utc)
-        )
+        arrived_at = _arrival_time(payload.get("created_at"))
 
         tz_name = inbox.get("timezone") or "UTC"
         try:

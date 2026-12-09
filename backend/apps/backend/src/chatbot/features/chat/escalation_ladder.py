@@ -67,6 +67,8 @@ NOTIFIED_ATTR = "escalation_notified_at"
 REPLIED_ATTR = "escalation_replied_at"
 ACKNOWLEDGED_ATTR = "escalation_acknowledged_at"
 LADDER_STEP_ATTR = "escalation_step"
+BOUNCED_ATTR = "escalation_bounced_at"  # stamped by agent/app/services/bounce_handler.py
+SEND_FAILED_ATTR = "escalation_send_failed_at"  # stamped by EscalationNotifier
 
 _MINUTES_PER_HOUR = 60
 _PHONE_RESPONSE_WINDOW = timedelta(hours=1)
@@ -203,6 +205,15 @@ async def sweep_ladder(
     return acted
 
 
+def _delivery_problem(attrs: dict[str, Any]) -> str | None:
+    """A bounce is the more specific evidence, so it wins over a send failure."""
+    if attrs.get(BOUNCED_ATTR):
+        return "bounced"
+    if attrs.get(SEND_FAILED_ATTR):
+        return "send_failed"
+    return None
+
+
 async def describe_in_flight(  # noqa: PLR0912, PLR0915 -- one branch per row state
     conversations: list[dict[str, Any]],
     *,
@@ -249,6 +260,7 @@ async def describe_in_flight(  # noqa: PLR0912, PLR0915 -- one branch per row st
             "state": "climbing",
             "next_step_no": None,
             "next_due_in_working_hours": None,
+            "delivery_problem": _delivery_problem(attrs),
         }
 
         reason = _should_skip(conv, attrs)
@@ -416,6 +428,13 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is 
         delivery_status="delivered" if ok else "failed",
         error=error,
     )
+    if not ok:
+        # Email leg only (the phone branch returned above): a dead mailbox can
+        # pass the first send and fail every reminder, so the CRM must flag it.
+        try:
+            await notifier.mark_send_failed(ticket_id)
+        except Exception as exc:  # fail-open: never break the sweep
+            _log.warning("escalation_ladder_flag_failed", conv_id=ticket_id, error=str(exc))
     return {**plan, "action": "sent" if ok else "failed", "error": error}
 
 

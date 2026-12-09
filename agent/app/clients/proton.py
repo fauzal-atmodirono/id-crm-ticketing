@@ -30,6 +30,8 @@ _LIFECYCLE_TIMING_KEYS = (
     "idle_close_grace_minutes",
     "idle_close_out_of_hours_grace_minutes",
     "confirm_grace_minutes",
+    # Hand-back: resolve an assigned conversation idle this long (0 = never).
+    "assigned_idle_resolve_minutes",
 )
 
 _LIFECYCLE_MESSAGE_KEYS = (
@@ -280,7 +282,7 @@ class ProtonConfigClient:
     ) -> dict[str, Any] | None:
         """Per-inbox lifecycle timing overrides, or None. Fail-open.
 
-        Reads the four timing keys from the row for *inbox_id* in the cached
+        Reads the timing keys from the row for *inbox_id* in the cached
         GET /kb/inboxes response (shares the same fetch/TTL as the mode + message
         resolvers, so no extra HTTP round-trip). Each value is an int when set,
         else None (inherit the agent's env default). Returns None when no row
@@ -527,6 +529,34 @@ class ProtonConfigClient:
             return None
         text = str(draft or "").strip()
         return text or None
+
+    async def describe_media(
+        self, conversation_id: int | str, message_id: int | str
+    ) -> list[dict] | None:
+        """Notes for one message's attachments (POST /assist/describe-media).
+
+        The backend fetches the attachments itself from the Chatwoot API; only
+        ids are sent. None on any failure (including a 404 when the backend
+        flag is off) -- the caller posts nothing. Never logs the response.
+        """
+        try:
+            response = await self._client.post(
+                "/assist/describe-media",
+                json={
+                    "conversation_id": str(conversation_id),
+                    "message_id": str(message_id),
+                },
+                # Downloads + a Gemini call per attachment (video is slow).
+                timeout=self._slow_timeout,
+            )
+            response.raise_for_status()
+            notes = response.json()
+        except Exception as exc:
+            logger.debug("proton_config: describe_media failed: %s", type(exc).__name__)
+            return None
+        if not isinstance(notes, list):
+            return None
+        return [n for n in notes if isinstance(n, dict)]
 
     async def record_acknowledgement(
         self, conversation_id: int | str, actor: str, remark: str = ""

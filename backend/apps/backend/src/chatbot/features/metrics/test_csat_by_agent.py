@@ -142,7 +142,7 @@ def test_the_flag_reaches_the_view_builder_from_settings() -> None:
     """A flag `ensure_views` never forwards is a flag with no effect -- and
     the DDL-builder unit test would pass either way. This asserts the call
     site forwards both."""
-    source = inspect.getsource(sync.ensure_views)
+    source = inspect.getsource(sync.view_ddls_for_settings)  # what ensure_views builds from
     assert "csat_by_agent_enabled=settings.csat_by_agent_enabled" in source
     assert "csat_ranking_min_samples=settings.csat_ranking_min_samples" in source
 

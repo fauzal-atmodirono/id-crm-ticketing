@@ -108,6 +108,7 @@ from chatbot.platform.logger import configure_logging
 from chatbot.platform.metered_genai import (
     SURFACE_ASSIST_COPILOT,
     SURFACE_ASSIST_SUGGEST,
+    SURFACE_ASSIST_MEDIA_DESCRIBE,
     SURFACE_ASSIST_TRANSLATE,
     SURFACE_EMBED,
     build_metered_genai_client,
@@ -244,6 +245,34 @@ def _wire_assist(
     return assist_router
 
 
+def _wire_media_describe(
+    app: FastAPI,
+    settings: Settings,
+    genai_client: object,
+    tenant_settings_store: object | None,
+) -> None:
+    """Mount POST /assist/describe-media only when its flag is on.
+
+    Unlike translate, a disabled call has no useful shape to return, and the
+    agent service treats a 404 as "nothing to do", so the route simply does
+    not exist while the flag is off.
+    """
+    if not settings.assist_media_describe_enabled:
+        return
+    from chatbot.features.assist.media_describe_router import (  # noqa: PLC0415
+        build_media_describe_router,
+    )
+
+    app.include_router(
+        build_media_describe_router(
+            settings,
+            with_surface(genai_client, SURFACE_ASSIST_MEDIA_DESCRIBE),  # type: ignore[arg-type]
+            ChatwootContextClient(settings),
+            tenant_settings_store,
+        )
+    )
+
+
 def _wire_copilot(
     app: FastAPI,
     knowledge_port: KnowledgePort,
@@ -358,6 +387,32 @@ def _abandon_store_for(app: FastAPI, settings: Settings):
     return store
 
 
+def _call_queue_store_for(app: FastAPI, settings: Settings):
+    """Call queue store, or None when the flag is off or no URL is available.
+    An empty PHONE_QUEUE_DATABASE_URL reuses the abandoned-call URL. Built once
+    per app, shared by the chat router (writes) and metrics router (reads)."""
+    url = settings.phone_queue_database_url or settings.call_abandon_database_url
+    if not (settings.phone_queue_enabled and url):
+        return None
+    store = getattr(app.state, "call_queue_store", None)
+    if store is None:
+        from chatbot.features.chat.phone.call_queue import build_call_queue_store
+
+        store = build_call_queue_store(
+            url,
+            settings.reporting_timezone,
+            answer_target_seconds=settings.phone_queue_answer_target_seconds,
+            max_wait_seconds=settings.phone_queue_max_wait_seconds,
+        )
+        app.state.call_queue_store = store
+
+        @app.on_event("startup")
+        async def _init_call_queue_store() -> None:
+            await store.init()
+
+    return store
+
+
 def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
     """Wire QA-labelling router, dashboard read API, and metrics-scheduler shutdown."""
     qa_port = build_qa_label_port(settings)
@@ -373,7 +428,10 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
     app.include_router(build_metrics_anomaly_router(query_port, settings))
     app.include_router(
         build_metrics_insights_router(
-            query_port, settings, abandon_reader=_abandon_store_for(app, settings)
+            query_port,
+            settings,
+            abandon_reader=_abandon_store_for(app, settings),
+            queue_reader=_call_queue_store_for(app, settings),
         )
     )
 
@@ -621,6 +679,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             # to /custom_attributes REPLACES the whole object, and
             # notify() calls _write_case_state on every escalation.
             chatwoot_request=chatwoot_client._merge_custom_attributes,
+            chatwoot_get_conversation=chatwoot_client.get_conversation,
             dealer_email_map=build_dealer_email_map(settings),
             dealer_store=dealer_store,
             tenant_settings_store=_shared_tenant_settings_store,
@@ -867,6 +926,19 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             if settings.acw_enabled:
                 await _acw_controller.enter(agent_id)
 
+        # L2 team transfer: teams in the picker, team ringing, and the
+        # conversation reassigned to whoever answers. Off (or no Chatwoot
+        # adapter) = both None, and every transfer behaves exactly as before.
+        _team_directory = None
+        _team_crm = None
+        if settings.phone_team_transfer_enabled and chatwoot_client is not None:
+            from chatbot.features.chat.phone.team_directory import (  # noqa: PLC0415
+                TeamDirectory,
+            )
+
+            _team_directory = TeamDirectory(chatwoot_client)
+            _team_crm = chatwoot_client
+
         _hold_transfer = HoldTransferController(
             settings,
             call_control=_call_control,
@@ -875,6 +947,8 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             presence=_routing_presence,
             find_ticket=orchestrator._conversation_log_port.find_conversation_ticket,
             on_agent_leave=_hold_transfer_acw,
+            teams=_team_directory,
+            crm=_team_crm,
         )
         app.include_router(build_hold_transfer_webhooks_router(settings, _hold_transfer))
 
@@ -910,6 +984,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             presence_fetcher=_routing_presence,
             call_control=_call_control,
             abandon_store=_abandon_store_for(app, settings),
+            call_queue=_call_queue_store_for(app, settings),
             hold_transfer=_hold_transfer,
             caller_context_service=_caller_context_service,
         )
@@ -1639,6 +1714,8 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             authz_validator,
         )
     )
+
+    _wire_media_describe(app, settings, _assist_genai, _shared_tenant_settings_store)
 
     # --- Ask Copilot (multi-turn) ---
     _wire_copilot(

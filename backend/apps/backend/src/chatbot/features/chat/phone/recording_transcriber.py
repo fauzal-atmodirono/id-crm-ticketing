@@ -39,6 +39,10 @@ from chatbot.features.chat.phone.recording_glossary import (
     build_transcribe_prompt,
     glossary_terms,
 )
+from chatbot.features.chat.phone.twilio_recording_cleanup import (
+    recording_sid_from_url,
+    remove_twilio_copy,
+)
 
 if TYPE_CHECKING:
     from chatbot.platform.config import Settings
@@ -210,9 +214,13 @@ async def process_recording(
     ticket_id: str,
     recording_url: str,
     call_sid: str = "",
+    recording_sid: str = "",
 ) -> bool:
     """Download the recording ONCE, then transcribe it, attach the transcript
-    to the conversation, and archive both to Cloud Storage.
+    to the conversation, and archive both to Cloud Storage. Once the AUDIO is
+    archived, hand Twilio's copy to `remove_twilio_copy` (Task 17), which
+    deletes it only after proving the archived object holds these bytes.
+    `recording_sid` falls back to the SID inside `recording_url`.
 
     One download on purpose: transcription and archiving need the same bytes,
     and fetching twice would double Twilio egress and wall-clock for every
@@ -248,9 +256,18 @@ async def process_recording(
                 _log.error("recording_transcript_attach_failed", ticket_id=ticket_id, error=str(e))
 
     if settings.phone_recording_archive_enabled:
-        uris = await archive_call(settings, call_sid, audio, text, conversation_id=ticket_id)
+        sid = recording_sid or recording_sid_from_url(recording_url)
+        uris = await archive_call(
+            settings, call_sid, audio, text, conversation_id=ticket_id, recording_sid=sid
+        )
         if uris:
             await note_archive_locations(log_port, ticket_id, uris)
             await _stamp_archive_attributes(settings, log_port, ticket_id, uris)
             wrote = True
+        # Last, after the CRM already points at the archive. Never on a
+        # transcript-only archive: Twilio's copy would then be the only audio.
+        if audio and uris.get("audio"):
+            await remove_twilio_copy(
+                settings, sid, _object_name(settings, uris["audio"]), len(audio)
+            )
     return wrote

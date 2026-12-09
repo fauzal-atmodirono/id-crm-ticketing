@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from chatbot.features.authz.deps import require_permission_with_identity
@@ -36,11 +36,22 @@ class CallActionRequest(BaseModel):
 
 
 class TransferRequest(CallActionRequest):
-    target_agent_id: int
+    # Optional since team transfer: the controller enforces exactly one of the
+    # two. With the team flag off the route still refuses (422) a request
+    # without an agent, before the call is touched.
+    target_agent_id: int | None = None
+    target_team_id: int | None = None
     mode: str = "cold"  # cold | warm
 
 
-def build_softphone_router(
+class EscalateCallbackRequest(CallActionRequest):
+    target_agent_id: int | None = None
+    target_team_id: int | None = None
+    # Free text typed by L1: goes to Chatwoot only, never to logs.
+    reason: str = Field("", max_length=200)
+
+
+def build_softphone_router(  # noqa: PLR0915 - route factory, one nested handler per route
     settings: Settings,
     registry: SoftphoneRegistry,
     repo: AuthzRepository | None = None,
@@ -109,15 +120,28 @@ def build_softphone_router(
         except HoldTransferError as e:
             raise HTTPException(status_code=e.status_code, detail=e.detail) from e
 
+    def _team_transfer_on() -> bool:
+        """Flag on AND the controller was built with a team directory."""
+        return bool(
+            hold_transfer is not None
+            and settings.phone_hold_transfer_enabled
+            and settings.phone_team_transfer_enabled
+            and getattr(hold_transfer, "_teams", None) is not None
+        )
+
     @router.post("/call/capabilities")
     async def call_capabilities(_agent_id: int = Depends(identity_dep)) -> dict[str, bool]:
         """Lets the panel hide Hold/Transfer on tenants without the flag."""
         _check_enabled()
-        return {
+        out = {
             "hold_transfer": bool(
                 hold_transfer is not None and settings.phone_hold_transfer_enabled
             )
         }
+        if settings.phone_team_transfer_enabled:
+            # Only reported with the flag on, so flag-off stays byte-identical.
+            out["team_transfer"] = _team_transfer_on()
+        return out
 
     @router.post("/call/hold")
     async def call_hold(
@@ -133,14 +157,76 @@ def build_softphone_router(
 
     @router.post("/call/transfer-targets")
     async def call_transfer_targets(agent_id: int = Depends(identity_dep)) -> dict[str, Any]:
-        return {"agents": await _hold_transfer().transfer_targets(agent_id)}
+        targets = await _hold_transfer().transfer_targets(agent_id)
+        # Flag on: the controller returns {"teams", "agents"}; flag off, a list.
+        return targets if isinstance(targets, dict) else {"agents": targets}
 
     @router.post("/call/transfer")
     async def call_transfer(
         body: TransferRequest, agent_id: int = Depends(identity_dep)
     ) -> dict[str, Any]:
+        controller = _hold_transfer()
+        if not _team_transfer_on() and (
+            body.target_agent_id is None or body.target_team_id is not None
+        ):
+            # Flag off: the body must look exactly like today's (an agent, no
+            # team). Refused before the call is touched.
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="target_agent_id is required",
+            )
+        if body.target_team_id is None:
+            return await _run(
+                controller.transfer(agent_id, body.call_sid, body.target_agent_id, body.mode)
+            )
         return await _run(
-            _hold_transfer().transfer(agent_id, body.call_sid, body.target_agent_id, body.mode)
+            controller.transfer(
+                agent_id,
+                body.call_sid,
+                body.target_agent_id,
+                body.mode,
+                target_team_id=body.target_team_id,
+            )
         )
+
+    @router.post("/call/escalate-callback")
+    async def call_escalate_callback(
+        body: EscalateCallbackRequest,
+        background_tasks: BackgroundTasks,
+        agent_id: int = Depends(identity_dep),
+    ) -> dict[str, Any]:
+        controller = _hold_transfer()
+        from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+        try:
+            out, job = await controller.escalate_callback(
+                agent_id,
+                body.call_sid,
+                target_agent_id=body.target_agent_id,
+                target_team_id=body.target_team_id,
+                reason=body.reason,
+            )
+        except HoldTransferError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+        background_tasks.add_task(controller.run_job, job)
+        return out
+
+    @router.post("/call/state")
+    async def call_state(
+        body: CallActionRequest,
+        background_tasks: BackgroundTasks,
+        agent_id: int = Depends(identity_dep),
+    ) -> dict[str, Any]:
+        controller = _hold_transfer()
+        from chatbot.features.chat.phone.hold_transfer import HoldTransferError  # noqa: PLC0415
+
+        try:
+            state, job = await controller.call_state(agent_id, body.call_sid)
+        except HoldTransferError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+        if job is not None:
+            # A watchdog fired during this poll; without this the callback is lost.
+            background_tasks.add_task(controller.run_job, job)
+        return state
 
     return router

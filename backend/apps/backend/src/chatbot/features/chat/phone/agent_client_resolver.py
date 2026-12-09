@@ -190,6 +190,7 @@ class AgentClientResolver:
     async def _decide(self, ident: tuple[int | None, set[int]]) -> HandoffTarget | None:
         agent_id, registered = ident
         agents = await self._read_presence()
+        agents = await self._filter_for_inbox(agents)
         if agent_id is not None:
             if agent_id not in registered:
                 _log.info("agent_client_assignee_not_registered", agent_id=agent_id)
@@ -205,6 +206,25 @@ class AgentClientResolver:
                 # fan-out filters to `online`, so it excludes them.
                 _log.info("agent_client_assignee_not_online_fanning_out", agent_id=agent_id)
         return self._fanout_target(registered, agents)
+
+    async def _filter_for_inbox(self, agents: list[Any] | None) -> list[Any] | None:
+        """Drop agents who cannot open this call's conversation (flag-gated,
+        fail-open). Same rule as the router's `_fanout_identities`, via the one
+        `PresenceFetcher.filter_agents_for_inbox`."""
+        ticket_id = self._ticket_id_provider()
+        if (
+            not agents
+            or not ticket_id
+            or not self._settings.routing_inbox_membership_enabled
+            or self._presence_fetcher is None
+        ):
+            return agents
+        try:
+            inbox_id = await self._presence_fetcher.fetch_conversation_inbox_id(ticket_id)
+            return await self._presence_fetcher.filter_agents_for_inbox(agents, inbox_id)
+        except Exception as e:
+            _log.warning("agent_client_inbox_filter_failed", error=str(e))
+            return agents
 
     async def _read_presence(self) -> list[Any] | None:
         """Agents, or None when presence is unknown. The real

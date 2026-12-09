@@ -223,16 +223,23 @@ class ChatwootClient:
         return response.json() if response.content else None
 
     async def list_conversations(
-        self, status: str | None = None, assignee_type: str | None = None
+        self,
+        status: str | None = None,
+        assignee_type: str | None = None,
+        page: int | None = None,
     ) -> Any:
         """List account conversations. `status` is one of
         open/pending/resolved/snoozed; `assignee_type` one of me/unassigned/all.
+        Chatwoot pages the result (25 per page, newest activity first); `page`
+        is 1-based and omitted means the first page.
         Returns the raw JSON — the payload list is at `data.payload`."""
         params: dict[str, str] = {}
         if status is not None:
             params["status"] = status
         if assignee_type is not None:
             params["assignee_type"] = assignee_type
+        if page is not None:
+            params["page"] = str(page)
         response = await self._client.get(
             f"/api/v1/accounts/{self.account_id}/conversations", params=params
         )

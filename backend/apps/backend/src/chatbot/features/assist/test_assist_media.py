@@ -19,6 +19,7 @@ from chatbot.features.assist.assist_media import (
     collect_media_parts,
     customer_texts,
     fetch_attachment,
+    fetch_attachment_outcome,
     render_transcript,
     select_attachments,
 )
@@ -262,6 +263,39 @@ async def test_oversized_body_is_rejected_when_no_length_declared() -> None:
         return_value=httpx.Response(200, content=b"x" * 500, headers={"content-type": "video/mp4"})
     )
     assert await fetch_attachment(_URL, "video", 100) is None
+
+
+@respx.mock
+async def test_chunked_body_without_length_stops_at_the_cap() -> None:
+    """Final review I4: with no Content-Length the body is streamed and the
+    download stops as soon as it passes the cap -- it is never read whole."""
+    pulled = 0
+
+    async def body():  # type: ignore[no-untyped-def]
+        nonlocal pulled
+        for _ in range(1000):  # 100 KB on offer, cap is 250 bytes
+            pulled += 1
+            yield b"x" * 100
+
+    respx.get(_URL).mock(
+        return_value=httpx.Response(200, content=body(), headers={"content-type": "video/mp4"})
+    )
+    media, reason = await fetch_attachment_outcome(_URL, "video", 250)
+    assert media is None and reason == "too_large"
+    assert pulled <= 4
+
+
+@respx.mock
+async def test_chunked_body_within_the_cap_is_kept_whole() -> None:
+    async def body():  # type: ignore[no-untyped-def]
+        for _ in range(3):
+            yield b"x" * 100
+
+    respx.get(_URL).mock(
+        return_value=httpx.Response(200, content=body(), headers={"content-type": "video/mp4"})
+    )
+    media, reason = await fetch_attachment_outcome(_URL, "video", 300)
+    assert reason is None and media is not None and media.data == b"x" * 300
 
 
 @respx.mock

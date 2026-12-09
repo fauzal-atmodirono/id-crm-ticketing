@@ -144,3 +144,110 @@ async def test_fetch_call_to_unconfigured_returns_none() -> None:
         update={"twilio_account_sid": "", "twilio_auth_token": ""}
     )
     assert await CallControl(unconfigured).fetch_call_to("CA-child") is None
+
+
+# --- Task 17: delete Twilio's copy of a recording once it is archived --------
+
+_RE = "RE" + "a" * 32
+
+
+class _FakeRecordings:
+    """`client.recordings(sid).delete()` and `client.recordings.list(...)`."""
+
+    def __init__(self, raises: Exception | None = None, items: list | None = None) -> None:
+        self.raises = raises
+        self.items = items or []
+        self.deleted: list[str] = []
+        self.list_kwargs: dict | None = None
+
+    def __call__(self, sid: str):
+        self.sid = sid
+        return self
+
+    def delete(self) -> bool:
+        if self.raises:
+            raise self.raises
+        self.deleted.append(self.sid)
+        return True
+
+    def list(self, **kwargs):
+        if self.raises:
+            raise self.raises
+        self.list_kwargs = kwargs
+        return self.items
+
+
+class _FakeTwilioRecordings:
+    def __init__(self, recordings: _FakeRecordings) -> None:
+        self.recordings = recordings
+
+
+async def test_delete_recording_returns_true_on_success(settings):
+    recs = _FakeRecordings()
+    cc = CallControl(settings, client=_FakeTwilioRecordings(recs))
+    assert await cc.delete_recording(_RE) is True
+    assert recs.deleted == [_RE]
+
+
+async def test_delete_recording_treats_404_as_already_gone(settings):
+    from twilio.base.exceptions import TwilioRestException
+
+    gone = TwilioRestException(404, "https://api.twilio.com/x", "not found")
+    cc = CallControl(settings, client=_FakeTwilioRecordings(_FakeRecordings(raises=gone)))
+    assert await cc.delete_recording(_RE) is True
+
+
+async def test_delete_recording_returns_false_on_error_never_raises(settings):
+    from twilio.base.exceptions import TwilioRestException
+
+    for err in (RuntimeError("boom"), TwilioRestException(500, "https://api.twilio.com/x")):
+        cc = CallControl(settings, client=_FakeTwilioRecordings(_FakeRecordings(raises=err)))
+        assert await cc.delete_recording(_RE) is False
+
+
+async def test_list_recordings_maps_sid_call_sid_and_date(settings):
+    from datetime import UTC, datetime
+
+    created = datetime(2026, 11, 20, 3, 4, 5, tzinfo=UTC)
+    item = type("R", (), {"sid": _RE, "call_sid": "CA1", "date_created": created})()
+    recs = _FakeRecordings(items=[item])
+    cc = CallControl(settings, client=_FakeTwilioRecordings(recs))
+    cutoff = datetime(2026, 12, 5, tzinfo=UTC)
+
+    out = await cc.list_recordings(cutoff, 50)
+
+    assert out == [{"sid": _RE, "call_sid": "CA1", "date_created": "2026-11-20T03:04:05+00:00"}]
+    assert recs.list_kwargs["date_created_before"] == cutoff
+    assert recs.list_kwargs["limit"] == 50
+
+
+async def test_list_recordings_returns_none_on_error(settings):
+    from datetime import UTC, datetime
+
+    cc = CallControl(settings, client=_FakeTwilioRecordings(_FakeRecordings(raises=RuntimeError("x"))))
+    assert await cc.list_recordings(datetime(2026, 12, 5, tzinfo=UTC), 50) is None
+
+
+async def test_count_call_recordings_includes_soft_deleted(settings):
+    items = [type("R", (), {"sid": _RE, "call_sid": "CA1", "date_created": None})()] * 2
+    recs = _FakeRecordings(items=items)
+    cc = CallControl(settings, client=_FakeTwilioRecordings(recs))
+    assert await cc.count_call_recordings("CA1") == 2
+    assert recs.list_kwargs["call_sid"] == "CA1"
+    assert recs.list_kwargs["include_soft_deleted"] is True
+
+
+async def test_count_call_recordings_returns_none_on_error(settings):
+    cc = CallControl(settings, client=_FakeTwilioRecordings(_FakeRecordings(raises=RuntimeError("x"))))
+    assert await cc.count_call_recordings("CA1") is None
+
+
+async def test_list_recordings_pages_within_twilio_maximum(settings):
+    """Review fix: twilio-python sends PageSize=limit when only limit is
+    given; Twilio's documented page maximum is 1000."""
+    from datetime import UTC, datetime
+
+    recs = _FakeRecordings(items=[])
+    cc = CallControl(settings, client=_FakeTwilioRecordings(recs))
+    await cc.list_recordings(datetime(2026, 12, 5, tzinfo=UTC), 5000)
+    assert recs.list_kwargs["page_size"] <= 1000

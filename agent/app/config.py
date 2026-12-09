@@ -133,6 +133,10 @@ class Settings(BaseSettings):
     # `pending` is ours to sweep, and behavior is unchanged.
     lifecycle_skip_pending: bool = False
     lifecycle_survey_enabled: bool = True
+    # Meta only lets a page/IG account message a user within 24 h of the user's
+    # last message; 23 keeps an hour of margin. Past it the agent survey is
+    # skipped on Messenger/Instagram (Meta would reject the send).
+    lifecycle_social_window_hours: int = 23
     lifecycle_disclaimer_enabled: bool = True
     lifecycle_auto_categorize: bool = False
 
@@ -203,6 +207,14 @@ class Settings(BaseSettings):
     # note naming one. Never applies the label itself -- a human still has to
     # add dept_<slug> before escalate. Default off, byte-identical when unset.
     dept_suggestion_enabled: bool = False
+
+    # RFP 4.20 (app/services/media_notes.py): on an incoming WhatsApp message
+    # with attachments, post one private note per voice note / photo / video /
+    # PDF (transcript + English, or summary + likely issue + follow-up
+    # questions), written by the backend's POST /assist/describe-media. Needs
+    # PROTON_BACKEND_URL/KEY and the backend's ASSIST_MEDIA_DESCRIBE_ENABLED.
+    # Fail-open; default off, byte-identical when unset.
+    media_agent_notes_enabled: bool = False
 
     # FIX-46 / RFP 4.25 duplicate-case detection (app/services/duplicate_detection.py):
     # on conversation_created (and on conversation_updated once a vehicle

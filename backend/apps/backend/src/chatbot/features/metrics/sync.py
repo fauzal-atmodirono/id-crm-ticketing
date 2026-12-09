@@ -21,7 +21,7 @@ from google.cloud import bigquery
 from chatbot.features.metrics.bigquery_schema import (
     CONVERSATIONS_SCHEMA,
     ai_cost_view_ddls,
-    view_ddls,
+    view_ddls_for_settings,
 )
 from chatbot.features.metrics.mapping import (
     ConversationRow,
@@ -305,30 +305,17 @@ def ensure_views(settings: Settings) -> None:
     an operator a configuration they do not have.
     """
     client = bigquery.Client(project=settings.bigquery_project_id)
-    for ddl in view_ddls(
-        settings.bigquery_project_id,
-        settings.bigquery_dataset,
-        settings.bigquery_conversations_table,
-        settings.resolution_sla_targets_json,
-        # P4: UTC unless the tenant deliberately changed it. Note this
-        # RE-CREATES every view -- switching the zone re-buckets all history
-        # on the next ensure_views() run, which is why it is an operator
-        # decision, not a deploy-time default.
-        settings.reporting_timezone,
-        # `first_response_target_minutes` is skipped deliberately: there is no
-        # setting for it (checked -- `config.py` has no such field), so it
-        # keeps its 120-minute default rather than being invented here.
-        csat_by_agent_enabled=settings.csat_by_agent_enabled,
-        csat_ranking_min_samples=settings.csat_ranking_min_samples,
-        # P8 task 9: `v_kb_coverage` prints the floor that was in force in its
-        # `coverage_basis` column, so a coverage trend cannot be read across a
-        # floor change without noticing.
-        kb_score_floor=settings.kb_score_floor,
-        anomaly_hourly_enabled=settings.anomaly_hourly_enabled,
-        anomaly_hourly_zscore_k=settings.anomaly_hourly_zscore_k,
-        anomaly_hourly_min_baseline=settings.anomaly_hourly_min_baseline,
-    ).values():
-        client.query(ddl).result()
+    failed_views: list[str] = []
+    for name, ddl in view_ddls_for_settings(settings).items():
+        # One invalid view must not stop every view after it: on proton a bad
+        # v_ai_vs_human DDL once left the later AI views uncreated, and they
+        # read as empty blocks on the Bot report. Log, keep going, and report
+        # the failures at the end so the scheduler still sees the run failed.
+        try:
+            client.query(ddl).result()
+        except Exception as e:
+            _log.error("ensure_view_failed", view=name, error=str(e))
+            failed_views.append(name)
 
     # The three AI-cost views behind `/metrics/ai-cost`. `ai_cost_view_ddls`
     # existed but nothing called it, so on proton `v_ai_token_usage` was never
@@ -347,6 +334,8 @@ def ensure_views(settings: Settings) -> None:
                 client.query(ddl).result()
         except Exception as e:
             _log.warning("ai_cost_views_failed", error=str(e))
+    if failed_views:
+        raise RuntimeError(f"ensure_views: {len(failed_views)} view(s) failed: {', '.join(failed_views)}")
 
 
 def run_sync(

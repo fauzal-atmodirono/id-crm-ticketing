@@ -68,7 +68,7 @@ must keep its code path for this status; it is not hypothetical.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import structlog
@@ -79,6 +79,11 @@ from chatbot.features.authz.data_scope import (
     current_scope,
     require_unrestricted,
     scope_predicates,
+)
+from chatbot.features.metrics.bigquery_schema import (
+    DATED_AGGREGATE_VIEWS,
+    view_ddls_for_settings,
+    windowed_aggregate_sql,
 )
 from chatbot.features.metrics.query_port import (
     AI_PERFORMANCE_VIEWS,
@@ -192,6 +197,15 @@ class BigQueryMetricsQuery:
     def __init__(self, settings: Settings, *, client: Any | None = None) -> None:
         self._prefix = f"{settings.bigquery_project_id}.{settings.bigquery_dataset}"
         self._client = client or bigquery.Client(project=settings.bigquery_project_id)
+        self._settings = settings
+        self._ddls: dict[str, str] | None = None
+
+    def _view_ddl(self, view: str) -> str:
+        # Built on first use, from the same settings `ensure_views` builds the
+        # live views from, so a derived query is always the live view's own.
+        if self._ddls is None:
+            self._ddls = view_ddls_for_settings(self._settings)
+        return self._ddls[view]
 
     def _range_job_config(self, period: PeriodRange) -> bigquery.QueryJobConfig:
         return bigquery.QueryJobConfig(
@@ -206,8 +220,23 @@ class BigQueryMetricsQuery:
         view: str,
         row_type: Callable[..., _T],
         filters: Any | None = None,
+        *,
+        source: str | None = None,
+        bound: Sequence[bigquery.ScalarQueryParameter] = (),
+        rollup: str | None = None,
     ) -> tuple[list[_T], bool]:
         """SELECT a view into `row_type` rows, unfiltered. Returns `(rows, ok)`.
+
+        `source` replaces the view as the relation read (a derived query with
+        the view's columns, see `_dated_aggregate_block`); `bound` carries the
+        parameters such a source already references (its `@start`/`@end`) --
+        this method never adds a date predicate of its own (finding M1);
+        `rollup` is a
+        template whose `{inner}` receives the filtered SELECT, for a block that
+        re-aggregates the view (`_monthly_rollup_block`). Filters and data scope
+        always apply to the view-shaped relation, before any rollup, because
+        their columns are the view's columns. With none of the three given the
+        SQL is exactly what it always was.
 
         `ok=False` only on a genuine query failure (drifted view, a column
         the live view doesn't have yet, a BigQuery outage) -- `rows == []`
@@ -235,7 +264,8 @@ class BigQueryMetricsQuery:
         a month-grain view by date, which is the point.
         """
         try:
-            sql = f"SELECT * FROM `{self._prefix}.{view}`"  # noqa: S608
+            relation = source if source is not None else f"`{self._prefix}.{view}`"
+            sql = f"SELECT * FROM {relation}"  # noqa: S608
             job_config = None
             fragments: list[str] = []
             params: dict[str, str] = {}
@@ -256,8 +286,12 @@ class BigQueryMetricsQuery:
                 params.update(scope_params)
             if fragments:
                 sql = f"{sql} WHERE {' AND '.join(fragments)}"
+            if rollup is not None:
+                sql = rollup.format(inner=sql)
+            if fragments or bound:
                 job_config = bigquery.QueryJobConfig(
-                    query_parameters=[
+                    query_parameters=list(bound)
+                    + [
                         bigquery.ScalarQueryParameter(name, "STRING", value)
                         for name, value in params.items()
                     ]
@@ -448,16 +482,59 @@ class BigQueryMetricsQuery:
     async def fetch_hourly_anomalies(self) -> tuple[list[HourlyAnomalyRow], bool]:
         return await asyncio.to_thread(self._fetch_hourly_anomalies_sync)
 
+    def _dated_aggregate_block(self, view, row_type, period, filters=None):
+        """A day-keyed aggregate view (`DATED_AGGREGATE_VIEWS`), all-time or
+        for one period, one row per group -- the view's own aggregate without
+        its day grain (see `windowed_aggregate_sql`).
+
+        A period gives one row per group for the whole window, not one per
+        week/month bucket: these measures are rates, averages and quantiles,
+        which have no correct sum across buckets, and every consumer (the
+        weekly report, the scheduled email, the exports) wants the window's
+        figure.
+        """
+        derived = windowed_aggregate_sql(self._view_ddl(view), window=period is not None)
+        bound = self._range_job_config(period).query_parameters if period is not None else ()
+        rows, ok = self._query_block(
+            view, row_type, filters, source=f"(/* {view} */ {derived})", bound=bound
+        )
+        if period is None:
+            return rows, _UNFILTERED_SCOPE
+        return rows, BlockScope(
+            status="ok" if ok else "unavailable", period=period, supported_granularity=None
+        )
+
+    def _monthly_rollup_block(self, view, row_type, group_columns, value_column, filters=None):
+        """An additive day-keyed view summed to months: the all-time read of a
+        view whose row type is month-keyed (`month`, groups, a count)."""
+        groups = ", ".join(group_columns)
+        # Column names are this module's own literals, never request input.
+        rollup = (
+            f"SELECT FORMAT_DATE('%Y-%m', day) AS month, {groups}, "  # noqa: S608
+            f"SUM({value_column}) AS {value_column} "
+            f"FROM ({{inner}}) GROUP BY month, {groups}"
+        )
+        rows, _ok = self._query_block(view, row_type, filters, rollup=rollup)
+        return rows
+
     def _dated_block(self, view, row_type, period, group_columns, value_column, filters=None):
         """One block of a now-dated view, filtered when a period is given.
 
         P4: these views gained a `day` column precisely so this is possible.
         Before that they could only answer all-time, which is why the
         endpoints 400'd rather than serve an all-time number under a week
-        header.
+        header. A `SELECT *` of them returns that `day` column (and one row
+        per day), which their row types cannot take -- so the aggregate views
+        go through `_dated_aggregate_block`, and an additive one is summed to
+        months when no period is given.
         """
+        if view in DATED_AGGREGATE_VIEWS:
+            return self._dated_aggregate_block(view, row_type, period, filters)
         if period is None:
-            return self._block(view, row_type, filters), _UNFILTERED_SCOPE
+            return (
+                self._monthly_rollup_block(view, row_type, group_columns, value_column, filters),
+                _UNFILTERED_SCOPE,
+            )
         rows, ok = self._day_grain_block_for_period(
             view, row_type, period, group_columns, value_column, filters
         )
@@ -492,9 +569,18 @@ class BigQueryMetricsQuery:
         metrics = DepartmentsMetrics(
             dept_pic=dept_rows,
             reopen=reopen_rows,
-            category_by_vehicle_model=self._block(
-                "v_category_by_vehicle_model", CategoryByVehicleModelRow
-            ),
+            # The view is also split by `case_detail` (P3, for the concern
+            # pivot); `cases` is a count, so summing it away is exact.
+            category_by_vehicle_model=self._query_block(
+                "v_category_by_vehicle_model",
+                CategoryByVehicleModelRow,
+                rollup=(
+                    "SELECT category, subcategory, vehicle_model, case_type, "
+                    "SUM(cases) AS cases FROM ({inner}) "
+                    "GROUP BY category, subcategory, vehicle_model, case_type "
+                    "ORDER BY cases DESC"
+                ),
+            )[0],
         )
         metrics.attach_scopes(
             {
@@ -513,59 +599,31 @@ class BigQueryMetricsQuery:
     def _fetch_callcenter_sync(
         self, period: PeriodRange | None = None, filters: Any | None = None
     ) -> CallCentreMetrics:
-        if period is not None:
-            return self._callcenter_for_period(period, filters)
-        return CallCentreMetrics(
-            sla=self._block("v_sla_achievement", SlaAchievementRow),
-            tasks_per_agent=self._block("v_tasks_per_agent", TasksPerAgentRow),
-            first_response=self._block("v_first_response_by_channel", FirstResponseRow),
-            resolution_time=self._block("v_resolution_time", ResolutionTimeRow),
-            complaint_types=self._block("v_complaint_type_ranking", ComplaintTypeRow),
-            peak_hours=self._block("v_peak_hours", PeakHourRow),
-            nps_by_agent=self._block("v_nps_by_agent", NpsByAgentRow),
-        )
-
-    def _callcenter_for_period(
-        self, period: PeriodRange, filters: Any | None = None
-    ) -> CallCentreMetrics:
-        """Every callcenter view gained a `day` column in P4, so all five
-        blocks are genuinely period-scoped rather than all-time figures under
-        a week header."""
-        blocks = {
-            "sla": ("v_sla_achievement", SlaAchievementRow, ("channel", "division"), "with_sla"),
-            "tasks_per_agent": (
-                "v_tasks_per_agent",
-                TasksPerAgentRow,
-                ("agent_id", "pic"),
-                "cases",
-            ),
-            "first_response": (
-                "v_first_response_by_channel",
-                FirstResponseRow,
-                ("channel",),
-                "with_first_response",
-            ),
-            "resolution_time": (
-                "v_resolution_time",
-                ResolutionTimeRow,
-                ("channel", "division"),
-                "resolved",
-            ),
-            "nps_by_agent": (
-                "v_nps_by_agent",
-                NpsByAgentRow,
-                ("agent_id", "channel"),
-                "respondents",
-            ),
+        """Every callcenter view but two gained a `day` column in P4, so those
+        five blocks are genuinely period-scoped rather than all-time figures
+        under a week header. `complaint_types` and `peak_hours` have no date
+        and say so (`unfiltered`) -- they used to be left out of the period
+        path altogether, which raised building CallCentreMetrics and 500'd
+        `/metrics/callcenter?from=...` and the weekly report's call-centre
+        section."""
+        dated = {
+            "sla": ("v_sla_achievement", SlaAchievementRow),
+            "tasks_per_agent": ("v_tasks_per_agent", TasksPerAgentRow),
+            "first_response": ("v_first_response_by_channel", FirstResponseRow),
+            "resolution_time": ("v_resolution_time", ResolutionTimeRow),
+            "nps_by_agent": ("v_nps_by_agent", NpsByAgentRow),
         }
         rows: dict[str, Any] = {}
         scopes: dict[str, BlockScope] = {}
-        for name, (view, row_type, group_columns, value_column) in blocks.items():
-            rows[name], scopes[name] = self._dated_block(
-                view, row_type, period, group_columns, value_column, filters
-            )
+        for name, (view, row_type) in dated.items():
+            rows[name], scopes[name] = self._dated_aggregate_block(view, row_type, period, filters)
+        rows["complaint_types"] = self._block("v_complaint_type_ranking", ComplaintTypeRow)
+        rows["peak_hours"] = self._block("v_peak_hours", PeakHourRow)
         metrics = CallCentreMetrics(**rows)
-        metrics.attach_scopes(scopes)
+        if period is not None:
+            scopes["complaint_types"] = _UNFILTERED_SCOPE
+            scopes["peak_hours"] = _UNFILTERED_SCOPE
+            metrics.attach_scopes(scopes)
         return metrics
 
     async def fetch_callcenter(
@@ -715,7 +773,12 @@ class BigQueryMetricsQuery:
         response -- the failure this module's docstring exists to prevent.
         """
         if period is None:
-            volume_rows = self._block("v_volume_after_hours", AfterHoursVolumeRow)
+            volume_rows = self._monthly_rollup_block(
+                "v_volume_after_hours",
+                AfterHoursVolumeRow,
+                ("channel", "arrival_window"),
+                "volume",
+            )
             volume_scope = _UNFILTERED_SCOPE
         else:
             volume_rows, ok = self._day_grain_block_for_period(

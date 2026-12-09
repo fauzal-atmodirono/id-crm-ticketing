@@ -87,6 +87,27 @@ def _replied_since_warning(row, conv: dict) -> bool:
     return float(last) > warned_at.timestamp() + _WARN_REPLY_TOLERANCE_SECONDS
 
 
+def _returned_to_bot_after_close(row, conv: dict) -> bool:
+    """True when a CLOSED conversation is the bot's again with something new.
+
+    Only `pending` counts: Chatwoot moves a resolved conversation on a bot
+    inbox to `pending` when the customer writes again. An `open` CLOSED
+    conversation is waiting for a human (e.g. the customer answered NO to the
+    resolution prompt) and must not be idle-warned and closed in the queue.
+    New activity is required too, so a close whose resolve call failed (still
+    `pending`, nothing since) cannot restart the warn/close cycle.
+    """
+    if conv.get("status") != "pending":
+        return False
+    closed_at = row.state_changed_at
+    last = conv.get("last_activity_at")
+    if closed_at is None or not last:
+        return False
+    if closed_at.tzinfo is None:
+        closed_at = closed_at.replace(tzinfo=timezone.utc)
+    return float(last) > closed_at.timestamp() + _WARN_REPLY_TOLERANCE_SECONDS
+
+
 def _payload_list(raw) -> list:
     if isinstance(raw, dict):
         data = raw.get("data")
@@ -103,6 +124,45 @@ def _minutes_since(epoch_seconds, now: datetime) -> float | None:
     return (now.timestamp() - float(epoch_seconds)) / 60.0
 
 
+# Chatwoot pages conversation lists (25 per page, newest activity first), so
+# reading only page 1 silently skipped the STALEST conversations -- exactly the
+# ones the idle close and the stale-handoff resolve exist for. Read until an
+# empty page; the cap only bounds a runaway (40 x 25 = 1000 per status).
+_MAX_PAGES = 40
+
+
+async def _list_all_pages(chatwoot, status: str) -> list:
+    """Every `status` conversation across all pages. A failed page keeps what
+    was already read (logged), so one bad request never empties the scan."""
+    out: list = []
+    for page in range(1, _MAX_PAGES + 1):
+        try:
+            batch = _payload_list(
+                await chatwoot.list_conversations(
+                    status=status, assignee_type="all", page=page
+                )
+            )
+        except Exception:
+            logger.exception(
+                "lifecycle_scanner: failed to list %s conversations (page %s)", status, page
+            )
+            break
+        if not batch:
+            break
+        for conv in batch:
+            # The listed status is authoritative for this tick; the CLOSED
+            # reset below needs it even if the payload omits the field.
+            if isinstance(conv, dict):
+                conv.setdefault("status", status)
+        out += batch
+    else:
+        logger.warning(
+            "lifecycle_scanner: %s conversations exceed %s pages; the rest are not scanned",
+            status, _MAX_PAGES,
+        )
+    return out
+
+
 async def scan_once() -> None:
     settings = get_settings()
     chatwoot = get_chatwoot_client()
@@ -117,12 +177,7 @@ async def scan_once() -> None:
     # conversations alone and still auto-closes the human-owned ones.
     statuses = ("open",) if settings.lifecycle_skip_pending else ("pending", "open")
     for status in statuses:
-        try:
-            conversations += _payload_list(
-                await chatwoot.list_conversations(status=status, assignee_type="all")
-            )
-        except Exception:
-            logger.exception("lifecycle_scanner: failed to list %s conversations", status)
+        conversations += await _list_all_pages(chatwoot, status)
 
     for conv in conversations:
         try:
@@ -159,14 +214,15 @@ async def _process_one(conv, settings, chatwoot, now, inbox_cache) -> None:
     # while the bot stays silent), so after a longer idle SLA we silently
     # auto-resolve it. Gated: 0 disables → assigned conversations left untouched
     # (today's behavior). Email is already excluded above.
-    if (conv.get("meta") or {}).get("assignee"):
-        await _maybe_resolve_stale_handoff(conv, settings, now)
-        return
-
-    # A phone call's conversation has no chat to warn or close (see
-    # lifecycle.is_phone_call_conversation). Its silent stale-handoff resolve
-    # above still applies.
+    #
+    # A phone call never gets it: each call is its own conversation, so
+    # resolving one hands nothing back to the AI, and an assigned call can be an
+    # L2 callback task that must stay queued until someone rings back.
     if lifecycle.is_phone_call_conversation(conv):
+        return
+    if (conv.get("meta") or {}).get("assignee"):
+        timing = await lifecycle._fetch_lifecycle_timing(inbox_id) or {}
+        await _maybe_resolve_stale_handoff(conv, settings, now, timing)
         return
 
     row = await lifecycle_store.get_row(conversation_id)
@@ -178,7 +234,15 @@ async def _process_one(conv, settings, chatwoot, now, inbox_cache) -> None:
         state = row.state
         state_changed_at = row.state_changed_at
     if state == lifecycle.CLOSED:
-        return
+        if not _returned_to_bot_after_close(row, conv):
+            return
+        # WhatsApp reuses one conversation per contact: a customer coming back
+        # after we closed it is a new chat for the bot, so the idle flow
+        # starts over instead of skipping this conversation forever.
+        await lifecycle_store.transition(conversation_id, lifecycle.ACTIVE)
+        await lifecycle._mirror_state(conversation_id, lifecycle.ACTIVE)
+        state = lifecycle.ACTIVE
+        state_changed_at = now
 
     idle = _minutes_since(conv.get("last_activity_at"), now)
     if idle is None:
@@ -255,9 +319,17 @@ async def _process_one(conv, settings, chatwoot, now, inbox_cache) -> None:
         await lifecycle._resolve(conversation_id)
 
 
-async def _maybe_resolve_stale_handoff(conv: dict, settings, now: datetime) -> None:
+async def _maybe_resolve_stale_handoff(
+    conv: dict, settings, now: datetime, timing: dict | None = None
+) -> None:
     """Silently auto-resolve a handed-off (assigned) conversation idle past
     ``lifecycle_assigned_idle_resolve_minutes`` so an abandoned handoff self-clears.
+    Resolving hands the conversation back to the AI: Chatwoot moves a resolved
+    conversation on a bot inbox to `pending` on the customer's next message.
+
+    The inbox's own ``assigned_idle_resolve_minutes`` (CRM → Inbox → Business
+    Hours) wins over the env value when set, 0 included (0 = never for that
+    inbox); unset inherits the env value.
 
     No-op when the SLA is 0/disabled or the conversation isn't idle enough. Sets
     CLOSED before resolving so the resulting resolved webhook's survey
@@ -266,15 +338,24 @@ async def _maybe_resolve_stale_handoff(conv: dict, settings, now: datetime) -> N
     ``last_activity_at`` (any message, agent or customer, resets it), so this only
     fires when both sides have gone quiet.
     """
-    minutes = settings.lifecycle_assigned_idle_resolve_minutes
+    override = (timing or {}).get("assigned_idle_resolve_minutes")
+    minutes = (
+        override
+        if isinstance(override, int) and not isinstance(override, bool)
+        else settings.lifecycle_assigned_idle_resolve_minutes
+    )
     if minutes <= 0:
         return
     conversation_id = conv.get("id")
     idle = _minutes_since(conv.get("last_activity_at"), now)
     if idle is None or idle < minutes:
         return
-    if await lifecycle_store.get_state(conversation_id) == lifecycle.CLOSED:
-        return  # already auto-resolved on a prior tick
+    # No "already CLOSED, skip" guard: a conversation listed as open/pending is
+    # not resolved, whatever its lifecycle row says. That guard excluded every
+    # conversation an agent reopened after a past close (proton conv 108: CLOSED
+    # since 13 Aug, reopened 26 Nov, never handed back). Phone calls, which are
+    # CLOSED at creation, are excluded by the caller instead. A resolve that
+    # failed is simply retried next tick.
     await lifecycle_store.transition(conversation_id, lifecycle.CLOSED)
     await lifecycle._mirror_state(conversation_id, lifecycle.CLOSED)
     await lifecycle._resolve(conversation_id)

@@ -57,6 +57,7 @@ from chatbot.features.chat.customer_update import (
 )
 from chatbot.features.chat.ports import AuditEntry, AuditLogPort
 from chatbot.features.chat.sla_clock import InboxCache, elapsed_minutes
+from chatbot.features.chat import whatsapp_templates
 from chatbot.features.chat.sla_policy_repository import SlaPolicyRepository
 from chatbot.features.metrics.mapping import _chatwoot_sla_minutes
 from chatbot.features.metrics.sync import fetch_conversations
@@ -667,7 +668,13 @@ def _build_pic_alert(
         if want_wa:
             try:
                 assert twilio_adapter is not None  # want_wa implies this
-                await twilio_adapter.send_message(conversation_id=wa_to, text=text)
+                tmpl = whatsapp_templates.sla_alert(
+                    settings, conv_id=ticket_id, state=to_state, remark=remark
+                )
+                if tmpl is not None:
+                    await twilio_adapter.send_template(wa_to, tmpl)
+                else:
+                    await twilio_adapter.send_message(conversation_id=wa_to, text=text)
             except Exception as e:
                 _log.warning("sla_alert_wa_failed", ticket_id=ticket_id, error=str(e))
 
@@ -818,7 +825,13 @@ def _build_level2_alert(
         if want_wa:
             try:
                 assert twilio_adapter is not None  # want_wa implies this
-                await twilio_adapter.send_message(conversation_id=wa_to, text=text)
+                tmpl = whatsapp_templates.sla_alert(
+                    settings, conv_id=ticket_id, state="TIER-2", remark=remark
+                )
+                if tmpl is not None:
+                    await twilio_adapter.send_template(wa_to, tmpl)
+                else:
+                    await twilio_adapter.send_message(conversation_id=wa_to, text=text)
             except Exception as exc:
                 _log.warning("tier2_wa_failed", ticket_id=ticket_id, error=str(exc))
 

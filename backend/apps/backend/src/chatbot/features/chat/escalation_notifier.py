@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chatbot.features.chat.case_state import CHATWOOT_CASE_STATE_ATTR, CaseState
+from chatbot.features.chat import whatsapp_templates
 from chatbot.features.chat.escalation_attachments import AttachmentFetcher
 from chatbot.features.chat.escalation_attachments import collect as collect_attachments
 from chatbot.features.chat.audit_events import (
@@ -33,10 +34,16 @@ from chatbot.features.chat.settings_facade import get_effective_value
 
 # Delivery outcomes recorded on each escalation leg. `delivered` means the SMTP
 # handoff succeeded -- NOT that the mail was accepted by the recipient's server.
-# Bounce/DSN handling needs a bounce mailbox (client question Q6) and is not
-# covered here; do not report §4.39 as fully closed on the strength of this.
+# A bounce that comes back later is caught by the agent service's bounce handler
+# (agent/app/services/bounce_handler.py, behind BOUNCE_HANDLING_ENABLED), which
+# stamps `escalation_bounced_at`; this module only knows about the send itself.
 ESCALATION_DELIVERED = "delivered"
 ESCALATION_FAILED = "failed"
+
+# Conversation custom attribute stamped (ISO UTC, once) when an escalation leg
+# could not be sent at all. Its sibling `escalation_bounced_at` is stamped by
+# the agent service when a bounce comes back; the CRM flags either one.
+SEND_FAILED_ATTR = "escalation_send_failed_at"
 
 # What the SOP asks the recipient of each rung to do. Kept beside the send so
 # a reminder says what a reminder has to say -- "please action this promptly"
@@ -77,6 +84,7 @@ _log = structlog.get_logger(__name__)
 # a hand-rolled reimplementation. The type alias below is deliberately
 # narrow (not the old raw-request shape) so a future accidental revert to
 # injecting `_request` again is a mypy error, not a silent regression.
+_CWGetConversation = Callable[[str], Coroutine[Any, Any, dict[str, Any] | None]]
 _CWPostMessage = Callable[[str, dict[str, Any]], Coroutine[Any, Any, Any]]
 _CWMergeCustomAttributes = Callable[[str, dict[str, Any]], Coroutine[Any, Any, None]]
 
@@ -130,6 +138,7 @@ class EscalationNotifier:
         attachment_fetcher: AttachmentFetcher | None = None,
         audit: Any | None = None,
         presence: Any | None = None,
+        chatwoot_get_conversation: _CWGetConversation | None = None,
     ) -> None:
         self._settings = settings
         self._pic_registry = pic_registry
@@ -160,6 +169,9 @@ class EscalationNotifier:
         # recipients. None = not wired; gated additionally by
         # escalation_presence_check_enabled so the API call is opt-in.
         self._presence = presence
+        # Reads a conversation so the send-failure stamp never overwrites an
+        # earlier one. None = not wired, and the stamp is then skipped.
+        self._cw_get = chatwoot_get_conversation
 
     async def notify(
         self,
@@ -189,7 +201,7 @@ class EscalationNotifier:
                 title=title,
                 body=body,
             )
-        await self._send_wa(pic, conv_id=conv_id, title=title)
+        await self._send_wa(pic, conv_id=conv_id, title=title, category=department)
         return pic
 
     def _reply_to_for(self, conv_id: str) -> str | None:
@@ -292,6 +304,9 @@ class EscalationNotifier:
             delivery_status=status,
         )
 
+        if not ok:
+            await self._stamp_send_failed(conv_id)
+
         if ok or not getattr(self._settings, "escalation_failure_note_enabled", False):
             return
         if self._post_message is None:
@@ -314,6 +329,30 @@ class EscalationNotifier:
             _log.warning(
                 "escalation_failure_note_failed", conv_id=conv_id, error=str(exc)
             )
+
+    async def mark_send_failed(self, conv_id: str) -> None:
+        """Public entry for callers that sent mail themselves (the ladder's
+        reminders) and saw it fail. First failure wins; never raises."""
+        await self._stamp_send_failed(conv_id)
+
+    async def _stamp_send_failed(self, conv_id: str) -> None:
+        """Mark the case so the CRM can flag undelivered escalation mail.
+
+        First failure wins: an existing stamp is never overwritten, and an
+        unreadable conversation is never stamped blind (the merge writer would
+        replace a stamp we could not see). Fail-open -- a dead Chatwoot must
+        not stop the remaining legs.
+        """
+        if self._cw_get is None:
+            return
+        try:
+            conv = await self._cw_get(conv_id)
+            attrs = (conv or {}).get("custom_attributes")
+            if conv is None or (isinstance(attrs, dict) and attrs.get(SEND_FAILED_ATTR)):
+                return
+            await self._cw(conv_id, {SEND_FAILED_ATTR: datetime.now(UTC).isoformat()})
+        except Exception as exc:
+            _log.warning("escalation_send_failed_stamp_failed", conv_id=conv_id, error=str(exc))
 
     async def _collect_attachments(self, conv_id: str) -> tuple[list, list[str]]:
         """The customer's evidence, for the internal legs only.
@@ -496,13 +535,27 @@ class EscalationNotifier:
             _log.warning("escalation_phone_task_deadline_failed", conv_id=conv_id, error=str(exc))
         return True
 
-    async def _send_wa(self, pic: PicEntry, *, conv_id: str, title: str) -> None:
+    async def _send_wa(
+        self,
+        pic: PicEntry,
+        *,
+        conv_id: str,
+        title: str,
+        category: str | None = None,
+        dealer: str | None = None,
+    ) -> None:
         if self._twilio is None:
             return
         to = "whatsapp:" + pic.pic_whatsapp.removeprefix("whatsapp:")
         text = f"🔔 New escalation (case {conv_id}): {title}. Please review and action."
         try:
-            await self._twilio.send_message(conversation_id=to, text=text)
+            tmpl = whatsapp_templates.pic_alert(
+                self._settings, conv_id=conv_id, category=category, dealer=dealer
+            )
+            if tmpl is not None:
+                await self._twilio.send_template(to, tmpl)
+            else:
+                await self._twilio.send_message(conversation_id=to, text=text)
         except Exception as exc:
             _log.warning("escalation_wa_failed", to=to, error=str(exc))
 

@@ -6,6 +6,7 @@ Gated behind the `escalation.manage` permission via Phase 1's
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, is_dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,7 @@ from chatbot.features.chat.audit_events import (
     changed_fields,
     record_event,
 )
+from chatbot.features.metrics.email_sender import blocked_recipients
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -28,6 +30,44 @@ if TYPE_CHECKING:
     from chatbot.features.chat.pic_store import DealerStore, PicStore, ProtonNetStore
     from chatbot.features.chat.ports import AuditLogPort
     from chatbot.platform.config import Settings
+
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
+
+
+def validate_email_address(addr: str, settings: Settings | None = None) -> str | None:
+    """Why this address may not be saved as an escalation recipient, or None.
+
+    Shape check plus the tenant's `EMAIL_BLOCKED_RECIPIENTS` list (the same
+    parser the SMTP transport enforces, so the two can never disagree). No DNS
+    lookup and no new dependency: a well-formed address at a dead domain is
+    caught later by the bounce handler.
+    """
+    candidate = (addr or "").strip()
+    if not _EMAIL_RE.match(candidate):
+        return "not a valid email address"
+    if settings is not None and candidate.lower() in blocked_recipients(settings):
+        return "this address is blocked and cannot receive escalations"
+    return None
+
+
+def _first_bad_address(addresses: list[str], settings: Settings) -> str | None:
+    """`"<address>: <reason>"` for the first bad address, else None. Empty
+    entries are skipped: an empty optional field is allowed, and an empty
+    required field is the model's own concern, not this check's."""
+    for raw in addresses:
+        if not (raw or "").strip():
+            continue
+        reason = validate_email_address(raw, settings)
+        if reason:
+            return f"{raw.strip()}: {reason}"
+    return None
+
+
+def _reject_bad_addresses(addresses: list[str], settings: Settings) -> None:
+    problem = _first_bad_address(addresses, settings)
+    if problem:
+        raise HTTPException(status_code=422, detail=problem)
 
 
 def _as_dict(rec: Any) -> dict[str, Any] | None:
@@ -179,6 +219,9 @@ def build_pic_admin_router(
         scope: Scope = Depends(data_scope),
     ) -> dict:
         _require_in_scope(scope, "departments", department)
+        _reject_bad_addresses(
+            [body.pic_email, *body.cc_emails, body.escalation_manager_email], settings
+        )
         before = await _current(pic_store, department)
         await pic_store.set(
             department,
@@ -221,6 +264,14 @@ def build_pic_admin_router(
         scope: Scope = Depends(data_scope),
     ) -> dict:
         _require_in_scope(scope, "dealer_slugs", dealer)
+        _reject_bad_addresses(
+            [
+                *body.members(),
+                *(body.cc_emails or []),
+                *body.named_contacts().values(),
+            ],
+            settings,
+        )
         before = await _current(dealer_store, dealer)
         await dealer_store.set(
             dealer,

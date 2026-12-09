@@ -24,6 +24,8 @@ from xml.sax.saxutils import escape, quoteattr
 
 import structlog
 
+from chatbot.features.chat.phone.ivr_prompts import QUEUE_BUSY_EN, QUEUE_BUSY_MS
+from chatbot.features.chat.phone.twiml import GOOGLE_VOICE_EN_US, GOOGLE_VOICE_MS_MY
 from chatbot.features.metrics.business_hours import working_minutes_between
 
 if TYPE_CHECKING:
@@ -167,28 +169,38 @@ class HandoffTargetResolver:
         return HandoffTarget(kind="pstn", value=number)
 
     async def _within_business_hours(self) -> bool:
-        """Fail OPEN (True): an unconfigured inbox, or any failure reading
-        it, must not silently disable the whole handoff feature -- matches
-        `working_minutes_between`'s own "not configured -> always open"
-        default (and `agent/`'s `is_within_business_hours`, the sibling
-        point-in-time check for the same Chatwoot `working_hours` shape).
-        """
-        inbox_id = self._settings.chatwoot_inbox_id
-        if not inbox_id:
-            return True
-        try:
-            inbox = await self._log_port.get_inbox_working_hours(inbox_id)
-        except Exception as e:
-            _log.error("phone_handoff_hours_check_failed", error=str(e))
-            return True
-        if inbox is None:
-            return True
-        now = datetime.now(UTC)
-        # A 1-minute probe window: working_minutes_between computes a
-        # DURATION, not a point-in-time boolean, so this reuses it (rather
-        # than a second parser) by asking "does the next minute overlap the
-        # working-hours window at all".
-        return working_minutes_between(now, now + timedelta(minutes=1), inbox) > 0
+        """Delegates to the module-level `within_business_hours` (lifted so
+        the call queue can ask the same question without a resolver)."""
+        return await within_business_hours(self._settings, self._log_port)
+
+
+async def within_business_hours(settings: Settings, log_port: ConversationLogPort) -> bool:
+    """Is the tenant's default Chatwoot inbox inside its working hours now?
+
+    Fail OPEN (True): an unconfigured inbox, or any failure reading it, must
+    not silently disable the whole handoff feature -- matches
+    `working_minutes_between`'s own "not configured -> always open" default
+    (and `agent/`'s `is_within_business_hours`, the sibling point-in-time
+    check for the same Chatwoot `working_hours` shape). Used by
+    `HandoffTargetResolver` and by the call queue (router.py / bridge.py).
+    Not bounded here: callers on a live-call path wrap it in their own cap.
+    """
+    inbox_id = settings.chatwoot_inbox_id
+    if not inbox_id:
+        return True
+    try:
+        inbox = await log_port.get_inbox_working_hours(inbox_id)
+    except Exception as e:
+        _log.error("phone_handoff_hours_check_failed", error=str(e))
+        return True
+    if inbox is None:
+        return True
+    now = datetime.now(UTC)
+    # A 1-minute probe window: working_minutes_between computes a
+    # DURATION, not a point-in-time boolean, so this reuses it (rather
+    # than a second parser) by asking "does the next minute overlap the
+    # working-hours window at all".
+    return working_minutes_between(now, now + timedelta(minutes=1), inbox) > 0
 
 
 def _parameters_xml(parameters: dict[str, str] | None) -> str:
@@ -287,4 +299,44 @@ def fanout_twiml(
         '<?xml version="1.0" encoding="UTF-8"?>'
         f'<Response><Dial action={quoteattr(action_url)} timeout="{int(timeout)}">'
         f"{nouns}</Dial></Response>"
+    )
+
+
+def queue_hold_twiml(settings: Settings, retry_url: str) -> str:
+    """B-IVR-08 / FIX-60: one lap of the call queue's hold.
+
+    The SOP's queue-busy prompt (English, then Bahasa Melayu, each in its own
+    Google voice -- see `twiml.GOOGLE_VOICE_MS_MY` for why `language=` alone
+    is not enough), then the queue's own hold clip
+    (`phone_queue_hold_media_url`) played ONCE (`loop="1"`), then a
+    `<Redirect>` to `/webhooks/phone/queue/retry`, which rings the available
+    agents again or ends the loop after `phone_queue_max_wait_seconds`.
+
+    The lap length is meant to be `phone_queue_hold_seconds`. With no queue
+    clip configured (the default) the hold is `<Pause>` padding of exactly
+    that length, so agents are re-rung on schedule. With a clip, TwiML has no
+    way to cut a `<Play>` short and the server cannot know its length, so
+    the clip should be about `phone_queue_hold_seconds` long. The agent-hold
+    music (`phone_hold_media_url`, a long track) is deliberately NOT used.
+
+    If the retry webhook cannot be reached Twilio ends the call itself after
+    the `<Redirect>` fails, so a caller is never held without a server
+    deciding what happens next.
+    """
+    says = "".join(
+        f"<Say language={quoteattr(lang)} voice={quoteattr(voice)}>{escape(text)}</Say>"
+        for text, lang, voice in (
+            (QUEUE_BUSY_EN, "en-US", GOOGLE_VOICE_EN_US),
+            (QUEUE_BUSY_MS, "ms-MY", GOOGLE_VOICE_MS_MY),
+        )
+    )
+    media = settings.phone_queue_hold_media_url.strip()
+    if media:
+        hold = f'<Play loop="1">{escape(media)}</Play>'
+    else:
+        hold = f'<Pause length="{max(1, int(settings.phone_queue_hold_seconds))}"/>'
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f"<Response>{says}{hold}"
+        f'<Redirect method="POST">{escape(retry_url)}</Redirect></Response>'
     )

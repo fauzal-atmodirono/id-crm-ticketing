@@ -87,6 +87,7 @@ from chatbot.features.metrics.price_table import build_price_table
 
 if TYPE_CHECKING:
     from chatbot.features.chat.phone.abandon_store import AbandonReader
+    from chatbot.features.chat.phone.call_queue import CallQueueStore
     from chatbot.features.metrics.query_port import MetricsQueryPort
     from chatbot.platform.config import Settings
 
@@ -166,6 +167,7 @@ def build_metrics_insights_router(
     ai_cost_port: AiCostUsagePort | None = None,
     price_table: PriceLookup | None = None,
     abandon_reader: AbandonReader | None = None,
+    queue_reader: CallQueueStore | None = None,
 ) -> APIRouter:
     """The two AI-cost dependencies are keyword-only with `None` defaults so
     `main.py`'s existing call site needs no change and the real deployment
@@ -232,6 +234,18 @@ def build_metrics_insights_router(
                 }
             except Exception:
                 payload["abandoned_calls"] = {"daily": [], "ok": False}
+        if queue_reader is not None:
+            # Call queue KPIs (RFP 4.63/4.66, B-IVR-09). Same fail-open shape.
+            today = datetime.now(_report_tz(settings)).date()
+            start = period.start if period else today - timedelta(days=30)
+            end = period.end if period else today
+            try:
+                payload["queue"] = {
+                    "daily": await queue_reader.daily_stats(start, end),
+                    "ok": True,
+                }
+            except Exception:
+                payload["queue"] = {"daily": [], "ok": False}
         return payload
 
     @router.get("/metrics/lifecycle", dependencies=unscoped_only)

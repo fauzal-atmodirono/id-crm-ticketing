@@ -41,6 +41,60 @@ answers in BOTH modes, so a no-answer never strands the caller: the owner can
 Resume, and if they already hung up, the transfer status callback apologises
 to the caller and ends the call.
 
+L2 TEAM TRANSFER (PHONE_TEAM_TRANSFER_ENABLED). With a TeamDirectory wired,
+a transfer may target a Chatwoot team instead of one agent: every member who
+is ringable right now (registered softphone AND Chatwoot `online`, re-checked
+at transfer time, minus the asker) is rung at once, each leg with the same
+answer/status URLs. The session's `transfer` then holds every ringing leg
+(`targets`: leg CallSid -> agent id); `transfer_legs()` reads both that shape
+and the single-target shape older code wrote, so a session written before a
+deploy still answers. FIRST ANSWER WINS through the same compare-and-set:
+each answer re-reads the session and only one can write `transfer = None`
+with its own leg; every other answer re-reads, finds its leg gone, and gets
+`<Hangup/>`. Only after the winning write are the other ringing legs
+cancelled, so a cancel can never race the winner's own leg. The answer also
+yields a `CallbackJob` that reassigns the Chatwoot conversation to whoever
+answered (and the team, for a team ring); the webhook runs it as a
+background task after the TwiML response, best-effort. With no directory
+wired (flag off) the job is never made and every response is today's.
+
+NOBODY ANSWERED (flag on). A leg's `no-answer`/`busy`/`failed` status removes
+only that leg from `targets` (and notes that a real no-answer happened);
+while others ring nothing else changes. The status that empties `targets`
+clears the transfer and records `last_transfer`; if L1 is still on, the
+caller is moved back into the room with them (if that redirect fails, the
+next hold segment's `hold/next` sees `conference` and brings them in), else
+today's apology + hang-up. Only then -- and only if at least one leg really
+went unanswered -- a callback `CallbackJob` is made (team: the team, assignee
+cleared; agent: that agent and their first team), run in the background. A
+callback needs a team: an agent target in no team is not L2, so its no-answer
+makes no job (the case stays where it is). The agent's first team is looked
+up by `transfer()` -- an agent request -- and kept in the transfer record as
+`callback_team_id`, so no Twilio webhook ever waits on Chatwoot for it.
+`last_transfer.callback` (flag on) says whether a job was really made.
+Any other end of a listed leg (`completed`: e.g. an answer that gave up and
+hung up; `canceled`, unexpected since our own cancels clear `targets` first)
+ends that leg the same way but is not a no-answer: if no leg really went
+unanswered the caller is freed with no job. Statuses for legs no longer
+listed (cancelled losers, a Resume) are ignored. With the flag off, the
+caller stays on hold with L1 (who can Resume), exactly as before.
+
+Every leg shares one ring timeout, so N statuses -- and maybe an answer --
+land together. With the flag on, webhook (and Resume) compare-and-set loops
+therefore retry until a time deadline (`_CAS_DEADLINE_SECONDS`, jittered
+backoff) rather than a count: N writers can need N rounds, and an answer
+must outlast the timeouts, not lose to them. If an update is still lost, a
+WATCHDOG recovers it: the ring is stamped `rung_at`, and once ring timeout +
+`_WATCHDOG_GRACE_SECONDS` have passed with legs still listed, the next hold
+segment (`hold/next`) or L1's panel poll (`call_state`) cancels the rest and
+finishes the transfer as unanswered -- CAS-guarded, so exactly once. Callback
+names are looked up by `run_job` in the background, never inside a Twilio
+webhook.
+
+Resume is L1 cancelling the transfer: every leg is cancelled and no job is
+made. "Escalate for callback" makes the same kind of job without ringing,
+redirecting or saving anything.
+
 All participants join with `endConferenceOnExit=false` because we move the
 caller in and out deliberately. Ending the call is done from the conference
 `leave` callback instead: the caller leaving while in the room = they hung up
@@ -66,8 +120,8 @@ that was resumed in the meantime.
 
 Concurrent writers (agent Resume vs. a target answering, two webhooks) are
 serialised with a compare-and-set on a `version` field (a Firestore
-transaction in production): agent actions get 409 on a conflict, webhooks
-re-read and retry.
+transaction in production): agent actions get 409 on a conflict (with the
+team flag on, Resume first re-reads and retries), webhooks re-read and retry.
 
 State is Firestore-backed (multi-worker backend, same as SoftphoneRegistry):
 one doc per caller CallSid plus one alias doc per agent leg, so an agent's
@@ -82,9 +136,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import random
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlencode
@@ -94,6 +149,7 @@ import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
 
 from chatbot.features.chat.phone.agent_token import agent_identity
+from chatbot.features.chat.phone.caller_context import usable_caller_id
 from chatbot.features.chat.phone.twiml import (
     GOOGLE_VOICE_EN_US,
     GOOGLE_VOICE_MS_MY,
@@ -103,6 +159,7 @@ from chatbot.features.chat.twilio_signature import verify_twilio_signature
 
 if TYPE_CHECKING:
     from chatbot.features.chat.phone.call_control import CallControl
+    from chatbot.features.chat.phone.team_directory import TeamDirectory
     from chatbot.platform.config import Settings
 
 _log = structlog.get_logger(__name__)
@@ -120,9 +177,23 @@ _TRANSFER_FAILED_MS = (
     "Panggilan anda telah direkodkan dan kami akan menghubungi anda semula."
 )
 _UNANSWERED = frozenset({"no-answer", "busy", "failed", "canceled"})
+# What "nobody answered" means: `canceled` is left out (see on_transfer_status).
+_NO_ANSWER = frozenset({"no-answer", "busy", "failed"})
 _ENDED = frozenset({"completed", "canceled", "failed", "busy", "no-answer"})
 _SILENT_SEGMENT_SECONDS = 60
 _WEBHOOK_RETRIES = 3
+# Flag on: CAS loops retry until this much time has passed, not a count (see
+# the module docstring). Flag off keeps _WEBHOOK_RETRIES exactly. 3 s keeps
+# the answer webhook's worst case (this deadline, plus the winner's Twilio
+# round -- end_call/redirect, up to ~5 s -- plus Firestore time) well under
+# Twilio's 15 s.
+_CAS_DEADLINE_SECONDS = 3.0
+_CAS_BACKOFF_SECONDS = (0.01, 0.05)  # jittered pause between attempts
+# A ring still listed this long after its timeout lost a status: recover it.
+_WATCHDOG_GRACE_SECONDS = 15
+# Agent/team names for the callback note (background job / agent request).
+_LOOKUP_TIMEOUT_SECONDS = 3.0
+_REASON_MAX_CHARS = 200
 
 
 # --- TwiML ------------------------------------------------------------------
@@ -181,8 +252,17 @@ class CallSession:
     caller_state: str = "held"  # held | conference
     conversation_id: str = ""
     caller_from: str = ""
-    # {target_agent_id, target_leg_sid, mode, from_agent_id} while ringing
+    # While ringing: {"kind": "agent"|"team", "targets": {leg_sid: agent_id},
+    # "team_id", "mode", "from_agent_id", "no_answer"?: True once a leg ended
+    # no-answer/busy/failed, "rung_at"?: epoch, flag on only (the watchdog's
+    # clock), "callback_team_id"?: an agent ring's first team or None, flag on
+    # only} -- an agent ring also keeps the legacy
+    # {target_agent_id, target_leg_sid} so a rollback to the previous code can
+    # still finish it. Read it through `transfer_legs()`.
     transfer: dict[str, Any] | None = None
+    # {"outcome": "answered"|"unanswered"|"canceled", "agent_id": int|None,
+    #  "at": epoch, "callback"?: bool (flag on: a callback job was made)}
+    last_transfer: dict[str, Any] | None = None
     held_since: float = 0.0  # epoch seconds the caller was last put on hold
     caller_moved_at: float = 0.0  # epoch seconds of our last caller redirect
     version: int = 0  # compare-and-set; 0 = never written
@@ -199,12 +279,81 @@ class CallSession:
                 conversation_id=str(d.get("conversation_id") or ""),
                 caller_from=str(d.get("caller_from") or ""),
                 transfer=d.get("transfer") or None,
+                last_transfer=d.get("last_transfer") or None,
                 held_since=float(d.get("held_since") or 0.0),
                 caller_moved_at=float(d.get("caller_moved_at") or 0.0),
                 version=int(d.get("version") or 0),
             )
         except (KeyError, TypeError, ValueError):
             return None
+
+
+def transfer_legs(t: dict[str, Any] | None) -> dict[str, int]:
+    """Ringing transfer legs (leg CallSid -> agent id) for either session
+    shape: `targets` (team-aware code) or the single `target_leg_sid` /
+    `target_agent_id` pair written by the code before it. `{}` = none."""
+    if not t:
+        return {}
+    targets = t.get("targets")
+    if isinstance(targets, dict):
+        return {str(leg): int(a) for leg, a in targets.items()}
+    leg = str(t.get("target_leg_sid") or "")
+    if not leg or t.get("target_agent_id") is None:
+        return {}
+    return {leg: int(t["target_agent_id"])}
+
+
+def _without_leg(t: dict[str, Any], rest: dict[str, int], no_answer: bool) -> dict[str, Any]:
+    """`t` with only the `rest` legs (never empty) still ringing. Only a team
+    ring can have legs left after one ends, and a team ring never carries the
+    legacy single-target keys (an agent ring, the only shape with them, has
+    exactly one leg), so there are none to keep in step here."""
+    out = {**t, "targets": dict(rest)}
+    if no_answer:
+        out["no_answer"] = True
+    return out
+
+
+@dataclass(frozen=True)
+class CallbackJob:
+    """Chatwoot writes to make after a transfer outcome. Run by `run_job`
+    as a background task, after the TwiML response: never in the call path."""
+
+    conversation_id: str
+    assignee_id: int | None
+    team_id: int | None
+    label: str | None
+    note: str | None
+    # Set = still to resolve (a no-answer job made inside a Twilio webhook,
+    # which must not wait on Chatwoot): `run_job` looks up the names -- and,
+    # for an agent target with no team_id, their first team -- then writes
+    # "L2 callback requested by <from> for <target><note_tail>".
+    from_agent_id: int | None = None
+    note_tail: str = ""
+
+
+def _resolve_job(job: CallbackJob, names: dict[int, str], teams: list[Any]) -> CallbackJob:
+    """`job` with its team and note filled in from looked-up names, falling
+    back to "Agent #<id>" / "Team #<id>". A team target: the team, assignee
+    cleared. An agent target: that agent and their first team (None if in
+    none). Names go to Chatwoot only, never to the log."""
+    team_id = job.team_id
+    if job.assignee_id is not None:
+        agent = job.assignee_id
+        if team_id is None:
+            team_id = next((int(t.id) for t in teams if agent in t.member_ids), None)
+        target = names.get(agent) or f"Agent #{agent}"
+    else:
+        target = next((t.name for t in teams if t.id == team_id), "") or f"Team #{team_id}"
+    from_id = job.from_agent_id
+    from_name = (names.get(from_id) if from_id is not None else None) or f"Agent #{from_id}"
+    return replace(
+        job,
+        team_id=team_id,
+        note=f"L2 callback requested by {from_name} for {target}{job.note_tail}",
+        from_agent_id=None,
+        note_tail="",
+    )
 
 
 class _FirestoreCollection:
@@ -354,8 +503,12 @@ class HoldTransferController:
         find_ticket: Callable[[str], Awaitable[str | None]],
         on_agent_leave: Callable[[int], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.time,
+        teams: TeamDirectory | None = None,
+        crm: Any | None = None,
     ) -> None:
         self._settings = settings
+        self._teams = teams
+        self._crm = crm
         self._cc = call_control
         self._store = store
         self._registry = registry
@@ -407,10 +560,13 @@ class HoldTransferController:
     async def _teardown(self, s: CallSession, *, end_caller: bool) -> list[int]:
         """End every agent leg and a ringing transfer, optionally the caller,
         drop the session. Returns the agents released (for ACW)."""
-        for leg in s.legs:
-            await self._cc.end_call(leg)
-        if s.transfer:
-            await self._cc.end_call(str(s.transfer.get("target_leg_sid") or ""), ringing=True)
+        # One concurrent round: this runs inline on Twilio webhooks (hold/next,
+        # caller-status, conference leave), so the wait must not grow with the
+        # number of agent legs or ringing team legs.
+        await asyncio.gather(
+            *(self._cc.end_call(leg) for leg in s.legs),
+            *(self._cc.end_call(leg, ringing=True) for leg in transfer_legs(s.transfer)),
+        )
         if end_caller:
             await self._cc.end_call(s.caller_sid)
         await self._store.delete(s)
@@ -454,7 +610,10 @@ class HoldTransferController:
             legs={call_sid: agent_id},
             caller_state="held",
             conversation_id=str(conversation_id),
-            caller_from=str(leg.get("from") or ""),
+            # E.164 or "" (unknown caller, no `caller` parameter for L2), as
+            # the first handoff reads it: over SIP `From` is a SIP URI, which
+            # L2's pop-up card cannot look up.
+            caller_from=usable_caller_id(leg.get("from")) or "",
         )
         return s, True
 
@@ -500,18 +659,42 @@ class HoldTransferController:
         return {"state": "held"}
 
     async def resume(self, agent_id: int, call_sid: str) -> dict[str, Any]:
+        """Back with the caller. While a transfer rings this is L1 cancelling
+        it: every leg is cancelled and NO callback job is made (L1 can still
+        escalate for callback). The legs' later `canceled` statuses find
+        `transfer` cleared and are ignored."""
+        if self._teams is None:
+            # Flag off: one try, a conflict is 409 -- today's behaviour.
+            done: dict[str, Any] = await self._resume_once(agent_id, call_sid, retry=False)
+            return done
+        # Flag on: a ringing team's statuses write often, so re-read and
+        # re-decide. A status that freed the caller meanwhile makes this 409
+        # "not on hold"; one that only shrank the ring does not.
+        result = await self._retry(
+            lambda: self._resume_once(agent_id, call_sid, retry=True),
+            None,
+            action="resume",
+            agent_id=agent_id,
+        )
+        if result is None:
+            raise _conflict()
+        return dict(result)
+
+    async def _resume_once(self, agent_id: int, call_sid: str, *, retry: bool) -> Any:
         s, new = await self._authorise(agent_id, call_sid)
         if new or s.caller_state != "held":
             raise HoldTransferError(409, "Caller is not on hold")
-        ringing = str((s.transfer or {}).get("target_leg_sid") or "")
+        ringing = list(transfer_legs(s.transfer))
         s.transfer = None
         self._mark_in_room(s)
         # CAS first: if the target answered meanwhile, their answer wrote first
         # and this resume must not also act on the call.
         if not await self._store.save(s):
+            if retry:
+                return _RETRY
             raise _conflict()
-        if ringing:
-            await self._cc.end_call(ringing, ringing=True)
+        # Concurrently: a team ring may have many legs.
+        await asyncio.gather(*(self._cc.end_call(leg, ringing=True) for leg in ringing))
         if not await self._cc.redirect(s.caller_sid, self._room_twiml(s)):
             s.caller_state = "held"
             await self._store.save(s)
@@ -519,16 +702,17 @@ class HoldTransferController:
         _log.info("phone_call_resumed", caller_sid=s.caller_sid, agent_id=agent_id)
         return {"state": "connected"}
 
-    async def transfer_targets(self, agent_id: int) -> list[dict[str, Any]]:
-        """Registered softphone AND Chatwoot `online`, minus the asker -- the
-        same eligibility rule as the stage-2 fan-out."""
+    async def _ringable(self, agent_id: int) -> tuple[list[dict[str, Any]], dict[int, str]]:
+        """(ringable agents sorted by name, every known agent's name). Ringable
+        = registered softphone AND Chatwoot `online`, minus the asker -- the
+        same eligibility rule as the stage-2 fan-out. Fails to ([], {})."""
         try:
             registered = await self._registry.registered_ids()
             agents = await self._presence.fetch_agents()
         except Exception as e:
             _log.error("hold_transfer_targets_lookup_failed", error=str(e))
-            return []
-        return sorted(
+            return [], {}
+        ringable = sorted(
             (
                 {"id": a.id, "name": a.name}
                 for a in agents
@@ -536,32 +720,229 @@ class HoldTransferController:
             ),
             key=lambda a: (a["name"].lower(), a["id"]),
         )
+        return ringable, {a.id: a.name for a in agents}
+
+    async def transfer_targets(self, agent_id: int) -> list[dict[str, Any]] | dict[str, Any]:
+        """Without a team directory: today's list of ringable agents. With one:
+        `{"teams": [...], "agents": [...]}` -- each team lists its members as
+        `ringable` or `callback_only` (in the team's member order), and
+        `agents` keeps only ringable agents in none of the listed teams. The
+        asker is left out everywhere; a team with nobody but the asker is
+        left out too."""
+        ringable, names = await self._ringable(agent_id)
+        if self._teams is None:
+            return ringable
+        ringable_ids = {a["id"] for a in ringable}
+        teams_out: list[dict[str, Any]] = []
+        in_a_team: set[int] = set()
+        for team in await self._teams.teams():
+            members = [
+                {
+                    "id": m,
+                    "name": names.get(m) or f"Agent #{m}",
+                    "status": "ringable" if m in ringable_ids else "callback_only",
+                }
+                for m in team.member_ids
+                if m != agent_id
+            ]
+            if not members:
+                continue
+            in_a_team.update(team.member_ids)
+            teams_out.append(
+                {
+                    "id": team.id,
+                    "name": team.name,
+                    "ringable_count": sum(1 for m in members if m["status"] == "ringable"),
+                    "members": members,
+                }
+            )
+        return {
+            "teams": teams_out,
+            "agents": [a for a in ringable if a["id"] not in in_a_team],
+        }
 
     async def transfer(
-        self, agent_id: int, call_sid: str, target_agent_id: int, mode: str = "cold"
+        self,
+        agent_id: int,
+        call_sid: str,
+        target_agent_id: int | None = None,
+        mode: str = "cold",
+        *,
+        target_team_id: int | None = None,
     ) -> dict[str, Any]:
-        if mode not in ("cold", "warm"):
-            raise HoldTransferError(422, "mode must be cold or warm")
-        if target_agent_id == agent_id:
-            raise HoldTransferError(422, "Cannot transfer to yourself")
+        self._check_transfer_request(agent_id, target_agent_id, mode, target_team_id)
         s, new = await self._authorise(agent_id, call_sid)
         if s.transfer:
             raise HoldTransferError(409, "A transfer is already ringing")
-        targets = {t["id"] for t in await self.transfer_targets(agent_id)}
-        if target_agent_id not in targets:
-            raise HoldTransferError(409, "That agent is not available")
+        to_ring = await self._who_to_ring(
+            agent_id, target_agent_id, target_team_id, on_call=set(s.legs.values())
+        )
         from_ = (
             self._settings.phone_handoff_caller_id.strip()
             or self._settings.twilio_phone_number.strip()
         )
         if not from_:
             raise HoldTransferError(503, "No caller id configured for transfers")
+        # Flag on, agent ring: their first team, read now (an agent request)
+        # so the no-answer webhook never waits on Chatwoot. None = no team =
+        # no callback if nobody answers.
+        callback_team: int | None = None
+        if self._teams is not None and target_agent_id is not None:
+            callback_team = await self._first_team_of(target_agent_id)
 
+        # Whether THIS transfer put the caller on hold (vs. L1's own Hold).
+        put_on_hold = new or s.caller_state == "conference"
         if new:
             await self._convert(s, call_sid)
         elif s.caller_state == "conference":
             await self._caller_to_hold(s)
 
+        try:
+            targets = await self._ring(s, agent_id, to_ring, target_team_id, from_)
+        except HoldTransferError:
+            if put_on_hold:
+                await self._back_in_room_after_refusal(s.caller_sid)
+            raise
+        s.transfer = self._transfer_record(targets, target_team_id, mode, agent_id, callback_team)
+        if not await self._store.save(s):
+            # Concurrently: a team ring may have many legs.
+            await asyncio.gather(*(self._cc.end_call(leg, ringing=True) for leg in targets))
+            if put_on_hold:
+                await self._back_in_room_after_refusal(s.caller_sid)
+            raise _conflict()
+        _log.info(
+            "phone_call_transfer_ringing",
+            caller_sid=s.caller_sid,
+            from_agent=agent_id,
+            to_agent=target_agent_id,
+            to_team=target_team_id,
+            ringing=len(targets),
+            mode=mode,
+        )
+        if self._teams is None:
+            # Flag off: today's response, byte for byte.
+            return {"state": "transferring", "target_agent_id": target_agent_id, "mode": mode}
+        out: dict[str, Any] = {
+            "state": "transferring",
+            "mode": mode,
+            "target_agent_ids": sorted(targets.values()),
+            "team_id": target_team_id,
+        }
+        if target_agent_id is not None:
+            out["target_agent_id"] = target_agent_id
+        return out
+
+    def _transfer_record(
+        self,
+        targets: dict[str, int],
+        target_team_id: int | None,
+        mode: str,
+        agent_id: int,
+        callback_team: int | None,
+    ) -> dict[str, Any]:
+        """The session's `transfer` while the legs ring (see CallSession)."""
+        transfer: dict[str, Any] = {
+            "kind": "team" if target_team_id is not None else "agent",
+            "targets": targets,
+            "team_id": target_team_id,
+            "mode": mode,
+            "from_agent_id": agent_id,
+        }
+        if target_team_id is None:
+            # Rollback safety: the pre-team code reads only these two keys.
+            ((leg, target),) = targets.items()
+            transfer["target_agent_id"] = target
+            transfer["target_leg_sid"] = leg
+        if self._teams is not None:
+            transfer["rung_at"] = self._clock()  # the watchdog's clock (flag on)
+            if target_team_id is None:
+                transfer["callback_team_id"] = callback_team
+        return transfer
+
+    async def _back_in_room_after_refusal(self, caller_sid: str) -> None:
+        """Flag on: a transfer refused after it put the caller on hold (no
+        ring accepted, or a 409 on the final write) puts them back with L1,
+        as Resume does -- otherwise L1's panel shows "Hold" with no Resume.
+        Re-reads, so a 409's newer state is respected: nothing happens if the
+        caller is no longer held, a transfer rings, or nobody is left in the
+        room. Best-effort: on any miss the caller stays on hold (the hold
+        loop and Resume still work). Flag off: today's behaviour, untouched."""
+        if self._teams is None:
+            return
+        s = await self._store.get(caller_sid)
+        if s is None or s.transfer or s.caller_state != "held" or not s.legs:
+            return
+        self._mark_in_room(s)
+        if not await self._store.save(s):
+            _log.info("phone_transfer_refusal_unhold_conflict", caller_sid=caller_sid)
+            return
+        if not await self._cc.redirect(s.caller_sid, self._room_twiml(s)):
+            s.caller_state = "held"
+            await self._store.save(s)
+            _log.error("phone_transfer_refusal_unhold_failed", caller_sid=caller_sid)
+
+    def _check_transfer_request(
+        self, agent_id: int, target_agent_id: int | None, mode: str, target_team_id: int | None
+    ) -> None:
+        """Request checks that need no I/O, before anything is read or moved."""
+        if mode not in ("cold", "warm"):
+            raise HoldTransferError(422, "mode must be cold or warm")
+        if (target_agent_id is None) == (target_team_id is None):
+            raise HoldTransferError(422, "Choose one agent or one team")
+        if target_team_id is not None and self._teams is None:
+            raise HoldTransferError(404, "Team transfer is disabled")
+        if target_agent_id == agent_id:
+            raise HoldTransferError(422, "Cannot transfer to yourself")
+
+    async def _first_team_of(self, agent_id: int) -> int | None:
+        """The first team (directory order, as `_resolve_job` picks it) that
+        `agent_id` belongs to, or None. Bounded; any failure is None."""
+        if self._teams is None:
+            return None
+        try:
+            teams = await asyncio.wait_for(self._teams.teams(), timeout=_LOOKUP_TIMEOUT_SECONDS)
+        except Exception as e:  # fail-open: the transfer still rings
+            _log.warning("phone_transfer_team_lookup_failed", error_type=type(e).__name__)
+            return None
+        return next((int(t.id) for t in teams if agent_id in t.member_ids), None)
+
+    async def _who_to_ring(
+        self,
+        agent_id: int,
+        target_agent_id: int | None,
+        target_team_id: int | None,
+        *,
+        on_call: set[int],
+    ) -> list[int]:
+        """Eligibility re-checked now (fresh presence + registry), before the
+        call is touched: a refusal here leaves the bridge exactly as it was.
+        A team ring skips members already on this call (e.g. the L1 who
+        stayed on after a warm transfer)."""
+        ringable_ids = [a["id"] for a in (await self._ringable(agent_id))[0]]
+        if target_agent_id is not None:
+            if target_agent_id not in ringable_ids:
+                raise HoldTransferError(409, "That agent is not available")
+            return [target_agent_id]
+        teams = await self._teams.teams() if self._teams is not None else []
+        team = next((t for t in teams if t.id == target_team_id), None)
+        if team is None:
+            raise HoldTransferError(409, "That team is not available")
+        to_ring = [m for m in team.member_ids if m in ringable_ids and m not in on_call]
+        if not to_ring:
+            raise HoldTransferError(409, "Nobody on that team is available")
+        return to_ring
+
+    async def _ring(
+        self,
+        s: CallSession,
+        agent_id: int,
+        to_ring: list[int],
+        target_team_id: int | None,
+        from_: str,
+    ) -> dict[str, int]:
+        """Ring every agent in `to_ring` at once; returns leg CallSid -> agent
+        for the rings Twilio accepted. None accepted = 502, with the caller
+        still on hold and the owner still on the line (Resume works)."""
         params = {
             "conversation_id": s.conversation_id,
             "transcript_path": (
@@ -573,37 +954,194 @@ class HoldTransferController:
             "caller": s.caller_from,
             "transferred_by": str(agent_id),
             "reason": "Transferred call",
+            "team_id": str(target_team_id) if target_team_id is not None else "",
         }
         query = urlencode({k: v for k, v in params.items() if v})
-        target_sid = await self._cc.create_client_call(
-            to=f"client:{agent_identity(target_agent_id)}?{query}",
-            from_=from_,
-            url=self._url("/webhooks/phone/transfer/answer", s.caller_sid),
-            status_callback=self._url("/webhooks/phone/transfer/status", s.caller_sid),
-            ring_timeout=self._settings.phone_agent_ring_timeout_seconds,
-        )
-        if target_sid is None:
-            # Caller stays on hold with the owner still on the line: Resume works.
-            raise HoldTransferError(502, "Could not ring that agent")
-        s.transfer = {
-            "target_agent_id": target_agent_id,
-            "target_leg_sid": target_sid,
-            "mode": mode,
-            "from_agent_id": agent_id,
+
+        async def _ring_one(target: int) -> str | None:
+            return await self._cc.create_client_call(
+                to=f"client:{agent_identity(target)}?{query}",
+                from_=from_,
+                url=self._url("/webhooks/phone/transfer/answer", s.caller_sid),
+                status_callback=self._url("/webhooks/phone/transfer/status", s.caller_sid),
+                ring_timeout=self._settings.phone_agent_ring_timeout_seconds,
+            )
+
+        # All at once: N members cost one Twilio round trip, not N.
+        sids = await asyncio.gather(*(_ring_one(m) for m in to_ring), return_exceptions=True)
+        for m, sid in zip(to_ring, sids, strict=True):
+            if isinstance(sid, BaseException):
+                # Type only: the message may carry the dialled URL (caller number).
+                _log.error(
+                    "phone_transfer_ring_failed",
+                    caller_sid=s.caller_sid,
+                    agent_id=m,
+                    error_type=type(sid).__name__,
+                )
+        targets = {
+            sid: m for m, sid in zip(to_ring, sids, strict=True) if isinstance(sid, str) and sid
         }
-        if not await self._store.save(s):
-            await self._cc.end_call(target_sid, ringing=True)
-            raise _conflict()
-        _log.info(
-            "phone_call_transfer_ringing",
-            caller_sid=s.caller_sid,
-            from_agent=agent_id,
-            to_agent=target_agent_id,
-            mode=mode,
+        if not targets:
+            raise HoldTransferError(
+                502,
+                "Could not ring that team"
+                if target_team_id is not None
+                else "Could not ring that agent",
+            )
+        return targets
+
+    async def escalate_callback(
+        self,
+        agent_id: int,
+        call_sid: str,
+        *,
+        target_agent_id: int | None = None,
+        target_team_id: int | None = None,
+        reason: str = "",
+    ) -> tuple[dict[str, Any], CallbackJob]:
+        """L1's "Escalate for callback": the job a no-answer would make,
+        without ringing anyone. The call is untouched -- nothing rung, redirected or
+        saved (a not-yet-converted call stays a plain `<Dial>` bridge). The
+        target must be a known team, team member or presence agent (422
+        "Unknown agent or team"; 503 if neither lookup answered). The caller
+        schedules `run_job` with the returned job."""
+        if (target_agent_id is None) == (target_team_id is None):
+            raise HoldTransferError(422, "Choose one agent or one team")
+        if self._crm is None:
+            raise HoldTransferError(404, "Team transfer is disabled")
+        s, _new = await self._authorise(agent_id, call_sid)
+        if not s.conversation_id:
+            raise HoldTransferError(409, "No conversation is linked to this call")
+        reason = reason.strip()[:_REASON_MAX_CHARS]
+        # An agent request, not a Twilio webhook: resolve the names now so the
+        # response can say which team gets the callback, and refuse an id
+        # that is no team, team member or known agent.
+        names, teams = await self._lookup()
+        if not names and not teams:
+            raise HoldTransferError(503, "Could not check the agent or team; try again")
+        known = (
+            any(t.id == target_team_id for t in teams)
+            if target_team_id is not None
+            else target_agent_id in names or any(target_agent_id in t.member_ids for t in teams)
         )
-        return {"state": "transferring", "target_agent_id": target_agent_id, "mode": mode}
+        if not known:
+            raise HoldTransferError(422, "Unknown agent or team")
+        job = CallbackJob(
+            s.conversation_id,
+            assignee_id=target_agent_id,
+            team_id=target_team_id,
+            label=self._settings.phone_l2_callback_label,
+            note=None,
+            from_agent_id=agent_id,
+            note_tail="." + (f" Reason: {reason}" if reason else ""),
+        )
+        job = _resolve_job(job, names, teams)
+        # The reason is free text typed by L1: it goes to Chatwoot only.
+        _log.info(
+            "phone_call_escalated_for_callback",
+            caller_sid=s.caller_sid,
+            agent_id=agent_id,
+            assignee_id=job.assignee_id,
+            team_id=job.team_id,
+        )
+        return {"state": "escalated", "assignee_id": job.assignee_id, "team_id": job.team_id}, job
+
+    async def call_state(
+        self, agent_id: int, call_sid: str
+    ) -> tuple[dict[str, Any], CallbackJob | None]:
+        """What L1's panel polls (every 2 s while a transfer rings). `none` =
+        no live session holds this leg (never converted, already ended, or
+        handed off cold). Otherwise read only, except that the poll also runs
+        the watchdog; its callback job (rare) is returned for the caller to
+        schedule after responding."""
+        caller_sid = await self._store.caller_for_leg(call_sid)
+        s = await self._store.get(caller_sid) if caller_sid else None
+        if s is None or call_sid not in s.legs:
+            return {"state": "none"}, None
+        if s.legs[call_sid] != agent_id:
+            raise HoldTransferError(403, "Not your call")
+        s, job = await self._expire_transfer_if_overdue(s, move_caller=True)
+        if s is None or call_sid not in s.legs:
+            return {"state": "none"}, job
+        held = s.caller_state == "held"
+        return {
+            "state": "transferring" if s.transfer else ("held" if held else "in_room"),
+            "ringing_agent_ids": sorted(transfer_legs(s.transfer).values()),
+            "team_id": s.transfer.get("team_id") if s.transfer else None,
+            "last_transfer": s.last_transfer,
+        }, job
+
+    async def _lookup(self) -> tuple[dict[int, str], list[Any]]:
+        """(agent id -> name, teams) for a callback note, both at once and
+        bounded. Any failure degrades to what was read ("Agent #N" names)."""
+
+        async def _agents() -> dict[int, str]:
+            return {a.id: a.name for a in await self._presence.fetch_agents()}
+
+        async def _teams() -> list[Any]:
+            return list(await self._teams.teams()) if self._teams is not None else []
+
+        try:
+            agents, teams = await asyncio.wait_for(
+                asyncio.gather(_agents(), _teams(), return_exceptions=True),
+                timeout=_LOOKUP_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            _log.warning("phone_callback_names_lookup_timed_out")
+            return {}, []
+        if isinstance(agents, BaseException):
+            _log.warning("phone_callback_agents_lookup_failed", error_type=type(agents).__name__)
+            agents = {}
+        if isinstance(teams, BaseException):
+            _log.warning("phone_callback_teams_lookup_failed", error_type=type(teams).__name__)
+            teams = []
+        return agents, teams
+
+    async def run_job(self, job: CallbackJob | None) -> None:
+        """Chatwoot writes after a transfer outcome. Background task: each step
+        is best-effort, logged and skipped on failure, and nothing raises."""
+        if job is None or self._crm is None:
+            return
+        if job.from_agent_id is not None:
+            try:
+                job = _resolve_job(job, *await self._lookup())
+            except Exception as e:
+                _log.warning("phone_callback_resolve_failed", error_type=type(e).__name__)
+                job = _resolve_job(job, {}, [])
+        try:
+            ok = await self._crm.assign_conversation(
+                job.conversation_id, assignee_id=job.assignee_id, team_id=job.team_id
+            )
+            if not ok:
+                _log.warning(
+                    "phone_transfer_assign_incomplete", conversation_id=job.conversation_id
+                )
+        except Exception as e:
+            _log.warning(
+                "phone_transfer_assign_failed", conversation_id=job.conversation_id, error=str(e)
+            )
+        if job.label:
+            try:
+                await self._crm.add_labels(job.conversation_id, [job.label])
+            except Exception as e:
+                _log.warning(
+                    "phone_transfer_label_failed", conversation_id=job.conversation_id, error=str(e)
+                )
+        if job.note:
+            try:
+                await self._crm.add_private_note(job.conversation_id, job.note)
+            except Exception as e:
+                _log.warning(
+                    "phone_transfer_note_failed", conversation_id=job.conversation_id, error=str(e)
+                )
 
     # --- Twilio callbacks -----------------------------------------------
+
+    async def has_session(self, caller_sid: str) -> bool:
+        """Whether this caller leg has a live hold/transfer session (so it
+        already carries this module's caller-status callback). Same store read
+        as `caller_twiml_after_dial`; an unreadable store answers False."""
+        return await self._store.get(caller_sid) is not None
 
     async def caller_twiml_after_dial(self, caller_sid: str) -> str | None:
         """Called by the dial-status handler before its own logic. None = not
@@ -613,21 +1151,26 @@ class HoldTransferController:
             return None
         return self._hold_twiml(s) if s.caller_state == "held" else self._room_twiml(s)
 
-    async def on_hold_next(self, caller_sid: str) -> tuple[str, list[int]]:
+    async def on_hold_next(self, caller_sid: str) -> tuple[str, list[int], CallbackJob | None]:
         """End of one hold segment: the next one, or -- past
         PHONE_HOLD_MAX_SECONDS -- release the agents and apologise + hang up.
         No session (agents gone, or the store unreadable) also ends the call:
-        bounded, never an endless loop."""
+        bounded, never an endless loop. Also the watchdog's tick (flag on): an
+        overdue ring is finished here and this response moves the caller.
+        Returns (TwiML, agents released for ACW, callback job to run after)."""
         s = await self._store.get(caller_sid)
+        job = None
+        if s is not None:
+            s, job = await self._expire_transfer_if_overdue(s, move_caller=False)
         if s is None:
-            return hold_expired_twiml(), []
+            return hold_expired_twiml(), [], job
         if s.caller_state != "held":
-            return self._room_twiml(s), []
+            return self._room_twiml(s), [], job
         if self._remaining_hold(s) > 0:
-            return self._hold_twiml(s), []
+            return self._hold_twiml(s), [], job
         _log.warning("phone_hold_max_reached", caller_sid=caller_sid)
         released = await self._teardown(s, end_caller=False)
-        return hold_expired_twiml(), released
+        return hold_expired_twiml(), released, job
 
     async def on_caller_status(self, caller_sid: str, status: str) -> list[int]:
         """The caller leg ended (status callback set at conversion): release
@@ -640,33 +1183,66 @@ class HoldTransferController:
         _log.info("phone_held_call_caller_ended", caller_sid=caller_sid, status=status)
         return await self._teardown(s, end_caller=False)
 
-    async def _retry(self, fn: Callable[[], Awaitable[Any]], default: Any) -> Any:
-        """Webhooks re-read and re-decide on a CAS conflict."""
-        for _ in range(_WEBHOOK_RETRIES):
-            result = await fn()
-            if result is not _RETRY:
-                return result
-        _log.error("hold_transfer_webhook_gave_up_after_conflicts")
+    async def _retry(
+        self, fn: Callable[[], Awaitable[Any]], default: Any, *, action: str, **ctx: Any
+    ) -> Any:
+        """Re-read and re-decide on a CAS conflict. Flag off: today's
+        _WEBHOOK_RETRIES tries. Flag on: until _CAS_DEADLINE_SECONDS have
+        passed, with a short jittered pause between tries (a count is no bound
+        when N ring legs end together). `ctx` (ids only) goes to the give-up
+        log; the watchdog recovers a lost transfer update."""
+        if self._teams is None:
+            for _ in range(_WEBHOOK_RETRIES):
+                result = await fn()
+                if result is not _RETRY:
+                    return result
+        else:
+            deadline = time.monotonic() + _CAS_DEADLINE_SECONDS
+            while True:
+                result = await fn()
+                if result is not _RETRY:
+                    return result
+                if time.monotonic() >= deadline:
+                    break
+                # Jitter, not security: spreads writers that collided.
+                await asyncio.sleep(random.uniform(*_CAS_BACKOFF_SECONDS))  # noqa: S311
+        _log.error("hold_transfer_webhook_gave_up_after_conflicts", action=action, **ctx)
         return default
 
-    async def on_transfer_answer(self, caller_sid: str, leg_sid: str) -> tuple[str, list[int]]:
-        """Target agent answered. Returns (TwiML for the target, agent ids who
-        left and should enter ACW)."""
+    async def on_transfer_answer(
+        self, caller_sid: str, leg_sid: str
+    ) -> tuple[str, list[int], CallbackJob | None]:
+        """A ringing target answered. Returns (TwiML for that leg, agent ids who
+        left and should enter ACW, the Chatwoot job to run after responding).
+        First answer wins: see the module docstring."""
+        # Flag on, an answer for a listed leg keeps re-trying until it wins or
+        # a re-read shows its leg gone (another answer won, or a Resume).
         return await self._retry(
-            lambda: self._transfer_answer_once(caller_sid, leg_sid), (_HANGUP, [])
+            lambda: self._transfer_answer_once(caller_sid, leg_sid),
+            (_HANGUP, [], None),
+            action="transfer_answer",
+            caller_sid=caller_sid,
+            leg_sid=leg_sid,
         )
 
     async def _transfer_answer_once(self, caller_sid: str, leg_sid: str) -> Any:
         s = await self._store.get(caller_sid)
         t = s.transfer if s else None
-        if s is None or not t or t.get("target_leg_sid") != leg_sid:
+        ringing = transfer_legs(t)
+        if s is None or t is None or leg_sid not in ringing:
+            # Stale: cancelled by Resume, or another member answered first.
             _log.info("phone_transfer_answer_stale", caller_sid=caller_sid, leg_sid=leg_sid)
-            return _HANGUP, []
-        target = int(t["target_agent_id"])
+            return _HANGUP, [], None
+        target = ringing[leg_sid]
         from_agent = int(t["from_agent_id"])
+        team_id = t.get("team_id") if t.get("kind") == "team" else None
+        losers = [leg for leg in ringing if leg != leg_sid]
         s.legs[leg_sid] = target
         s.owner_agent_id = target
         s.transfer = None
+        s.last_transfer = {"outcome": "answered", "agent_id": target, "at": self._clock()}
+        if self._teams is not None:
+            s.last_transfer["callback"] = False
         self._mark_in_room(s)
         dropped: tuple[str, ...] = ()
         if t.get("mode") == "cold":
@@ -674,39 +1250,188 @@ class HoldTransferController:
             for leg in dropped:
                 del s.legs[leg]
         if not await self._store.save(s, dropped_legs=dropped):
-            return _RETRY  # e.g. the owner pressed Resume at the same moment
-        # Old agent off first (cold), so they do not overhear the hand-over.
-        for leg in dropped:
-            await self._cc.end_call(leg)
+            # Another answer (or the owner's Resume) wrote first: re-read; this
+            # leg is then no longer ringing and gets <Hangup/>.
+            return _RETRY
+        # Only the winner gets here. Stop the other rings and (cold) take the
+        # old agent off -- before the caller rejoins, so they do not overhear
+        # the hand-over -- all at once, so the webhook's wait does not grow
+        # with the team's size.
+        await asyncio.gather(
+            *(self._cc.end_call(leg, ringing=True) for leg in losers),
+            *(self._cc.end_call(leg) for leg in dropped),
+        )
         if not await self._cc.redirect(s.caller_sid, self._room_twiml(s)):
             _log.error("phone_transfer_caller_rejoin_failed", caller_sid=caller_sid)
-        _log.info("phone_call_transferred", caller_sid=caller_sid, to_agent=target)
-        return self._room_twiml(s), ([from_agent] if dropped else [])
+        _log.info(
+            "phone_call_transferred",
+            caller_sid=caller_sid,
+            to_agent=target,
+            team_id=team_id,
+            cancelled=len(losers),
+        )
+        job = None
+        if self._crm is not None:
+            if s.conversation_id:
+                job = CallbackJob(
+                    s.conversation_id, assignee_id=target, team_id=team_id, label=None, note=None
+                )
+            else:
+                _log.info("phone_transfer_no_conversation_to_assign", caller_sid=caller_sid)
+        return self._room_twiml(s), ([from_agent] if dropped else []), job
 
-    async def on_transfer_status(self, caller_sid: str, leg_sid: str, status: str) -> None:
-        if status not in _UNANSWERED:
-            return
-        await self._retry(lambda: self._transfer_status_once(caller_sid, leg_sid, status), None)
+    async def on_transfer_status(
+        self, caller_sid: str, leg_sid: str, status: str
+    ) -> CallbackJob | None:
+        """A ringing leg ended. Returns the callback job to run after
+        responding (None if there is none). See "NOBODY ANSWERED" in the module
+        docstring. Flag off: only today's unanswered statuses are acted on."""
+        if status not in (_UNANSWERED if self._teams is None else _ENDED):
+            return None
+        result: CallbackJob | None = await self._retry(
+            lambda: self._transfer_status_once(caller_sid, leg_sid, status),
+            None,
+            action="transfer_status",
+            caller_sid=caller_sid,
+            leg_sid=leg_sid,
+        )
+        return result
 
     async def _transfer_status_once(self, caller_sid: str, leg_sid: str, status: str) -> Any:
         s = await self._store.get(caller_sid)
-        if s is None or not s.transfer or s.transfer.get("target_leg_sid") != leg_sid:
+        t = s.transfer if s else None
+        ringing = transfer_legs(t)
+        if s is None or t is None or leg_sid not in ringing:
+            # Stale: our own cancel (a losing leg, a Resume) or already counted.
             return None
-        _log.info("phone_transfer_unanswered", caller_sid=caller_sid, status=status)
-        s.transfer = None
-        if s.legs:
-            # Owner still on: they can Resume.
+        no_answer = bool(t.get("no_answer")) or status in _NO_ANSWER
+        rest = {leg: a for leg, a in ringing.items() if leg != leg_sid}
+        if rest:
+            # Others still ring: forget this leg, nothing else happens.
+            s.transfer = _without_leg(t, rest, no_answer)
+            _log.info(
+                "phone_transfer_leg_unanswered",
+                caller_sid=caller_sid,
+                status=status,
+                still_ringing=len(rest),
+            )
             return None if await self._store.save(s) else _RETRY
-        await self._cc.redirect(s.caller_sid, _transfer_failed_twiml())
-        await self._store.delete(s)
-        return None
+        outcome = "unanswered" if no_answer else "canceled"
+        _log.info(
+            "phone_transfer_unanswered", caller_sid=caller_sid, status=status, outcome=outcome
+        )
+        return await self._finish_transfer(s, t, outcome, cancel=[], move_caller=True)
+
+    async def _finish_transfer(
+        self,
+        s: CallSession,
+        t: dict[str, Any],
+        outcome: str,
+        *,
+        cancel: list[str],
+        move_caller: bool,
+    ) -> Any:
+        """Nobody is left ringing. The CAS write comes FIRST, so exactly one
+        writer goes on to act: stop the `cancel` legs, return the caller to L1
+        (flag on; flag off they stay on hold, as today) or, with L1 gone,
+        apologise and end, then make the callback job. `move_caller` False =
+        the caller's own webhook (hold/next) returns the TwiML instead of a
+        REST redirect. Returns the job, None, or _RETRY."""
+        s.transfer = None
+        job = self._callback_job(s, t, outcome)
+        s.last_transfer = {"outcome": outcome, "agent_id": None, "at": self._clock()}
+        if self._teams is not None:
+            # What L1's panel says: "assigned to L2" only if a job was made.
+            s.last_transfer["callback"] = job is not None
+        back = bool(s.legs) and self._teams is not None and s.caller_state == "held"
+        if back:
+            self._mark_in_room(s)
+        if not await self._store.save(s):
+            return _RETRY
+        moves: list[Awaitable[Any]] = []
+        if move_caller and back:
+            moves.append(self._return_caller(s))
+        elif move_caller and not s.legs:
+            moves.append(self._cc.redirect(s.caller_sid, _transfer_failed_twiml()))
+        await asyncio.gather(*(self._cc.end_call(leg, ringing=True) for leg in cancel), *moves)
+        if not s.legs:
+            await self._store.delete(s)
+        return job
+
+    async def _return_caller(self, s: CallSession) -> None:
+        if not await self._cc.redirect(s.caller_sid, self._room_twiml(s)):
+            # Not stranded: the current hold segment ends in hold/next, which
+            # sees `conference` and returns the room TwiML.
+            _log.error("phone_transfer_caller_return_failed", caller_sid=s.caller_sid)
+
+    def _callback_job(self, s: CallSession, t: dict[str, Any], outcome: str) -> CallbackJob | None:
+        """The no-answer callback, still to resolve (names are looked up by
+        `run_job`, off the webhook). Team ring: the team, assignee cleared.
+        Agent ring: that agent and the first team `transfer()` recorded for
+        them. No team (an agent in none, a failed lookup, or a session from
+        before `callback_team_id`) = not L2 = no job."""
+        if outcome != "unanswered" or self._crm is None:
+            return None
+        if not s.conversation_id:
+            _log.info("phone_transfer_no_conversation_for_callback", caller_sid=s.caller_sid)
+            return None
+        if t.get("kind") == "team":
+            team, agent = t.get("team_id"), None
+        else:
+            team = t.get("callback_team_id")
+            agent = next(iter(transfer_legs(t).values()), None)
+        if team is None:
+            _log.info("phone_transfer_no_team_for_callback", caller_sid=s.caller_sid)
+            return None
+        return CallbackJob(
+            s.conversation_id,
+            assignee_id=agent,
+            team_id=int(team),
+            label=self._settings.phone_l2_callback_label,
+            note=None,
+            from_agent_id=int(t["from_agent_id"]),
+            note_tail=" (transfer not answered).",
+        )
+
+    async def _expire_transfer_if_overdue(
+        self, s: CallSession, *, move_caller: bool
+    ) -> tuple[CallSession | None, CallbackJob | None]:
+        """WATCHDOG (flag on, rings stamped `rung_at`): legs still listed past
+        ring timeout + grace = a lost status/answer update. Cancel them and
+        finish as unanswered. CAS-guarded, so it fires exactly once; on a
+        conflict the other writer's state stands and the next tick re-checks.
+        Returns the session as it now stands (None = call ended) and the job."""
+        t = s.transfer
+        if self._teams is None or not t or t.get("rung_at") is None:
+            return s, None
+        due = (
+            float(t["rung_at"])
+            + self._settings.phone_agent_ring_timeout_seconds
+            + _WATCHDOG_GRACE_SECONDS
+        )
+        if self._clock() <= due:
+            return s, None
+        legs = list(transfer_legs(t))
+        result = await self._finish_transfer(
+            s, t, "unanswered", cancel=legs, move_caller=move_caller
+        )
+        if result is _RETRY:
+            return await self._store.get(s.caller_sid), None
+        _log.warning(
+            "phone_transfer_watchdog_expired", caller_sid=s.caller_sid, cancelled=len(legs)
+        )
+        return (s if s.legs else None), result
 
     async def on_conference_leave(
         self, caller_sid: str, leaver_sid: str, event_timestamp: str = ""
     ) -> list[int]:
         """Returns agent ids who left (for ACW)."""
         return await self._retry(
-            lambda: self._leave_once(caller_sid, leaver_sid, event_timestamp), []
+            lambda: self._leave_once(caller_sid, leaver_sid, event_timestamp),
+            [],
+            action="conference_leave",
+            caller_sid=caller_sid,
+            leg_sid=leaver_sid,
         )
 
     async def _leave_once(self, caller_sid: str, leaver_sid: str, event_timestamp: str) -> Any:
@@ -805,23 +1530,32 @@ def build_hold_transfer_webhooks_router(
     @router.post("/webhooks/phone/hold/next")
     async def hold_next(request: Request, background_tasks: BackgroundTasks) -> Response:
         _params, caller_sid = await _verified(request)
-        twiml, released = await controller.on_hold_next(caller_sid)
+        twiml, released, job = await controller.on_hold_next(caller_sid)
         _acw(background_tasks, released)
+        if job is not None:
+            background_tasks.add_task(controller.run_job, job)
         return Response(content=twiml, media_type="application/xml")
 
     @router.post("/webhooks/phone/transfer/answer")
     async def transfer_answer(request: Request, background_tasks: BackgroundTasks) -> Response:
         params, caller_sid = await _verified(request)
-        twiml, left = await controller.on_transfer_answer(caller_sid, params.get("CallSid", ""))
+        twiml, left, job = await controller.on_transfer_answer(
+            caller_sid, params.get("CallSid", "")
+        )
         _acw(background_tasks, left)
+        if job is not None:
+            background_tasks.add_task(controller.run_job, job)
         return Response(content=twiml, media_type="application/xml")
 
     @router.post("/webhooks/phone/transfer/status")
-    async def transfer_status(request: Request) -> dict:
+    async def transfer_status(request: Request, background_tasks: BackgroundTasks) -> dict:
         params, caller_sid = await _verified(request)
-        await controller.on_transfer_status(
+        job = await controller.on_transfer_status(
             caller_sid, params.get("CallSid", ""), params.get("CallStatus", "")
         )
+        if job is not None:
+            # Chatwoot writes after the response: never in the webhook's wait.
+            background_tasks.add_task(controller.run_job, job)
         return {"status": "ok"}
 
     return router

@@ -1,0 +1,189 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] call queue KPIs on the call-centre report
+
+Six cards from the optional `queue` block of /metrics/callcenter (offered,
+answered within 20 s, abandoned, average wait, longest wait, voicemail),
+totalled over the days returned. The wait cards cover answered calls only.
+A call is offered from its first ring, and waits run from that ring. A
+caption says what "Abandoned in queue" counts and why the separate
+abandoned-call rate (first ring only) can differ from it.
+The block being absent (queueing off) or failed shows a sentence, never
+zeros. ProtonCallCentrePlaceholder (0034) stays for the KPIs still missing.
+Hunk context for AgentReportsIndex.vue is the upstream file with 0034 applied.
+---
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+@@ -6,6 +6,7 @@ import SummaryReports from './components/SummaryReports.vue';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
+ import ProtonAgentsSection from './components/proton/ProtonAgentsSection.vue';
+ import ProtonCallCentrePlaceholder from './components/proton/ProtonCallCentrePlaceholder.vue';
++import ProtonCallQueueSection from './components/proton/ProtonCallQueueSection.vue';
+ 
+ const summarReportsRef = ref(null);
+ 
+@@ -36,5 +37,6 @@ const onDownloadClick = () => {
+   />
+ 
+   <ProtonAgentsSection />
++  <ProtonCallQueueSection />
+   <ProtonCallCentrePlaceholder />
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
+new file mode 100644
+index 0000000..980727f
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
+@@ -0,0 +1,152 @@
++<script setup>
++import { ref, computed, onMounted } from 'vue';
++import { getCallCentre } from 'dashboard/api/protonMetrics';
++
++// Call-queue KPIs from the optional `queue` block of /metrics/callcenter:
++//   { ok, daily: [{ day, offered, answered, answered_within_target,
++//                   abandoned, voicemail, avg_queue_seconds,
++//                   max_queue_seconds }] }
++// The block is absent while call queueing is switched off (say so, never
++// show zeros) and arrives as { ok: false, daily: [] } when the read failed
++// (also never zeros). The two wait figures cover ANSWERED calls only, so the
++// average is weighted by each day's answered count, not by calls offered.
++// Percentages with no calls offered show a dash, never NaN or Infinity.
++
++const queue = ref(undefined);
++const loading = ref(true);
++const error = ref(null);
++
++onMounted(async () => {
++  try {
++    const result = await getCallCentre();
++    queue.value = result?.queue;
++  } catch (e) {
++    error.value = e.message || 'Failed to load call queue figures';
++  } finally {
++    loading.value = false;
++  }
++});
++
++const DASH = '—';
++
++const state = computed(() => {
++  const q = queue.value;
++  if (!q) return 'absent';
++  if (q.ok === false || !Array.isArray(q.daily)) return 'failed';
++  return 'ready';
++});
++
++const sum = (rows, key) => rows.reduce((acc, r) => acc + (r[key] ?? 0), 0);
++
++const totals = computed(() => {
++  const rows = state.value === 'ready' ? queue.value.daily : [];
++  const offered = sum(rows, 'offered');
++  const answered = sum(rows, 'answered');
++  const waitedSeconds = rows.reduce(
++    (acc, r) => acc + (r.avg_queue_seconds ?? 0) * (r.answered ?? 0),
++    0
++  );
++  return {
++    offered,
++    withinTarget: sum(rows, 'answered_within_target'),
++    abandoned: sum(rows, 'abandoned'),
++    voicemail: sum(rows, 'voicemail'),
++    answered,
++    avgWait: answered > 0 ? waitedSeconds / answered : null,
++    longestWait:
++      answered > 0
++        ? Math.max(0, ...rows.map(r => r.max_queue_seconds ?? 0))
++        : null,
++  };
++});
++
++const fmtPct = (part, whole) =>
++  whole > 0 ? `${Math.round((part / whole) * 1000) / 10}%` : DASH;
++
++const fmtSeconds = value => {
++  if (value === null || value === undefined || Number.isNaN(value)) {
++    return DASH;
++  }
++  const total = Math.round(value);
++  if (total < 60) return `${total} s`;
++  const secs = String(total % 60).padStart(2, '0');
++  return `${Math.floor(total / 60)} min ${secs} s`;
++};
++
++const cards = computed(() => {
++  const t = totals.value;
++  return [
++    {
++      title: 'Calls offered',
++      value: String(t.offered),
++      definition: 'Calls that rang an agent, counted once from the first ring.',
++    },
++    {
++      title: 'Answered within 20 seconds',
++      value: fmtPct(t.withinTarget, t.offered),
++      definition:
++        'Share of calls offered that an agent picked up within 20 seconds of the first ring.',
++    },
++    {
++      title: 'Abandoned in queue',
++      value: fmtPct(t.abandoned, t.offered),
++      definition:
++        'Share of calls offered where the caller hung up before anyone picked up.',
++    },
++    {
++      title: 'Average wait',
++      value: fmtSeconds(t.avgWait),
++      definition:
++        'Time answered callers waited before an agent picked up, counted from the first ring, on average.',
++    },
++    {
++      title: 'Longest wait',
++      value: fmtSeconds(t.longestWait),
++      definition:
++        'Time answered callers waited before an agent picked up, counted from the first ring, at the longest.',
++    },
++    {
++      title: 'Sent to voicemail',
++      value: String(t.voicemail),
++      definition: 'Calls that were left to record a voicemail instead of waiting.',
++    },
++  ];
++});
++</script>
++
++<template>
++  <div
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <h3 class="text-sm font-semibold text-n-slate-12 mb-4">Call Queue</h3>
++
++    <p v-if="loading" class="text-sm text-n-slate-10">Loading…</p>
++    <p v-else-if="error" class="text-sm text-n-ruby-11">{{ error }}</p>
++    <p v-else-if="state === 'absent'" class="text-sm text-n-slate-10">
++      Queue figures start once call queueing is switched on.
++    </p>
++    <p v-else-if="state === 'failed'" class="text-sm text-n-slate-10">
++      Queue figures could not be loaded.
++    </p>
++    <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
++      <div
++        v-for="card in cards"
++        :key="card.title"
++        class="rounded-lg outline-1 outline outline-n-container px-4 py-3"
++      >
++        <p class="text-xs text-n-slate-11">{{ card.title }}</p>
++        <p class="text-2xl font-semibold text-n-slate-12 tabular-nums">
++          {{ card.value }}
++        </p>
++        <p class="text-xs text-n-slate-10 mt-1">{{ card.definition }}</p>
++      </div>
++    </div>
++    <p v-if="state === 'ready'" class="text-xs text-n-slate-10 mt-4">
++      Each call counts once, from the moment it first rang an agent.
++      "Abandoned in queue" is a caller who hung up before anyone picked up,
++      at any point while waiting. The separate abandoned-call rate for phone
++      handoffs looks at each call's first ring only, so the two figures can
++      differ.
++    </p>
++  </div>
++</template>

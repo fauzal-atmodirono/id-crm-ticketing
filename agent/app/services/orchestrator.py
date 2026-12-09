@@ -241,6 +241,23 @@ async def _maybe_handle_lifecycle_reply(payload: dict) -> None:
         )
         return
 
+    if state == lifecycle.AWAITING_SURVEY and lifecycle.parse_rating(
+        payload.get("content") or ""
+    ) is None:
+        # No 1-5 rating in it, so it is not an answer to the survey: the
+        # customer is back with something new ("Hi"). Swallowing it as an
+        # unparsed rating answered them with "Thank you for your feedback!" and
+        # the AI never saw it (proton 9 Dec). Chatwoot has already moved the
+        # resolved conversation to `pending`, so end the survey quietly and let
+        # the message fall through to the bot path below.
+        try:
+            await lifecycle.abandon_survey(conversation_id)
+        except Exception:
+            logger.debug(
+                "orchestrator: abandoning the survey failed for %s", conversation_id,
+                exc_info=True,
+            )
+        return
     if state in (lifecycle.AWAITING_RESOLUTION, lifecycle.AWAITING_SURVEY):
         text = payload.get("content") or ""
         inbox_id: int | None = (payload.get("conversation") or {}).get("inbox_id")

@@ -1,0 +1,655 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] softphone: L2 team transfer picker, escalate for callback and live transfer state
+
+Extends 0069's transfer picker for the L1 -> L2 team transfer (backend
+PHONE_TEAM_TRANSFER_ENABLED, reported as capabilities.team_transfer; a
+missing key is off).
+
+With it on, the picker is grouped by Chatwoot team: a "Ring whole team
+(n online)" row (disabled at 0), each member as "● online" / "○ offline",
+"Escalate for callback" on the team row and on every member who cannot be
+rung, then "Other colleagues". Escalate for callback takes an optional
+one-line reason, rings nobody, and says "Escalated to {name} for a
+callback"; a refusal shows the backend's own reason (e.g. 409 "No
+conversation is linked to this call"). While a transfer rings the panel
+says "Ringing {team} (n)…" / "Ringing {name}…" and polls call/state every
+2000 ms while a transfer rings or the caller is held, stopping on any other
+state, on Resume, on call end and on unmount (each request gives up after
+5 s, so a hung one never blocks the next). An unanswered transfer that
+put L1 back with the caller says "L2 didn't answer — you're back with the
+caller. Case assigned to L2 for a callback." when the backend made the
+callback job (last_transfer.callback, true only for a team-linked target with
+a linked conversation), else "Nobody answered — you're back with the
+caller."; a canceled one clears quietly;
+an answered one behaves as today (cold: "Call transferred"; warm: L1 stays
+connected).
+
+With it off the picker, every request body and the absence of any poll are
+exactly today's. Errors from call actions now carry `status` and `detail`;
+the message is unchanged. With it on, a refused transfer reads call/state
+once and shows held/transferring as the backend has them.
+
+diff --git a/app/javascript/dashboard/api/protonVoice.js b/app/javascript/dashboard/api/protonVoice.js
+index a309b76..ef80d08 100644
+--- a/app/javascript/dashboard/api/protonVoice.js
++++ b/app/javascript/dashboard/api/protonVoice.js
+@@ -64,7 +64,16 @@ async function voiceCallRequest(path, body) {
+   });
+ 
+   if (!response.ok) {
+-    throw new Error(`${path} failed: ${response.status}`);
++    // 0106: keep the backend's own reason (e.g. 409 "No conversation is
++    // linked to this call") and the status on the error, so the panel can
++    // show it. The message itself is unchanged.
++    const error = new Error(`${path} failed: ${response.status}`);
++    error.status = response.status;
++    error.detail = await response
++      .json()
++      .then(data => data?.detail)
++      .catch(() => undefined);
++    throw error;
+   }
+   return response.json();
+ }
+@@ -77,9 +86,37 @@ export const resumeCall = callSid =>
+   voiceCallRequest('/voice/agent/call/resume', { call_sid: callSid });
+ export const fetchTransferTargets = () =>
+   voiceCallRequest('/voice/agent/call/transfer-targets');
+-export const transferCall = (callSid, targetAgentId, mode) =>
+-  voiceCallRequest('/voice/agent/call/transfer', {
++// 0106: the target is `{ targetAgentId }` or `{ targetTeamId }` (a bare agent
++// id is still accepted). An agent transfer sends exactly today's body,
++// `{call_sid, target_agent_id, mode}`: `target_team_id` is only added for a
++// team, and JSON.stringify drops the undefined agent id of a team transfer.
++function asTarget(target) {
++  return target && typeof target === 'object' ? target : { targetAgentId: target };
++}
++
++export const transferCall = (callSid, target, mode) => {
++  const { targetAgentId, targetTeamId } = asTarget(target);
++  return voiceCallRequest('/voice/agent/call/transfer', {
+     call_sid: callSid,
+     target_agent_id: targetAgentId,
++    ...(targetTeamId != null ? { target_team_id: targetTeamId } : {}),
+     mode,
+   });
++};
++
++// 0106: assign the conversation to an L2 person or team for a callback,
++// without ringing anyone; the call is untouched. The reason is optional.
++export const escalateCallback = (callSid, target, reason) => {
++  const { targetAgentId, targetTeamId } = asTarget(target);
++  return voiceCallRequest('/voice/agent/call/escalate-callback', {
++    call_sid: callSid,
++    ...(targetAgentId != null ? { target_agent_id: targetAgentId } : {}),
++    ...(targetTeamId != null ? { target_team_id: targetTeamId } : {}),
++    reason: reason || '',
++  });
++};
++
++// 0106: what the backend knows about this call: `none` | `transferring` |
++// `held` | `in_room`, who is ringing, and the last transfer's outcome.
++export const fetchCallState = callSid =>
++  voiceCallRequest('/voice/agent/call/state', { call_sid: callSid });
+diff --git a/app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue b/app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue
+index d2ca399..b95c99f 100644
+--- a/app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue
++++ b/app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue
+@@ -35,23 +35,70 @@ const {
+   resume,
+   loadTargets,
+   transfer,
++  // 0106: L2 team transfer.
++  teamTransfer,
++  teams,
++  ringingLabel,
++  notice: callNotice,
++  escalateCallback,
+ } = useProtonSoftphoneCallControls();
+ const transferOpen = ref(false);
+ const transferTarget = ref('');
+ const warmTransfer = ref(false);
++// 0106: the person or team "Escalate for callback" was pressed on, and the
++// optional one-line reason L1 types for it.
++const escalateFor = ref(null);
++const escalateReason = ref('');
+ 
+ async function openTransfer() {
+   transferTarget.value = '';
++  escalateFor.value = null;
+   transferOpen.value = true;
+   await loadTargets();
+ }
+ 
++// 0106: with team transfer on the picker's value is 'team:<id>' or
++// 'agent:<id>'; off, it is today's bare agent id.
++const isTeamTarget = computed(
++  () => teamTransfer.value && String(transferTarget.value).startsWith('team:')
++);
++
++function pickedTarget() {
++  const [kind, raw] = String(transferTarget.value).split(':');
++  const id = Number(raw);
++  if (kind === 'team') {
++    const team = teams.value.find(t => t.id === id);
++    return { targetTeamId: id, name: team?.name || '' };
++  }
++  const people = [...teams.value.flatMap(t => t.members), ...targets.value];
++  return { targetAgentId: id, name: people.find(p => p.id === id)?.name || '' };
++}
++
+ async function confirmTransfer() {
+   if (!transferTarget.value) return;
++  if (teamTransfer.value) {
++    await transfer(pickedTarget(), warmTransfer.value ? 'warm' : 'cold');
++    transferOpen.value = false;
++    return;
++  }
+   await transfer(Number(transferTarget.value), warmTransfer.value ? 'warm' : 'cold');
+   transferOpen.value = false;
+ }
+ 
++function startEscalate(target) {
++  escalateFor.value = target;
++  escalateReason.value = '';
++}
++
++async function confirmEscalate() {
++  if (!escalateFor.value) return;
++  const ok = await escalateCallback(escalateFor.value, escalateReason.value.trim());
++  if (ok) {
++    escalateFor.value = null;
++    transferOpen.value = false;
++  }
++}
++
+ function openTranscript() {
+   if (incoming.value?.transcriptPath) router.push(incoming.value.transcriptPath);
+ }
+@@ -213,18 +260,125 @@ function onPanelClickCapture(event) {
+           </button>
+         </div>
+         <div v-if="transferOpen && !transferring" class="flex flex-col gap-2">
+-          <select
+-            v-model="transferTarget"
+-            class="px-2 py-1 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12"
+-          >
+-            <option value="" disabled>Pick an online agent</option>
+-            <option v-for="agent in targets" :key="agent.id" :value="agent.id">
+-              {{ agent.name }}
+-            </option>
+-          </select>
+-          <p v-if="!targets.length" class="text-sm text-n-slate-11">
+-            No other agent is online with the softphone open.
+-          </p>
++          <template v-if="teamTransfer">
++            <div class="flex flex-col gap-2 overflow-y-auto max-h-72">
++              <div v-for="team in teams" :key="`team-${team.id}`" class="flex flex-col gap-1">
++                <p class="text-xs font-semibold uppercase text-n-slate-11">
++                  {{ team.name }}
++                </p>
++                <div class="flex items-center gap-2">
++                  <label
++                    class="flex items-center flex-1 gap-2 text-sm"
++                    :class="team.ringable_count ? 'text-n-slate-12' : 'text-n-slate-10'"
++                  >
++                    <input
++                      v-model="transferTarget"
++                      type="radio"
++                      :value="`team:${team.id}`"
++                      :disabled="!team.ringable_count"
++                    />
++                    Ring whole team ({{ team.ringable_count }} online)
++                  </label>
++                  <button
++                    type="button"
++                    class="text-xs underline text-n-brand"
++                    :disabled="callBusy"
++                    @click="startEscalate({ targetTeamId: team.id, name: team.name })"
++                  >
++                    Escalate for callback
++                  </button>
++                </div>
++                <div
++                  v-for="member in team.members"
++                  :key="`team-${team.id}-${member.id}`"
++                  class="flex items-center gap-2 ltr:pl-5 rtl:pr-5"
++                >
++                  <label
++                    class="flex items-center flex-1 gap-2 text-sm"
++                    :class="member.status === 'ringable' ? 'text-n-slate-12' : 'text-n-slate-10'"
++                  >
++                    <input
++                      v-model="transferTarget"
++                      type="radio"
++                      :value="`agent:${member.id}`"
++                      :disabled="member.status !== 'ringable'"
++                    />
++                    <span class="flex-1">{{ member.name }}</span>
++                    <span class="text-xs">
++                      {{ member.status === 'ringable' ? '● online' : '○ offline' }}
++                    </span>
++                  </label>
++                  <button
++                    v-if="member.status === 'callback_only'"
++                    type="button"
++                    class="text-xs underline text-n-brand"
++                    :disabled="callBusy"
++                    @click="startEscalate({ targetAgentId: member.id, name: member.name })"
++                  >
++                    Escalate for callback
++                  </button>
++                </div>
++              </div>
++              <div v-if="targets.length" class="flex flex-col gap-1">
++                <p class="text-xs font-semibold uppercase text-n-slate-11">
++                  Other colleagues
++                </p>
++                <label
++                  v-for="agent in targets"
++                  :key="`agent-${agent.id}`"
++                  class="flex items-center gap-2 text-sm ltr:pl-5 rtl:pr-5 text-n-slate-12"
++                >
++                  <input v-model="transferTarget" type="radio" :value="`agent:${agent.id}`" />
++                  <span class="flex-1">{{ agent.name }}</span>
++                  <span class="text-xs">● online</span>
++                </label>
++              </div>
++            </div>
++            <p v-if="!teams.length && !targets.length" class="text-sm text-n-slate-11">
++              No other agent is online with the softphone open.
++            </p>
++            <div v-if="escalateFor" class="flex flex-col gap-2">
++              <input
++                v-model="escalateReason"
++                type="text"
++                maxlength="200"
++                placeholder="Reason (optional)"
++                class="px-2 py-1 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12"
++                @keyup.enter="confirmEscalate"
++              />
++              <div class="flex gap-2">
++                <button
++                  type="button"
++                  class="flex-1 px-3 py-2 text-sm font-medium text-white rounded-lg bg-n-brand hover:brightness-95"
++                  :disabled="callBusy"
++                  @click="confirmEscalate"
++                >
++                  Escalate to {{ escalateFor.name }}
++                </button>
++                <button
++                  type="button"
++                  class="flex-1 px-3 py-2 text-sm font-medium border rounded-lg border-n-weak text-n-slate-12 hover:bg-n-alpha-black1"
++                  @click="escalateFor = null"
++                >
++                  Cancel
++                </button>
++              </div>
++            </div>
++          </template>
++          <template v-else>
++            <select
++              v-model="transferTarget"
++              class="px-2 py-1 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12"
++            >
++              <option value="" disabled>Pick an online agent</option>
++              <option v-for="agent in targets" :key="agent.id" :value="agent.id">
++                {{ agent.name }}
++              </option>
++            </select>
++            <p v-if="!targets.length" class="text-sm text-n-slate-11">
++              No other agent is online with the softphone open.
++            </p>
++          </template>
+           <label class="flex items-center gap-2 text-sm text-n-slate-11">
+             <input v-model="warmTransfer" type="checkbox" />
+             Stay on the line after they answer (warm)
+@@ -236,7 +390,7 @@ function onPanelClickCapture(event) {
+               :disabled="!transferTarget || callBusy"
+               @click="confirmTransfer"
+             >
+-              Ring agent
++              {{ isTeamTarget ? 'Ring team' : 'Ring agent' }}
+             </button>
+             <button
+               type="button"
+@@ -247,10 +401,15 @@ function onPanelClickCapture(event) {
+             </button>
+           </div>
+         </div>
+-        <p v-if="transferring" class="text-sm text-n-slate-11">
++        <p v-if="transferring && ringingLabel" class="text-sm text-n-slate-11">
++          {{ ringingLabel }} The caller is on hold; press Resume to cancel the
++          transfer.
++        </p>
++        <p v-else-if="transferring" class="text-sm text-n-slate-11">
+           Ringing your colleague; the caller is on hold. When they answer the
+           caller joins them. Press Resume to cancel the transfer.
+         </p>
++        <p v-if="callNotice" class="text-sm text-n-slate-12">{{ callNotice }}</p>
+         <p v-if="callError" class="text-sm text-n-ruby-9">{{ callError }}</p>
+       </div>
+       <p v-if="status === 'ended' && transferredAway" class="text-sm text-n-slate-11">
+diff --git a/app/javascript/dashboard/composables/useProtonSoftphone.js b/app/javascript/dashboard/composables/useProtonSoftphone.js
+index 67e2561..124bdc5 100644
+--- a/app/javascript/dashboard/composables/useProtonSoftphone.js
++++ b/app/javascript/dashboard/composables/useProtonSoftphone.js
+@@ -25,6 +25,8 @@ import {
+   fetchTransferTargets,
+   transferCall,
+ } from 'dashboard/api/protonVoice';
++// 0106: L2 team transfer -- escalate for callback and the live call state.
++import { escalateCallback, fetchCallState } from 'dashboard/api/protonVoice';
+ import { showCustomerPopCard } from 'dashboard/helper/protonCustomerPopCard';
+ 
+ const callExtras = {
+@@ -35,10 +37,17 @@ const callExtras = {
+   targets: ref([]),
+   busy: ref(false),
+   error: ref(''),
++  // 0106: L2 team transfer, only with the backend's capabilities.team_transfer
++  // (a missing key is off). Off, none of these is ever set.
++  teamTransfer: ref(false),
++  teams: ref([]),
++  ringingLabel: ref(''),
++  notice: ref(''),
+   hold: async () => {},
+   resume: async () => {},
+   loadTargets: async () => {},
+   transfer: async () => {},
++  escalateCallback: async () => false,
+ };
+ 
+ function resetCallExtras() {
+@@ -50,6 +59,9 @@ function resetCallExtras() {
+   callExtras.targets.value = [];
+   callExtras.busy.value = false;
+   callExtras.error.value = '';
++  callExtras.teams.value = [];
++  callExtras.ringingLabel.value = '';
++  callExtras.notice.value = '';
+ }
+ 
+ export function useProtonSoftphoneCallControls() {
+@@ -58,6 +70,41 @@ export function useProtonSoftphoneCallControls() {
+ 
+ const HEARTBEAT_MS = 30000;
+ 
++// 0106: while a transfer rings or the caller is held, ask the backend what
++// happened every 2 s (no push channel). Never polls with team transfer off.
++const STATE_POLL_MS = 2000;
++const L2_UNANSWERED =
++  "L2 didn't answer — you're back with the caller. Case assigned to L2 for a callback.";
++const NOBODY_ANSWERED = "Nobody answered — you're back with the caller.";
++
++// "Ringing L2 Support (3)…" for a team (how many legs still ring), "Ringing
++// Ravi…" for one person; '' (today's text) when the picker gave no name.
++function ringingLabelFor(target, ringingIds) {
++  const name = target?.name || '';
++  if (!name) return '';
++  if (target.targetTeamId != null) {
++    const count = Array.isArray(ringingIds) ? ringingIds.length : 0;
++    return `Ringing ${name} (${count})…`;
++  }
++  return `Ringing ${name}…`;
++}
++
++// A call/state request that has not answered in 5 s is given up (the next
++// tick asks again), so a hung request never blocks the poll.
++const STATE_REQUEST_TIMEOUT_MS = 5000;
++function fetchCallStateWithin(sid) {
++  let timer = null;
++  const timeout = new Promise((_, reject) => {
++    timer = window.setTimeout(
++      () => reject(new Error('call/state timed out')),
++      STATE_REQUEST_TIMEOUT_MS
++    );
++  });
++  return Promise.race([fetchCallState(sid), timeout]).finally(() =>
++    window.clearTimeout(timer)
++  );
++}
++
+ export function useProtonSoftphone() {
+   const status = ref('idle'); // idle | registering | ready | ringing | in-call | error
+   const incoming = ref(null); // { conversationId, from, reason, summary }
+@@ -68,6 +115,13 @@ export function useProtonSoftphone() {
+   let call = null;
+   let heartbeatTimer = null;
+   let elapsedTimer = null;
++  // 0106: the call/state poll. The generation drops answers to a request
++  // made before the poll was restarted or stopped (Resume, a new transfer,
++  // call end), so a late reply never undoes what the agent just did.
++  let statePollTimer = null;
++  let statePollInFlight = false;
++  let statePollGeneration = 0;
++  let ringingTarget = null;
+ 
+   function startElapsed() {
+     elapsed.value = 0;
+@@ -137,6 +191,8 @@ export function useProtonSoftphone() {
+   // a misclick and leaves the agent unsure whether they missed something.
+   function endWith(finalStatus) {
+     stopElapsed();
++    stopStatePoll();
++    ringingTarget = null;
+     muted.value = false;
+     resetCallExtras();
+     call = null;
+@@ -236,38 +292,212 @@ export function useProtonSoftphone() {
+     try {
+       const caps = await fetchCallCapabilities();
+       callExtras.canHoldTransfer.value = !!caps?.hold_transfer;
++      callExtras.teamTransfer.value = caps?.team_transfer === true;
+     } catch {
+       callExtras.canHoldTransfer.value = false;
++      callExtras.teamTransfer.value = false;
+     }
+   }
+ 
+   callExtras.hold = async () => {
+-    if (await runCallAction(holdCall)) callExtras.held.value = true;
++    if (await runCallAction(holdCall)) {
++      callExtras.held.value = true;
++      callExtras.notice.value = '';
++      startStatePoll();
++    }
+   };
+   callExtras.resume = async () => {
+     if (await runCallAction(resumeCall)) {
+       callExtras.held.value = false;
+       callExtras.transferring.value = false;
++      stopStatePoll();
++      ringingTarget = null;
++      callExtras.ringingLabel.value = '';
+     }
+   };
+   callExtras.loadTargets = async () => {
+     try {
+-      const { agents } = await fetchTransferTargets();
++      const { agents, teams } = await fetchTransferTargets();
+       callExtras.targets.value = agents || [];
++      // 0106: with team transfer off the response has no `teams` anyway.
++      callExtras.teams.value = (callExtras.teamTransfer.value && teams) || [];
+     } catch {
+       callExtras.targets.value = [];
++      callExtras.teams.value = [];
+     }
+   };
+-  callExtras.transfer = async (targetAgentId, mode) => {
++  // `target`: today's agent id, or (0106) { targetAgentId | targetTeamId,
++  // name } from the team picker; `name` only labels the panel.
++  callExtras.transfer = async (target, mode) => {
++    const t = target && typeof target === 'object' ? target : { targetAgentId: target };
+     const res = await runCallAction(sid =>
+-      transferCall(sid, targetAgentId, mode)
++      transferCall(
++        sid,
++        { targetAgentId: t.targetAgentId, targetTeamId: t.targetTeamId },
++        mode
++      )
+     );
+     if (res) {
+       callExtras.held.value = true;
+       callExtras.transferring.value = true;
++      if (callExtras.teamTransfer.value) {
++        callExtras.notice.value = '';
++        ringingTarget = t;
++        callExtras.ringingLabel.value = ringingLabelFor(t, res.target_agent_ids);
++        startStatePoll();
++      }
++    } else if (callExtras.teamTransfer.value && call && callExtras.error.value) {
++      // A refused transfer may have put the caller on hold first (the
++      // backend then tries to put them back with L1). Ask once and show
++      // what it says, so the panel never shows "Hold" with no Resume.
++      await syncCallStateOnce();
++    }
++  };
++
++  // --- 0106: escalate for callback -----------------------------------
++  // Nothing rings and the call is untouched: the backend assigns the case to
++  // the person or team and labels it for an L2 callback. Not through
++  // runCallAction, because a refusal here shows the backend's own reason
++  // (e.g. 409 "No conversation is linked to this call") when it gave one.
++  callExtras.escalateCallback = async (target, reason) => {
++    if (!call || callExtras.busy.value) return false;
++    callExtras.busy.value = true;
++    callExtras.error.value = '';
++    callExtras.notice.value = '';
++    try {
++      await escalateCallback(
++        callSid(),
++        { targetAgentId: target?.targetAgentId, targetTeamId: target?.targetTeamId },
++        reason
++      );
++      const name = target?.name || '';
++      callExtras.notice.value = `Escalated to ${name} for a callback`;
++      return true;
++    } catch (e) {
++      callExtras.error.value =
++        typeof e?.detail === 'string' && e.detail
++          ? e.detail
++          : 'That did not work. Please try again.';
++      return false;
++    } finally {
++      callExtras.busy.value = false;
+     }
+   };
+ 
++  // --- 0106: live transfer state (poll) -------------------------------
++  // Runs only with team transfer on, only while a transfer rings or the
++  // caller is held. Stops on any other state, on Resume, on call end and on
++  // unmount; (re)starting always clears the previous timer first, so there
++  // is never more than one.
++  function stopStatePoll() {
++    if (statePollTimer) window.clearInterval(statePollTimer);
++    statePollTimer = null;
++    statePollGeneration += 1;
++    // A request still out belongs to the old generation: never let it
++    // block the next poll (or the next call's).
++    statePollInFlight = false;
++  }
++
++  function startStatePoll() {
++    stopStatePoll();
++    if (!callExtras.teamTransfer.value || !call) return;
++    statePollTimer = window.setInterval(pollCallState, STATE_POLL_MS);
++  }
++
++  function applyCallState(res) {
++    const state = res.state;
++    if (state === 'transferring') {
++      callExtras.held.value = true;
++      callExtras.transferring.value = true;
++      const ids = res.ringing_agent_ids;
++      if (Array.isArray(ids) && ids.length) {
++        callExtras.ringingLabel.value =
++          ringingLabelFor(ringingTarget, ids) || callExtras.ringingLabel.value;
++      }
++      return;
++    }
++    if (state === 'held') {
++      callExtras.held.value = true;
++      callExtras.transferring.value = false;
++      callExtras.ringingLabel.value = '';
++      return;
++    }
++    const wasTransferring = callExtras.transferring.value;
++    stopStatePoll();
++    // `none`: our leg has left the session -- a cold transfer was answered
++    // (our leg's disconnect follows and shows "Call transferred"), or the
++    // call ended. Leave the flags for that disconnect to read.
++    if (state !== 'in_room') return;
++    // Back with the caller. Only a transfer that was ringing in this panel
++    // can have gone unanswered: an older outcome seen after a plain hold is
++    // not news. `answered` (warm: L1 stays on) and `canceled` say nothing.
++    // "Assigned to L2" only when the backend really made the callback job
++    // (a team-linked target, a linked conversation); otherwise no claim.
++    if (wasTransferring && res.last_transfer?.outcome === 'unanswered') {
++      callExtras.notice.value =
++        res.last_transfer.callback === true ? L2_UNANSWERED : NOBODY_ANSWERED;
++    }
++    callExtras.held.value = false;
++    callExtras.transferring.value = false;
++    callExtras.ringingLabel.value = '';
++    ringingTarget = null;
++  }
++
++  // After a refused transfer: one read, then held/transferring as the
++  // backend has them (held or ringing keeps the poll going, as Hold does).
++  async function syncCallStateOnce() {
++    const sid = callSid();
++    let res = null;
++    try {
++      res = await fetchCallStateWithin(sid);
++    } catch {
++      return; // unknown: leave the panel as it is
++    }
++    if (!res || !call || callSid() !== sid || callExtras.busy.value) return;
++    if (res.state === 'held' || res.state === 'transferring') {
++      callExtras.held.value = true;
++      callExtras.transferring.value = res.state === 'transferring';
++      startStatePoll();
++    } else if (res.state === 'in_room') {
++      stopStatePoll();
++      callExtras.held.value = false;
++      callExtras.transferring.value = false;
++      callExtras.ringingLabel.value = '';
++      ringingTarget = null;
++    }
++  }
++
++  async function pollCallState() {
++    if (!call || statePollInFlight || callExtras.busy.value) return;
++    const sid = callSid();
++    const generation = statePollGeneration;
++    statePollInFlight = true;
++    let res = null;
++    try {
++      res = await fetchCallStateWithin(sid);
++    } catch {
++      res = null; // a missed poll or a timeout: the next tick asks again
++    } finally {
++      // Only this generation's flag: a stop already cleared it, and a newer
++      // poll's request may be out now.
++      if (generation === statePollGeneration) statePollInFlight = false;
++    }
++    // Dropped: no answer, the call ended or changed, the poll was restarted
++    // or stopped meanwhile, or an agent action is running (its result wins).
++    if (
++      !res ||
++      !call ||
++      callSid() !== sid ||
++      generation !== statePollGeneration ||
++      callExtras.busy.value
++    ) {
++      return;
++    }
++    applyCallState(res);
++  }
++
++  onBeforeUnmount(stopStatePoll);
++
+   onBeforeUnmount(() => {
+     if (heartbeatTimer) window.clearInterval(heartbeatTimer);
+     stopElapsed();

@@ -1,0 +1,365 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] customer pop-up card on a new contact and when a call is accepted
+
+A small card in the corner of the CRM (RFP 3.3.2 / 4.45): customer name,
+mobile (exactly as the backend returns it, so masked without pii.view),
+vehicle number and model when the CRM holds them, the last three
+conversations (channel and date) and the roadside incident count, with Open
+conversation and Dismiss buttons. It hides itself after 20 seconds and only
+one card shows at a time (the newest replaces the old one). With no match it
+says "New customer — no earlier contact found". Service history, and vehicle
+details the CRM does not hold, read "Available once the dealer system is
+connected".
+
+Reads the existing Customer 360 search only (no new route), so data scope,
+PII masking and the customer360.view permission apply unchanged. Triggered by
+a new inbound message on a conversation assigned to the viewer or unassigned
+in one of their inboxes (useProtonInboundAlerts) and by Accept on a call
+(useProtonSoftphone). The inbound trigger shows the card once per
+conversation per browser session, and never for the conversation the agent
+already has open; every accepted call shows one. No search is made without
+a complete phone number. A refused (403), failed or slow lookup shows
+nothing and no error. An answer for an older trigger never replaces the card
+for a newer one.
+
+Switched on per tenant with the customer_popup_card feature (off by default).
+
+---
+diff --git a/app/javascript/dashboard/components/proton/ProtonCustomerPopCard.vue b/app/javascript/dashboard/components/proton/ProtonCustomerPopCard.vue
+new file mode 100644
+index 0000000..5c08426
+--- /dev/null
++++ b/app/javascript/dashboard/components/proton/ProtonCustomerPopCard.vue
+@@ -0,0 +1,94 @@
++<!-- ProtonCustomerPopCard.vue — OUR file. The customer pop-up card (RFP 3.3.2).
++     Pure view: the state, lookup, 20 s auto-hide and one-card-at-a-time rule
++     live in helper/protonCustomerPopCard.js. Every value is rendered as text
++     (never as HTML); the mobile number is shown exactly as returned, so it is
++     already masked when the viewer lacks pii.view. -->
++<script setup>
++import { computed } from 'vue';
++
++const props = defineProps({
++  card: { type: Object, required: true },
++});
++const emit = defineEmits(['dismiss']);
++
++const contact = computed(() => props.card.contact || {});
++const attrs = computed(() => contact.value.custom_attributes || {});
++const vehicleNo = computed(() => attrs.value.vehicle_no || '');
++const vehicleModel = computed(
++  () => attrs.value.vehicle_model || attrs.value.vehicle || ''
++);
++
++const channelOf = conversation => {
++  const raw = (conversation.meta && conversation.meta.channel) || '';
++  return String(raw).replace(/^Channel::/, '') || 'Conversation';
++};
++const dateOf = conversation =>
++  conversation.created_at
++    ? new Date(conversation.created_at * 1000).toLocaleDateString()
++    : '';
++
++const conversationHref = computed(() => {
++  const id = props.card.conversationId;
++  const match = /\/app\/accounts\/(\d+)/.exec(window.location.pathname);
++  return id && match ? `/app/accounts/${match[1]}/conversations/${id}` : '';
++});
++</script>
++
++<template>
++  <div
++    v-if="card.visible"
++    class="fixed z-50 w-80 p-4 text-sm border shadow-lg rounded-xl bottom-4 right-4 border-n-weak bg-n-solid-2 text-n-slate-11"
++    role="dialog"
++    aria-label="Customer"
++  >
++    <template v-if="!card.found">
++      <p class="mb-3 text-n-slate-12">
++        New customer — no earlier contact found
++      </p>
++    </template>
++    <template v-else>
++      <div class="mb-1 font-medium text-n-slate-12">{{ contact.name }}</div>
++      <div v-if="contact.phone_number" class="mb-2">
++        Mobile: {{ contact.phone_number }}
++      </div>
++
++      <div class="mb-1 font-medium text-n-slate-12">Vehicle</div>
++      <div v-if="vehicleNo || vehicleModel" class="mb-2">
++        <div v-if="vehicleNo">Vehicle number: {{ vehicleNo }}</div>
++        <div v-if="vehicleModel">Model: {{ vehicleModel }}</div>
++      </div>
++      <div v-else class="mb-2">Available once the dealer system is connected</div>
++
++      <div class="mb-1 font-medium text-n-slate-12">Service history</div>
++      <div class="mb-2">Available once the dealer system is connected</div>
++
++      <div class="mb-1 font-medium text-n-slate-12">Recent conversations</div>
++      <ul v-if="card.conversations.length" class="mb-2">
++        <li v-for="conversation in card.conversations" :key="conversation.id">
++          {{ channelOf(conversation) }} · {{ dateOf(conversation) }}
++        </li>
++      </ul>
++      <div v-else class="mb-2">No earlier conversations</div>
++
++      <div class="mb-3">Roadside incidents: {{ card.incidentCount }}</div>
++    </template>
++
++    <div class="flex gap-2">
++      <a
++        v-if="conversationHref"
++        :href="conversationHref"
++        class="px-3 py-1.5 text-xs font-medium text-white rounded-lg bg-n-brand hover:opacity-90"
++        @click="emit('dismiss')"
++      >
++        Open conversation
++      </a>
++      <button
++        type="button"
++        class="px-3 py-1.5 text-xs font-medium border rounded-lg border-n-weak text-n-slate-12"
++        @click="emit('dismiss')"
++      >
++        Dismiss
++      </button>
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/composables/useProtonInboundAlerts.js b/app/javascript/dashboard/composables/useProtonInboundAlerts.js
+index 45e0808..8c6fac4 100644
+--- a/app/javascript/dashboard/composables/useProtonInboundAlerts.js
++++ b/app/javascript/dashboard/composables/useProtonInboundAlerts.js
+@@ -24,6 +24,10 @@ import { onScopeDispose, ref, watch } from 'vue';
+ import { useMapGetter, useStore } from 'dashboard/composables/store';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import Auth from 'dashboard/api/auth';
++import {
++  claimPopCardFor,
++  showCustomerPopCard,
++} from 'dashboard/helper/protonCustomerPopCard';
+ import { getMyAlertRules } from 'dashboard/api/protonAlerts';
+ import {
+   DEFAULT_ALERT_RULES,
+@@ -121,6 +125,25 @@ export function useProtonInboundAlerts() {
+     }
+   };
+ 
++  const maybeShowPopCard = conversation => {
++    const me = viewer();
++    const meta = conversation.meta || {};
++    const assignee = meta.assignee;
++    const mine = assignee
++      ? Boolean(me.id) && assignee.id === me.id
++      : !me.inboxIds.length || me.inboxIds.includes(conversation.inbox_id);
++    if (!mine) return;
++    // Once per conversation per browser session, and never for the
++    // conversation the agent already has open (they can see who it is).
++    const open = store.getters.getSelectedChat;
++    if (!claimPopCardFor(conversation.id, open && open.id)) return;
++    const sender = meta.sender || {};
++    showCustomerPopCard({
++      key: sender.phone_number || sender.identifier,
++      conversationId: conversation.id,
++    });
++  };
++
+   // Decide about one message. Returns true only when an alert actually fired.
+   //
+   // The key is claimed BEFORE the modality/scope checks, so "this module has
+@@ -131,6 +154,12 @@ export function useProtonInboundAlerts() {
+     if (!isAlertableCustomerMessage(message)) return false;
+     const key = alertKey(NEW_INBOUND, conversation.id, message.id);
+     if (!claimAlert(seen, key)) return false;
++    // Customer pop-up card (patch 0104): independent of the alert rules --
++    // an agent who muted the toast still wants to know who is writing.
++    // Only for a conversation that is theirs: assigned to them, or unassigned
++    // in one of their inboxes. The helper is itself gated by the
++    // customer_popup_card feature and never searches without a usable phone.
++    maybeShowPopCard(conversation);
+     const rule = rules.value[NEW_INBOUND];
+     const modalities = resolveModalities(rules.value, NEW_INBOUND);
+     if (!modalities.length) return false;
+diff --git a/app/javascript/dashboard/composables/useProtonSoftphone.js b/app/javascript/dashboard/composables/useProtonSoftphone.js
+index d8d334e..67e2561 100644
+--- a/app/javascript/dashboard/composables/useProtonSoftphone.js
++++ b/app/javascript/dashboard/composables/useProtonSoftphone.js
+@@ -25,6 +25,7 @@ import {
+   fetchTransferTargets,
+   transferCall,
+ } from 'dashboard/api/protonVoice';
++import { showCustomerPopCard } from 'dashboard/helper/protonCustomerPopCard';
+ 
+ const callExtras = {
+   canHoldTransfer: ref(false),
+@@ -188,6 +189,13 @@ export function useProtonSoftphone() {
+ 
+   function accept() {
+     call?.accept();
++    // Customer pop-up card (patch 0104): keyed on the caller's number. The
++    // helper makes no request without a usable number and shows nothing on
++    // any failure, so accepting a call can never be affected by it.
++    showCustomerPopCard({
++      key: incoming.value?.from,
++      conversationId: incoming.value?.conversationId,
++    });
+   }
+ 
+   function reject() {
+diff --git a/app/javascript/dashboard/helper/protonCustomerPopCard.js b/app/javascript/dashboard/helper/protonCustomerPopCard.js
+new file mode 100644
+index 0000000..75d7859
+--- /dev/null
++++ b/app/javascript/dashboard/helper/protonCustomerPopCard.js
+@@ -0,0 +1,152 @@
++// protonCustomerPopCard.js — OUR file. State, lookup and mounting for the
++// customer pop-up card (RFP 3.3.2 / 4.45): a small card that appears when a new
++// customer contacts us and when an agent accepts a call.
++//
++// ONE READ PATH. The card calls the existing Customer 360 search
++// (searchCustomer360, the Customer 360 getter in api/protonAdmin.js) and nothing else, so the
++// data scope, PII masking and the customer360.view permission all apply exactly
++// as they do on the Customer 360 page. Nothing is unmasked here: the mobile
++// number is shown exactly as the backend returned it.
++//
++// THE CARD IS A CONVENIENCE, NOT A FEATURE THE AGENT DEPENDS ON. Every failure
++// (no permission -> 403, network error, timeout, a malformed answer) ends in
++// "show nothing". No toast, no error text: an agent who is about to answer a
++// call must not be interrupted by a message about a lookup they never asked for.
++//
++// NEVER SEARCH ON A BAD KEY. usableLookupKey() returns '' for anything that is
++// not a complete phone number, and a '' key makes no request at all. A search on
++// a short or empty string would match someone else's record, which is worse than
++// no card.
++//
++// ONCE PER CONVERSATION (inbound trigger only). A customer who sends five
++// messages gets one card, not five, and none while the agent already has that
++// conversation open: claimPopCardFor() remembers every conversation it has
++// answered for, for the life of the page (a browser session). The softphone
++// Accept trigger does not go through it -- every accepted call shows a card.
++//
++// ONE CARD, NEWEST WINS. Every trigger takes a request token; an answer for an
++// older trigger that arrives after a newer one started is dropped. Without this
++// a slow lookup for the previous caller would replace the card for the call the
++// agent has just accepted.
++import { createApp, h, reactive } from 'vue';
++import { searchCustomer360 } from 'dashboard/api/protonAdmin';
++import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import ProtonCustomerPopCard from 'dashboard/components/proton/ProtonCustomerPopCard.vue';
++
++export const AUTO_HIDE_MS = 20000;
++export const LOOKUP_TIMEOUT_MS = 8000;
++// A phone number shorter than this is partial (or not a phone number at all,
++// e.g. "anonymous" or "client:agent-4"): never look it up.
++export const MIN_DIGITS = 7;
++
++export const popCardState = reactive({
++  visible: false,
++  found: false,
++  contact: null,
++  conversations: [],
++  incidentCount: 0,
++  conversationId: null,
++});
++
++const popCardShownFor = new Set();
++
++// True the first time it is asked about a conversation (show the card), false
++// ever after. The conversation open on screen is claimed too, but returns
++// false: no card for it now, nor when its next message arrives.
++export function claimPopCardFor(conversationId, openConversationId) {
++  if (conversationId == null) return false;
++  const id = String(conversationId);
++  if (popCardShownFor.has(id)) return false;
++  popCardShownFor.add(id);
++  return openConversationId == null || String(openConversationId) !== id;
++}
++
++let requestToken = 0;
++let hideTimer = null;
++let mounted = false;
++
++// Returns the string to search on, or '' when there is no usable key.
++export function usableLookupKey(raw) {
++  const text = String(raw == null ? '' : raw).trim();
++  if (!text) return '';
++  const digits = text.replace(/\D/g, '');
++  if (digits.length < MIN_DIGITS) return '';
++  // Letters mixed into a "number" mean it is an identifier, not a phone.
++  if (/[A-Za-z]/.test(text)) return '';
++  return text.startsWith('+') ? `+${digits}` : digits;
++}
++
++export function dismissCustomerPopCard() {
++  if (hideTimer) clearTimeout(hideTimer);
++  hideTimer = null;
++  popCardState.visible = false;
++}
++
++function ensureMounted() {
++  if (mounted || typeof document === 'undefined') return;
++  mounted = true;
++  const host = document.createElement('div');
++  host.id = 'proton-customer-pop-card';
++  document.body.appendChild(host);
++  createApp({
++    render: () =>
++      h(ProtonCustomerPopCard, {
++        card: popCardState,
++        onDismiss: dismissCustomerPopCard,
++      }),
++  }).mount(host);
++}
++
++function timeoutAfter(ms) {
++  return new Promise((_resolve, reject) => {
++    setTimeout(() => reject(new Error('timeout')), ms);
++  });
++}
++
++function newestThree(conversations) {
++  return conversations
++    .filter(c => c && c.id)
++    .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
++    .slice(0, 3);
++}
++
++// `key`: the customer's phone number from the alert or the call.
++// `conversationId`: the conversation "Open conversation" should go to.
++export async function showCustomerPopCard({ key, conversationId } = {}) {
++  const { hasFeature } = useCustomFeatures();
++  if (!hasFeature('customer_popup_card')) return;
++  const q = usableLookupKey(key);
++  if (!q) return;
++  requestToken += 1;
++  const token = requestToken;
++  let data;
++  try {
++    data = await Promise.race([
++      searchCustomer360(q),
++      timeoutAfter(LOOKUP_TIMEOUT_MS),
++    ]);
++  } catch (_e) {
++    // 403 (no customer360.view), network failure or timeout: no card.
++    return;
++  }
++  if (token !== requestToken) return;
++  const contact = (data && data.contact) || null;
++  const conversations = Array.isArray(data && data.conversations)
++    ? data.conversations
++    : [];
++  const incidents = Array.isArray(data && data.rsa_incidents)
++    ? data.rsa_incidents
++    : [];
++  popCardState.found = Boolean(contact) || conversations.length > 0;
++  popCardState.contact = contact;
++  popCardState.conversations = newestThree(conversations);
++  popCardState.incidentCount = incidents.length;
++  popCardState.conversationId =
++    conversationId ||
++    (popCardState.conversations[0] && popCardState.conversations[0].id) ||
++    null;
++  popCardState.visible = true;
++  ensureMounted();
++  if (hideTimer) clearTimeout(hideTimer);
++  hideTimer = setTimeout(dismissCustomerPopCard, AUTO_HIDE_MS);
++}

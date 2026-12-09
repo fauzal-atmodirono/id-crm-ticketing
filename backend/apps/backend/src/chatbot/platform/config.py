@@ -196,6 +196,22 @@ class Settings(BaseSettings):
     call_abandon_enabled: bool = False
     call_abandon_database_url: str = ""
 
+    # RFP 4.63/4.66 + B-IVR-09 call queue (data half): one row per caller put
+    # into the queue, hang-up tracking via a Twilio status callback, and a
+    # `queue` block on /metrics/callcenter. Default off. Empty database URL
+    # reuses call_abandon_database_url. Fail-open.
+    phone_queue_enabled: bool = False
+    phone_queue_database_url: str = ""
+    phone_queue_hold_seconds: int = 20
+    phone_queue_max_wait_seconds: int = 180
+    phone_queue_answer_target_seconds: int = 20
+    # The queue's own hold clip, played once per lap after the busy prompt.
+    # Should be a short clip, about phone_queue_hold_seconds long, because
+    # Twilio plays the whole file before agents are re-rung. Empty = busy
+    # prompt then <Pause> for phone_queue_hold_seconds. Deliberately NOT
+    # phone_hold_media_url (the agent-hold music, a long track).
+    phone_queue_hold_media_url: str = ""
+
     # --- DMS/TSP integration shell (Package F) ---
     # Wires MockDmsClient into Customer 360's optional `dms` block. Phase 1
     # ships no real DMS adapter, so this is the ONLY thing that can put data
@@ -238,6 +254,12 @@ class Settings(BaseSettings):
     # API key that guards write access to the /routing/priorities endpoints.
     # An empty value 401s every write (no unauthenticated mutation).
     routing_admin_api_key: str = ""
+    # Off = pick_agent and the phone fan-out consider any online agent. On =
+    # only agents who can open the conversation's inbox (members or
+    # administrators) are candidates.
+    routing_inbox_membership_enabled: bool = False
+    # How long an inbox's member list is cached. Inert while the flag is off.
+    routing_inbox_members_cache_seconds: int = 60
     # Per-agent round-robin ticket cap: max currently-open conversations an
     # agent may hold before pick_agent skips them. 0 = unlimited (today's
     # behavior, no cap enforced).
@@ -589,13 +611,23 @@ class Settings(BaseSettings):
     # Copy the finished recording and its transcript to a bucket the TENANT
     # owns. Twilio is otherwise the only copy, which puts residency in
     # Twilio's region, makes PHONE_RECORDING_RETENTION_DAYS unenforceable
-    # (no delete adapter exists), and bills storage forever. Layout is
-    # <prefix>/<YYYY-MM-DD>/<CallSid>.<mp3|txt> -- date-partitioned so a GCS
-    # lifecycle rule can make retention real.
+    # (no delete adapter exists), and bills storage forever unless
+    # phone_recording_twilio_delete_enabled (below) removes Twilio's copy.
+    # Layout is <prefix>/<YYYY-MM-DD>/<CallSid>.<mp3|txt> -- date-partitioned
+    # so a GCS lifecycle rule can make retention real.
     phone_recording_archive_enabled: bool = False
     phone_recording_archive_bucket: str = ""
     phone_recording_archive_prefix: str = "proton-crm/call-recording"
     phone_recording_archive_format: str = "mp3"  # mp3 | wav
+    # Delete Twilio's copy of a recording once the archive above holds it, so
+    # Twilio stops billing monthly storage on a duplicate (Twilio's one-time
+    # per-minute recording charge is unaffected). ONLY after the archived
+    # object is read back with the downloaded size and this recording's SID
+    # in its metadata -- any doubt keeps the Twilio copy, because deleting is
+    # irreversible. Does nothing unless the archive is on. The backfill for
+    # recordings already on Twilio is a separate, explicit operator command:
+    # python -m chatbot.features.chat.phone.twilio_recording_cleanup [--apply]
+    phone_recording_twilio_delete_enabled: bool = False
     # Browser-softphone access tokens (Twilio Voice grant)
     twilio_api_key_sid: str = ""
     twilio_api_key_secret: str = ""
@@ -670,6 +702,14 @@ class Settings(BaseSettings):
     # The call moves into a Twilio Conference only when an agent first presses
     # Hold or Transfer -- see features/chat/phone/hold_transfer.py.
     phone_hold_transfer_enabled: bool = False
+    # L1 -> L2 team transfer: an agent on a live call can ring a whole Chatwoot
+    # team (e.g. "L2 Support"). Default off -> every response and side effect
+    # is unchanged. DEPENDS ON phone_hold_transfer_enabled (validator below).
+    phone_team_transfer_enabled: bool = False
+    # Label stamped on a conversation when nobody on the chosen team answers
+    # (a callback is owed). Must NOT be "escalate": that label triggers the
+    # email escalation flow (validator below).
+    phone_l2_callback_label: str = "l2_callback"
     # What the caller hears on hold, looped. Placeholder: a Twilio-hosted
     # public hold track until Proton supplies its own recording (an https
     # mp3/wav Twilio can fetch). Blank = silence.
@@ -819,6 +859,13 @@ class Settings(BaseSettings):
     # their Content-Length before the body is transferred; the rest are dropped
     # whole, video first and voice notes last (see assist/media_registry.py).
     assist_media_max_bytes: int = 14 * 1024 * 1024
+    # When True, POST /assist/describe-media is mounted: the agent service
+    # calls it to post one private note under each customer voice note, photo,
+    # video or PDF (transcript / English / likely issue / follow-up questions).
+    # Off = the route does not exist. Independent of
+    # `assist_media_understanding_enabled`; reuses `assist_media_max_bytes` as
+    # the per-attachment size ceiling.
+    assist_media_describe_enabled: bool = False
 
     # --- Ask Copilot (multi-turn agent) ------------------------------------
     # Model for the copilot tool-calling loop; defaults to the assist model.
@@ -1129,6 +1176,12 @@ class Settings(BaseSettings):
     # here: a chart built on a half-filled column that does not say so invites
     # precisely the wrong conclusion.
     report_coverage_disclosure: bool = True
+    # Twilio content SIDs for approved WhatsApp templates, as a JSON object keyed
+    # pic_alert / dealer_alert / sla_alert / agent_unavailable_alert. Empty (or
+    # malformed) keeps today's free-text alerts. See deploy/twilio/whatsapp-templates.md.
+    whatsapp_template_sids_json: str = ""
+    # Public https base of the CRM, used for the case link in WhatsApp alerts.
+    crm_public_url: str = ""
     escalation_level2_whatsapp: str = ""  # E.164, e.g. "+60112345678"
     escalation_tier2_hours: float = 4.0  # hours after first breach before level-2 alert
 
@@ -1512,9 +1565,15 @@ class Settings(BaseSettings):
     # IVR menu calls after the category choice. On -> outside the SOP office
     # hours (phone_ivr_* below) a non-RSA caller hears the bilingual
     # after-hours message (then voicemail, if phone_voicemail_ingest_enabled).
-    # Only reachable with phone_dtmf_menu_enabled: without the menu the call
-    # cannot be told apart from an RSA call, so the AI bridge keeps taking
-    # every call 24/7 exactly as today.
+    # Task 4: also on the AI path (menu off), together with
+    # phone_voicemail_ingest_enabled and the call queue (phone_queue_enabled):
+    # when a handoff finds nobody / rings out and the tenant's Chatwoot inbox
+    # working hours say closed, a non-urgent caller hears the after-hours
+    # message and leaves a voicemail instead of joining the queue. Urgent
+    # (breakdown/safety) callers -- from the dial-status branch and the AI
+    # bridge alike -- still join the queue as urgent visits at night while
+    # phone_rsa_after_hours_bypass is on, and the queue's max-wait ending
+    # dials phone_ivr_rsa_number. Hours lookup failure -> in hours.
     phone_after_hours_enabled: bool = False
     # DEFAULT ON -- the only default-on flag in this programme, and deliberately
     # so. §8.1.6 requires roadside assistance 24/7, so when the after-hours path
@@ -1531,7 +1590,9 @@ class Settings(BaseSettings):
     # it into a Chatwoot conversation on the phone inbox with the recording
     # link, tagged `voicemail` (voicemail_ingest.py::ingest_voicemail). The
     # transcript is added when phone_recording_transcription_enabled is on.
-    # Only reachable with phone_dtmf_menu_enabled.
+    # Task 4: with the menu off, on -> only `/voice/phone/ivr/voicemail` is
+    # registered, used by the AI path's after-hours message (with
+    # phone_after_hours_enabled) and the call queue's max-wait voicemail.
     phone_voicemail_ingest_enabled: bool = False
     # **DOES NOT CURRENTLY GATE ANYTHING.** Task 6 (per-utterance transcript
     # flush when a human agent is on the call, vs today's fifteen-second cadence
@@ -1750,6 +1811,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 "PHONE_HOLD_TRANSFER_ENABLED requires PHONE_AGENT_SOFTPHONE_ENABLED=true: "
                 "hold and transfer act on a call an agent answered in the softphone."
+            )
+        if self.phone_l2_callback_label.strip().lower() == "escalate":
+            raise ValueError(
+                "PHONE_L2_CALLBACK_LABEL must not be 'escalate': that label triggers "
+                "the email escalation flow."
+            )
+        if self.phone_team_transfer_enabled and not self.phone_hold_transfer_enabled:
+            raise ValueError(
+                "PHONE_TEAM_TRANSFER_ENABLED requires PHONE_HOLD_TRANSFER_ENABLED=true: "
+                "team transfer extends the hold/transfer controls."
             )
         if self.phone_agent_softphone_enabled and not self.phone_handoff_enabled:
             raise ValueError(

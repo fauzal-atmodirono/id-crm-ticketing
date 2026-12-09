@@ -635,3 +635,40 @@ def test_recording_status_webhook_is_idempotent_on_retry() -> None:
         ("T-1", "RE1", "42", "https://api.twilio.com/2010-04-01/Accounts/AC1/Recordings/RE1"),
         ("T-1", "RE1", "42", "https://api.twilio.com/2010-04-01/Accounts/AC1/Recordings/RE1"),
     ]  # identical both times -- no divergent/duplicated state
+
+
+def test_recording_status_webhook_passes_recording_sid_to_processing(monkeypatch) -> None:
+    """Task 17: the archive stamps, and the Twilio-copy delete checks, the
+    exact recording SID Twilio reported -- not one re-derived later."""
+    from unittest.mock import AsyncMock
+
+    from chatbot.features.chat import router as chat_router
+
+    processed = AsyncMock(return_value=True)
+    monkeypatch.setattr(chat_router, "process_recording", processed)
+    settings = Settings(
+        _env_file=None,
+        phone_transcript_live_enabled=True,
+        phone_recording_enabled=True,
+        phone_recording_archive_enabled=True,
+        phone_recording_archive_bucket="bucket-x",
+        twilio_auth_token="test_token",
+        twilio_account_sid="AC1",
+    )
+    client, _log, _ = _client(_FakeLog(), settings=settings)
+    sid = "RE" + "d" * 32
+    params = {
+        "CallSid": "CA1",
+        "RecordingSid": sid,
+        "RecordingStatus": "completed",
+        "RecordingDuration": "42",
+        "RecordingUrl": f"https://api.twilio.com/2010-04-01/Accounts/AC1/Recordings/{sid}",
+    }
+    url = "http://testserver/webhooks/phone/recording-status"
+    client.post(
+        "/webhooks/phone/recording-status",
+        data=params,
+        headers={"X-Twilio-Signature": _sign("test_token", url, params)},
+    )
+    processed.assert_awaited_once()
+    assert processed.await_args.kwargs["recording_sid"] == sid

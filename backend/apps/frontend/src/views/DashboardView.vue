@@ -49,39 +49,49 @@ const bounceRate = (row: { channel: string }) =>
     <header class="bar">
       <h2>Bot Metrics</h2>
       <div class="actions">
-        <ChannelFilter v-model="store.selectedChannel" :channels="store.channels" />
+        <ChannelFilter
+          v-if="!store.crmOnly"
+          v-model="store.selectedChannel"
+          :channels="store.channels"
+        />
         <button :disabled="store.loading" @click="store.load()">
           {{ store.loading ? 'Loading…' : 'Refresh' }}
         </button>
       </div>
     </header>
 
-    <p v-if="store.error" class="error">{{ store.error }}</p>
-
-    <div class="kpis">
-      <MetricCard label="Total conversations" :value="String(totalConvos)" />
-      <MetricCard label="Bot-resolved" :value="botPct" />
-      <MetricCard label="CSAT (avg /5)" :value="csatAvg" />
-      <MetricCard label="NPS" :value="npsScore" />
+    <div v-if="store.crmOnly" class="notice">
+      <p>{{ store.error }}</p>
+      <a href="/app" target="_blank" rel="noopener">Open the CRM</a>
     </div>
+    <p v-else-if="store.error" class="error">{{ store.error }}</p>
 
-    <VolumeChart :rows="m.volume" />
-
-    <div class="grid-2">
-      <ResolutionChart :rows="m.resolution" />
-      <div class="stack">
-        <CsatGauge :rows="m.csat" />
-        <NpsTile :rows="m.nps" />
+    <template v-if="!store.crmOnly">
+      <div class="kpis">
+        <MetricCard label="Total conversations" :value="String(totalConvos)" />
+        <MetricCard label="Bot-resolved" :value="botPct" />
+        <MetricCard label="CSAT (avg /5)" :value="csatAvg" />
+        <MetricCard label="NPS" :value="npsScore" />
       </div>
-    </div>
 
-    <div class="grid-3">
-      <SpeedChart :rows="m.speed" />
-      <RateChart title="Fallback Rate" :rows="m.fallback" :rate="fallbackRate" />
-      <RateChart title="Bounce Rate" :rows="m.bounce" :rate="bounceRate" />
-    </div>
+      <VolumeChart :rows="m.volume" />
 
-    <QualityChart :rows="m.quality" />
+      <div class="grid-2">
+        <ResolutionChart :rows="m.resolution" />
+        <div class="stack">
+          <CsatGauge :rows="m.csat" />
+          <NpsTile :rows="m.nps" />
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <SpeedChart :rows="m.speed" />
+        <RateChart title="Fallback Rate" :rows="m.fallback" :rate="fallbackRate" />
+        <RateChart title="Bounce Rate" :rows="m.bounce" :rate="bounceRate" />
+      </div>
+
+      <QualityChart :rows="m.quality" />
+    </template>
   </section>
 </template>
 
@@ -106,6 +116,17 @@ const bounceRate = (row: { channel: string }) =>
   cursor: pointer;
 }
 .error { color: var(--danger); margin: 0; }
+.notice {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  padding: var(--space-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  align-items: flex-start;
+}
+.notice p { margin: 0; color: var(--text); }
 .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--space-md); }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-md); }
 .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-md); }

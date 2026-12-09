@@ -6,6 +6,8 @@ from typing import Any
 
 import structlog
 
+_HTTP_CLIENT_LOGGERS = ("httpcore", "hpack", "urllib3")
+
 
 def configure_logging(debug: bool = True) -> None:
     """Configures structured logging using structlog.
@@ -20,6 +22,13 @@ def configure_logging(debug: bool = True) -> None:
         stream=sys.stderr,
         level=root_log_level,
     )
+    # HTTP client internals stay at WARNING whatever `debug` is: at DEBUG,
+    # httpcore logs every request's and response's headers, so Chatwoot
+    # access tokens, bearer tokens and session cookies reached the container
+    # log in plain text on proton (which runs with debug on). Our own loggers
+    # keep the root level.
+    for name in _HTTP_CLIENT_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
     # Structlog processors
     shared_processors = [

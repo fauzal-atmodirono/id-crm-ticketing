@@ -312,7 +312,7 @@ def test_pdf_escapes_markup_in_values() -> None:
 
 def test_oversize_attachment_is_skipped_with_a_note(monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(sch_mod, "render_weekly_xlsx", lambda _r: b"x" * (21 * 1024 * 1024))
+    monkeypatch.setattr(sch_mod, "render_weekly_xlsx", lambda _r, **_k: b"x" * (21 * 1024 * 1024))
     email = MockEmailReport()
     run_weekly_report_job(
         Settings(weekly_report_email_recipients="a@x.com"), MockMetricsQuery(), email, today=date(2026, 11, 9)
@@ -341,3 +341,132 @@ def test_weekly_xlsx_neutralises_formula_cells() -> None:
         if isinstance(c.value, str) and "calc" in c.value
     ]
     assert cells == ["'=cmd|' /C calc'!A0"]
+
+
+# ---- FIX-79 (REP-012): tz-aware datetimes in the Excel export -----------------
+#
+# BigQuery returns TIMESTAMP columns (v_case_aging.created_at,
+# v_case_lifecycle.*_at) as tz-aware UTC datetimes. openpyxl refuses those at
+# save time ("Excel does not support timezones in datetimes"), so the Weekly
+# Report xlsx download answered 500 and the scheduled email (which renders the
+# xlsx before sending anything) was silently dropped.
+
+from datetime import timedelta, timezone  # noqa: E402
+
+from chatbot.features.metrics.query_port import (  # noqa: E402
+    CaseAgingMetrics,
+    CaseAgingRow,
+    CaseLifecycleRow,
+    LifecycleMetrics,
+    StateTrendRow,
+)
+
+_CREATED = datetime(2026, 11, 3, 18, 30, tzinfo=UTC)  # 02:30 on 4 Nov in KL
+
+
+class _TzAwareQuery(MockMetricsQuery):
+    """The shape the BigQuery adapter really returns: aware datetimes in
+    row-per-case blocks of two different sections."""
+
+    async def fetch_case_aging(self, *a: Any, **k: Any) -> Any:
+        m = CaseAgingMetrics(
+            cases=[
+                CaseAgingRow(
+                    "CONV099", "Complaint", "Sales", "Dealer KL", "Ali", "open",
+                    created_at=_CREATED, age_days=4.0, bucket_label="4-6 days",
+                    day=date(2026, 11, 3),
+                )
+            ]
+        )
+        m.attach_scopes({"cases": BlockScope("ok", None, None)})
+        return m
+
+    async def fetch_lifecycle(self, *a: Any, **k: Any) -> Any:
+        m = LifecycleMetrics(
+            cases=[
+                CaseLifecycleRow(
+                    "CONV001", "whatsapp", "Sales", "Aftersales", "Dealer KL", "resolved",
+                    created_at=_CREATED,
+                    # a non-UTC offset too: conversion must use the instant
+                    first_response_at=datetime(
+                        2026, 11, 4, 3, 0, tzinfo=timezone(timedelta(hours=8))
+                    ),
+                    resolved_at=None,
+                    first_response_minutes=30, resolution_minutes=None, reopen_count=0,
+                )
+            ],
+            state_trend=[StateTrendRow("2026-11", "resolved", "Sales", 1)],
+        )
+        m.attach_scopes({"cases": BlockScope("ok", None, None), "state_trend": BlockScope("ok", None, None)})
+        return m
+
+
+def _tz_report() -> Any:
+    return asyncio.run(fetch_weekly_report(_TzAwareQuery(), last_full_week(date(2026, 11, 11))))
+
+
+def _sheet_rows(data: bytes, sheet: str) -> list[dict[str, Any]]:
+    ws = load_workbook(io.BytesIO(data))[sheet]
+    rows = [[c.value for c in r] for r in ws.iter_rows()]
+    header = rows[1]  # row 0 is the scope line
+    return [dict(zip(header, r, strict=False)) for r in rows[2:]]
+
+
+def test_weekly_xlsx_renders_tz_aware_datetimes_as_naive_report_time() -> None:
+    data = render_weekly_xlsx(_tz_report())  # raised TypeError before FIX-79
+    aging = _sheet_rows(data, "case_aging.cases")
+    assert aging[0]["created_at"] == datetime(2026, 11, 3, 18, 30)  # UTC default, naive
+    life = _sheet_rows(data, "lifecycle.cases")
+    assert life[0]["created_at"] == datetime(2026, 11, 3, 18, 30)
+    assert life[0]["first_response_at"] == datetime(2026, 11, 3, 19, 0)  # +08:00 -> UTC
+    assert life[0]["resolved_at"] is None
+
+
+def test_weekly_xlsx_converts_to_the_reporting_timezone() -> None:
+    data = render_weekly_xlsx(_tz_report(), tz_name="Asia/Kuala_Lumpur")
+    aging = _sheet_rows(data, "case_aging.cases")
+    assert aging[0]["created_at"] == datetime(2026, 11, 4, 2, 30)
+    life = _sheet_rows(data, "lifecycle.cases")
+    assert life[0]["first_response_at"] == datetime(2026, 11, 4, 3, 0)
+    # The workbook says which clock its times are on, since Excel cells can't.
+    summary = [[c.value for c in r] for r in load_workbook(io.BytesIO(data))["summary"].iter_rows()]
+    assert summary[1][:2] == ["Times in", "Asia/Kuala_Lumpur"]
+
+
+def test_weekly_xlsx_unknown_timezone_falls_back_to_utc() -> None:
+    data = render_weekly_xlsx(_tz_report(), tz_name="Mars/Olympus")
+    assert _sheet_rows(data, "case_aging.cases")[0]["created_at"] == datetime(2026, 11, 3, 18, 30)
+
+
+def test_weekly_pdf_still_renders_tz_aware_datetimes_unchanged() -> None:
+    text = _pdf_text(render_weekly_pdf(_tz_report()))
+    # Narrow PDF cells wrap the value across lines; compare without whitespace.
+    squashed = "".join(text.split())
+    assert "".join(str(_CREATED).split()) in squashed  # "2026-11-03 18:30:00+00:00", as before
+
+
+def test_weekly_export_route_xlsx_with_tz_aware_rows_is_200() -> None:
+    class S:
+        metrics_api_key = "secret"
+        reporting_timezone = "Asia/Kuala_Lumpur"
+
+    app = FastAPI()
+    app.include_router(build_metrics_export_router(_TzAwareQuery(), S()))  # type: ignore[arg-type]
+    r = TestClient(app).get(
+        "/metrics/weekly-report/export?format=xlsx&from=2026-11-02&to=2026-11-08",
+        headers={"x-api-key": "secret"},
+    )
+    assert r.status_code == 200 and r.content[:2] == b"PK"
+    assert _sheet_rows(r.content, "case_aging.cases")[0]["created_at"] == datetime(2026, 11, 4, 2, 30)
+
+
+def test_scheduled_email_with_tz_aware_rows_still_sends_both_files() -> None:
+    email = MockEmailReport()
+    s = Settings(
+        weekly_report_email_recipients="mgmt@x.com", reporting_timezone="Asia/Kuala_Lumpur"
+    )
+    run_weekly_report_job(s, _TzAwareQuery(), email, today=date(2026, 11, 9))
+    assert len(email.sent) == 1
+    att = {a[0]: a[1] for a in email.sent[0]["attachments"]}
+    xlsx = att["weekly-report-2026-11-02_2026-11-08.xlsx"]
+    assert _sheet_rows(xlsx, "case_aging.cases")[0]["created_at"] == datetime(2026, 11, 4, 2, 30)

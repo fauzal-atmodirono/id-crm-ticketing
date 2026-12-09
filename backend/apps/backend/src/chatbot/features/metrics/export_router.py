@@ -123,7 +123,9 @@ def build_metrics_export_router(port: MetricsQueryPort, settings: Settings) -> A
                 headers={"Content-Disposition": f"attachment; filename={stem}.pdf"},
             )
         return Response(
-            content=render_weekly_xlsx(report),
+            content=render_weekly_xlsx(
+                report, tz_name=getattr(settings, "reporting_timezone", "UTC")
+            ),
             media_type=_XLSX,
             headers={"Content-Disposition": f"attachment; filename={stem}.xlsx"},
         )

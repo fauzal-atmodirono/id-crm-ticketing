@@ -23,7 +23,7 @@ from __future__ import annotations
 import io
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any, cast
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
@@ -86,6 +86,15 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def _zone(tz_name: str) -> Any:
+    """`tz_name` as a tzinfo; unknown names fall back to UTC rather than
+    raising inside a scheduled job or a download."""
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return UTC
+
+
 def local_today(tz_name: str) -> date:
     """Today's date in the reporting calendar (REPORTING_TIMEZONE).
 
@@ -94,11 +103,7 @@ def local_today(tz_name: str) -> date:
     would send the week before the one management expects. Unknown zone names
     fall back to UTC rather than raising inside a scheduled job.
     """
-    try:
-        tz: Any = ZoneInfo(tz_name)
-    except Exception:
-        tz = UTC
-    return _utcnow().astimezone(tz).date()
+    return _utcnow().astimezone(_zone(tz_name)).date()
 
 
 def block_scope_labels(data: Any) -> dict[str, str]:
@@ -206,11 +211,42 @@ def render_weekly_pdf(report: WeeklyReport) -> bytes:
     return buf.getvalue()
 
 
-def render_weekly_xlsx(report: WeeklyReport) -> bytes:
+def _xlsx_value(value: Any, tz: Any) -> Any:
+    """One cell value, made safe for openpyxl and for the person opening it.
+
+    FIX-79 (REP-012): BigQuery hands TIMESTAMP columns back as tz-aware UTC
+    datetimes (v_case_aging.created_at, v_case_lifecycle.*_at). openpyxl
+    refuses any aware datetime/time at save time -- "Excel does not support
+    timezones in datetimes" -- so one such cell anywhere in the workbook made
+    the download a 500 and silently killed the scheduled email (which renders
+    the xlsx before sending either file). Excel cells cannot carry a zone, so
+    aware values are written as naive wall-clock time in the reporting
+    timezone (the same calendar the report's week is cut on); the summary
+    sheet names that zone. Naive values are passed through untouched. Applied
+    per cell, so every block of every section is covered, including ones
+    added later.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is not None and value.utcoffset() is not None:
+            return value.astimezone(tz).replace(tzinfo=None)
+        return value
+    if isinstance(value, time) and value.tzinfo is not None:
+        # A bare time has no date to convert on; anchor it to a fixed day.
+        anchored = datetime.combine(date(2000, 1, 1), value).astimezone(tz)
+        return anchored.time()
+    return spreadsheet_safe(value)
+
+
+def render_weekly_xlsx(report: WeeklyReport, *, tz_name: str = "UTC") -> bytes:
+    """The bundle as a workbook. `tz_name` (REPORTING_TIMEZONE) is the clock
+    timestamps are written on; see `_xlsx_value`. The PDF keeps printing the
+    values as they come (str(), offset included) -- unchanged by FIX-79."""
+    tz = _zone(tz_name)
     wb = Workbook()
     summary = wb.active
     summary.title = "summary"
     summary.append(["Weekly Report", _period_label(report.period)])
+    summary.append(["Times in", tz_name if tz is not UTC else "UTC"])
     summary.append(["section", "block", "scope", "status"])
     for sec in report.sections:
         if sec.data is None:
@@ -228,7 +264,7 @@ def render_weekly_xlsx(report: WeeklyReport) -> bytes:
                 names = _exportable_field_names(rows)
                 ws.append(names)
                 for r in rows:
-                    ws.append([spreadsheet_safe(getattr(cast(Any, r), n)) for n in names])
+                    ws.append([_xlsx_value(getattr(cast(Any, r), n), tz) for n in names])
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()

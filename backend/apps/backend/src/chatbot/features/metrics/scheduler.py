@@ -169,7 +169,11 @@ def run_weekly_report_job(
         stem = f"weekly-report-{period.start.isoformat()}_{period.end.isoformat()}"
         candidates = [
             (f"{stem}.pdf", render_weekly_pdf(report), "application/pdf"),
-            (f"{stem}.xlsx", render_weekly_xlsx(report), _XLSX_MIME),
+            (
+                f"{stem}.xlsx",
+                render_weekly_xlsx(report, tz_name=settings.reporting_timezone),
+                _XLSX_MIME,
+            ),
         ]
         attachments = [a for a in candidates if len(a[1]) <= _MAX_ATTACHMENT_BYTES]
         body = "Attached: the weekly report (PDF and Excel) for the week above."

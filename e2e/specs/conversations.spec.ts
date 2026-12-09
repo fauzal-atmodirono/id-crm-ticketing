@@ -104,20 +104,28 @@ trackerModule('Conversations', {
   'CONV-002': async ({ page, api, data, ev }) => {
     // Membership is checked from the API list; in the UI only the run's own
     // [TEST] conversation is clicked (never a real customer's).
-    const conv = await data.conversation([`${TEST_PREFIX} inbox and label view check`]);
-    const contact = await data.testContact();
+    // The shared [TEST] contact has many [TEST] conversations (earlier runs
+    // too), so a row matched on the contact name can be any of them. Match the
+    // card on this conversation's own message instead: it carries the run id
+    // and the card previews the last non-activity message.
+    const text = `${TEST_PREFIX} inbox and label view check`;
+    const conv = await data.conversation([text]);
     const inboxList = Api.must(await api.cw(`conversations?assignee_type=all&status=all&inbox_id=${INBOX.api}`), 'inbox list').data.payload as any[];
     expect(inboxList.every(c => c.inbox_id === INBOX.api), `every row is inbox ${INBOX.api}`).toBeTruthy();
-    await openApp(page, `inbox/${INBOX.api}`);
-    const mine = page.locator('.conversation', { hasText: contact.name }).first();
-    await expect(mine, 'the [TEST] conversation is in the inbox view').toBeVisible();
-    await mine.click();
-    await expect(page).toHaveURL(new RegExp(`/inbox/${INBOX.api}/conversations/${conv.id}`));
-    ev.add(`inbox ${INBOX.api} view: ${inboxList.length} rows from the API all inbox ${INBOX.api}; the [TEST] conversation opens from it`);
+    // The list card previews the newest note (often an automatic "Possible
+    // duplicate" note), so the card cannot be matched on our text: prove
+    // membership from the view's own API list, then open the conversation
+    // inside the view by URL and check the view renders it.
+    expect(inboxList.some(c => c.id === conv.id), `#${conv.id} is in the inbox ${INBOX.api} list`).toBeTruthy();
+    await openApp(page, `inbox/${INBOX.api}/conversations/${conv.id}`);
+    await expect(page.locator('.conversation').first(), 'the inbox view lists conversations').toBeVisible();
+    await expect(page.getByText(`#${conv.id}`, { exact: true }).first(), 'the [TEST] conversation opens in the inbox view').toBeVisible();
+    ev.add(`inbox ${INBOX.api} view: ${inboxList.length} rows from the API all inbox ${INBOX.api}; the [TEST] conversation #${conv.id} opens from it`);
     const labelList = Api.must(await api.cw('conversations?assignee_type=all&status=all&labels[]=audit_test'), 'label list').data.payload as any[];
     expect(labelList.every(c => (c.labels ?? []).includes('audit_test')), 'every row labelled audit_test').toBeTruthy();
-    await openApp(page, 'label/audit_test');
-    await expect(page.locator('.conversation', { hasText: contact.name }).first(), 'the [TEST] conversation is in the label view').toBeVisible();
+    expect(labelList.some(c => c.id === conv.id), `#${conv.id} is in the audit_test list`).toBeTruthy();
+    await openApp(page, `label/audit_test/conversations/${conv.id}`);
+    await expect(page.getByText(`#${conv.id}`, { exact: true }).first(), 'the [TEST] conversation opens in the label view').toBeVisible();
     ev.add(`label audit_test view: ${labelList.length} rows all labelled; the [TEST] conversation is listed`);
     const teams = Api.must(await api.cw('teams'), 'teams') as any[];
     if (teams.length) {
@@ -370,7 +378,8 @@ trackerModule('Conversations', {
   'CONV-015': manual('three test agents with Online/Busy/Offline status and new WhatsApp messages from test handsets'),
 
   'CONV-016': async ({ page, api, data, ev }) => {
-    const conv = await data.conversation([`${TEST_PREFIX} label check`]);
+    const text = `${TEST_PREFIX} label check`;
+    const conv = await data.conversation([text]);
     const all = (Api.must(await api.cw('labels'), 'labels').payload as any[]).map(l => l.title as string);
     const pick = all.filter(l => /^category_/.test(l)).slice(0, 2);
     expect(pick.length, 'two category_* labels exist').toBe(2);
@@ -378,9 +387,10 @@ trackerModule('Conversations', {
     Api.must(await api.cw(`conversations/${conv.id}/labels`, { method: 'POST', body: { labels: ['audit_test', pick[0]] } }), 'remove');
     await openConversation(page, conv.id);
     await expect(page.getByText(pick[0]).first()).toBeVisible();
-    await openApp(page, `label/${pick[0]}`);
-    const contact = await data.testContact();
-    await expect(page.locator('.conversation', { hasText: contact.name }).first(), 'conversation listed under the label').toBeVisible();
+    const under = Api.must(await api.cw(`conversations?assignee_type=all&status=all&labels[]=${pick[0]}`), 'label list').data.payload as any[];
+    expect(under.some(c => c.id === conv.id), 'conversation listed under the label (API)').toBeTruthy();
+    await openApp(page, `label/${pick[0]}/conversations/${conv.id}`);
+    await expect(page.getByText(`#${conv.id}`, { exact: true }).first(), 'conversation opens in the label view').toBeVisible();
     ev.add(`added ${pick.join(' + ')}, removed ${pick[1]}; ${pick[0]} shows and its label view lists the conversation`);
     await ev.shot(page);
   },

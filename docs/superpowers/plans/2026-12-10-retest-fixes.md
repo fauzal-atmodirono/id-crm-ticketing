@@ -22,10 +22,6 @@ Each fix group is built test-first in its own worktree off dev-yuda `06d44f84`. 
 - **Hold until after the showcase:** anything touching the phone, presence, taxonomy cascade, RBAC gating or the Chatwoot image. These are ready to deploy, with scripts.
 - **Every deploy:** a patch on the running image, plus a backup and a `--rollback`, as in `scripts/ops/proton_deploy_*_2026-12-09.sh`.
 
-## Result
-
-See the bottom of this file, filled in when the run ends.
-
 ## Result (10 Dec, about 03:00 MYT)
 
 | Item | Outcome | On proton |
@@ -45,7 +41,7 @@ Deployed as two backend image layers, each with a rollback:
 - `NAME=retest-batch1` (FIX-79/80/82 + logging)
 - `NAME=retest-batch2` (FIX-83/84 API + FIX-76 sync code)
 
-Rollback for either: `sudo NAME=<name> bash /tmp/proton_deploy_backend_patch.sh --rollback`. Backups are under `/backups/predeploy-backend-<name>`.
+Rollback for either: `sudo NAME=<name> bash /tmp/proton_deploy_backend_patch.sh --rollback`. Backups are under `/backups/predeploy-backend-<name>`. Roll back in reverse order (batch2 before batch1): each `pre-` image is the image that was running just before that batch, so rolling back batch1 alone also drops batch2.
 
 Still to do:
 1. **Before the session:** Yuda picks Available in the status menu. He is stuck on Busy (On Call), which is FIX-77, and the fix is not deployed yet.

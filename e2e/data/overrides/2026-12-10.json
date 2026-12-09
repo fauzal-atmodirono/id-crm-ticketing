@@ -1,0 +1,158 @@
+{
+  "_about": "Hand-proven evidence for the 10 Dec 2026 rc27 tracker publish (live calls, agent login, backup restore, configuration checks, product findings). Applied last by scripts/merge-results.ts; drop a row once the suite proves it itself. See docs/runbooks/e2e-tracker-proof-run.md.",
+  "startTime": "2026-12-09T17:06:00.000Z",
+  "rows": {
+    "ESC-006": {
+      "result": "Pass",
+      "evidence": "Overview shows the DRY RUN ladder banner and 'Escalations in flight (4)' matching the API; Ladder tab shows mode and step 2-5 hours matching the stored policy"
+    },
+    "ESC-001": {
+      "result": "Needs manual",
+      "evidence": "saving it is a live escalation-routing change the suite must not make on prod; edit, refresh and restore by hand. Automated part OK (re-run 10 Dec, Escalation Routing tabs): Departments tab: 12 department PICs, none without a PIC email"
+    },
+    "ESC-005": {
+      "result": "Needs manual",
+      "evidence": "saving it is a live escalation-routing change the suite must not make on prod; edit, refresh and restore by hand. Automated part OK (re-run 10 Dec, Escalation Routing tabs): dealer drawer shows Dealer CRE, Sales/Aftersales Mgr, Dealer Principal, Dealer Owner and PRO-NET region"
+    },
+    "REP-012": {
+      "result": "Fail",
+      "evidence": "Excel export returns HTTP 500 (both runs): render_weekly_xlsx passes timezone-aware datetimes, which openpyxl refuses. PDF downloads fine (18 KB). Fix owed in backend weekly_report.py"
+    },
+    "VOICE-005": {
+      "result": "Fail",
+      "evidence": "In-note player cannot play the 13 recordings from 20 Aug-9 Nov: their archive notes have no author, so /calls/<id>/recording?message_id= answers 404. Recordings since 15 Nov play. Fix owed"
+    },
+    "SET-011": {
+      "result": "Fail",
+      "evidence": "Macro ran and added the label, but its 'add private note' step did not produce a private note (Chatwoot queued SendReplyJob for it). Under investigation"
+    },
+    "SET-005": {
+      "result": "Fail",
+      "evidence": "Email inbox E.Mas Centre: IMAP on, SMTP off, so replies do not go out through the mailbox. Needs the mailbox app password from Proton"
+    },
+    "CONV-013": {
+      "result": "Fail",
+      "evidence": "FAQ strip not shown: best FAQ match for 'How do I book a service?' scores 0.56, below the 0.65 strip threshold. Decision owed: lower the threshold or add the wording to the FAQ"
+    },
+    "VOICE-006": {
+      "result": "Pass",
+      "evidence": "Live call 10 Dec from the test console (Call as Ahmad, recorded voice) answered by agent devotech on the CRM softphone: caller said 'I want to talk to a person', AI handed off, softphone rang after 33 s with reason 'user requested a human agent', accepted, hung up from the softphone and the caller side ended"
+    },
+    "VOICE-003": {
+      "result": "Pass",
+      "evidence": "Live call 10 Dec from the test console (Call as Ahmad, recorded voice) answered by agent devotech on the CRM softphone: USER/ASSISTANT transcript lines posted into case #330 during the call; the handoff note links the live transcript; full transcript incl. the agent portion posted after hang-up"
+    },
+    "C360-008": {
+      "result": "Needs manual",
+      "evidence": "Partial — on the live call (10 Dec) the ringing softphone showed the known customer, vehicle (Proton X50) and usual dealer with an Open conversation link; a real handset call to the Proton number not tried"
+    },
+    "RBAC-003": {
+      "result": "Pass",
+      "evidence": "Agent login devotech (10 Dec, agent role, no superadmin): menu shows only Conversations, Knowledge, My status, Alert preferences, Contacts, Help Center, Settings; effective permissions = agent set"
+    },
+    "RBAC-004": {
+      "result": "Pass",
+      "evidence": "Agent login devotech (10 Dec, agent role, no superadmin): 14 admin URLs pasted (roles, integrations, AI activity, taxonomy, settings, reports, audit, SLA, RSA, workforce, escalation) all redirect to the dashboard; admin APIs answer 403"
+    },
+    "AUD-004": {
+      "result": "Pass",
+      "evidence": "Agent login devotech (10 Dec, agent role, no superadmin): no Audit Log menu item; its URL redirects to the dashboard"
+    },
+    "ESC-007": {
+      "result": "Pass",
+      "evidence": "Agent login devotech (10 Dec, agent role, no superadmin): no Escalation Routing menu item; its URL redirects to the dashboard; the backend API answers 403"
+    },
+    "RSA-004": {
+      "result": "Pass",
+      "evidence": "Agent login devotech (10 Dec, agent role, no superadmin): no RSA Incident Log menu item; its URL redirects to the dashboard"
+    },
+    "SLA-006": {
+      "result": "Pass",
+      "evidence": "Agent login devotech (10 Dec, agent role, no superadmin): no SLA Policies menu item; its URL redirects to the dashboard"
+    },
+    "WF-005": {
+      "result": "Pass",
+      "evidence": "Agent login devotech (10 Dec, agent role, no superadmin): no Workforce menu item; its URL redirects to the dashboard"
+    },
+    "C360-005": {
+      "result": "Pass",
+      "evidence": "Agent login devotech (10 Dec, agent role, no superadmin): no Customer 360 menu item; its URL redirects to the dashboard; /admin/customer360/search answers 403"
+    },
+    "ALRT-003": {
+      "result": "Pass",
+      "evidence": "Agent login devotech (10 Dec, agent role, no superadmin): Alert preferences shows only own settings ('apply to you only') with 'Reset to account default'; no account-default editor"
+    },
+    "PLAT-009": {
+      "result": "Pass",
+      "evidence": "Uptime check 'Proton CRM health' on proton.crm…/api every 300 s, 10,338/10,356 passes in 24 h; alert policy 'Proton CRM down' enabled with email channel"
+    },
+    "AI-007": {
+      "result": "Needs manual",
+      "evidence": "Partial — v_ai_token_usage/v_ai_cost have per-day usage (646 calls since 9 Nov) but no conversation key; 521 of 630 calls unpriceable"
+    },
+    "REP-014": {
+      "result": "Needs manual",
+      "evidence": "Partial — dataset proton_crm (50 views) ready; no dedicated read-only Power BI principal yet; Power BI itself not connected"
+    },
+    "REP-015": {
+      "result": "Needs manual",
+      "evidence": "Partial — views exist but 153 of 154 cases have no business-hours stamp (stamping only started 9 Dec)"
+    },
+    "REP-017": {
+      "result": "Needs manual",
+      "evidence": "Partial — resolution-time bands exist (v_resolution_sla_buckets, 111/127 without case_type); no AHT or after-call-work view"
+    },
+    "REP-021": {
+      "result": "Needs manual",
+      "evidence": "Partial — v_complaint_type_ranking and v_peak_hours work (peak 17:00); 88% of cases are category Unknown"
+    },
+    "AI-001": {
+      "result": "Pass",
+      "evidence": "Run rmxgcysuq 10 Dec (test-console chat with --allow-console-handoff): FAQ question answered from the knowledge base (X50 service schedule -> Warranty & Service Booklet); complaint -> 'Connected to a human agent. Customer requested human agent assistance.' urgency=high, lang=en"
+    },
+    "AI-002": {
+      "result": "Pass",
+      "evidence": "Run rmxgcysuq 10 Dec (test-console chat with --allow-console-handoff): angry message -> handed off to a human agent, urgency=high; urgent message -> handed off to a human agent, urgency=high"
+    },
+    "CONV-033": {
+      "result": "Pass",
+      "evidence": "Run rmxgcysuq 10 Dec (test-console chat with --allow-console-handoff): 'brp lama siap? nk service' -> answered in Malay with the X50 service interval (once a year or every 15,000 km); 'kete sy rosak kat highway, tlg' -> handed off to a human agent, urgency=high"
+    },
+    "TAX-002": {
+      "result": "Fail",
+      "evidence": "Node saved and shown in Case Taxonomy (run rmxgcysuq, 10 Dec), but it never reaches agents: the conversation Case Category dropdown reads Chatwoot attribute values, which only the taxonomy sync (TAXONOMY_CHATWOOT_SYNC_ENABLED) updates, and that sync is kept off on proton because it breaks the cascade. Fix owed: connect the dropdown to the taxonomy. [TEST] node retired afterwards"
+    },
+    "TAX-003": {
+      "result": "Needs manual",
+      "evidence": "that a case already set to the node keeps its value needs a real case on it before retiring. Automated part OK (run rmxgcysuq, 10 Dec): rename shows in the tree; retired node left the active tree"
+    },
+    "ESC-011": {
+      "result": "Blocked",
+      "evidence": "the ladder only scans SLA_INBOX_IDS (3,5), not the API inbox the suite may create cases on. Automated part OK (10 Dec): ladder on in DRY RUN (scan 60 s); Ladder tab shows 'Step 6 · 48 h unresolved alert'; the [TEST] case was resolved and removed"
+    },
+    "ESC-013": {
+      "result": "Needs manual",
+      "evidence": "the on-duty check (ESCALATION_PRESENCE_CHECK_ENABLED) is off on proton and only adds online colleagues to the PIC email of a real escalation; no dry-run or API-visible effect exists"
+    },
+    "ROLE-001": {
+      "result": "Blocked",
+      "evidence": "the backend has no role delete or rename, so a [TEST] role could never be removed from prod; not created. Role permission and assignment changes are proven under AUD-001 / RBAC-003"
+    },
+    "CONV-032": {
+      "result": "Needs manual",
+      "evidence": "a message from the test handset outside business hours. Automated part OK (10 Dec): WhatsApp inbox business hours on, tz Asia/Kuala_Lumpur, out-of-office message set"
+    },
+    "VOICE-004": {
+      "result": "Pass",
+      "evidence": "Live call 10 Dec 00:46 MYT (test console, Call as Ahmad): AI handed off, devotech's softphone rang after 24 s; accepted; Mute -> Unmute; Hold (panel shows Resume) and Resume after 6 s; Transfer to Yuda -> Yuda's softphone rang 'Transferred call' with 'transcript so far'; Yuda accepted, devotech's panel closed, Yuda hung up and the caller side ended (42 s)"
+    },
+    "PLAT-008": {
+      "result": "Pass",
+      "evidence": "10 Dec 00:23-00:35 MYT: nightly backup /backups/2026-12-09 (12:00 UTC) checksums OK for all 14 files; proton Chatwoot and backend dumps restored with pg_restore into scratch databases with no errors; restored counts 159 conversations / 1,432 messages / 103 contacts match the backup manifest; scratch databases dropped. Daily disk snapshots 5-9 Dec READY. Note: dumps are local-only, kept 7 days"
+    },
+    "PLAT-007": {
+      "result": "Pass",
+      "evidence": "Configuration check 10 Dec: no time-based deletion of case data is active (PHONE_RETENTION_JOB_ENABLED, recording delete and audit purge off; AUDIT_LOG_RETENTION_DAYS=2557 = 7 years; auto-resolve off); only OS and backup cron jobs; recording bucket has no lifecycle rule; oldest conversation (17 Jul 2026) still present. Caveats: no retention lock, and PHONE_RECORDING_RETENTION_DAYS defaults to 90 if the recording job is ever enabled"
+    }
+  }
+}

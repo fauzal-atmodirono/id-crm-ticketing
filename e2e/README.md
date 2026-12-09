@@ -184,6 +184,7 @@ scripts/sync-tracker.py  refreshes data/tracker.json from the sheet (read-only)
 scripts/softphone-call.ts      live call: console caller -> AI handoff -> softphone (VOICE-003/006)
 scripts/hold-transfer-call.ts  live call with mute, hold/resume and transfer between two agents (VOICE-004)
 scripts/agent-access.ts        what a true agent login can see and open (RBAC-003/004 and the admin pages)
+scripts/merge-results.ts       merges several run reports plus data/overrides/<date>.json into one report for publish
 ```
 
 The browser is launched in global setup, not in a worker. Playwright discards a

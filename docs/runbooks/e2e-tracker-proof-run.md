@@ -145,11 +145,42 @@ before publishing:
 - **VOICE-003/004/006 and the agent-access rows.** Take the evidence from the
   `result.json` files of steps 1–2.
 
-## 5. Publish (dry run first, then write)
+Put these rows' result and evidence in the dated overrides file
+(`e2e/data/overrides/<date>.json`). The merge in step 5 applies them.
+
+## 5. Merge, then publish (dry run first, then write)
+
+Combine the base run, the later reruns and the hand-proven evidence into one
+report:
 
 ```bash
-npm run publish -- --report <merged results JSON> --label rc27            # dry run: prints every cell
-npm run publish -- --report <merged results JSON> --label rc27 --write    # writes K:M
+node --experimental-strip-types scripts/merge-results.ts --out results/merged.json \
+  --overrides data/overrides/2026-12-10.json \
+  <base full-run report> results/runs/results-<later run>.json [...]
+```
+
+How the merge works:
+
+- **Base report.** The first report is the base. Use a full run, so every row
+  is present.
+- **Later reports.** Each later report replaces the rows it contains, and the
+  latest one wins.
+- **Overrides.** The overrides file is applied last and wins over every
+  report. `data/overrides/2026-12-10.json` holds tonight's 38 hand-proven
+  rows: live calls, agent login, backup restore, configuration checks and
+  product findings.
+  - Copy it to a new dated file for the next proof run.
+  - Remove any row the suite has since proven by itself.
+- **Checked on 10 Dec.** Merging the 9 Dec full run, the final run
+  (`results/runs/results-2026-12-09T17-14-31.json`) and this overrides file
+  rebuilds the published result on every row except CONV-002. CONV-002's
+  10 Dec rerun was made before the runner kept copies of each run.
+
+Then publish:
+
+```bash
+npm run publish -- --report results/merged.json --label rc27            # dry run: prints every cell
+npm run publish -- --report results/merged.json --label rc27 --write    # writes K:M
 ```
 
 - **Existing values are kept.** A row reported as "Needs manual" or "Retest"

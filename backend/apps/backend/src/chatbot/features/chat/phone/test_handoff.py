@@ -48,6 +48,7 @@ from chatbot.features.chat.adapters.mock import (
 from chatbot.features.chat.models import KbArticle
 from chatbot.features.chat.phone.bridge import PhoneBridge
 from chatbot.features.chat.phone.call_control import CallControl
+from chatbot.features.chat.phone.call_end_note import post_call_ended_note
 from chatbot.features.chat.phone.handoff_target import (
     HandoffTarget,
     HandoffTargetResolver,
@@ -815,7 +816,10 @@ def test_dial_status_rejects_bad_signature() -> None:
     assert res.status_code == 401
 
 
-def test_dial_status_completed_hangs_up_without_crm_write() -> None:
+def test_dial_status_completed_hangs_up_and_only_notes_the_call_ended() -> None:
+    """No status flip, no tag, no apology. FIX-78: the one write is the
+    "[Call ended]" private note, because this is where the call really ends
+    (it used to be written by the AI bridge at the moment of handoff)."""
     log = _DialLog()
     client, settings = _client(log)
     params = {"CallSid": "CA1", "DialCallStatus": "completed"}
@@ -829,8 +833,8 @@ def test_dial_status_completed_hangs_up_without_crm_write() -> None:
     assert res.status_code == 200
     assert "<Hangup/>" in res.text
     assert "<Say" not in res.text
-    assert log.found_calls == []
-    assert log.comments == []
+    assert log.found_calls == ["phone-CA1"]
+    assert log.comments == [("T-1", "[Call ended]", None)]
     assert log.tags == []
 
 
@@ -1047,7 +1051,8 @@ async def test_acw_entry_cannot_delay_the_twiml_on_a_completed_call() -> None:
     assert b"<Hangup/>" in res.body  # always valid TwiML: Twilio runs this next
     assert acw.calls == [], "ACW ran before the TwiML was returned"
     assert log.found_calls == [], "even the ticket lookup ran ahead of the response"
-    assert len(tasks.tasks) == 1
+    # ACW entry + (FIX-78) the "[Call ended]" note, both queued.
+    assert len(tasks.tasks) == 2
 
     await tasks()  # what Starlette does once the response has been sent
 
@@ -1077,9 +1082,9 @@ def test_a_completed_call_still_enters_acw_end_to_end() -> None:
 
 async def test_acw_disabled_queues_nothing_on_a_completed_call() -> None:
     """`acw_enabled` is checked at this call site, not only inside the
-    controller, so a tenant with the flag off makes zero extra calls at call
-    end -- not even the `find_conversation_ticket` lookup -- and queues no
-    background work at all."""
+    controller, so a tenant with the flag off queues no ACW work at call end.
+    (FIX-78's "[Call ended]" note is the only background task left, and its
+    one ticket lookup is for the note, not ACW.)"""
     log = _DialLog()
     log.found = "42"
     settings = _acw_settings(acw_enabled=False)
@@ -1093,9 +1098,57 @@ async def test_acw_disabled_queues_nothing_on_a_completed_call() -> None:
 
     assert res.status_code == 200
     assert b"<Hangup/>" in res.body
-    assert tasks.tasks == []
+    assert [t.func for t in tasks.tasks] == [post_call_ended_note]
+    await tasks()
     assert acw.calls == []
-    assert log.found_calls == []
+    assert log.found_calls == ["phone-CA9"]
+
+
+# --- FIX-78: "[Call ended]" when the caller's call really ends ---------------
+
+
+class _HeldHook:
+    """A FIX-15 hold/transfer session exists: the agent pressed Hold."""
+
+    async def caller_twiml_after_dial(self, caller_sid: str) -> str | None:
+        return "<Response><Play>hold.mp3</Play></Response>"
+
+
+async def test_a_completed_dial_writes_call_ended_after_the_response() -> None:
+    """The bridge now says "handed over" when the AI part ends; the call's
+    real end on a plain `<Dial>` bridge is this callback."""
+    log = _DialLog()
+    log.found = "42"
+    settings = _acw_settings(acw_enabled=False)
+    router = ChatRouter(orchestrator=_orchestrator(log, settings))
+    params = {"CallSid": "CA9", "DialCallStatus": "completed"}
+    sig = _sign("test_token", f"{_BASE_URL}/webhooks/phone/dial-status", params)
+    tasks = BackgroundTasks()
+
+    res = await router.phone_dial_status_webhook(_dial_request(params, sig), tasks)
+
+    assert b"<Hangup/>" in res.body
+    assert log.comments == [], "written after the TwiML, never in front of it"
+    await tasks()
+    assert log.found_calls == ["phone-CA9"]
+    assert log.comments == [("42", "[Call ended]", None)]
+
+
+async def test_a_completed_dial_into_hold_is_not_the_end_of_the_call() -> None:
+    """Hold/Transfer moves the agent leg into a conference, which completes
+    the `<Dial>` while the caller is still on: no "[Call ended]" here."""
+    log = _DialLog()
+    settings = _acw_settings(acw_enabled=False)
+    router = ChatRouter(orchestrator=_orchestrator(log, settings), hold_transfer=_HeldHook())
+    params = {"CallSid": "CA9", "DialCallStatus": "completed"}
+    sig = _sign("test_token", f"{_BASE_URL}/webhooks/phone/dial-status", params)
+    tasks = BackgroundTasks()
+
+    res = await router.phone_dial_status_webhook(_dial_request(params, sig), tasks)
+
+    assert b"hold.mp3" in res.body
+    await tasks()
+    assert log.comments == []
 
 
 # --- Task 10: ACW attributed to whoever ACTUALLY answered -------------------

@@ -22,6 +22,7 @@ import pytest
 from fastapi import FastAPI
 
 from chatbot.features.chat.phone.call_control import CallControl
+from chatbot.features.chat.phone.call_end_note import post_call_ended_note
 from chatbot.features.chat.phone.hold_transfer import (
     CallSessionStore,
     HoldTransferController,
@@ -207,6 +208,7 @@ class _World:
             presence=self.presence,
             find_ticket=self.log.find_conversation_ticket,
             on_agent_leave=_on_leave,
+            on_call_ended=lambda sid: post_call_ended_note(self.settings, self.log, sid),
             clock=lambda: self.now,
             teams=teams,
             crm=crm,
@@ -792,6 +794,54 @@ def test_call_sid_must_look_like_a_twilio_call_sid() -> None:
     assert w.twilio.updates == []
 
 
+def _call_ended_notes(w: _World) -> list[tuple[str, str, str | None]]:
+    return [c for c in w.log.comments if c[1] == "[Call ended]"]
+
+
+def test_call_ended_is_written_when_the_caller_really_hangs_up_not_at_hold() -> None:
+    """FIX-78: Hold completes the caller's `<Dial>` while the caller is still
+    on the line -- not the end of the call. The caller leg's own status
+    callback is."""
+    w = _World()
+    w.agent("hold", {"call_sid": AGENT})
+    w.dial_status()
+    assert _call_ended_notes(w) == []
+    w.twilio_post(
+        f"/webhooks/phone/caller-status?caller_sid={CALLER}",
+        {"CallSid": CALLER, "CallStatus": "in-progress"},
+    )
+    assert _call_ended_notes(w) == []
+    w.twilio_post(
+        f"/webhooks/phone/caller-status?caller_sid={CALLER}",
+        {"CallSid": CALLER, "CallStatus": "completed"},
+    )
+    assert _call_ended_notes(w) == [("42", "[Call ended]", None)]
+
+
+def test_a_transferred_call_is_marked_ended_only_after_the_second_agent_hangs_up() -> None:
+    """The proton call of 9 Dec: L1 holds, resumes, cold-transfers; L2
+    answers, talks, hangs up. Nothing says "[Call ended]" until the caller's
+    leg ends -- which our own teardown triggers once the last agent left."""
+    w = _World()
+    w.agent("hold", {"call_sid": AGENT})
+    w.dial_status()
+    w.now += 5
+    assert w.agent("resume", {"call_sid": AGENT}).status_code == 200
+    w.now += 5
+    w.agent("transfer", {"call_sid": AGENT, "target_agent_id": 23})
+    w.twilio_post(f"/webhooks/phone/transfer/answer?caller_sid={CALLER}", {"CallSid": TARGET})
+    _leave(w, AGENT)  # L1's leg, ended by the cold hand-over
+    assert _call_ended_notes(w) == []
+    _leave(w, TARGET)  # L2 hangs up: last agent out ends the caller's call
+    assert w.twilio.statuses_for(CALLER) == ["completed"]
+    assert _call_ended_notes(w) == []
+    w.twilio_post(
+        f"/webhooks/phone/caller-status?caller_sid={CALLER}",
+        {"CallSid": CALLER, "CallStatus": "completed"},
+    )
+    assert _call_ended_notes(w) == [("42", "[Call ended]", None)]
+
+
 def test_resume_and_transfer_answer_race_has_one_winner() -> None:
     """CAS: the target's answer writes first, so a Resume carrying the older
     version is refused instead of also redirecting the caller."""
@@ -1043,7 +1093,13 @@ def test_first_answer_wins_and_cancels_the_rest() -> None:
     assert w.twilio.statuses_for(AGENT) == ["completed"]  # cold: L1 hung up
     assert left == [17]
     assert "<Conference" in w.twilio.twiml_for(CALLER)[-1]  # caller into the room
-    assert job == CallbackJob("42", assignee_id=21, team_id=4, label=None, note=None)
+    assert job == CallbackJob(
+        "42", assignee_id=21, team_id=4, label=None, note=None, transferred_by=17
+    )
+    _run(w.controller.run_job(job))
+    assert w.controller._crm.notes == [
+        ("42", "[Call transferred] from Aina to Dina (team L2 Support)")
+    ]
     s = _run(w.store.get(CALLER))
     assert s is not None and s.transfer is None
     assert s.owner_agent_id == 21 and s.legs == {LEG_A: 21}
@@ -1163,7 +1219,9 @@ def test_agent_transfer_answer_assigns_conversation() -> None:
     assert "<Conference" in res.text
     # The job runs as a background task after the TwiML response.
     assert w.controller._crm.assigned == [("42", 7, None)]
-    assert w.controller._crm.labels == [] and w.controller._crm.notes == []
+    assert w.controller._crm.labels == []
+    # FIX-78: the case says who took the call.
+    assert w.controller._crm.notes == [("42", "[Call transferred] from Aina to Gita")]
 
 
 def test_transfer_response_and_side_effects_unchanged_without_team_directory() -> None:

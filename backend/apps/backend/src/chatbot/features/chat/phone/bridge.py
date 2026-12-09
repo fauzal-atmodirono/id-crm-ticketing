@@ -26,6 +26,7 @@ from chatbot.features.chat.phone.after_hours import ai_path_after_hours_twiml
 from chatbot.features.chat.phone.agent_client_resolver import AgentClientResolver, ChainedResolver
 from chatbot.features.chat.phone.audio_codec import mulaw8k_to_pcm16k, pcm24k_to_mulaw8k
 from chatbot.features.chat.phone.call_control import CallControl
+from chatbot.features.chat.phone.call_end_note import CALL_ENDED_NOTE
 from chatbot.features.chat.phone.caller_context import (
     NO_MATCH_GUIDANCE,
     SOURCE_CALLER_ID,
@@ -113,6 +114,14 @@ _FINALIZE_TAIL_TIMEOUT_SECONDS = 60.0
 # characters plus the true length is enough to identify and triage the
 # call without dumping the whole conversation into log storage.
 _LOG_TRANSCRIPT_MAX_CHARS = 400
+
+# FIX-78: finalize()'s short closing comment when the stream ended because
+# the caller was redirected to a human (a dial or the call queue), not
+# because they hung up. The call goes on -- answered, held, transferred --
+# so "[Call ended]" here (proton conv 336, written before the agent even
+# answered) told agents a live call was over. "[Call ended]" itself is now
+# written when the caller's call really ends: see `call_end_note.py`.
+HANDED_OVER_NOTE = "[AI handed the call over — the caller is still on the line]"
 
 # Review fix (Important 1): unlike the ticket-create/recording-start tasks
 # above (both detached, precisely so a slow Chatwoot/Twilio call never
@@ -2119,6 +2128,16 @@ class PhoneBridge:
         )
         await self._log_port.set_ticket_external_id(ticket_id, session_id)
 
+    def _closing_marker(self) -> str:
+        """FIX-78: the short closing comment. `_transfer_dialed` = we moved
+        the caller to a human (dial or queue): the call is still live, and
+        its real end gets its own "[Call ended]" later. The after-hours
+        voicemail redirect keeps today's marker -- nothing writes a later
+        one on that path."""
+        if self._transfer_dialed and not self._after_hours_redirected:
+            return HANDED_OVER_NOTE
+        return CALL_ENDED_NOTE
+
     async def finalize(self) -> None:
         """Teardown: settle the detached call-start tasks, drain whatever
         live transcript is still queued, then do the closing CRM writes.
@@ -2238,7 +2257,7 @@ class PhoneBridge:
                 and not self._live_blocks_failed
             ):
                 await self._log_port.append_conversation_comment(
-                    ticket_id, "[Call ended]", status=status
+                    ticket_id, self._closing_marker(), status=status
                 )
             else:
                 await self._log_port.append_conversation_comment(ticket_id, body, status=status)

@@ -916,11 +916,19 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     # fires when the call ENTERS the conference, not when the agent leaves).
     _hold_transfer = None
     if settings.phone_hold_transfer_enabled:
+        from chatbot.features.chat.phone.call_end_note import (  # noqa: PLC0415
+            post_call_ended_note,
+        )
         from chatbot.features.chat.phone.hold_transfer import (  # noqa: PLC0415
             CallSessionStore,
             HoldTransferController,
             build_hold_transfer_webhooks_router,
         )
+
+        async def _hold_transfer_call_ended(caller_sid: str) -> None:
+            # FIX-78: "[Call ended]" when a held/transferred caller's call
+            # really ends (the AI bridge now says "handed over" at handoff).
+            await post_call_ended_note(settings, orchestrator._conversation_log_port, caller_sid)
 
         async def _hold_transfer_acw(agent_id: int) -> None:
             if settings.acw_enabled:
@@ -947,6 +955,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             presence=_routing_presence,
             find_ticket=orchestrator._conversation_log_port.find_conversation_ticket,
             on_agent_leave=_hold_transfer_acw,
+            on_call_ended=_hold_transfer_call_ended,
             teams=_team_directory,
             crm=_team_crm,
         )

@@ -330,6 +330,11 @@ class CallbackJob:
     # "L2 callback requested by <from> for <target><note_tail>".
     from_agent_id: int | None = None
     note_tail: str = ""
+    # FIX-78: set on an ANSWERED transfer's job (the agent who handed the
+    # call over): `run_job` looks up names and writes "[Call transferred]
+    # from <from> to <who answered> (team <team>)", so the case says where
+    # the live call went.
+    transferred_by: int | None = None
 
 
 def _resolve_job(job: CallbackJob, names: dict[int, str], teams: list[Any]) -> CallbackJob:
@@ -354,6 +359,21 @@ def _resolve_job(job: CallbackJob, names: dict[int, str], teams: list[Any]) -> C
         from_agent_id=None,
         note_tail="",
     )
+
+
+def _transfer_note_job(job: CallbackJob, names: dict[int, str], teams: list[Any]) -> CallbackJob:
+    """`job` (an answered transfer's) with its "[Call transferred]" note,
+    names falling back to "Agent #<id>" / "Team #<id>". Names go to Chatwoot
+    only, never to the log."""
+    from_id = job.transferred_by
+    from_name = (names.get(from_id) if from_id is not None else None) or f"Agent #{from_id}"
+    to = job.assignee_id
+    to_name = (names.get(to) if to is not None else None) or f"Agent #{to}"
+    note = f"[Call transferred] from {from_name} to {to_name}"
+    if job.team_id is not None:
+        team = next((t.name for t in teams if t.id == job.team_id), "") or f"#{job.team_id}"
+        note += f" (team {team})"
+    return replace(job, note=note, transferred_by=None)
 
 
 class _FirestoreCollection:
@@ -502,6 +522,7 @@ class HoldTransferController:
         presence: Any,
         find_ticket: Callable[[str], Awaitable[str | None]],
         on_agent_leave: Callable[[int], Awaitable[None]] | None = None,
+        on_call_ended: Callable[[str], Awaitable[None]] | None = None,
         clock: Callable[[], float] = time.time,
         teams: TeamDirectory | None = None,
         crm: Any | None = None,
@@ -515,6 +536,7 @@ class HoldTransferController:
         self._presence = presence
         self._find_ticket = find_ticket
         self._on_agent_leave = on_agent_leave
+        self._on_call_ended = on_call_ended
         self._clock = clock
 
     # --- helpers --------------------------------------------------------
@@ -556,6 +578,17 @@ class HoldTransferController:
             await self._on_agent_leave(agent_id)
         except Exception as e:
             _log.error("hold_transfer_agent_leave_hook_failed", agent_id=agent_id, error=str(e))
+
+    async def notify_call_ended(self, caller_sid: str) -> None:
+        """FIX-78: the caller's call really ended (its status callback, set
+        at conversion, said so -- however it ended). "[Call ended]" hook;
+        run as a background task, never raises."""
+        if self._on_call_ended is None:
+            return
+        try:
+            await self._on_call_ended(caller_sid)
+        except Exception as e:
+            _log.error("hold_transfer_call_ended_hook_failed", caller_sid=caller_sid, error=str(e))
 
     async def _teardown(self, s: CallSession, *, end_caller: bool) -> list[int]:
         """End every agent leg and a ringing transfer, optionally the caller,
@@ -1108,6 +1141,12 @@ class HoldTransferController:
             except Exception as e:
                 _log.warning("phone_callback_resolve_failed", error_type=type(e).__name__)
                 job = _resolve_job(job, {}, [])
+        if job.transferred_by is not None:
+            try:
+                job = _transfer_note_job(job, *await self._lookup())
+            except Exception as e:
+                _log.warning("phone_transfer_note_resolve_failed", error_type=type(e).__name__)
+                job = _transfer_note_job(job, {}, [])
         try:
             ok = await self._crm.assign_conversation(
                 job.conversation_id, assignee_id=job.assignee_id, team_id=job.team_id
@@ -1274,7 +1313,12 @@ class HoldTransferController:
         if self._crm is not None:
             if s.conversation_id:
                 job = CallbackJob(
-                    s.conversation_id, assignee_id=target, team_id=team_id, label=None, note=None
+                    s.conversation_id,
+                    assignee_id=target,
+                    team_id=team_id,
+                    label=None,
+                    note=None,
+                    transferred_by=from_agent,
                 )
             else:
                 _log.info("phone_transfer_no_conversation_to_assign", caller_sid=caller_sid)
@@ -1521,10 +1565,12 @@ def build_hold_transfer_webhooks_router(
     async def caller_status(request: Request, background_tasks: BackgroundTasks) -> dict:
         params, caller_sid = await _verified(request)
         if caller_sid:
-            _acw(
-                background_tasks,
-                await controller.on_caller_status(caller_sid, params.get("CallStatus", "")),
-            )
+            status = params.get("CallStatus", "")
+            _acw(background_tasks, await controller.on_caller_status(caller_sid, status))
+            if status in _ENDED:
+                # FIX-78: the one signal that the caller's call is really over,
+                # whether they hung up or our teardown ended it.
+                background_tasks.add_task(controller.notify_call_ended, caller_sid)
         return {"status": "ok"}
 
     @router.post("/webhooks/phone/hold/next")

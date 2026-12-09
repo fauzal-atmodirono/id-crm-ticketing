@@ -39,6 +39,7 @@ from chatbot.features.chat.handoff_note import is_phone_conversation
 from chatbot.features.chat.phone.agent_client_resolver import assignee_to_agent_id
 from chatbot.features.chat.phone.agent_token import agent_id_from_identity, agent_identity
 from chatbot.features.chat.phone.bridge import PhoneBridge
+from chatbot.features.chat.phone.call_end_note import post_call_ended_note
 from chatbot.features.chat.phone.caller_context import (
     SOURCE_CALLER_ID,
     SOURCE_WEB_CALL_AS,
@@ -2625,6 +2626,18 @@ class ChatRouter:
             if self._acw_controller is not None and settings.acw_enabled:
                 background_tasks.add_task(
                     self._enter_acw_best_effort, call_sid, params.get("DialCallSid") or None
+                )
+            # FIX-78: the caller's call really ends here (TwiML: hang up), so
+            # this -- not the AI bridge's finalize(), which runs when we
+            # redirect the caller to the agent -- is where "[Call ended]" goes.
+            # Background, after the response, like ACW; a held call (FIX-15)
+            # returned above and gets its note from the caller-status callback.
+            if settings.phone_transcript_live_enabled:
+                background_tasks.add_task(
+                    post_call_ended_note,
+                    settings,
+                    self.orchestrator._conversation_log_port,
+                    call_sid,
                 )
             # Call queue: a completed dial means an agent took the call, so
             # the open queue visit (if any) ends as answered. AWAITED inline,

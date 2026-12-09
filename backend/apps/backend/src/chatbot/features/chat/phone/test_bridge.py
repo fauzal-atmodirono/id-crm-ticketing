@@ -10,7 +10,7 @@ from structlog.testing import capture_logs
 
 import chatbot.features.chat.phone.bridge as bridge_module
 from chatbot.features.chat.models import KbArticle
-from chatbot.features.chat.phone.bridge import PhoneBridge
+from chatbot.features.chat.phone.bridge import HANDED_OVER_NOTE, PhoneBridge
 from chatbot.features.chat.phone.live_events import (
     AudioOut,
     InputTranscript,
@@ -714,6 +714,54 @@ async def test_finalize_skips_the_duplicate_summary_when_live_blocks_already_lan
     full_body = "USER: hi there\nASSISTANT: hello"
     assert not any(c[1] == full_body for c in log.comments)
     assert ("T-1", "[Call ended]", "solved") in log.comments
+
+
+async def test_finalize_after_a_handoff_redirect_does_not_say_the_call_ended() -> None:
+    """FIX-78: the Media Stream ends because WE redirected the caller to a
+    human (proton conv 336: "[Call ended]" at 16:43:16, three seconds before
+    the agent answered, while the call ran on through a transfer). The
+    caller is still on the line, so the closing comment says so; the real
+    "[Call ended]" is written when the caller's call ends (router/hold
+    transfer). Status flip and transcript handling are unchanged."""
+    live = _FakeLive([InputTranscript("a person please"), OutputTranscript("connecting you")])
+    log = _FakeLog()
+    b = _bridge(
+        live,
+        [],
+        log,
+        settings=Settings(_env_file=None, phone_transcript_live_enabled=True),
+    )
+    b.ticket_id = "T-1"
+    await b.pump()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    b.call_sid = "C1"
+    b.handoff = {"reason": "asked for a person", "summary": ""}
+    b._transfer_dialed = True
+    await b.finalize()
+    assert not any(c[1] == "[Call ended]" for c in log.comments)
+    assert ("T-1", HANDED_OVER_NOTE, "open") in log.comments
+
+
+async def test_finalize_after_a_failed_handoff_redirect_still_says_the_call_ended() -> None:
+    """No redirect happened (no agent, no queue): the AI kept the caller and
+    the stream ending IS the caller hanging up -- today's note, unchanged."""
+    live = _FakeLive([InputTranscript("a person please"), OutputTranscript("sorry")])
+    log = _FakeLog()
+    b = _bridge(
+        live,
+        [],
+        log,
+        settings=Settings(_env_file=None, phone_transcript_live_enabled=True),
+    )
+    b.ticket_id = "T-1"
+    await b.pump()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    b.call_sid = "C1"
+    b.handoff = {"reason": "asked for a person", "summary": ""}
+    await b.finalize()
+    assert ("T-1", "[Call ended]", "open") in log.comments
 
 
 async def test_finalize_falls_back_to_the_full_summary_when_nothing_posted_live() -> None:

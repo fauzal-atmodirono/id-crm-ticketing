@@ -1,0 +1,273 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] conversation sidebar: a retired case category still displays on the conversations that carry it (FIX-76)
+
+FIX-76 / TAX-002 turns the backend's taxonomy -> Chatwoot picker sync into
+something that can be switched on (TAXONOMY_CHATWOOT_SYNC_ENABLED): a node an
+admin adds on the Case Taxonomy page lands in the case_category /
+case_subcategory / case_detail / case_type list values, and a node they RETIRE
+drops out of them.
+
+Dropping out exposed an upstream display gap. CustomAttribute.vue resolves a
+list attribute's selected item as `values.indexOf(value) + 1`, and
+MultiselectDropdown renders id 0 as the empty placeholder. So a conversation
+whose stored value is no longer in the option list LOOKS untagged in the
+sidebar -- the value is intact on the conversation, the agent just cannot see
+it. (Proton already has one: a conversation with case_type "Service Booking",
+which is not a provisioned case type.)
+
+WHAT IT CHANGES.
+* `helper/protonCaseCascade.js` (new) -- `listOptionsFor()`: patch 0036/0050's
+  prefix cascade, moved out unchanged, plus one rule: a list attribute's own
+  current value is appended to its options when they lack it. New
+  conversations are never offered a retired value; a conversation that
+  already carries one keeps showing it.
+* `CustomAttributes.vue` -- `valuesForAttribute()` calls the helper for list
+  attributes; every other type gets its values exactly as before. A
+  PII-locked attribute (patch 0085) passes no current value, so the raw value
+  never appears in the open dropdown beside its masked label.
+* `helper/specs/protonCaseCascade.spec.js` (new) -- the cascade and the
+  retained-value rule.
+
+The cascade's filtering and onUpdate's clearing of stale children are
+unchanged; the option lists for conversations whose values are all still
+offered are identical to before.
+---
+diff --git a/app/javascript/dashboard/helper/protonCaseCascade.js b/app/javascript/dashboard/helper/protonCaseCascade.js
+new file mode 100644
+index 0000000..4a155a8
+--- /dev/null
++++ b/app/javascript/dashboard/helper/protonCaseCascade.js
+@@ -0,0 +1,54 @@
++// Proton patch 0109 (FIX-76 / TAX-002): the options a conversation-sidebar
++// list attribute offers.
++//
++// Two rules, both pure so they can be specced without mounting the sidebar:
++//
++// 1. THE CASCADE (moved here unchanged from patches 0036/0050).
++//    case_category -> case_subcategory -> case_detail. Each attribute's
++//    options are filtered to values prefixed by its immediate parent's
++//    selected value + ": ". The values themselves come from Chatwoot's
++//    custom-attribute definitions, which the backend's taxonomy sync
++//    (features/taxonomy/chatwoot_sync.py) now writes in exactly this shape:
++//    "Division", "Division: Subcategory", "Division: Subcategory: Detail".
++//
++// 2. A STORED VALUE IS NEVER HIDDEN. Upstream's CustomAttribute.vue resolves
++//    the selected item by `values.indexOf(value) + 1`; a value missing from
++//    the options gets id 0, and MultiselectDropdown renders id 0 as the empty
++//    placeholder. So the moment a category is retired in the Case Taxonomy
++//    admin (and the sync drops it from the definition), every conversation
++//    already tagged with it would LOOK untagged in the sidebar -- the data is
++//    intact, the agent just cannot see it. Appending the conversation's own
++//    current value to its options keeps it displayed (and re-selectable for
++//    that one conversation) while new conversations never see it offered.
++//
++// A PII-locked attribute (patch 0085) passes no currentValue: appending the
++// raw value would print it in the open dropdown next to the masked label.
++export const CASE_CASCADE_ATTRS = [
++  'case_category',
++  'case_subcategory',
++  'case_detail',
++];
++
++export const listOptionsFor = (
++  { key, values, currentValue = '' },
++  customAttributes = {}
++) => {
++  const all = Array.isArray(values) ? values : [];
++  let options = all;
++  const level = CASE_CASCADE_ATTRS.indexOf(key);
++  if (level > 0) {
++    const parentValue = customAttributes[CASE_CASCADE_ATTRS[level - 1]];
++    if (parentValue) {
++      const prefix = `${parentValue}: `;
++      options = all.filter(v => v.startsWith(prefix));
++    }
++  }
++  if (
++    typeof currentValue === 'string' &&
++    currentValue !== '' &&
++    !options.includes(currentValue)
++  ) {
++    return [...options, currentValue];
++  }
++  return options;
++};
+diff --git a/app/javascript/dashboard/helper/specs/protonCaseCascade.spec.js b/app/javascript/dashboard/helper/specs/protonCaseCascade.spec.js
+new file mode 100644
+index 0000000..91c8a30
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/protonCaseCascade.spec.js
+@@ -0,0 +1,125 @@
++import { CASE_CASCADE_ATTRS, listOptionsFor } from '../protonCaseCascade';
++
++const CATEGORIES = ['Sales', 'Charging'];
++const SUBCATEGORIES = [
++  'Sales: Delivery',
++  'Sales: Refund',
++  'Charging: Public Charging',
++];
++const DETAILS = [
++  'Sales: Delivery: Delay',
++  'Sales: Refund: Delay',
++  'Charging: Public Charging: Price',
++];
++
++describe('listOptionsFor', () => {
++  it('keeps the chain order the sidebar has always used', () => {
++    expect(CASE_CASCADE_ATTRS).toEqual([
++      'case_category',
++      'case_subcategory',
++      'case_detail',
++    ]);
++  });
++
++  it('returns a top-level attribute unfiltered', () => {
++    expect(
++      listOptionsFor({ key: 'case_category', values: CATEGORIES }, {})
++    ).toEqual(CATEGORIES);
++  });
++
++  it('returns a child unfiltered while its parent is empty', () => {
++    expect(
++      listOptionsFor({ key: 'case_subcategory', values: SUBCATEGORIES }, {})
++    ).toEqual(SUBCATEGORIES);
++  });
++
++  it('filters a subcategory by the selected category prefix', () => {
++    expect(
++      listOptionsFor(
++        { key: 'case_subcategory', values: SUBCATEGORIES },
++        { case_category: 'Sales' }
++      )
++    ).toEqual(['Sales: Delivery', 'Sales: Refund']);
++  });
++
++  it('filters a detail by the selected subcategory, not the category', () => {
++    expect(
++      listOptionsFor(
++        { key: 'case_detail', values: DETAILS },
++        { case_category: 'Sales', case_subcategory: 'Sales: Refund' }
++      )
++    ).toEqual(['Sales: Refund: Delay']);
++  });
++
++  it('does not let a label that merely starts with the parent leak in', () => {
++    expect(
++      listOptionsFor(
++        { key: 'case_subcategory', values: ['Sales: A', 'Sales Ops: B'] },
++        { case_category: 'Sales' }
++      )
++    ).toEqual(['Sales: A']);
++  });
++
++  it('keeps a retired stored value visible for its own conversation', () => {
++    expect(
++      listOptionsFor(
++        {
++          key: 'case_detail',
++          values: DETAILS,
++          currentValue: 'Sales: Refund: Retired detail',
++        },
++        { case_category: 'Sales', case_subcategory: 'Sales: Refund' }
++      )
++    ).toEqual(['Sales: Refund: Delay', 'Sales: Refund: Retired detail']);
++  });
++
++  it('keeps a retired top-level value visible too', () => {
++    expect(
++      listOptionsFor(
++        { key: 'case_category', values: CATEGORIES, currentValue: 'Old' },
++        { case_category: 'Old' }
++      )
++    ).toEqual(['Sales', 'Charging', 'Old']);
++  });
++
++  it('applies to any list attribute, not only the cascade', () => {
++    expect(
++      listOptionsFor(
++        {
++          key: 'case_type',
++          values: ['Inquiry', 'Complaint'],
++          currentValue: 'Service Booking',
++        },
++        {}
++      )
++    ).toEqual(['Inquiry', 'Complaint', 'Service Booking']);
++  });
++
++  it('does not duplicate a value that is still offered', () => {
++    expect(
++      listOptionsFor(
++        { key: 'case_category', values: CATEGORIES, currentValue: 'Sales' },
++        { case_category: 'Sales' }
++      )
++    ).toEqual(CATEGORIES);
++  });
++
++  it('adds nothing for an empty or non-string value', () => {
++    expect(
++      listOptionsFor({ key: 'x', values: ['a'], currentValue: '' }, {})
++    ).toEqual(['a']);
++    expect(
++      listOptionsFor({ key: 'x', values: ['a'], currentValue: null }, {})
++    ).toEqual(['a']);
++  });
++
++  it('survives a definition with no values', () => {
++    expect(listOptionsFor({ key: 'case_category' }, {})).toEqual([]);
++  });
++
++  it('never mutates the definition values it was given', () => {
++    const values = ['Sales'];
++    listOptionsFor({ key: 'case_category', values, currentValue: 'Old' }, {});
++    expect(values).toEqual(['Sales']);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/conversation/customAttributes/CustomAttributes.vue b/app/javascript/dashboard/routes/dashboard/conversation/customAttributes/CustomAttributes.vue
+index 0f16d4c..73dcd1d 100644
+--- a/app/javascript/dashboard/routes/dashboard/conversation/customAttributes/CustomAttributes.vue
++++ b/app/javascript/dashboard/routes/dashboard/conversation/customAttributes/CustomAttributes.vue
+@@ -17,6 +17,10 @@ import {
+   useProtonPiiMask,
+   piiKindForKey,
+ } from 'dashboard/composables/useProtonPiiMask';
++import {
++  CASE_CASCADE_ATTRS,
++  listOptionsFor,
++} from 'dashboard/helper/protonCaseCascade';
+ 
+ const { piiMasked, maskPii } = useProtonPiiMask();
+ const piiLocked = element =>
+@@ -110,19 +114,23 @@ const filteredCustomAttributes = computed(() =>
+ // matches (see onUpdate). case_detail is RFP 2026_028 Appendix A's Level
+ // 2, with Level 3/4 folded into its value using " — " (em dash) — see
+ // agent/app/config.py's CASE_DETAIL_OPTIONS_JSON for the exact convention.
+-const CASCADE_ATTRS = ['case_category', 'case_subcategory', 'case_detail'];
++// Patch 0109: the filter lives in helper/protonCaseCascade.js, which also
++// keeps a conversation's own stored value in its options so a category
++// retired in the Case Taxonomy admin still displays where it was used.
++const CASCADE_ATTRS = CASE_CASCADE_ATTRS;
+ 
+ const valuesForAttribute = attribute => {
+-  const level = CASCADE_ATTRS.indexOf(attribute.attribute_key);
+-  if (level <= 0) {
+-    return attribute.attribute_values;
+-  }
+-  const parentValue = customAttributes.value[CASCADE_ATTRS[level - 1]];
+-  if (!parentValue) {
++  if (attribute.attribute_display_type !== 'list') {
+     return attribute.attribute_values;
+   }
+-  const prefix = `${parentValue}: `;
+-  return attribute.attribute_values.filter(v => v.startsWith(prefix));
++  return listOptionsFor(
++    {
++      key: attribute.attribute_key,
++      values: attribute.attribute_values,
++      currentValue: piiLocked(attribute) ? '' : attribute.value,
++    },
++    customAttributes.value
++  );
+ };
+ 
+ // Order key name for UI settings

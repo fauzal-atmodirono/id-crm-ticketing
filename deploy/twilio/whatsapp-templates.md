@@ -31,6 +31,8 @@ English:
 Bahasa Melayu:
 > Proton CRM: kes {{1}} telah dieskalasikan kepada anda. Kategori: {{2}}. Pengedar: {{3}}. Sila semak dan ambil tindakan di sini: {{4}} Terima kasih.
 
+The E1 PIC leg (`notify_targets`) also uses this template, with **no** free-text fallback: without a `pic_alert` SID that leg logs and skips.
+
 ## 2. dealer_alert  (variable order: case, category, dealer, link)
 
 **Reserved, not sent yet. Do not submit it to Meta until dealer WhatsApp reminders are built.**
@@ -68,6 +70,24 @@ English:
 
 Bahasa Melayu:
 > Amaran ketersediaan ejen Proton CRM: {{1}} Sila semak status ejen.
+
+## 5. ladder_reminder  (variable order: stage, case, dealer, hours, link)
+
+| Variable | Content |
+|---|---|
+| {{1}} | Stage label (for example 1ST REMINDER; stays English, it is the SOP's wording) |
+| {{2}} | Case number |
+| {{3}} | Dealer (or "-") |
+| {{4}} | Working hours unanswered (for example 4.5) |
+| {{5}} | CRM link to the case |
+
+English:
+> Proton CRM {{1}}: case {{2}} escalated to {{3}} has not been answered for {{4}} working hours. Please review and respond here: {{5}} Thank you.
+
+Bahasa Melayu:
+> Proton CRM {{1}}: kes {{2}} yang dieskalasikan kepada {{3}} belum dijawab selama {{4}} jam bekerja. Sila semak dan balas di sini: {{5}} Terima kasih.
+
+Sample values for Meta: `1ST REMINDER`, `12345`, `Proton Kuala Lumpur`, `4.5`, `https://crm.example.com/app/accounts/1/conversations/12345`.
 
 ## Notes for submission
 

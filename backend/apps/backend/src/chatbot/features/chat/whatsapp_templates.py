@@ -34,7 +34,9 @@ _log = structlog.get_logger(__name__)
 
 # dealer_alert is RESERVED: it has a builder but no send site yet (the planned
 # dealer WhatsApp reminders will use it). Do not register it with Meta until then.
-TEMPLATE_KEYS = frozenset({"pic_alert", "dealer_alert", "sla_alert", "agent_unavailable_alert"})
+TEMPLATE_KEYS = frozenset(
+    {"pic_alert", "dealer_alert", "sla_alert", "agent_unavailable_alert", "ladder_reminder"}
+)
 
 # WhatsApp rejects a template variable over 1,024 characters or containing a
 # line break (or tab / 4+ consecutive spaces).
@@ -139,3 +141,24 @@ def sla_alert(settings: Any, *, conv_id: str, state: str, remark: str) -> Templa
 def agent_unavailable_alert(settings: Any, *, text: str) -> TemplateMessage | None:
     """{{1}} the one-line unavailability summary."""
     return build(settings, "agent_unavailable_alert", [text])
+
+
+def ladder_reminder(
+    settings: Any, *, conv_id: str, label: str, dealer: str | None, elapsed_working_hours: float
+) -> TemplateMessage | None:
+    """{{1}} stage, {{2}} case, {{3}} dealer, {{4}} working hours, {{5}} CRM link.
+
+    No customer data. Without a ``ladder_reminder`` SID this is None and the
+    caller skips: a ladder reminder is never sent as free text.
+    """
+    return build(
+        settings,
+        "ladder_reminder",
+        [
+            label or "ESCALATION",
+            conv_id,
+            dealer or "-",
+            f"{elapsed_working_hours:.1f}",
+            crm_case_link(settings, conv_id),
+        ],
+    )

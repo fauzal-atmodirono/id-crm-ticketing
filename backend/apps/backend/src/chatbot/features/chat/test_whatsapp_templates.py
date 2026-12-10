@@ -60,12 +60,13 @@ def _notifier(settings: Settings, twilio: _FakeTwilio) -> EscalationNotifier:
     )
 
 
-def test_keys_are_the_four_alert_keys() -> None:
+def test_keys_are_the_alert_keys() -> None:
     assert {
         "pic_alert",
         "dealer_alert",
         "sla_alert",
         "agent_unavailable_alert",
+        "ladder_reminder",
     } == wt.TEMPLATE_KEYS
 
 
@@ -209,3 +210,28 @@ def test_empty_variables_become_dash() -> None:
     tmpl = wt.sla_alert(s, conv_id="42", state="SLA_BREACH", remark="  \n ")
     assert tmpl is not None and tmpl.variables["3"] == "-"
     assert wt.clean_variable("") == "-"
+
+
+def test_ladder_reminder_variables() -> None:
+    s = _settings(
+        whatsapp_template_sids_json=json.dumps({"ladder_reminder": "HX1"}),
+        crm_public_url="https://crm.proton.example/",
+        chatwoot_api_url="http://tenant-chatwoot-rails:3000",
+    )
+    t = wt.ladder_reminder(
+        s, conv_id="42", label="1ST REMINDER", dealer="kl", elapsed_working_hours=4.5
+    )
+    assert t is not None and t.content_sid == "HX1"
+    assert t.variables["1"] == "1ST REMINDER"
+    assert (t.variables["2"], t.variables["3"], t.variables["4"]) == ("42", "kl", "4.5")
+    assert t.variables["5"].endswith("/conversations/42")
+    empty = wt.ladder_reminder(s, conv_id="42", label="", dealer=None, elapsed_working_hours=1)
+    assert empty is not None and empty.variables["1"] == "ESCALATION"
+    assert empty.variables["3"] == "-" and empty.variables["4"] == "1.0"
+
+
+def test_ladder_reminder_without_sid_is_none() -> None:
+    s = _settings(whatsapp_template_sids_json=json.dumps({"pic_alert": "HX1"}))
+    assert (
+        wt.ladder_reminder(s, conv_id="42", label="x", dealer=None, elapsed_working_hours=1) is None
+    )

@@ -1278,6 +1278,12 @@ class Settings(BaseSettings):
     # -- never a half-parsed ladder with a rung silently missing.
     escalation_policy_steps_json: str = ""
 
+    # E1: WhatsApp reminders to PIC / dealer-role numbers (approved templates
+    # only, never free text; ladder rungs also need "whatsapp" in the step's
+    # channels). Off = no new Twilio calls. Dry run follows
+    # ESCALATION_POLICY_DRY_RUN.
+    escalation_whatsapp_enabled: bool = False
+
     # Send escalation mail as a designed HTML email (case number, CRM link, the
     # agent's message, the customer's photo) alongside the plain-text part.
     # Off (default) = the plain-text mail, byte-identical to today.

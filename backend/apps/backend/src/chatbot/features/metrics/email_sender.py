@@ -103,34 +103,36 @@ class SmtpEmailSender:
                 _log.warning("email_send_blocked", subject=subject)
                 return False
 
-        msg = EmailMessage()
-        msg["From"] = self._s.smtp_from
-        msg["To"] = ", ".join(to)
-        if cc:
-            msg["Cc"] = ", ".join(cc)
-        if reply_to:
-            msg["Reply-To"] = reply_to
-        if in_reply_to:
-            token = in_reply_to.strip()
-            if not token.startswith("<"):
-                token = f"<{token}>"
-            msg["In-Reply-To"] = token
-            # Gmail and Outlook thread on References; In-Reply-To alone is
-            # honoured inconsistently. One id is a valid References chain.
-            msg["References"] = token
-        msg["Subject"] = subject
-        msg.set_content(body)
-        if html is not None:
-            msg.add_alternative(html, subtype="html")
-        for filename, content, mimetype in attachments:
-            maintype, _, subtype = mimetype.partition("/")
-            msg.add_attachment(
-                content,
-                maintype=maintype or "application",
-                subtype=subtype or "octet-stream",
-                filename=filename,
-            )
+        # Construction is inside the guard: a header value with CR/LF (a contact
+        # name from Chatwoot, say) makes EmailMessage raise, and send() must not.
         try:
+            msg = EmailMessage()
+            msg["From"] = self._s.smtp_from
+            msg["To"] = ", ".join(to)
+            if cc:
+                msg["Cc"] = ", ".join(cc)
+            if reply_to:
+                msg["Reply-To"] = reply_to
+            if in_reply_to:
+                token = in_reply_to.strip()
+                if not token.startswith("<"):
+                    token = f"<{token}>"
+                msg["In-Reply-To"] = token
+                # Gmail and Outlook thread on References; In-Reply-To alone is
+                # honoured inconsistently. One id is a valid References chain.
+                msg["References"] = token
+            msg["Subject"] = subject
+            msg.set_content(body)
+            if html is not None:
+                msg.add_alternative(html, subtype="html")
+            for filename, content, mimetype in attachments:
+                maintype, _, subtype = mimetype.partition("/")
+                msg.add_attachment(
+                    content,
+                    maintype=maintype or "application",
+                    subtype=subtype or "octet-stream",
+                    filename=filename,
+                )
             with self._smtp(self._s.smtp_host, self._s.smtp_port) as smtp:
                 smtp.starttls()
                 if self._s.smtp_user:

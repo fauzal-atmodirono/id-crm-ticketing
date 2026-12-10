@@ -225,3 +225,11 @@ def test_send_returns_false_when_no_recipients() -> None:
     _, factory = _capture_smtp()
     sender = SmtpEmailSender(_settings(), smtp_factory=factory)
     assert sender.send([], [], "s", "b", []) is False
+
+
+def test_send_never_raises_on_header_with_newline() -> None:
+    sent, factory = _capture_smtp()
+    sender = SmtpEmailSender(_settings(), smtp_factory=factory)
+    result = sender.send(["a@proton.my"], [], "line1\nBcc: x@evil.test", "b", [])
+    assert result is False
+    assert sent == []

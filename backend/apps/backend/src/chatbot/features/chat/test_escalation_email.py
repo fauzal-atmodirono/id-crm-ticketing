@@ -90,3 +90,9 @@ def test_reply_hint_names_the_case_tag():
     r = _render(_content())
     assert "Please keep [CASE-335] in the subject." in r.html
     assert "Please keep [CASE-335] in the subject." in r.text
+
+
+def test_subject_is_single_line_even_with_newlines_in_names():
+    r = _render(_content(customer_name="Ahmad\r\nBcc: x@evil.test", vehicle_model="Proton\nX50"))
+    assert "\r" not in r.subject and "\n" not in r.subject
+    assert r.subject == "[CASE-335] Escalation: Aftersales · Ahmad Bcc: x@evil.test · Proton X50"

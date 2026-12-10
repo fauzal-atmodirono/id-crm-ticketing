@@ -64,9 +64,10 @@ def _join(parts: list[str | None], sep: str = " · ") -> str:
 def _subject(c: EscalationContent, target_label: str) -> str:
     # Customer and model are dropped (with their separator) when unknown, so
     # the subject never shows an empty "·" slot.
-    return _join(
-        [f"[CASE-{c.conv_id}] Escalation: {target_label}", c.customer_name, c.vehicle_model]
-    )
+    # Whitespace (CR/LF included) is collapsed in every part: names come from
+    # contact data, and a newline in a header is an injection, not a subject.
+    parts = [f"[CASE-{c.conv_id}] Escalation: {target_label}", c.customer_name, c.vehicle_model]
+    return _join([" ".join(p.split()) if p else p for p in parts])
 
 
 def _facts(c: EscalationContent, target_label: str) -> list[tuple[str, str]]:

@@ -1,0 +1,295 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] label pickers: search box in the right-click "Assign label" menu, and Departments / Dealers / Other groups (MOM #23)
+
+MOM 10 Dec #23: with dozens of dealer labels, the right-click "Assign label"
+submenu was a long unsearchable list, and the sidebar label picker's fuzzy
+search missed "petaling jaya" for dealer_petaling_jaya. The Escalate dialog
+(0110) is the main path now, but agents who still label by hand need this.
+
+- dashboard/helper/protonLabelGroups.js (new, pure): groups labels by the
+  dept_ / dealer_ naming convention into Departments, Dealers and Other, and
+  matches every typed word against the title (underscores and hyphens read
+  as spaces) or the description. Spec alongside.
+- contextMenu/Index.vue: a sticky "Search labels" box at the top of the
+  label submenu (click/keydown stopped so typing does not close the menu or
+  trigger list hotkeys), group headers when more than one group is present,
+  and a "No label matches" line.
+- LabelDropdown.vue: upstream's fuzzy matches first, then word matches; the
+  list shows the same group headers. Selecting and creating labels are
+  unchanged.
+---
+diff --git a/app/javascript/dashboard/components/widgets/conversation/contextMenu/Index.vue b/app/javascript/dashboard/components/widgets/conversation/contextMenu/Index.vue
+index 3400993..d672e5d 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/contextMenu/Index.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/contextMenu/Index.vue
+@@ -11,6 +11,7 @@ import MenuItem from './menuItem.vue';
+ import MenuItemWithSubmenu from './menuItemWithSubmenu.vue';
+ import wootConstants from 'dashboard/constants/globals';
+ import AgentLoadingPlaceholder from './agentLoadingPlaceholder.vue';
++import { groupLabels } from 'dashboard/helper/protonLabelGroups';
+ 
+ const MENU = {
+   MARK_AS_READ: 'mark-as-read',
+@@ -88,6 +89,8 @@ export default {
+     return {
+       MENU,
+       STATUS_TYPE: wootConstants.STATUS_TYPE,
++      // Proton (0114): search box in the "Assign label" submenu.
++      labelQuery: '',
+       readOption: {
+         label: this.$t('CONVERSATION.CARD_CONTEXT_MENU.MARK_AS_READ'),
+         icon: 'mail',
+@@ -185,6 +188,11 @@ export default {
+       currentUser: 'getCurrentUser',
+       currentAccountId: 'getCurrentAccountId',
+     }),
++    // Proton (0114, MOM #23): Departments / Dealers / Other, filtered by the
++    // submenu's search box. See dashboard/helper/protonLabelGroups.js.
++    labelGroups() {
++      return groupLabels(this.labels, this.labelQuery);
++    },
+     filteredAgentOnAvailability() {
+       const agents = this.$store.getters[
+         'inboxAssignableAgents/getAssignableAgents'
+@@ -335,21 +343,43 @@ export default {
+         :option="labelMenuConfig"
+         :sub-menu-available="!!labels.length"
+       >
+-        <MenuItem
+-          v-for="label in labels"
+-          :key="label.id"
+-          :option="generateMenuLabelConfig(label, 'label')"
+-          :variant="
+-            conversationLabels.includes(label.title)
+-              ? 'label-assigned'
+-              : 'label'
+-          "
+-          @click.stop="
+-            conversationLabels.includes(label.title)
+-              ? $emit('removeLabel', label)
+-              : $emit('assignLabel', label)
+-          "
+-        />
++        <div class="sticky top-0 z-10 p-1 bg-n-alpha-3 backdrop-blur-[100px]">
++          <input
++            v-model="labelQuery"
++            type="search"
++            class="w-full h-7 px-2 !mb-0 text-xs rounded-md"
++            placeholder="Search labels"
++            aria-label="Search labels"
++            @click.stop
++            @keydown.stop
++          />
++        </div>
++        <template v-for="group in labelGroups" :key="group.key">
++          <p
++            v-if="labelGroups.length > 1"
++            class="px-2 pt-2 pb-1 m-0 text-xxs font-medium uppercase text-n-slate-11"
++          >
++            {{ group.title }}
++          </p>
++          <MenuItem
++            v-for="label in group.labels"
++            :key="label.id"
++            :option="generateMenuLabelConfig(label, 'label')"
++            :variant="
++              conversationLabels.includes(label.title)
++                ? 'label-assigned'
++                : 'label'
++            "
++            @click.stop="
++              conversationLabels.includes(label.title)
++                ? $emit('removeLabel', label)
++                : $emit('assignLabel', label)
++            "
++          />
++        </template>
++        <p v-if="!labelGroups.length" class="px-2 py-2 m-0 text-xs text-n-slate-11">
++          No label matches “{{ labelQuery }}”.
++        </p>
+       </MenuItemWithSubmenu>
+       <MenuItemWithSubmenu
+         v-if="isAllowed([MENU.AGENT])"
+diff --git a/app/javascript/dashboard/helper/protonLabelGroups.js b/app/javascript/dashboard/helper/protonLabelGroups.js
+new file mode 100644
+index 0000000..c7b151e
+--- /dev/null
++++ b/app/javascript/dashboard/helper/protonLabelGroups.js
+@@ -0,0 +1,52 @@
++// protonLabelGroups.js — OUR file (patch 0114, MOM 10 Dec #23).
++//
++// Proton labels by convention: `dept_<slug>` routes a case to a department,
++// `dealer_<slug>` to a dealer, and everything else is a plain tag. With dozens
++// of dealers the flat, unsearchable label list was the slowest part of
++// escalating by hand. These pure helpers group and filter labels for the
++// right-click "Assign label" menu and the sidebar label picker.
++
++export const LABEL_GROUPS = Object.freeze([
++  { key: 'departments', title: 'Departments', prefix: 'dept_' },
++  { key: 'dealers', title: 'Dealers', prefix: 'dealer_' },
++  { key: 'other', title: 'Other', prefix: null },
++]);
++
++// "dealer_Petaling-Jaya" -> "dealer petaling jaya", so an agent can type the
++// words they see on screen.
++export function normaliseLabelText(text) {
++  return String(text || '')
++    .toLowerCase()
++    .replace(/[_-]+/g, ' ')
++    .replace(/\s+/g, ' ')
++    .trim();
++}
++
++// Every typed word must appear in the title or the description.
++export function matchesLabelQuery(label, query) {
++  const words = normaliseLabelText(query).split(' ').filter(Boolean);
++  if (!words.length) return true;
++  const haystack = `${normaliseLabelText(label && label.title)} ${normaliseLabelText(
++    label && label.description
++  )}`;
++  return words.every(word => haystack.includes(word));
++}
++
++export function labelGroupKey(label) {
++  const title = String((label && label.title) || '').toLowerCase();
++  const group = LABEL_GROUPS.find(g => g.prefix && title.startsWith(g.prefix));
++  return group ? group.key : 'other';
++}
++
++// Non-empty groups in LABEL_GROUPS order; labels keep their incoming order.
++export function groupLabels(labels, query = '') {
++  const buckets = Object.fromEntries(LABEL_GROUPS.map(g => [g.key, []]));
++  (labels || []).forEach(label => {
++    if (matchesLabelQuery(label, query)) buckets[labelGroupKey(label)].push(label);
++  });
++  return LABEL_GROUPS.filter(g => buckets[g.key].length).map(g => ({
++    key: g.key,
++    title: g.title,
++    labels: buckets[g.key],
++  }));
++}
+diff --git a/app/javascript/dashboard/helper/specs/protonLabelGroups.spec.js b/app/javascript/dashboard/helper/specs/protonLabelGroups.spec.js
+new file mode 100644
+index 0000000..f325272
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/protonLabelGroups.spec.js
+@@ -0,0 +1,52 @@
++import {
++  groupLabels,
++  labelGroupKey,
++  matchesLabelQuery,
++  normaliseLabelText,
++} from '../protonLabelGroups';
++
++const LABELS = [
++  { id: 1, title: 'escalate' },
++  { id: 2, title: 'dealer_petaling_jaya' },
++  { id: 3, title: 'dept_aftersales', description: 'Service and repairs' },
++  { id: 4, title: 'dealer_shah_alam' },
++  { id: 5, title: 'contest' },
++  { id: 6, title: 'dept_cs' },
++];
++
++describe('protonLabelGroups', () => {
++  it('normalises underscores, hyphens and case', () => {
++    expect(normaliseLabelText(' Dealer_Petaling-Jaya ')).toBe('dealer petaling jaya');
++  });
++
++  it('groups by prefix in a fixed order, keeping label order', () => {
++    const groups = groupLabels(LABELS);
++    expect(groups.map(g => g.key)).toEqual(['departments', 'dealers', 'other']);
++    expect(groups[0].labels.map(l => l.id)).toEqual([3, 6]);
++    expect(groups[1].labels.map(l => l.id)).toEqual([2, 4]);
++    expect(groups[2].labels.map(l => l.id)).toEqual([1, 5]);
++  });
++
++  it('matches the words an agent types, in any order, on title or description', () => {
++    expect(matchesLabelQuery(LABELS[1], 'petaling jaya')).toBe(true);
++    expect(matchesLabelQuery(LABELS[1], 'jaya petaling')).toBe(true);
++    expect(matchesLabelQuery(LABELS[1], 'shah')).toBe(false);
++    expect(matchesLabelQuery(LABELS[2], 'repairs')).toBe(true);
++    expect(matchesLabelQuery(LABELS[2], '')).toBe(true);
++  });
++
++  it('drops empty groups when filtering', () => {
++    const groups = groupLabels(LABELS, 'jaya');
++    expect(groups).toEqual([
++      { key: 'dealers', title: 'Dealers', labels: [LABELS[1]] },
++    ]);
++    expect(groupLabels(LABELS, 'nothing like this')).toEqual([]);
++  });
++
++  it('puts unprefixed and missing titles in Other', () => {
++    expect(labelGroupKey({ title: 'DEPT_Sales' })).toBe('departments');
++    expect(labelGroupKey({ title: 'department_x' })).toBe('other');
++    expect(labelGroupKey({})).toBe('other');
++    expect(groupLabels(null)).toEqual([]);
++  });
++});
+diff --git a/app/javascript/shared/components/ui/label/LabelDropdown.vue b/app/javascript/shared/components/ui/label/LabelDropdown.vue
+index 71da844..3b88215 100644
+--- a/app/javascript/shared/components/ui/label/LabelDropdown.vue
++++ b/app/javascript/shared/components/ui/label/LabelDropdown.vue
+@@ -5,6 +5,10 @@ import AddLabelModal from 'dashboard/routes/dashboard/settings/labels/AddLabel.v
+ import { picoSearch } from '@scmmishra/pico-search';
+ import { sanitizeLabel } from 'shared/helpers/sanitizeData';
+ import NextButton from 'dashboard/components-next/button/Button.vue';
++import {
++  groupLabels,
++  matchesLabelQuery,
++} from 'dashboard/helper/protonLabelGroups';
+ 
+ export default {
+   components: {
+@@ -46,7 +50,18 @@ export default {
+     filteredActiveLabels() {
+       if (!this.search) return this.accountLabels;
+ 
+-      return picoSearch(this.accountLabels, this.search, ['title']);
++      // Proton (0114): keep upstream's fuzzy matches first, then add any label
++      // whose words match ("petaling jaya" finds dealer_petaling_jaya).
++      const fuzzy = picoSearch(this.accountLabels, this.search, ['title']);
++      const extra = this.accountLabels.filter(
++        label => !fuzzy.includes(label) && matchesLabelQuery(label, this.search)
++      );
++      return [...fuzzy, ...extra];
++    },
++
++    // Proton (0114, MOM #23): Departments / Dealers / Other.
++    groupedLabels() {
++      return groupLabels(this.filteredActiveLabels);
+     },
+ 
+     noResult() {
+@@ -137,14 +152,23 @@ export default {
+     >
+       <div class="w-full my-1">
+         <woot-dropdown-menu>
+-          <LabelDropdownItem
+-            v-for="label in filteredActiveLabels"
+-            :key="label.title"
+-            :title="label.title"
+-            :color="label.color"
+-            :selected="selectedLabels.includes(label.title)"
+-            @select-label="onAddRemove(label)"
+-          />
++          <template v-for="group in groupedLabels" :key="group.key">
++            <li
++              v-if="groupedLabels.length > 1"
++              role="presentation"
++              class="px-2.5 pt-2 pb-1 text-xxs font-medium uppercase text-n-slate-11 list-none"
++            >
++              {{ group.title }}
++            </li>
++            <LabelDropdownItem
++              v-for="label in group.labels"
++              :key="label.title"
++              :title="label.title"
++              :color="label.color"
++              :selected="selectedLabels.includes(label.title)"
++              @select-label="onAddRemove(label)"
++            />
++          </template>
+         </woot-dropdown-menu>
+         <div
+           v-if="noResult"

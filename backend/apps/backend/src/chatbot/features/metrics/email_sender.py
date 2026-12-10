@@ -71,9 +71,11 @@ class SmtpEmailSender:
         """Send an email synchronously. Never raises; logs errors.
 
         Returns True only when the SMTP server accepted the message, False when
-        there was nothing to send (no recipients, no host, all blocked) or the
-        send raised. Callers that need an honest per-leg result read it; the
-        older callers ignore it and behave as before.
+        there was nothing to send (no recipients, no host, all blocked), the
+        message could not be built (a header with CR/LF, a bad attachment --
+        this used to raise) or the send raised. Every escalation leg reads it
+        (escalation_notifier: a False is a failed leg); the SLA, presence and
+        report mailers ignore it.
 
         ``html`` adds a text/html alternative next to the plain ``body``, so a
         client that cannot render HTML still gets the same facts.

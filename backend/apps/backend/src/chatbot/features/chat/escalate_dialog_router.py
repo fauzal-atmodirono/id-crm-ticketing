@@ -21,6 +21,12 @@ POST order, and why it is the order:
    runs a single uvicorn worker (see that module before scaling out).
 3. The conversation is read inside the lock, so the "already notified" split
    sees every earlier round. Nothing new: nothing is sent or written.
+   "Already notified" is the record, or -- on a case escalated without one
+   (before this deploy, ``escalate`` added alone, the AI) -- the case's
+   ``dept_``/``dealer_`` labels when it carries the stamp or ``escalate``
+   (ruling R29, ``escalation_targets.notified_targets``). They count alike
+   for GET's list, POST's split and the customer-ack decision, and the
+   round's record write seeds them, so the record is complete from then on.
 4. Send through ``EscalationNotifier.notify_targets``, which reports per
    target whether ``send()`` really accepted the mail.
 5. Record the targets that were sent (and ``escalation_notified_at`` if
@@ -92,14 +98,14 @@ from chatbot.features.chat.escalation_attachments import (
 from chatbot.features.chat.escalation_content import build_content
 from chatbot.features.chat.escalation_round_lock import round_lock
 from chatbot.features.chat.escalation_targets import (
-    NOTIFIED_ATTR,
-    TARGETS_ATTR,
+    ESCALATE_LABEL,
     acknowledges,
     display_name,
     is_first_escalation,
     join_names,
     keys_for,
-    parse_targets,
+    notified_targets,
+    round_landed,
     round_update,
     split_new,
     split_sent,
@@ -120,7 +126,6 @@ if TYPE_CHECKING:
 
 _log = structlog.get_logger(__name__)
 
-_ESCALATE_LABEL = "escalate"
 _LABEL_PREFIX = {"dept": "dept_", "dealer": "dealer_"}
 _KIND_WORD = {"dept": "department", "dealer": "dealer"}
 
@@ -379,7 +384,8 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
         suggested = _slug(attrs.get("suggested_department"))
         customer_dealer = _slug(attrs.get("caller_dealer"))
         customer_dealer_or_none = customer_dealer if customer_dealer in options["dealer"] else None
-        notified = parse_targets(attrs.get(TARGETS_ATTR))
+        labels = conv.get("labels")
+        notified = notified_targets(attrs, labels)
         return {
             "case_no": conv_id,
             # The tenant's display masking, as case_fields applies it: a
@@ -397,8 +403,11 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             "dealers": _listed(options["dealer"], first=customer_dealer_or_none),
             "suggested_department": suggested if suggested in options["dept"] else None,
             "customer_dealer": customer_dealer_or_none,
+            # A label counted by R29 on a case with no stamp has no time:
+            # null, which the dialog shows as a plain "Notified".
             "notified": [
-                {"key": key, "name": display_name(key), "at": at} for key, at in notified.items()
+                {"key": key, "name": display_name(key), "at": at or None}
+                for key, at in notified.items()
             ],
             "attachments": [
                 {"name": name, "size": size}
@@ -406,7 +415,9 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
                     messages, int(settings.escalation_attachment_budget_bytes or 0)
                 )
             ],
-            "first_escalation": not notified and not attrs.get(NOTIFIED_ATTR),
+            # POST's own ack rule, so the dialog never promises the customer
+            # an update the round will not send.
+            "first_escalation": is_first_escalation(attrs, notified, labels=labels),
         }
 
     @router.post("/escalation/dialog/{conversation_id}")
@@ -443,10 +454,12 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             # under the lock: nothing is sent for a case the caller may not see.
             conv = await _read_in_scope(conv_id, scope)
             attrs = _attrs(conv)
-            notified = parse_targets(attrs.get(TARGETS_ATTR))
+            labels = conv.get("labels")
+            notified = notified_targets(attrs, labels)
             new, already = split_new(requested, notified)
             out_already = [
-                {"key": key, "name": display_name(key), "at": notified[key]} for key in already
+                {"key": key, "name": display_name(key), "at": notified[key] or None}
+                for key in already
             ]
             if not new:
                 return {"sent": [], "already": out_already}
@@ -463,7 +476,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
                 conversation=conv,
             )
             ack: str | None = None
-            if body.notify_customer and is_first_escalation(attrs, notified):
+            if body.notify_customer and is_first_escalation(attrs, notified, labels=labels):
                 ack = "none" if is_phone_conversation(conv) else ack_transport(_channel_type(conv))
             acked = acknowledges(ack)
 
@@ -526,18 +539,13 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
         if not ok:
             return
         after = await _read_conversation(conv_id)
-        stored = parse_targets(_attrs(after or {}).get(TARGETS_ATTR))
-        if (
-            after is None
-            or not all(key in stored for key in ok)
-            or not _attrs(after).get(NOTIFIED_ATTR)
-        ):
+        if after is None or not round_landed(_attrs(after), ok):
             _log.warning("escalate_dialog_labels_skipped_unrecorded", conv_id=conv_id)
             return
 
         present = {str(label) for label in conv.get("labels") or []}
         wanted = [_LABEL_PREFIX[key.partition(":")[0]] + key.partition(":")[2] for key in ok] + [
-            _ESCALATE_LABEL
+            ESCALATE_LABEL
         ]
         for label in wanted:
             if label in present:

@@ -403,7 +403,7 @@ async def _maybe_notify_escalation(
             conversation_id,
         )
 
-    sent = await proton.notify_email_escalation(
+    result = await proton.notify_email_escalation(
         conversation_id=conversation_id,
         title=title,
         body=body,
@@ -433,7 +433,7 @@ async def _maybe_notify_escalation(
         departments=[k.split(":", 1)[1] for k in send_keys if k.startswith("dept:")],
         dealers=[k.split(":", 1)[1] for k in send_keys if k.startswith("dealer:")],
     )
-    if not sent:
+    if not result.accepted:
         # Deliberately notify-then-stamp, and only on a confirmed send.
         #
         # The two orderings trade different failures against each other.
@@ -457,6 +457,19 @@ async def _maybe_notify_escalation(
         # escalation began and stays; the backend recorded the new target
         # itself. Writing nothing also avoids a read-modify-write of the
         # attributes racing an Escalate dialog round on the same case.
+        return
+
+    if result.recorded:
+        # Ruling R30: the backend's label path wrote this round's record AND
+        # the stamp, in one write under its per-conversation round lock, and
+        # read them back. The write below reads every custom attribute and
+        # posts them all back, outside that lock, so a dialog round recorded
+        # in between would be put back to the older record -- and its targets
+        # emailed again. The stamp is already there: write nothing.
+        logger.info(
+            "maybe_escalate: backend recorded the round on conversation %s, not stamping",
+            conversation_id,
+        )
         return
 
     try:

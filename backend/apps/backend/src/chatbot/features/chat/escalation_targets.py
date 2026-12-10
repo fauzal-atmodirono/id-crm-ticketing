@@ -23,6 +23,15 @@ acknowledged, what the round writes back -- also live here, because two
 callers run rounds (the Escalate dialog and the label path of
 ``/escalation/notify``) and a rule copied into both would drift: a failed leg
 recorded as sent, or a second customer acknowledgement.
+
+Not every escalation writes the record (ruling R29). A case escalated before
+the record existed, by ``escalate`` added alone (the label path's legacy
+branch) or by the AI (``EscalationNotifier.notify``) has none, so the record
+alone would say "nobody told" and the dialog would offer, and re-email, the
+same PIC or dealer. ``notified_targets`` therefore counts the ``dept_``/
+``dealer_`` labels already on such a case as notified, but only when the case
+says it WAS escalated: the stamp or the ``escalate`` label. A label on a case
+with neither is a category, not a person who was told.
 """
 
 from __future__ import annotations
@@ -37,6 +46,9 @@ NOTIFIED_ATTR = "escalation_notified_at"
 # can acknowledge the customer yet reach nobody (every leg failed); the retry
 # must still email the targets but must not acknowledge twice (ruling R20).
 ACK_ATTR = "escalation_customer_ack_at"
+# The label that marks a case escalated: by an agent's hand, the AI
+# (CHATWOOT_COMPLAINT_LABEL's default) or the dialog itself.
+ESCALATE_LABEL = "escalate"
 
 _KINDS = ("dept", "dealer")
 _LABEL_PREFIX = {"dept": "dept_", "dealer": "dealer_"}
@@ -90,6 +102,45 @@ def parse_targets(attrs: dict[Any, Any] | None) -> dict[str, str]:
     return out
 
 
+def _labels(labels: Any) -> list[str]:
+    return [str(label).strip().lower() for label in labels or [] if str(label).strip()]
+
+
+def label_keys(labels: Any) -> list[str]:
+    """Target keys of the ``dept_``/``dealer_`` labels in ``labels``
+    (departments first, as ``keys_for`` orders them); other labels are
+    ignored."""
+    names = _labels(labels)
+    return keys_for(
+        [n for n in names if n.startswith(_LABEL_PREFIX["dept"])],
+        [n for n in names if n.startswith(_LABEL_PREFIX["dealer"])],
+    )
+
+
+def notified_targets(
+    attrs: dict[str, Any], labels: Any, *, escalate_label_counts: bool = True
+) -> dict[str, str]:
+    """Who counts as notified on a case: the ``TARGETS_ATTR`` record when
+    there is one. Without one (ruling R29, module docstring), the
+    ``dept_``/``dealer_`` labels on the case when it carries the stamp or the
+    ``escalate`` label, each at the stamp's time ("" without a stamp:
+    ``round_update`` gives it the round's time when it seeds the record).
+
+    ``escalate_label_counts=False`` is for the label path of
+    ``/escalation/notify``: the agent calls it BECAUSE ``escalate`` is on the
+    case, so there the label is no evidence of an earlier escalation (it
+    would make every first escalation by label email nobody); the stamp
+    still is."""
+    record = parse_targets(attrs.get(TARGETS_ATTR))
+    if record:
+        return record
+    stamp = attrs.get(NOTIFIED_ATTR)
+    escalated = bool(stamp) or (escalate_label_counts and ESCALATE_LABEL in _labels(labels))
+    if not escalated:
+        return {}
+    return dict.fromkeys(label_keys(labels), str(stamp) if stamp else "")
+
+
 def split_new(requested: list[str], notified: dict[str, str]) -> tuple[list[str], list[str]]:
     """``(new, already)``: requested keys not yet notified, and those that
     were, each in request order."""
@@ -128,14 +179,26 @@ def target_slugs(keys: list[str], kind: Literal["dept", "dealer"]) -> list[str]:
     return [slug for k, slug in (_split(key) for key in keys) if k == kind]
 
 
-def is_first_escalation(attrs: dict[str, Any], notified: dict[str, str]) -> bool:
+def is_first_escalation(
+    attrs: dict[str, Any], notified: dict[str, str], *, labels: Any = None
+) -> bool:
     """Whether a round is the case's first escalation, which is the only
     round that acknowledges the customer (ruling R20): nobody recorded, no
     once-per-escalation stamp and no acknowledgement stamp. The last matters
     when every leg of the first round failed: nobody was recorded, so the
     retry is still a first escalation for the targets, never for the
-    customer."""
-    return not notified and not attrs.get(NOTIFIED_ATTR) and not attrs.get(ACK_ATTR)
+    customer.
+
+    ``labels`` (the dialog passes the case's labels): an ``escalate`` label
+    also means the case was already escalated (R29) -- by the AI or by hand
+    -- so the customer was already told. The label path of
+    ``/escalation/notify`` passes none: ``escalate`` is why it was called."""
+    return (
+        not notified
+        and not attrs.get(NOTIFIED_ATTR)
+        and not attrs.get(ACK_ATTR)
+        and ESCALATE_LABEL not in _labels(labels)
+    )
 
 
 def acknowledges(ack_transport: str | None) -> bool:
@@ -171,9 +234,21 @@ def round_update(
     update is empty (nothing to write)."""
     update: dict[str, Any] = {}
     if ok:
-        update[TARGETS_ATTR] = {**notified, **dict.fromkeys(ok, now)}
+        # A target known without a time (a label counted by R29 on a case
+        # with no stamp) is recorded at this round's time.
+        earlier = {key: at or now for key, at in notified.items()}
+        update[TARGETS_ATTR] = {**earlier, **dict.fromkeys(ok, now)}
         if not attrs.get(NOTIFIED_ATTR):
             update[NOTIFIED_ATTR] = now
     if acked:
         update[ACK_ATTR] = now
     return update
+
+
+def round_landed(stored_attrs: dict[str, Any], ok: list[str]) -> bool:
+    """Whether a re-read conversation holds the round: every sent target in
+    the record and the stamp. The Chatwoot merge writer swallows errors, so
+    a caller that acts on "recorded" (the dialog labels, the label path tells
+    the agent not to stamp) reads back first and checks this."""
+    stored = parse_targets(stored_attrs.get(TARGETS_ATTR))
+    return all(key in stored for key in ok) and bool(stored_attrs.get(NOTIFIED_ATTR))

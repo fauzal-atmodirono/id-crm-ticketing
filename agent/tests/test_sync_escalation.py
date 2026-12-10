@@ -9,6 +9,7 @@ backend; only the Chatwoot-native escalation paths remain.
 import json
 
 import httpx
+import pytest
 import respx
 
 from app.clients.deps import get_proton_config_client
@@ -779,6 +780,38 @@ async def test_recorded_case_without_a_stamp_is_stamped_after_a_new_label(monkey
     assert notify_route.call_count == 1
     assert state["custom_attributes"].get(_STAMP)
     assert state["custom_attributes"][_TARGETS] == {"dept:apps": _AT}
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "attrs",
+    [{}, {_TARGETS: {"dept:apps": _AT}}],
+    ids=["first-escalation", "recorded-case-without-a-stamp"],
+)
+async def test_a_round_the_backend_recorded_is_not_stamped_again(monkeypatch, attrs):
+    """R30: the backend's label path recorded the round (targets and stamp,
+    under its round lock) and says so. The agent's own stamp write reads
+    every custom attribute and posts them all back outside that lock, which
+    could put back a record a dialog round wrote in between -- so it writes
+    nothing."""
+    _stateful_email_conversation(monkeypatch, attrs=attrs)
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "recorded": True})
+    )
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["escalate", "dept_apps", "dealer_kl_pj"],
+            "changed_attributes": _labels_change(
+                ["escalate", "dept_apps"], ["escalate", "dept_apps", "dealer_kl_pj"]
+            ),
+        }
+    )
+
+    assert notify_route.call_count == 1
+    assert _attr_writes() == []
     get_proton_config_client.cache_clear()
 
 

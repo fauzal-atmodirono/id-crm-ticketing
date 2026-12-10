@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -24,6 +25,29 @@ import httpx
 logger = logging.getLogger(__name__)
 
 MAX_DEBOUNCE_SECONDS = 300.0
+
+
+@dataclass(frozen=True)
+class EscalationNotifyResult:
+    """What POST /escalation/notify answered.
+
+    ``accepted``: the backend took the request (a 2xx). ``recorded``: its
+    label path also wrote this round's targets and the
+    ``escalation_notified_at`` stamp itself and read them back (ruling R30),
+    so the caller must not write the stamp again -- that write reads every
+    custom attribute and posts them all back, outside the backend's round
+    lock, and could put back a record a dialog round wrote in between. False
+    whenever the backend did not say so: an older backend, the flag off,
+    today's path, nothing sent, or a write it could not confirm.
+
+    Truthy exactly when accepted, so ``if not result`` still reads as "the
+    call failed"."""
+
+    accepted: bool
+    recorded: bool = False
+
+    def __bool__(self) -> bool:
+        return self.accepted
 
 _LIFECYCLE_TIMING_KEYS = (
     "idle_warn_minutes",
@@ -600,17 +624,20 @@ class ProtonConfigClient:
         sla_status: str | None = None,
         departments: list[str] | None = None,
         dealers: list[str] | None = None,
-    ) -> bool:
+    ) -> EscalationNotifyResult:
         """Ask the backend to send the EM-7 two-thread email escalation for a
         natively-escalated Email-channel conversation (POST
         /escalation/notify). Never raises: any error is logged and swallowed,
         matching assign_agent's pattern.
 
-        Returns True only when the backend accepted the request. The caller
-        (`sync._maybe_notify_escalation`) stamps its once-per-escalation
-        guard on that answer, so a send that never happened does not leave a
-        stamp behind that permanently suppresses the escalation -- which is
-        why this reports success rather than being purely fire-and-forget.
+        The result is accepted (and truthy) only when the backend accepted
+        the request. The caller (`sync._maybe_notify_escalation`) stamps its
+        once-per-escalation guard on that answer, so a send that never
+        happened does not leave a stamp behind that permanently suppresses
+        the escalation -- which is why this reports success rather than
+        being purely fire-and-forget. ``recorded`` (ruling R30) tells it the
+        backend already wrote the stamp with the round's record, so it
+        writes nothing (see ``EscalationNotifyResult``).
 
         ``actor_name`` / ``actor_user_id`` / ``sla_status`` (FIX-17) name who
         escalated and where the SLA stood, for the backend's audit trail. All
@@ -618,12 +645,15 @@ class ProtonConfigClient:
         (or a caller that does not know) is unaffected; the backend derives
         them itself when absent.
 
-        ``departments`` / ``dealers`` (Task 8) are EVERY department and
-        dealer label on the conversation (``department`` / ``dealer`` carry
-        only the first of each). With ESCALATE_DIALOG_ENABLED the backend
-        emails only the ones its ``escalation_notified_targets`` record does
-        not hold yet; with it off the backend ignores them. Omitted from the
-        request when None, so a caller that passes none sends today's body.
+        ``departments`` / ``dealers`` (Task 8) are the department and dealer
+        labels to escalate to -- every one on a first escalation; on a case
+        whose ``escalation_notified_targets`` record exists, only the labels
+        ADDED in the triggering event that the record does not hold (ruling
+        R27) -- where ``department`` / ``dealer`` carry only the first of
+        each. With ESCALATE_DIALOG_ENABLED the backend emails only the ones
+        not yet notified and records them; with it off the backend ignores
+        them. Omitted from the request when None, so a caller that passes
+        none sends today's body.
         """
         optional_fields = {
             k: v
@@ -659,7 +689,13 @@ class ProtonConfigClient:
                 },
             )
             response.raise_for_status()
-            return True
         except Exception:
             logger.debug("proton_config: notify_email_escalation failed", exc_info=True)
-            return False
+            return EscalationNotifyResult(accepted=False)
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        # Only a literal true: anything else keeps today's stamp write.
+        recorded = isinstance(data, dict) and data.get("recorded") is True
+        return EscalationNotifyResult(accepted=True, recorded=recorded)

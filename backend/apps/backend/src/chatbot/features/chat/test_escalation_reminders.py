@@ -14,7 +14,7 @@ from chatbot.platform.config import Settings
 _DEADLINE = datetime(2026, 8, 19, 19, 0, tzinfo=UTC)
 
 
-def _notifier(**settings_kw: Any):
+def _notifier(*, accepted: bool | None = None, **settings_kw: Any):
     sent: list[dict[str, Any]] = []
     notes: list[tuple[str, dict[str, Any]]] = []
     merged: list[tuple[str, dict[str, Any]]] = []
@@ -22,6 +22,7 @@ def _notifier(**settings_kw: Any):
     class _Sender:
         def send(self, to, cc, subject, body, attachments, *, reply_to=None, in_reply_to=None):
             sent.append({"to": to, "cc": cc, "subject": subject, "body": body})
+            return accepted
 
     async def _post(conv_id: str, payload: dict[str, Any]) -> None:
         notes.append((conv_id, payload))
@@ -104,6 +105,26 @@ def test_a_rung_with_no_recipients_is_refused() -> None:
 
     assert not ok and error == "no recipients"
     assert sent == []
+
+
+def test_a_rung_whose_send_answers_false_is_failed() -> None:
+    """Final review M2: send() no longer raises (it answers False), so the
+    rung is failed exactly as a raised send was before the rework -- the
+    ladder then audits it failed and flags the case."""
+    notifier, sent, _, _ = _notifier(accepted=False)
+
+    ok, error = notifier.send_ladder_step(
+        conv_id="42",
+        step=step_by_no(DEFAULT_STEPS, 3),
+        to=["dp@kl.my"],
+        cc=[],
+        title="t",
+        body="b",
+        elapsed_working_hours=4.0,
+    )
+
+    assert len(sent) == 1
+    assert not ok and error == "the mail server did not accept the message"
 
 
 async def test_the_phone_step_sends_no_mail_and_raises_a_task() -> None:

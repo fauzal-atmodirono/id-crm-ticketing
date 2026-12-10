@@ -16,7 +16,9 @@ from chatbot.features.chat.escalation_targets import (
     is_first_escalation,
     join_names,
     keys_for,
+    notified_targets,
     parse_targets,
+    round_landed,
     round_update,
     split_new,
     split_sent,
@@ -164,3 +166,76 @@ def test_round_update_keeps_earlier_targets_and_the_stamp() -> None:
 def test_round_update_never_records_a_failed_leg() -> None:
     assert round_update({}, {}, [], acked=True, now=_NOW) == {ACK_ATTR: _NOW}
     assert round_update({}, {}, [], acked=False, now=_NOW) == {}
+
+
+# --- R29: escalations that wrote no record -----------------------------------
+#
+# A case escalated before the record existed, by `escalate` added alone (the
+# legacy path) or by the AI (notify()) has no record. Its dept_/dealer_ labels
+# then count as notified -- but only when something says the case WAS
+# escalated: the stamp or the `escalate` label. Otherwise a label is just a
+# category and nobody was told.
+
+_LABELS = ["vip", "dept_aftersales", "dealer_petaling_jaya"]
+
+
+def test_labels_count_as_notified_on_a_stamped_case_without_a_record() -> None:
+    assert notified_targets({NOTIFIED_ATTR: _AT}, _LABELS) == {
+        "dept:aftersales": _AT,
+        "dealer:petaling_jaya": _AT,
+    }
+
+
+def test_labels_count_as_notified_on_an_escalate_labelled_case_without_a_stamp() -> None:
+    # No stamp, so no time: the entry carries none.
+    assert notified_targets({}, ["Escalate", *_LABELS]) == {
+        "dept:aftersales": "",
+        "dealer:petaling_jaya": "",
+    }
+
+
+def test_labels_alone_are_not_notified() -> None:
+    assert notified_targets({}, _LABELS) == {}
+    # The acknowledgement stamp alone is a round that reached nobody.
+    assert notified_targets({ACK_ATTR: _AT}, _LABELS) == {}
+    assert notified_targets({NOTIFIED_ATTR: _AT}, None) == {}
+
+
+def test_the_record_wins_over_the_labels() -> None:
+    attrs = {TARGETS_ATTR: {"dept:aftersales": _AT}, NOTIFIED_ATTR: _AT}
+    assert notified_targets(attrs, ["escalate", *_LABELS]) == {"dept:aftersales": _AT}
+
+
+def test_the_label_path_does_not_count_the_escalate_label() -> None:
+    """/escalation/notify's label path is called BECAUSE `escalate` is on the
+    case, so there that label is no evidence of an earlier escalation; the
+    stamp still is."""
+    assert notified_targets({}, ["escalate", *_LABELS], escalate_label_counts=False) == {}
+    assert notified_targets(
+        {NOTIFIED_ATTR: _AT}, ["escalate", *_LABELS], escalate_label_counts=False
+    ) == {"dept:aftersales": _AT, "dealer:petaling_jaya": _AT}
+
+
+def test_an_escalate_label_makes_it_no_first_escalation() -> None:
+    assert not is_first_escalation({}, {}, labels=["escalate"])
+    assert is_first_escalation({}, {}, labels=["dept_aftersales"])
+    assert is_first_escalation({}, {})
+
+
+def test_round_update_seeds_label_targets_without_a_time_with_now() -> None:
+    update = round_update(
+        {}, {"dept:aftersales": ""}, ["dealer:petaling_jaya"], acked=False, now=_NOW
+    )
+    assert update == {
+        TARGETS_ATTR: {"dept:aftersales": _NOW, "dealer:petaling_jaya": _NOW},
+        NOTIFIED_ATTR: _NOW,
+    }
+
+
+def test_round_landed_needs_every_sent_target_and_the_stamp() -> None:
+    stored = {TARGETS_ATTR: {"dept:aftersales": _AT, "dealer:petaling_jaya": _AT}}
+    ok = ["dept:aftersales", "dealer:petaling_jaya"]
+    assert round_landed({**stored, NOTIFIED_ATTR: _AT}, ok)
+    assert not round_landed(stored, ok)  # no stamp
+    assert not round_landed({NOTIFIED_ATTR: _AT, TARGETS_ATTR: {"dept:aftersales": _AT}}, ok)
+    assert not round_landed({}, ok)

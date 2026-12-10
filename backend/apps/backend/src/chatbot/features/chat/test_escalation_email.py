@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from chatbot.features.chat.escalation_email import (
     EscalationContent,
     TranscriptLine,
@@ -53,6 +55,20 @@ def test_html_escapes_customer_and_agent_text():
     r = render_internal(c, target_label="Aftersales", escalated_to="Aftersales", crm_link=None, attachment_names=[], skipped=[])
     assert "<img src=x" not in r.html and "&lt;img src=x onerror=alert(1)&gt;" in r.html
     assert "&lt;b&gt;call&lt;/b&gt;" in r.html
+
+
+def test_html_keeps_line_breaks_in_the_message_and_the_transcript():
+    """HTML collapses newlines; the agent's message and a customer's
+    multi-line message keep theirs (escaped, never turned into markup)."""
+    c = _content(
+        agent_message="Line one\nLine <two>",
+        transcript=(TranscriptLine("10 Dec, 09:02", "Ahmad", "Hi\nthe light\nis on"),),
+    )
+    html = _render(c).html
+    message = re.search(r"<p [^>]*>Line one\nLine &lt;two&gt;</p>", html)
+    assert message and "white-space:pre-wrap" in message.group(0)
+    cell = re.search(r"<td [^>]*><strong>Ahmad:</strong> Hi\nthe light\nis on</td>", html)
+    assert cell and "white-space:pre-wrap" in cell.group(0)
 
 
 def test_link_button_only_when_link_known():

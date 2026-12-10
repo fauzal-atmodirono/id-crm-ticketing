@@ -315,6 +315,104 @@ def test_state_legacy_stamp_alone_is_not_a_first_escalation() -> None:
     assert body["first_escalation"] is False
 
 
+def test_state_first_escalation_honours_the_ack_stamp() -> None:
+    """R20 on GET too: a round that acknowledged the customer but reached
+    nobody must not promise the customer another update."""
+    cw = FakeChatwoot(_conv(attrs={_ACK_ATTR: _AT}))
+    body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
+    assert body["notified"] == []
+    assert body["first_escalation"] is False
+
+
+# --- R29: cases escalated without a record -----------------------------------
+#
+# Escalations from before this deploy, by `escalate` added alone, or by the AI
+# write no record. Their dept_/dealer_ labels count as notified when the case
+# carries the stamp or the `escalate` label, so the dialog never offers (and
+# re-emails) a PIC or dealer the earlier escalation already told.
+
+
+def test_state_counts_labels_on_a_case_stamped_before_the_record() -> None:
+    cw = FakeChatwoot(_conv(attrs={"escalation_notified_at": _AT}, labels=["dept_aftersales"]))
+    body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
+    assert body["notified"] == [{"key": "dept:aftersales", "name": "Aftersales PIC", "at": _AT}]
+    assert body["first_escalation"] is False
+
+
+def test_escalate_never_re_sends_a_label_on_a_case_stamped_before_the_record() -> None:
+    cw = FakeChatwoot(_conv(attrs={"escalation_notified_at": _AT}, labels=["dept_aftersales"]))
+    notifier = FakeNotifier()
+    res = _post(_client(cw, notifier), departments=["aftersales"], dealers=["petaling_jaya"])
+
+    assert res.json() == {
+        "sent": [{"key": "dealer:petaling_jaya", "name": "Petaling Jaya dealer", "ok": True}],
+        "already": [{"key": "dept:aftersales", "name": "Aftersales PIC", "at": _AT}],
+    }
+    [call] = notifier.calls
+    assert call["departments"] == []
+    assert call["dealers"] == ["petaling_jaya"]
+    assert call["ack_transport"] is None
+    # The first record write seeds the label's PIC, at the stamp's time.
+    stored = cw.conv["custom_attributes"][TARGETS_ATTR]
+    assert set(stored) == {"dept:aftersales", "dealer:petaling_jaya"}
+    assert stored["dept:aftersales"] == _AT
+
+
+def test_escalate_picking_only_a_pre_record_label_sends_nothing() -> None:
+    cw = FakeChatwoot(_conv(attrs={"escalation_notified_at": _AT}, labels=["dept_aftersales"]))
+    notifier = FakeNotifier()
+    res = _post(_client(cw, notifier), departments=["aftersales"])
+    assert res.status_code == 200
+    assert res.json()["sent"] == []
+    assert notifier.calls == []
+    assert cw.writes() == []
+
+
+def test_state_counts_labels_on_an_escalate_labelled_case_without_a_stamp() -> None:
+    """`escalate` added alone, or by the AI: no record, and (the AI) no
+    stamp. No time is known, so none is shown."""
+    cw = FakeChatwoot(_conv(labels=["escalate", "dept_aftersales"]))
+    body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
+    assert body["notified"] == [{"key": "dept:aftersales", "name": "Aftersales PIC", "at": None}]
+    assert body["first_escalation"] is False
+
+
+def test_escalate_on_an_escalate_labelled_case_sends_only_new_and_never_acks() -> None:
+    cw = FakeChatwoot(_conv(labels=["escalate", "dept_aftersales"]))
+    notifier = FakeNotifier()
+    res = _post(_client(cw, notifier), departments=["aftersales"], dealers=["petaling_jaya"])
+
+    assert res.json()["already"] == [
+        {"key": "dept:aftersales", "name": "Aftersales PIC", "at": None}
+    ]
+    [call] = notifier.calls
+    assert call["departments"] == []
+    assert call["dealers"] == ["petaling_jaya"]
+    # Not a first escalation: the customer was told when it was escalated.
+    assert call["ack_transport"] is None
+    written = next(c for c in cw.calls if c[0] == "merge")[2]
+    # Seeded at this round's time, the time of the stamp it also writes.
+    assert written[TARGETS_ATTR]["dept:aftersales"] == written["escalation_notified_at"]
+    assert set(written[TARGETS_ATTR]) == {"dept:aftersales", "dealer:petaling_jaya"}
+    assert _ACK_ATTR not in written
+
+
+def test_a_label_without_the_stamp_or_escalate_is_not_notified() -> None:
+    """A dept_ label on a case nobody escalated is a category, not a person
+    who was told."""
+    cw = FakeChatwoot(_conv(labels=["dept_aftersales"]))
+    notifier = FakeNotifier()
+    client = _client(cw, notifier)
+    body = client.get(_URL, headers=_AUTH).json()
+    assert body["notified"] == []
+    assert body["first_escalation"] is True
+
+    _post(client, departments=["aftersales"])
+    [call] = notifier.calls
+    assert call["departments"] == ["aftersales"]
+    assert call["ack_transport"] == "conversation"
+
+
 # --- POST: one escalation round ----------------------------------------------
 
 

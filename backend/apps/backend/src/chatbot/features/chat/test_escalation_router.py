@@ -349,7 +349,13 @@ class _ListCw:
     """Stateful Chatwoot: a merge really changes the conversation, so a
     second round sees what the first recorded."""
 
-    def __init__(self, attrs: dict[str, Any] | None = None, *, readable: bool = True) -> None:
+    def __init__(
+        self,
+        attrs: dict[str, Any] | None = None,
+        *,
+        readable: bool = True,
+        merge_lands: bool = True,
+    ) -> None:
         self.conv: dict[str, Any] = {
             "id": 9,
             "meta": {"sender": {"name": "Ahmad", "email": "ahmad@customer.example"}},
@@ -357,6 +363,9 @@ class _ListCw:
             "labels": ["escalate", "dept_aftersales", "dealer_petaling_jaya"],
         }
         self.readable = readable
+        # The real merge writer swallows Chatwoot errors: False = a write
+        # that "succeeded" without changing anything.
+        self.merge_lands = merge_lands
         self.merges: list[dict[str, Any]] = []
         self.labels: list[str] = []
 
@@ -371,7 +380,8 @@ class _ListCw:
 
     async def merge(self, conv_id: str, attrs: dict[str, Any]) -> None:
         self.merges.append(copy.deepcopy(attrs))
-        self.conv["custom_attributes"].update(copy.deepcopy(attrs))
+        if self.merge_lands:
+            self.conv["custom_attributes"].update(copy.deepcopy(attrs))
 
     async def add_label(self, conv_id: str, label: str) -> None:
         self.labels.append(label)
@@ -429,7 +439,9 @@ def test_notify_with_lists_sends_only_new_targets() -> None:
     resp = _notify_lists(_list_client(cw, notifier))
 
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
+    # R30: the round is recorded (and read back), so the agent need not
+    # stamp anything itself.
+    assert resp.json() == {"status": "ok", "recorded": True}
     assert notifier.legacy_calls == []
     [call] = notifier.target_calls
     assert call["departments"] == []
@@ -452,6 +464,7 @@ def test_notify_with_lists_ignored_when_flag_off() -> None:
     resp = _notify_lists(_list_client(cw, notifier, on=False))
 
     assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}  # flag off: today's body, no `recorded`
     assert notifier.target_calls == []
     [call] = notifier.legacy_calls
     assert call["department"] == "aftersales"
@@ -611,3 +624,69 @@ def test_flag_off_idempotency_key_is_todays() -> None:
 
     assert len(notifier.legacy_calls) == 1
     assert notifier.target_calls == []
+
+
+# --- R30: the agent skips its own stamp when the round was recorded ----------
+#
+# The agent's stamp write reads ALL custom attributes and posts them back,
+# outside the round lock, so it can put back a record a dialog round wrote in
+# between. When this path recorded the round itself (targets and stamp, read
+# back), it says so and the agent writes nothing.
+
+
+def test_notify_with_lists_first_round_is_reported_recorded() -> None:
+    cw = _ListCw()
+    resp = _notify_lists(_list_client(cw, _ListNotifier()))
+    assert resp.json() == {"status": "ok", "recorded": True}
+
+
+def test_notify_with_lists_not_reported_recorded_when_the_write_did_not_land() -> None:
+    """The merge writer swallows Chatwoot errors. Unconfirmed, the agent
+    must still stamp, or the next event re-runs the first escalation."""
+    cw = _ListCw(merge_lands=False)
+    resp = _notify_lists(_list_client(cw, _ListNotifier()))
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_notify_with_lists_every_leg_failed_is_not_reported_recorded() -> None:
+    cw = _ListCw()
+    notifier = _ListNotifier(fail={"dept:aftersales", "dealer:petaling_jaya"})
+    resp = _notify_lists(_list_client(cw, notifier))
+    assert resp.json() == {"status": "ok"}
+
+
+def test_notify_with_lists_nothing_new_is_not_reported_recorded() -> None:
+    cw = _ListCw({_TARGETS: {"dept:aftersales": _AT, "dealer:petaling_jaya": _AT}, _STAMP: _AT})
+    resp = _notify_lists(_list_client(cw, _ListNotifier()))
+    assert resp.json() == {"status": "ok"}
+
+
+def test_notify_without_lists_is_not_reported_recorded() -> None:
+    cw = _ListCw()
+    client = _list_client(cw, _ListNotifier())
+    body = {"conversation_id": "9", "title": "t", "body": "b", "department": "aftersales"}
+    assert client.post("/escalation/notify", headers=_H, json=body).json() == {"status": "ok"}
+
+
+# --- R29 on the label path ------------------------------------------------------
+
+
+def test_notify_with_lists_counts_labels_on_a_stamped_case_without_a_record() -> None:
+    """A case stamped by an escalation that wrote no record: its dept_/dealer_
+    labels were handled by that escalation, as the dialog counts them. Only
+    the stamp is evidence here -- `escalate` is why the agent called (the
+    first-escalation tests above send every label despite it)."""
+    cw = _ListCw({_STAMP: _AT})
+    notifier = _ListNotifier()
+
+    _notify_lists(_list_client(cw, notifier), dealers=["petaling_jaya", "shah_alam"])
+
+    [call] = notifier.target_calls
+    assert call["departments"] == []
+    assert call["dealers"] == ["shah_alam"]
+    assert call["ack_transport"] is None
+    [write] = cw.merges
+    assert write[_TARGETS]["dept:aftersales"] == _AT
+    assert write[_TARGETS]["dealer:petaling_jaya"] == _AT
+    assert set(write[_TARGETS]) == {"dept:aftersales", "dealer:petaling_jaya", "dealer:shah_alam"}

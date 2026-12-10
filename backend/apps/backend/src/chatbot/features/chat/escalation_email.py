@@ -130,7 +130,9 @@ def _html(c: EscalationContent, target_label: str, escalated_to: str, crm_link: 
             'border-radius:10px;padding:14px 16px">'
             '<div style="font-size:12px;font-weight:600;color:#9a3412;text-transform:uppercase;'
             f'letter-spacing:0.04em">Message from {_e(c.agent_name or "the agent")}</div>'
-            f'<p style="margin:6px 0 0;font-size:15px;color:#18181b">{_e(c.agent_message)}</p>'
+            # pre-wrap: HTML would collapse the agent's line breaks.
+            '<p style="margin:6px 0 0;font-size:15px;color:#18181b;white-space:pre-wrap">'
+            f"{_e(c.agent_message)}</p>"
             "</td></tr></table>"
         )
     rows = "".join(
@@ -144,9 +146,11 @@ def _html(c: EscalationContent, target_label: str, escalated_to: str, crm_link: 
         f'style="margin-top:18px;font-size:14px;color:#18181b">{rows}</table>'
     )
     if c.transcript:
+        # pre-wrap: a customer's multi-line message keeps its line breaks.
         lines = "".join(
             '<tr><td valign="top" style="width:96px;padding:5px 12px 5px 0;color:#71717a">'
-            f'{_e(t.at)}</td><td style="padding:5px 0"><strong>{_e(t.sender)}:</strong> {_e(t.text)}</td></tr>'
+            f'{_e(t.at)}</td><td style="padding:5px 0;white-space:pre-wrap">'
+            f"<strong>{_e(t.sender)}:</strong> {_e(t.text)}</td></tr>"
             for t in c.transcript
         )
         out.append(

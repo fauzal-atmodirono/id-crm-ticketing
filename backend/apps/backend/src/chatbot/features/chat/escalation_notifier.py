@@ -65,6 +65,15 @@ SEND_FAILED_ATTR = "escalation_send_failed_at"
 # The _record_delivery actor kwargs a notify_targets caller may pass in audit_ctx.
 _AUDIT_CTX_KEYS = ("actor_name", "actor_user_id", "sla_status", "actor_source")
 
+# The error a leg records when send() answered False. send() never raises
+# since the escalation rework: a header with CR/LF or a bad attachment, which
+# used to raise out of it, is now caught inside and answered False. So every
+# caller reads the answer, and the legacy legs (_send_email, the dealer
+# forward, the customer acknowledgement, a ladder rung) treat False exactly as
+# they treated a raised send before (final review M2): a failed audit row, the
+# send-failed stamp, the failure note.
+_NOT_ACCEPTED = "the mail server did not accept the message"
+
 # What the SOP asks the recipient of each rung to do. Kept beside the send so
 # a reminder says what a reminder has to say -- "please action this promptly"
 # is the right line for a first contact and far too soft for a 2nd reminder
@@ -451,7 +460,7 @@ class EscalationNotifier:
         cc = list(pic.cc_emails) if self._settings.escalation_cc_pic else []
         email_body = self._pic_body(conv_id=conv_id, title=title, body=body, skipped=skipped or [])
         try:
-            self._email_sender.send(
+            accepted = self._email_sender.send(
                 to=list(recipients or [pic.pic_email]),
                 cc=cc,
                 subject=f"[Escalation] {self._case_tag(conv_id)}{title}",
@@ -459,10 +468,13 @@ class EscalationNotifier:
                 attachments=list(attachments or []),
                 reply_to=self._reply_to_for(conv_id),
             )
-            return True, ""
         except Exception as exc:
             _log.warning("escalation_email_failed", pic_email=pic.pic_email, error=str(exc))
             return False, str(exc)
+        if accepted is False:  # as a raised send was treated (_NOT_ACCEPTED)
+            _log.warning("escalation_email_failed", pic_email=pic.pic_email, error=_NOT_ACCEPTED)
+            return False, _NOT_ACCEPTED
+        return True, ""
 
     def send_ladder_step(
         self,
@@ -505,7 +517,7 @@ class EscalationNotifier:
             {required}
         """)
         try:
-            self._email_sender.send(
+            accepted = self._email_sender.send(
                 to=list(to),
                 cc=list(cc),
                 subject=f"{prefix}{self._case_tag(conv_id)}{title}",
@@ -513,7 +525,6 @@ class EscalationNotifier:
                 attachments=[],
                 reply_to=self._reply_to_for(conv_id),
             )
-            return True, ""
         except Exception as exc:
             _log.warning(
                 "escalation_ladder_send_failed",
@@ -522,6 +533,15 @@ class EscalationNotifier:
                 error=str(exc),
             )
             return False, str(exc)
+        if accepted is False:  # as a raised send was treated (_NOT_ACCEPTED)
+            _log.warning(
+                "escalation_ladder_send_failed",
+                conv_id=conv_id,
+                step_no=step.step_no,
+                error=_NOT_ACCEPTED,
+            )
+            return False, _NOT_ACCEPTED
+        return True, ""
 
     async def raise_phone_task(
         self,
@@ -914,9 +934,10 @@ class EscalationNotifier:
     async def _send_strict(self, event: str, conv_id: str, **mail: Any) -> tuple[bool, str]:
         """One notify_targets send: ok only when send() returned True.
 
-        The legacy helpers count "did not raise" as delivered, but send()
-        returns False without raising when there is no SMTP host, every
-        recipient is blocked or the server refuses. Here that is a failure.
+        send() returns False without raising when there is no SMTP host,
+        every recipient is blocked, the message cannot be built or the server
+        refuses. Here that is a failure; here, unlike the legacy helpers
+        (which fail only on an explicit False), anything but True is.
 
         The send runs in a worker thread: SMTP is blocking I/O (connect,
         STARTTLS, login, upload of the attachments) and notify_targets is
@@ -933,7 +954,7 @@ class EscalationNotifier:
         if accepted is True:
             return True, ""
         _log.warning(event, conv_id=conv_id, error="not accepted")
-        return False, "the mail server did not accept the message"
+        return False, _NOT_ACCEPTED
 
     async def _resolve_ack_template(self) -> str:
         """Operator-edited template from the tenant store, else the env
@@ -967,7 +988,7 @@ class EscalationNotifier:
         # No _case_tag here, deliberately: the customer thread must stay
         # clean -- only the invisible Reply-To carries the correlation token.
         try:
-            self._email_sender.send(
+            accepted = self._email_sender.send(
                 to=[to_email],
                 cc=[],
                 subject=customer_subject or f"Update on your case: {title}",
@@ -976,10 +997,13 @@ class EscalationNotifier:
                 reply_to=self._reply_to_for(conv_id),
                 in_reply_to=in_reply_to,
             )
-            return True, ""
         except Exception as exc:
             _log.warning("escalation_customer_ack_failed", to_email=to_email, error=str(exc))
             return False, str(exc)
+        if accepted is False:  # as a raised send was treated (_NOT_ACCEPTED)
+            _log.warning("escalation_customer_ack_failed", to_email=to_email, error=_NOT_ACCEPTED)
+            return False, _NOT_ACCEPTED
+        return True, ""
 
     async def _send_chat_ack(self, conv_id: str, *, title: str) -> None:
         """Acknowledge the customer in the conversation thread.
@@ -1062,7 +1086,7 @@ class EscalationNotifier:
         )
 
         try:
-            self._email_sender.send(
+            accepted = self._email_sender.send(
                 to=emails,
                 cc=cc,
                 subject=f"[Escalation - Dealer Forward] {self._case_tag(conv_id)}{title}",
@@ -1070,10 +1094,13 @@ class EscalationNotifier:
                 attachments=list(attachments or []),
                 reply_to=self._reply_to_for(conv_id),
             )
-            return True, "", emails
         except Exception as exc:
             _log.warning("escalation_dealer_forward_failed", dealer=dealer_slug, error=str(exc))
             return False, str(exc), emails
+        if accepted is False:  # as a raised send was treated (_NOT_ACCEPTED)
+            _log.warning("escalation_dealer_forward_failed", dealer=dealer_slug, error=_NOT_ACCEPTED)
+            return False, _NOT_ACCEPTED, emails
+        return True, "", emails
 
     async def _write_case_state(self, conv_id: str) -> None:
         try:

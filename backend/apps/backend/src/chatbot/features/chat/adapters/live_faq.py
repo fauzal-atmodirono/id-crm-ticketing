@@ -101,6 +101,29 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
     return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
 
 
+def _parse_valid_until(raw: Any) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+    text = str(raw).strip()
+    if not text:
+        return None
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        # Bare YYYY-MM-DD means valid through the end of that UTC day.
+        text = f"{text}T23:59:59+00:00"
+    dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _is_expired(valid_until: datetime | None, *, now: datetime | None = None) -> bool:
+    if valid_until is None:
+        return False
+    ref = now or datetime.now(UTC)
+    vu = valid_until if valid_until.tzinfo is not None else valid_until.replace(tzinfo=UTC)
+    return vu <= ref
+
+
 def _embed_text(entry: LiveFaqEntry) -> str:
     """The text an entry embeds on: question + " " + answer."""
     return f"{entry.question} {entry.answer}".strip()
@@ -203,6 +226,7 @@ class InMemoryLiveFaqStore:
             embedding=embedding,
             active=entry.active,
             updated_at=datetime.now(UTC).isoformat(),
+            valid_until=_parse_valid_until(entry.valid_until),
         )
         self._entries[entry_id] = stored
         return entry_id
@@ -216,6 +240,11 @@ class InMemoryLiveFaqStore:
         keywords = fields.get("keywords", current.keywords)
         tags = fields.get("tags", current.tags)
         active = fields.get("active", current.active)
+        valid_until = (
+            _parse_valid_until(fields["valid_until"])
+            if "valid_until" in fields
+            else current.valid_until
+        )
         embedding = current.embedding
         if "question" in fields or "answer" in fields:
             embedding = await self._embedder.embed(
@@ -232,6 +261,7 @@ class InMemoryLiveFaqStore:
             embedding=embedding,
             active=active,
             updated_at=datetime.now(UTC).isoformat(),
+            valid_until=valid_until,
         )
 
     async def delete(self, entry_id: str) -> None:
@@ -241,7 +271,7 @@ class InMemoryLiveFaqStore:
         return list(self._entries.values())
 
     async def list_active(self) -> list[LiveFaqEntry]:
-        return [e for e in self._entries.values() if e.active]
+        return [e for e in self._entries.values() if e.active and not _is_expired(e.valid_until)]
 
     async def search(
         self, query_embedding: list[float], limit: int
@@ -295,11 +325,13 @@ class FirestoreLiveFaqStore:
             embedding=[float(v) for v in (data.get("embedding") or [])],
             active=bool(data.get("active", True)),
             updated_at=str(data.get("updated_at", "")),
+            valid_until=_parse_valid_until(data.get("valid_until")),
         )
 
     async def create(self, entry: LiveFaqEntry) -> str:
         entry_id = entry.id or uuid.uuid4().hex
         embedding = await self._embedder.embed(_embed_text(entry))
+        vu = _parse_valid_until(entry.valid_until)
         doc_data = {
             "question": entry.question,
             "answer": entry.answer,
@@ -308,6 +340,7 @@ class FirestoreLiveFaqStore:
             "embedding": embedding,
             "active": entry.active,
             "updated_at": datetime.now(UTC).isoformat(),
+            "valid_until": vu.isoformat() if vu is not None else None,
         }
 
         def _write() -> None:
@@ -339,6 +372,9 @@ class FirestoreLiveFaqStore:
         for key in ("question", "answer", "keywords", "tags", "active"):
             if key in fields:
                 patch[key] = fields[key]
+        if "valid_until" in fields:
+            vu = _parse_valid_until(fields["valid_until"])
+            patch["valid_until"] = vu.isoformat() if vu is not None else None
         if "question" in fields or "answer" in fields:
             question = fields.get("question", current.get("question", ""))
             answer = fields.get("answer", current.get("answer", ""))
@@ -377,7 +413,9 @@ class FirestoreLiveFaqStore:
     async def list_active(self) -> list[LiveFaqEntry]:
         def _read() -> list[LiveFaqEntry]:
             docs = self._collection().where("active", "==", True).stream()
-            return [self._to_entry(doc.id, doc.to_dict() or {}) for doc in docs]
+            # Filter expired entries in Python so no Firestore composite index is required.
+            entries = [self._to_entry(doc.id, doc.to_dict() or {}) for doc in docs]
+            return [e for e in entries if not _is_expired(e.valid_until)]
 
         try:
             return await asyncio.to_thread(_read)

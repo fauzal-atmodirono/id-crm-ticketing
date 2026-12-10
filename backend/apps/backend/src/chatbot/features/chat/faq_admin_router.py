@@ -16,6 +16,7 @@ import hmac
 import io
 import logging
 import time
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, File, Header, HTTPException, UploadFile
@@ -37,6 +38,7 @@ class FaqCreateRequest(BaseModel):
     keywords: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     active: bool = True
+    valid_until: datetime | None = None
 
 
 class FaqUpdateRequest(BaseModel):
@@ -45,6 +47,26 @@ class FaqUpdateRequest(BaseModel):
     keywords: list[str] | None = None
     tags: list[str] | None = None
     active: bool | None = None
+    valid_until: datetime | None = None
+
+
+def _parse_csv_bool(raw: str | None, *, default: bool = True) -> bool:
+    val = (raw or "").strip().lower()
+    if not val:
+        return default
+    if val in ("false", "0", "no", "inactive", "off"):
+        return False
+    return True
+
+
+def _parse_csv_valid_until(raw: str | None) -> datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        text = f"{text}T23:59:59+00:00"
+    dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _entry_dict(entry: LiveFaqEntry) -> dict[str, Any]:
@@ -57,6 +79,7 @@ def _entry_dict(entry: LiveFaqEntry) -> dict[str, Any]:
         "tags": entry.tags,
         "active": entry.active,
         "updated_at": entry.updated_at,
+        "valid_until": entry.valid_until.isoformat() if entry.valid_until else None,
     }
 
 
@@ -136,6 +159,7 @@ def build_faq_admin_router(
                 keywords=payload.keywords,
                 tags=payload.tags,
                 active=payload.active,
+                valid_until=payload.valid_until,
             )
         )
         return {"id": entry_id, "status": "ok"}
@@ -147,7 +171,7 @@ def build_faq_admin_router(
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, str]:
         _authorize(x_api_key)
-        fields = payload.model_dump(exclude_none=True)
+        fields = payload.model_dump(exclude_unset=True)
         await _require_store().update(entry_id, fields)
         return {"id": entry_id, "status": "ok"}
 
@@ -199,6 +223,12 @@ def build_faq_admin_router(
                 continue
             keywords = [k.strip() for k in (row.get("keywords") or "").split(";") if k.strip()]
             tags = [t.strip() for t in (row.get("tags") or "").split(";") if t.strip()]
+            active = _parse_csv_bool(row.get("active"), default=True)
+            try:
+                valid_until = _parse_csv_valid_until(row.get("valid_until"))
+            except ValueError:
+                errors.append({"row": i, "reason": "invalid valid_until date (use YYYY-MM-DD or ISO-8601)"})
+                continue
             valid.append(
                 (
                     i,
@@ -208,7 +238,8 @@ def build_faq_admin_router(
                         answer=answer,
                         keywords=keywords,
                         tags=tags,
-                        active=True,
+                        active=active,
+                        valid_until=valid_until,
                     ),
                 )
             )

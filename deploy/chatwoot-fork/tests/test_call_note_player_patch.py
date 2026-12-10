@@ -61,7 +61,9 @@ def test_no_other_patch_touches_the_message_component_or_the_bubble():
         if p == P0095:
             continue
         text = p.read_text()
-        assert f"b/{MESSAGE}" not in text, p.name
+        # 0121 adds its own early return to Message.vue (right after 0095's).
+        if not p.name.startswith("0121-"):
+            assert f"b/{MESSAGE}" not in text, p.name
         assert f"b/{BUBBLE}" not in text, p.name
 
 

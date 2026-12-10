@@ -1,0 +1,209 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] timeline: dealer replies and team messages render as purple notes (patch 0121)
+
+A private note the backend wrote in the marked grammar (contracts/
+case_note_markers.json) renders as a violet bubble with one label row and the
+body as plain text, instead of an amber note with "[Dealer reply] / From: ..."
+header lines:
+
+  dealer_reply     "Reply from <name> · not sent to the customer"
+  team_message     "To dealer & team · <recipients>"
+  escalation_sent  "Escalation email · <recipients>"
+
+helper/protonNoteMarker.js ports the backend's read_note (marker line or
+proton_kind in content_attributes, both read whatever the writer's mode; the
+SPA store camel-cases keys so protonKind / proton_kind are both accepted).
+components/proton/ProtonMarkedNoteBubble.vue prints the body with {{ }} and
+whitespace-pre-wrap only: a dealer's email text is untrusted.
+
+No flag: only a private note that matches the strict grammar renders
+differently, and with TEAM_REPLY_ENABLED off none are written. Message.vue
+gets additions only (two imports, one early return in componentToRender right
+after 0095's call-note check).
+---
+diff --git a/app/javascript/dashboard/components-next/message/Message.vue b/app/javascript/dashboard/components-next/message/Message.vue
+index 437c7eb..eff5d2e 100644
+--- a/app/javascript/dashboard/components-next/message/Message.vue
++++ b/app/javascript/dashboard/components-next/message/Message.vue
+@@ -44,6 +44,9 @@ import VoiceCallBubble from './bubbles/VoiceCall.vue';
+ // 0095 call note player: a backend call-archive note renders as a player.
+ import ProtonCallNoteBubble from 'dashboard/components/proton/ProtonCallNoteBubble.vue';
+ import { isProtonCallArchiveNote } from 'dashboard/components/proton/useProtonCallRecording.js';
++// 0121: a dealer reply / team message / escalation record note renders purple.
++import ProtonMarkedNoteBubble from 'dashboard/components/proton/ProtonMarkedNoteBubble.vue';
++import { parseProtonNote } from 'dashboard/helper/protonNoteMarker';
+ 
+ import MessageError from './MessageError.vue';
+ import ContextMenu from 'dashboard/modules/conversations/components/MessageContextMenu.vue';
+@@ -294,6 +297,15 @@ const componentToRender = computed(() => {
+     return ProtonCallNoteBubble;
+   }
+ 
++  // 0121: only a private note matching the strict marker grammar renders
++  // differently; every other note is untouched.
++  if (
++    props.private &&
++    parseProtonNote(props.content, props.contentAttributes)
++  ) {
++    return ProtonMarkedNoteBubble;
++  }
++
+   if (props.isEmailInbox && !props.private) {
+     const emailInboxTypes = [MESSAGE_TYPES.INCOMING, MESSAGE_TYPES.OUTGOING];
+     if (emailInboxTypes.includes(props.messageType)) return EmailBubble;
+diff --git a/app/javascript/dashboard/components/proton/ProtonMarkedNoteBubble.vue b/app/javascript/dashboard/components/proton/ProtonMarkedNoteBubble.vue
+new file mode 100644
+index 0000000..4c3201a
+--- /dev/null
++++ b/app/javascript/dashboard/components/proton/ProtonMarkedNoteBubble.vue
+@@ -0,0 +1,40 @@
++<script setup>
++// ProtonMarkedNoteBubble.vue — OUR file (patch 0121). How a marked private
++// note (a dealer's reply, a "To dealer & team" message, an escalation email
++// record) renders in the timeline: a violet private bubble with one label row
++// and the body as plain text. The marker and header lines (From:, Recipients:)
++// are not repeated in the body; the stored note is unchanged in Chatwoot.
++//
++// Plain text only ({{ }}, whitespace-pre-wrap): a dealer's email text is
++// untrusted, so it is never rendered as HTML.
++import { computed } from 'vue';
++import BaseBubble from 'next/message/bubbles/Base.vue';
++import { useMessageContext } from 'dashboard/components-next/message/provider.js';
++import {
++  parseProtonNote,
++  protonNoteLabel,
++} from 'dashboard/helper/protonNoteMarker';
++
++const { content, contentAttributes } = useMessageContext();
++
++const note = computed(() =>
++  parseProtonNote(content.value, contentAttributes?.value)
++);
++const label = computed(() => (note.value ? protonNoteLabel(note.value) : ''));
++</script>
++
++<template>
++  <BaseBubble
++    class="px-4 py-3 !bg-n-violet-3 !text-n-slate-12 border border-n-violet-9"
++    data-bubble-name="proton-marked-note"
++  >
++    <div class="flex flex-col gap-1.5" data-proton-marked-note>
++      <div class="text-xs font-semibold text-n-slate-11 break-words">
++        {{ label }}
++      </div>
++      <div class="text-sm whitespace-pre-wrap break-words">
++        {{ note ? note.body : '' }}
++      </div>
++    </div>
++  </BaseBubble>
++</template>
+diff --git a/app/javascript/dashboard/helper/protonNoteMarker.js b/app/javascript/dashboard/helper/protonNoteMarker.js
+new file mode 100644
+index 0000000..9893195
+--- /dev/null
++++ b/app/javascript/dashboard/helper/protonNoteMarker.js
+@@ -0,0 +1,104 @@
++// protonNoteMarker.js — OUR file (patch 0121). Reads the "marked" private notes
++// the backend writes for a case (backend features/chat/case_notes.py; the shared
++// golden file is contracts/case_note_markers.json):
++//
++//   [To dealer & team]                   <- marker line (first_line mode)
++//   From: Yuda                           <- who wrote it
++//   Recipients: pj@dealer.example, ...   <- zero or more, one per group
++//                                        <- one blank line
++//   Please confirm the part ETA.         <- body, verbatim
++//
++// In content_attributes mode the marker line is dropped and the kind (and the
++// recipients) ride in content_attributes instead; both forms are read whatever
++// the mode, exactly as the backend's read_note does. The SPA store camel-cases
++// content_attributes keys, so `protonKind` and `proton_kind` are both read.
++//
++// The caller has already checked `private`: only a private note is ever passed
++// here. Never throws: anything that is not a marked note is null.
++const MARKER_LINES = {
++  escalation_sent: '[Escalation sent]',
++  dealer_reply: '[Dealer reply]',
++  team_message: '[To dealer & team]',
++};
++const KINDS = Object.keys(MARKER_LINES);
++const FROM = 'From: ';
++const RECIPIENTS = 'Recipients: ';
++
++const splitAddresses = value => [
++  ...new Set(
++    value
++      .split(',')
++      .map(part => part.trim().toLowerCase())
++      .filter(Boolean)
++  ),
++];
++
++export function parseProtonNote(content, contentAttributes) {
++  try {
++    if (typeof content !== 'string') return null;
++    const attrs =
++      contentAttributes && typeof contentAttributes === 'object'
++        ? contentAttributes
++        : {};
++    const lines = content.split('\n');
++    const first = lines[0].replace(/[ \r]+$/, '');
++    const markerKind =
++      KINDS.find(kind => MARKER_LINES[kind] === first) ?? null;
++
++    const attrKind = attrs.protonKind ?? attrs.proton_kind;
++    const kind =
++      typeof attrKind === 'string' && KINDS.includes(attrKind)
++        ? attrKind
++        : markerKind;
++    if (!kind) return null;
++
++    let sender = null;
++    const groups = [];
++    let i = markerKind ? 1 : 0;
++    while (i < lines.length) {
++      const line = lines[i].replace(/\r+$/, '');
++      if (line.startsWith(FROM)) {
++        if (sender === null) sender = line.slice(FROM.length).trim();
++      } else if (line.startsWith(RECIPIENTS)) {
++        const group = splitAddresses(line.slice(RECIPIENTS.length));
++        if (group.length) groups.push(group);
++      } else {
++        break;
++      }
++      i += 1;
++    }
++    if (i < lines.length && lines[i].replace(/\r+$/, '') === '') i += 1;
++    const body = lines.slice(i).join('\n');
++
++    if (!groups.length) {
++      const listed = attrs.recipients;
++      if (Array.isArray(listed)) {
++        const group = splitAddresses(listed.map(String).join(','));
++        if (group.length) groups.push(group);
++      }
++    }
++    const recipients = [...new Set(groups.flat())];
++    return { kind, sender, groups, recipients, body };
++  } catch (error) {
++    return null;
++  }
++}
++
++// "Komang <komang@dealer.example>" -> "Komang"; falls back to the whole value.
++export function senderName(sender) {
++  const value = String(sender ?? '').trim();
++  return value.replace(/\s*<[^>]*>\s*$/, '').trim() || value;
++}
++
++// The one-line label above the body.
++export function protonNoteLabel(note) {
++  const to = note.recipients.join(', ');
++  if (note.kind === 'dealer_reply') {
++    const name = senderName(note.sender) || 'dealer';
++    return `Reply from ${name} · not sent to the customer`;
++  }
++  if (note.kind === 'team_message') {
++    return to ? `To dealer & team · ${to}` : 'To dealer & team';
++  }
++  return to ? `Escalation email · ${to}` : 'Escalation email';
++}

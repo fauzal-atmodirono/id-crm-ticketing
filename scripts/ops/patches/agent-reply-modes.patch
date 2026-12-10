@@ -1,0 +1,373 @@
+diff --git a/agent/app/clients/proton.py b/agent/app/clients/proton.py
+index 7735acc7..586cc0af 100644
+--- a/agent/app/clients/proton.py
++++ b/agent/app/clients/proton.py
+@@ -509,6 +509,40 @@ class ProtonConfigClient:
+             logger.debug("proton_config: get_escalation_contacts failed", exc_info=True)
+             return None
+ 
++    async def forward_reply(
++        self,
++        conversation_id: int,
++        *,
++        message_id: int,
++        sender: str,
++        to: list[str],
++        cc: list[str],
++        subject: str,
++        text: str,
++    ) -> dict | None:
++        """Ask the backend to forward a reply to the people it left out
++        (POST /escalation/forward-reply/{id}). The backend decides who; this
++        only reports the reply. None on any failure -- never raises."""
++        try:
++            response = await self._client.post(
++                f"/escalation/forward-reply/{conversation_id}",
++                json={
++                    "message_id": message_id,
++                    "sender": sender,
++                    "to": to,
++                    "cc": cc,
++                    "subject": subject,
++                    "text": text,
++                },
++                timeout=self._slow_timeout,
++            )
++            response.raise_for_status()
++            data = response.json()
++        except Exception:
++            logger.debug("proton_config: forward_reply failed", exc_info=True)
++            return None
++        return data if isinstance(data, dict) else None
++
+     async def get_escalation_departments(self) -> list[str] | None:
+         """Department keys that currently have a PIC configured (GET
+         /escalation/departments), for the AI-suggested-department
+diff --git a/agent/app/config.py b/agent/app/config.py
+index 4a0b7ec5..9a49a951 100644
+--- a/agent/app/config.py
++++ b/agent/app/config.py
+@@ -157,6 +157,16 @@ class Settings(BaseSettings):
+     # it was escalated from. Requires the backend's
+     # ESCALATION_REPLY_TO_TEMPLATE to be set, or no mail carries a token.
+     escalation_reply_linking_enabled: bool = False
++    # Phase 2 reply modes (the backend reads the same two env vars): a dealer
++    # reply is posted as a marked note (services/case_notes.py) and EVERY
++    # internal reply is linked, not only the first. Default off = today's note.
++    team_reply_enabled: bool = False
++    # "first_line" (marker line) or "content_attributes".
++    case_note_marker: str = "first_line"
++    # Phase 2: ask the backend to forward a dealer reply that left people
++    # out (the backend reads the same env var). Inert without
++    # TEAM_REPLY_ENABLED. Default off.
++    team_reply_forward_enabled: bool = False
+     # Post an AI-drafted customer reply as a second private note alongside a
+     # linked internal reply. Never sends anything to the customer.
+     escalation_reply_draft_enabled: bool = False
+diff --git a/agent/app/services/case_notes.py b/agent/app/services/case_notes.py
+new file mode 100644
+index 00000000..5aa8ff25
+--- /dev/null
++++ b/agent/app/services/case_notes.py
+@@ -0,0 +1,78 @@
++"""Marked case notes, writer side (the agent never reads markers).
++
++A copy of the backend's ``features/chat/case_notes.build_note`` because the two
++services share no code; ``contracts/case_note_markers.json`` is what keeps them
++equal (both services' tests run every golden ``build`` case). Change the
++grammar in the backend, the golden file and here together.
++
++The note is a private Chatwoot message whose first lines say what it is and
++who wrote it::
++
++    [Dealer reply]            <- marker line, first_line mode only
++    From: Komang <a@test>     <- always written (blank -> "Proton CRM")
++    Recipients: a@x, b@x      <- zero or more, one per group
++                              <- one blank line
++    <body, verbatim>
++
++In ``content_attributes`` mode the marker line is dropped and the kind (plus
++the recipients union, for escalation_sent/team_message) rides in
++``content_attributes``. Header values have whitespace (CR/LF included)
++collapsed so a sender or body can never smuggle a header.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++
++MARKER_LINES = {
++    "escalation_sent": "[Escalation sent]",
++    "dealer_reply": "[Dealer reply]",
++    "team_message": "[To dealer & team]",
++}
++KIND_ATTR = "proton_kind"
++RECIPIENTS_ATTR = "recipients"
++_RECIPIENT_KINDS = ("escalation_sent", "team_message")
++_DEFAULT_SENDER = "Proton CRM"
++
++
++def _collapse(value: object) -> str:
++    return " ".join(str(value or "").split())
++
++
++def _clean_group(group: Sequence[str]) -> list[str]:
++    out: dict[str, None] = {}
++    for raw in group:
++        address = str(raw or "").strip().lower()
++        if "@" not in address or "," in address or any(ch.isspace() for ch in address):
++            continue
++        out.setdefault(address, None)
++    return list(out)
++
++
++def build_note(
++    kind: str,
++    body: str,
++    *,
++    sender: str,
++    groups: Sequence[Sequence[str]] = (),
++    mode: str,
++) -> tuple[str, dict | None]:
++    """``(content, content_attributes)`` for one marked private note.
++
++    ``mode`` follows the backend's ``marker_mode``: only ``"content_attributes"``
++    (case-insensitive, stripped) selects that form; anything else is first_line.
++    """
++    attr_mode = str(mode or "").strip().lower() == "content_attributes"
++    cleaned = [g for g in (_clean_group(group) for group in groups) if g]
++    head: list[str] = []
++    if not attr_mode:
++        head.append(MARKER_LINES[kind])
++    head.append("From: " + (_collapse(sender) or _DEFAULT_SENDER))
++    head.extend("Recipients: " + ", ".join(group) for group in cleaned)
++    content = "\n".join(head) + "\n\n" + body
++    if not attr_mode:
++        return content, None
++    attrs: dict = {KIND_ATTR: kind}
++    if kind in _RECIPIENT_KINDS:
++        attrs[RECIPIENTS_ATTR] = list(dict.fromkeys(a for group in cleaned for a in group))
++    return content, attrs
+diff --git a/agent/app/services/escalation_replies.py b/agent/app/services/escalation_replies.py
+index 0936b11e..b6f67023 100644
+--- a/agent/app/services/escalation_replies.py
++++ b/agent/app/services/escalation_replies.py
+@@ -18,10 +18,13 @@ what stops someone guessing a conversation id to inject a private note.
+ import logging
+ import re
+ from datetime import datetime, timezone
++from email.utils import parseaddr
+ 
+ from app.clients.deps import get_chatwoot_client, get_proton_config_client
+ from app.config import get_settings
+ from app.services import lifecycle, lifecycle_store
++from app.services.dedupe import claim_delivery, count_attempts, record_attempt
++from app.services.case_notes import build_note
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -37,6 +40,15 @@ _REPLIED_ATTR = "escalation_replied_at"
+ _REPLIED_LABEL = "escalation_replied"
+ _ORPHAN_LABEL = "escalation_reply"
+ 
++# Identical to the backend's escalation_email.FORWARD_BANNER (both tests pin
++# the same literal). It leads every forwarded copy, so a copy that comes back
++# (someone replied all to it, an auto-responder echoed it) is recognised.
++FORWARD_BANNER = "Forwarded by Proton CRM because the reply did not include you. Please reply all."
++# Per case, per hour. The banner and the subject check stop a forward from
++# being forwarded again, but two auto-responders that slip past the subject
++# check would otherwise answer each other's forwards forever.
++_FORWARD_CAP_PER_HOUR = 5
++
+ # Subject prefixes autoresponders use, lowercased. Deliberately prefixes and
+ # not substrings: "our automatic reply system failed" is a human writing
+ # about one, and matching it anywhere in the line would suppress a real
+@@ -264,12 +276,15 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
+         is_customer = bool(contact_email) and sender_email == contact_email
+ 
+         sender_name = sender_email
++        first_reply = not existing.get(_REPLIED_ATTR)
+         if not is_customer:
+             # The stamp only gates the internal-reply path: a customer
+             # replying to their own ack is a normal, repeatable event, but a
+             # second dealer/PIC note past the first stamp would just be
+             # duplicate noise on top of whatever a human already did with it.
+-            if existing.get(_REPLIED_ATTR):
++            # With TEAM_REPLY_ENABLED every reply is linked; only the first
++            # one stamps, labels, acknowledges and drafts.
++            if not first_reply and not settings.team_reply_enabled:
+                 logger.info(
+                     "escalation_replies: conversation %s already linked a reply, skipping",
+                     case_id,
+@@ -377,45 +392,72 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
+                 sender_email,
+                 case_id,
+             )
+-            await chatwoot.create_message(
+-                case_id,
+-                (
+-                    f"Automatic reply from {sender_name} <{sender_email}> "
+-                    "(not counted as a response; the escalation clock is still "
+-                    f"running):\n\n{text}"
+-                ),
+-                private=True,
+-            )
++            if settings.team_reply_enabled and not first_reply:
++                # TEAM_REPLY_ENABLED links every reply, so a repeating
++                # out-of-office would add a note per message to a case that
++                # already has a real reply. The first auto-reply is still noted.
++                logger.info(
++                    "escalation_replies: case %s already has a reply, not noting the "
++                    "auto-reply again",
++                    case_id,
++                )
++            else:
++                await chatwoot.create_message(
++                    case_id,
++                    (
++                        f"Automatic reply from {sender_name} <{sender_email}> "
++                        "(not counted as a response; the escalation clock is still "
++                        f"running):\n\n{text}"
++                    ),
++                    private=True,
++                )
+         else:
+             # Deliberately note-then-stamp, not the reverse: if
+             # create_message fails, the exception below aborts before the
+             # stamp is written, so a retry of this event can still land the
+             # note. Stamping first would risk permanently losing the reply
+             # if the note post failed after the stamp had already landed.
+-            await chatwoot.create_message(
+-                case_id,
+-                f"Reply from {sender_name} <{sender_email}>:\n\n{text}",
+-                private=True,
+-            )
+-            await chatwoot.set_custom_attributes(
+-                case_id, {_REPLIED_ATTR: datetime.now(timezone.utc).isoformat()}
+-            )
+-            await chatwoot.add_labels(case_id, [_REPLIED_LABEL])
+-
+-            # A PIC or dealer replying IS the acknowledgement Appendix B asks
+-            # for, and until now it left no trace the SLA engine could read --
+-            # the case still counted as un-answered because no *agent* had
+-            # typed in Chatwoot. Recorded last and best-effort: it is a
+-            # reporting signal, and losing it must never cost the note above.
+-            if settings.escalation_reply_acknowledgement_enabled:
+-                await proton.record_acknowledgement(
++            if settings.team_reply_enabled:
++                content, attrs = build_note(
++                    "dealer_reply",
++                    text,
++                    sender=f"{sender_name} <{sender_email}>",
++                    mode=settings.case_note_marker,
++                )
++                await chatwoot.create_message(
++                    case_id, content, private=True, content_attributes=attrs
++                )
++            else:
++                await chatwoot.create_message(
+                     case_id,
+-                    actor=sender_email,
+-                    remark=f"Reply from {sender_name} <{sender_email}>",
++                    f"Reply from {sender_name} <{sender_email}>:\n\n{text}",
++                    private=True,
++                )
++            # Everything below is first-reply semantics: a later reply (linked
++            # only under TEAM_REPLY_ENABLED) is just a note.
++            if first_reply:
++                await chatwoot.set_custom_attributes(
++                    case_id, {_REPLIED_ATTR: datetime.now(timezone.utc).isoformat()}
+                 )
++                await chatwoot.add_labels(case_id, [_REPLIED_LABEL])
++
++                # A PIC or dealer replying IS the acknowledgement Appendix B
++                # asks for, and until now it left no trace the SLA engine could
++                # read -- the case still counted as un-answered because no
++                # *agent* had typed in Chatwoot. Recorded last and best-effort:
++                # it is a reporting signal, and losing it must never cost the
++                # note above.
++                if settings.escalation_reply_acknowledgement_enabled:
++                    await proton.record_acknowledgement(
++                        case_id,
++                        actor=sender_email,
++                        remark=f"Reply from {sender_name} <{sender_email}>",
++                    )
++
++                if settings.escalation_reply_draft_enabled:
++                    await _post_draft(case_id, text)
+ 
+-            if settings.escalation_reply_draft_enabled:
+-                await _post_draft(case_id, text)
++            await _maybe_forward(case_id, payload, sender_email, text)
+ 
+         # Tidy away the throwaway conversation the reply landed in -- but only
+         # if it really is a throwaway. Chatwoot does not always file a reply as
+@@ -437,6 +479,68 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
+         )
+ 
+ 
++def _addresses(value: object) -> list[str]:
++    """The lowercased addresses of a To/Cc value (one string or a list)."""
++    items = [value] if isinstance(value, str) else value if isinstance(value, list) else []
++    out: list[str] = []
++    for item in items:
++        address = (parseaddr(str(item))[1] or str(item)).strip().lower()
++        if address:
++            out.append(address)
++    return out
++
++
++async def _maybe_forward(case_id: int, payload: dict, sender_email: str, text: str) -> None:
++    """Ask the backend to forward this internal reply to whoever it left out.
++
++    Runs after the dealer_reply note, only when TEAM_REPLY_ENABLED and
++    TEAM_REPLY_FORWARD_ENABLED are both on. The backend decides who was left
++    out (it knows who the original email went to); the agent only reports the
++    reply, so a sender-controlled To/Cc is never trusted for that.
++
++    Skips, each logged: a forward copy that came back (the banner), a message
++    with no id, a reply already reported (the claim: once per reply, so a
++    redelivered webhook cannot forward twice) and a case over its hourly cap
++    (two auto-responders the subject check misses would otherwise answer each
++    other's forwards forever). Never raises: a failed forward must not undo the
++    link, the stamp or the label.
++    """
++    settings = get_settings()
++    if not (settings.team_reply_enabled and settings.team_reply_forward_enabled):
++        return
++    try:
++        if FORWARD_BANNER in text:
++            logger.info("escalation_replies: conversation %s reply is a forward copy", case_id)
++            return
++        message_id = payload.get("id")
++        if not isinstance(message_id, int):
++            logger.info("escalation_replies: reply has no message id, not forwarding")
++            return
++        if not await claim_delivery(f"reply-forward:{message_id}", "team-reply-forward"):
++            logger.info("escalation_replies: reply %s already reported", message_id)
++            return
++        prefix = f"reply-forward-case:{case_id}"
++        if await count_attempts(prefix, 3600) >= _FORWARD_CAP_PER_HOUR:
++            logger.warning("escalation_replies: forward cap reached for conversation %s", case_id)
++            return
++        await record_attempt(prefix, "team-reply-forward", 3600)
++        proton = get_proton_config_client()
++        if proton is None:
++            return
++        meta = _email_meta(payload)
++        await proton.forward_reply(
++            case_id,
++            message_id=message_id,
++            sender=sender_email,
++            to=_addresses(meta.get("to")),
++            cc=_addresses(meta.get("cc")),
++            subject=str(meta.get("subject") or ""),
++            text=text,
++        )
++    except Exception:
++        logger.exception("escalation_replies: forward request failed for conversation %s", case_id)
++
++
+ async def _close_reply_lifecycle(reply_conv_id: int) -> None:
+     """End the throwaway conversation's lifecycle before it is resolved.
+ 

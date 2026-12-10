@@ -1,0 +1,1708 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/case_history.py b/backend/apps/backend/src/chatbot/features/chat/case_history.py
+new file mode 100644
+index 00000000..a53a0c4f
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/case_history.py
+@@ -0,0 +1,146 @@
++"""The case history for the dealer & team email: the thread plus our own marked notes.
++
++Included: public customer messages, public agent/bot replies, and private notes
++that carry a case-note marker (dealer replies, earlier team messages, sent
++escalations -- see ``case_notes``). Never included: unmarked private notes.
++An agent's internal remark or a handoff summary is private on purpose and this
++email goes to dealers, so only notes written to be shared (marked) qualify;
++anything unmarked is left out, however harmless it looks. Activity rows and
++templates are dropped.
++
++Paging is bounded: ``HISTORY_LIMIT`` entries are enough (paging stops once that
++many exist) and ``HISTORY_MAX_FETCHES`` reads cap the cost of one send even when
++most rows are filtered out. A failed read gives a shorter history, never an
++exception: the email must still go.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Any
++from zoneinfo import ZoneInfo
++
++import structlog
++
++from chatbot.features.chat.case_notes import read_note
++from chatbot.features.chat.escalation_attachments import _name
++from chatbot.features.chat.escalation_content import (
++    _sender_name,
++    _stamp,
++    _zone,
++    collect_messages,
++)
++from chatbot.features.chat.escalation_email import HistoryEntry
++from chatbot.features.chat.quoted_trail import strip_quoted_trail
++
++if TYPE_CHECKING:
++    from chatbot.features.chat.escalation_content import _CWRequest
++    from chatbot.platform.config import Settings
++
++_log = structlog.get_logger(__name__)
++
++HISTORY_LIMIT = 50
++HISTORY_MAX_FETCHES = 10
++ENTRY_TEXT_LIMIT = 2000
++
++
++def _cap(text: str) -> str:
++    return text if len(text) <= ENTRY_TEXT_LIMIT else text[:ENTRY_TEXT_LIMIT] + "…"
++
++
++def _is_image(attachment: dict[str, Any]) -> bool:
++    return attachment.get("file_type") == "image" or str(
++        attachment.get("content_type") or ""
++    ).startswith("image/")
++
++
++def _attachment_text(msg: dict[str, Any]) -> str:
++    attachments = [a for a in (msg.get("attachments") or []) if isinstance(a, dict)]
++    if not attachments:
++        return ""
++    names = ", ".join(_name(a, i) for i, a in enumerate(attachments, start=1))
++    if len(attachments) == 1:
++        kind = "photo" if _is_image(attachments[0]) else "file"
++        return f"sent a {kind} ({names})"
++    return f"sent {len(attachments)} files ({names})"
++
++
++def _name_part(sender: str | None) -> str:
++    """"Komang <a@test>" -> "Komang"; nothing usable -> "Dealer"."""
++    if not sender:
++        return "Dealer"
++    head = sender.split("<", 1)[0].strip().strip('"').strip()
++    return head or "Dealer"
++
++
++def history_entry(
++    msg: dict[str, Any], *, tz: ZoneInfo, customer_name: str | None
++) -> HistoryEntry | None:
++    """The history row for one Chatwoot message, or None when it is not shown."""
++    mtype = msg.get("message_type")
++    at = _stamp(msg.get("created_at"), tz)
++    if msg.get("private"):
++        note = read_note(msg)
++        if note is None:
++            return None
++        text = note.body.strip()
++        if note.kind == "dealer_reply":
++            who, to = _name_part(note.sender), None
++        else:
++            who, to = note.sender or "Proton CRM", ", ".join(note.recipients) or None
++        kind = note.kind
++    elif mtype == 0:
++        kind, who, to = "customer", _sender_name(msg, customer_name), None
++        text = strip_quoted_trail(str(msg.get("content") or "").strip())
++    elif mtype == 1:
++        kind, who, to = "agent", _sender_name(msg, customer_name), customer_name or "Customer"
++        text = strip_quoted_trail(str(msg.get("content") or "").strip())
++    else:
++        return None
++    if not text:
++        text = _attachment_text(msg)
++    if not text:
++        return None
++    return HistoryEntry(at=at, who=who, to=to, text=_cap(text), kind=kind)
++
++
++def _order(msg: dict[str, Any]) -> tuple[int, int]:
++    mid = msg.get("id")
++    return (int(msg.get("created_at") or 0), mid if isinstance(mid, int) else 0)
++
++
++def _entries(messages: list[dict[str, Any]], tz: ZoneInfo, customer_name: str | None):
++    ordered = sorted(messages, key=_order, reverse=True)
++    out = (history_entry(m, tz=tz, customer_name=customer_name) for m in ordered)
++    return [e for e in out if e is not None]
++
++
++async def build_history(
++    chatwoot_request: _CWRequest,
++    conv_id: str,
++    *,
++    settings: Settings,
++    customer_name: str | None = None,
++) -> list[HistoryEntry]:
++    """Up to ``HISTORY_LIMIT`` entries, newest first. Never raises."""
++    try:
++        tz = _zone(getattr(settings, "reporting_timezone", "UTC") or "UTC")
++
++        def enough(messages: list[dict[str, Any]]) -> bool:
++            return len(_entries(messages, tz, customer_name)) >= HISTORY_LIMIT
++
++        messages = await collect_messages(
++            chatwoot_request, conv_id, max_fetches=HISTORY_MAX_FETCHES, enough=enough
++        )
++        return _entries(messages, tz, customer_name)[:HISTORY_LIMIT]
++    except Exception as exc:
++        _log.warning("case_history_failed", conv_id=conv_id, error=type(exc).__name__)
++        return []
++
++
++__all__ = [
++    "ENTRY_TEXT_LIMIT",
++    "HISTORY_LIMIT",
++    "HISTORY_MAX_FETCHES",
++    "build_history",
++    "history_entry",
++]
+diff --git a/backend/apps/backend/src/chatbot/features/chat/case_notes.py b/backend/apps/backend/src/chatbot/features/chat/case_notes.py
+new file mode 100644
+index 00000000..c511120d
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/case_notes.py
+@@ -0,0 +1,189 @@
++"""Marked case notes: a private Chatwoot note the CRM and the agent can read back.
++
++Why notes and not custom attributes: a case accumulates many rounds (several
++escalations, dealer replies, team messages), and an attribute holds one value.
++A private note is append-only, ordered, shown in the thread and needs no new
++attribute or label. The marker says what kind of note it is; the headers say
++who wrote it and who it went to.
++
++The grammar (the contract the agent and the fork read; the shared golden file
++is ``contracts/case_note_markers.json``)::
++
++    [To dealer & team]                   <- marker line, first_line mode only
++    From: Yuda                           <- always written (blank -> "Proton CRM")
++    Recipients: pj@dealer.example, ...   <- zero or more, one per group
++                                         <- one blank line
++    Please confirm the part ETA.         <- body, verbatim
++
++``From:`` is always written so the body is never at the top of the content,
++where its first lines could be read as headers. Header values have whitespace
++(CR/LF included) collapsed, so a sender or body cannot smuggle a header.
++
++``content_attributes`` mode drops the marker line and carries the kind (and
++the recipients union) in ``content_attributes`` instead. The reader accepts
++BOTH forms whatever the mode: switching ``CASE_NOTE_MARKER`` must not orphan
++notes already written in the other form.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Any, Literal, cast, get_args
++
++import structlog
++
++if TYPE_CHECKING:
++    from chatbot.features.chat.escalation_router import _CWRequest
++
++_log = structlog.get_logger(__name__)
++
++NoteKind = Literal["escalation_sent", "dealer_reply", "team_message"]
++MarkerMode = Literal["first_line", "content_attributes"]
++
++MARKER_LINES: dict[NoteKind, str] = {
++    "escalation_sent": "[Escalation sent]",
++    "dealer_reply": "[Dealer reply]",
++    "team_message": "[To dealer & team]",
++}
++KIND_ATTR = "proton_kind"
++RECIPIENTS_ATTR = "recipients"
++
++_KINDS: tuple[str, ...] = get_args(NoteKind)
++_RECIPIENT_KINDS = ("escalation_sent", "team_message")
++_DEFAULT_SENDER = "Proton CRM"
++_FROM = "From: "
++_RECIPIENTS = "Recipients: "
++
++
++@dataclass(frozen=True)
++class MarkedNote:
++    kind: NoteKind
++    sender: str | None  # the "From:" header value
++    groups: tuple[tuple[str, ...], ...]  # one per "Recipients:" header, lowercased
++    body: str
++
++    @property
++    def recipients(self) -> tuple[str, ...]:
++        """Union of the groups, first-seen order."""
++        seen: dict[str, None] = {}
++        for group in self.groups:
++            for address in group:
++                seen.setdefault(address, None)
++        return tuple(seen)
++
++
++def marker_mode(settings: Any) -> MarkerMode:
++    raw = str(getattr(settings, "case_note_marker", "") or "").strip().lower()
++    return "content_attributes" if raw == "content_attributes" else "first_line"
++
++
++def _collapse(value: Any) -> str:
++    return " ".join(str(value or "").split())
++
++
++def _clean_group(group: Sequence[str]) -> list[str]:
++    out: dict[str, None] = {}
++    for raw in group:
++        address = str(raw or "").strip().lower()
++        if "@" not in address or "," in address or any(ch.isspace() for ch in address):
++            continue
++        out.setdefault(address, None)
++    return list(out)
++
++
++def build_note(
++    kind: NoteKind,
++    body: str,
++    *,
++    sender: str,
++    groups: Sequence[Sequence[str]] = (),
++    mode: MarkerMode,
++) -> dict[str, Any]:
++    """The Chatwoot message payload for one marked private note."""
++    cleaned = [g for g in (_clean_group(group) for group in groups) if g]
++    head: list[str] = []
++    if mode != "content_attributes":
++        head.append(MARKER_LINES[kind])
++    head.append(_FROM + (_collapse(sender) or _DEFAULT_SENDER))
++    head.extend(_RECIPIENTS + ", ".join(group) for group in cleaned)
++    payload: dict[str, Any] = {
++        "content": "\n".join(head) + "\n\n" + body,
++        "message_type": "outgoing",
++        "private": True,
++    }
++    if mode == "content_attributes":
++        attrs: dict[str, Any] = {KIND_ATTR: kind}
++        if kind in _RECIPIENT_KINDS:
++            attrs[RECIPIENTS_ATTR] = list(dict.fromkeys(a for group in cleaned for a in group))
++        payload["content_attributes"] = attrs
++    return payload
++
++
++def _split_addresses(value: str) -> tuple[str, ...]:
++    return tuple(dict.fromkeys(p.strip().lower() for p in value.split(",") if p.strip()))
++
++
++def read_note(message: dict[str, Any]) -> MarkedNote | None:
++    """The marked note a Chatwoot message is, or None. Never raises."""
++    try:
++        return _read(message)
++    except Exception as exc:  # a malformed message is just not one of ours
++        _log.debug("case_note_read_failed", error=str(exc))
++        return None
++
++
++def _read(message: dict[str, Any]) -> MarkedNote | None:  # noqa: PLR0912 - one linear parse
++    if message.get("private") is not True:
++        return None
++    content = message.get("content")
++    if not isinstance(content, str):
++        return None
++    attrs = message.get("content_attributes")
++    attrs = attrs if isinstance(attrs, dict) else {}
++    lines = content.split("\n")
++    first = lines[0].rstrip(" \r")
++    marker_kind = next((k for k, v in MARKER_LINES.items() if v == first), None)
++
++    attr_kind = attrs.get(KIND_ATTR)
++    kind = attr_kind if isinstance(attr_kind, str) and attr_kind in _KINDS else marker_kind
++    if kind is None:
++        return None
++    start = 1 if marker_kind is not None else 0
++
++    sender: str | None = None
++    groups: list[tuple[str, ...]] = []
++    i = start
++    while i < len(lines):
++        line = lines[i].rstrip("\r")
++        if line.startswith(_FROM):
++            if sender is None:
++                sender = line[len(_FROM) :].strip()
++        elif line.startswith(_RECIPIENTS):
++            group = _split_addresses(line[len(_RECIPIENTS) :])
++            if group:
++                groups.append(group)
++        else:
++            break
++        i += 1
++    if i < len(lines) and lines[i].rstrip("\r") == "":
++        i += 1
++    body = "\n".join(lines[i:])
++
++    if not groups:
++        listed = attrs.get(RECIPIENTS_ATTR)
++        if isinstance(listed, list):
++            group = _split_addresses(",".join(str(a) for a in listed))
++            if group:
++                groups.append(group)
++    return MarkedNote(kind=cast(NoteKind, kind), sender=sender, groups=tuple(groups), body=body)
++
++
++async def post_note(chatwoot_request: _CWRequest, conv_id: str, payload: dict[str, Any]) -> bool:
++    """POST the note to the conversation. True when Chatwoot answered; never raises."""
++    try:
++        answer = await chatwoot_request("POST", f"/conversations/{conv_id}/messages", payload)
++    except Exception as exc:
++        _log.warning("case_note_post_failed", conv_id=conv_id, error=str(exc))
++        return False
++    return answer is not None
+diff --git a/backend/apps/backend/src/chatbot/features/chat/crm_links.py b/backend/apps/backend/src/chatbot/features/chat/crm_links.py
+index 367a929d..98dcf70a 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/crm_links.py
++++ b/backend/apps/backend/src/chatbot/features/chat/crm_links.py
+@@ -8,6 +8,10 @@ from __future__ import annotations
+ 
+ from typing import Any
+ 
++import structlog
++
++_log = structlog.get_logger(__name__)
++
+ 
+ def crm_case_link(settings: Any, conv_id: str) -> str | None:
+     """Public CRM link to the case, or None when crm_public_url is unset.
+@@ -21,3 +25,19 @@ def crm_case_link(settings: Any, conv_id: str) -> str | None:
+         return None
+     account = getattr(settings, "chatwoot_account_id", 1)
+     return f"{base}/app/accounts/{account}/conversations/{conv_id}"
++
++
++def case_reply_to(settings: Any, conv_id: str) -> str | None:
++    """The correlation Reply-To for a case (``ESCALATION_REPLY_TO_TEMPLATE``), or None.
++
++    None when the template is blank (mail then goes out untagged) or does not
++    format: a bad placeholder must drop the tag, never the email.
++    """
++    template = (getattr(settings, "escalation_reply_to_template", "") or "").strip()
++    if not template:
++        return None
++    try:
++        return template.format(conv_id=conv_id)
++    except Exception:
++        _log.warning("escalation_reply_to_template_invalid", template=template)
++        return None
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py b/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py
+index 7e96016d..a79d69fa 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py
+@@ -43,7 +43,9 @@ POST order, and why it is the order:
+    every leg failed: no target and no stamp are written (nobody was told, so
+    the retry is still a first escalation for the targets), but the customer
+    is not acknowledged a second time.
+-6. One private note summarises the round, failures included.
++6. One private note summarises the round, failures included. With
++   ``TEAM_REPLY_ENABLED`` it is a marked note (``case_notes``) listing who was
++   really emailed, so a later dealer reply can be forwarded within that group.
+ 
+ The locked section runs as a shielded task: a caller that disconnects
+ mid-round must not cancel it between "sent" and "recorded", which would email
+@@ -88,6 +90,7 @@ from chatbot.features.authz.data_scope import (
+     conversation_dimensions,
+ )
+ from chatbot.features.authz.deps import require_permission_with_identity
++from chatbot.features.chat.case_notes import build_note, marker_mode, post_note
+ from chatbot.features.chat.escalation_ack import ack_transport
+ from chatbot.features.chat.escalation_attachments import (
+     DEFAULT_ALLOWED,
+@@ -480,6 +483,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
+                 ack = "none" if is_phone_conversation(conv) else ack_transport(_channel_type(conv))
+             acked = acknowledges(ack)
+ 
++            sent_to: dict[str, list[str]] = {}
+             try:
+                 results = await notifier.notify_targets(
+                     content=content,
+@@ -493,6 +497,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
+                         "actor_source": "escalate_dialog",
+                     },
+                     attach_files=body.attach_files,
++                    sent_to=sent_to if settings.team_reply_enabled else None,
+                 )
+             except Exception as exc:  # it never raises; if it did, nobody is recorded
+                 _log.error("escalate_dialog_notify_failed", conv_id=conv_id, error=str(exc))
+@@ -508,8 +513,22 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
+                 preview = _attachment_preview(
+                     messages, int(settings.escalation_attachment_budget_bytes or 0)
+                 )
++            note_text = _round_note(conv_id, ok, failed, message, preview)
+             try:
+-                await post_private_note(conv_id, _round_note(conv_id, ok, failed, message, preview))
++                if settings.team_reply_enabled:
++                    await post_note(
++                        chatwoot_request,
++                        conv_id,
++                        build_note(
++                            "escalation_sent",
++                            note_text,
++                            sender=agent_name or "Proton CRM",
++                            groups=[sent_to[k] for k in ok if k in sent_to],
++                            mode=marker_mode(settings),
++                        ),
++                    )
++                else:
++                    await post_private_note(conv_id, note_text)
+             except Exception as exc:
+                 _log.warning("escalate_dialog_note_failed", conv_id=conv_id, error=str(exc))
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_contacts.py b/backend/apps/backend/src/chatbot/features/chat/escalation_contacts.py
+new file mode 100644
+index 00000000..a8ad9445
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_contacts.py
+@@ -0,0 +1,100 @@
++"""Every address the escalation mail can reach, plus CRM staff.
++
++One scan serves ``GET /escalation/contacts`` (the agent's reply-sender
++allowlist) and the "Reply to dealer & team" recipient list, so the two can
++never disagree about who counts as an Escalation Routing contact. Store reads
++are best-effort: a failure gives fewer contacts and a ``degraded`` flag, never
++an exception (a 5xx would only make the caller retry the same failing store).
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Any
++
++import structlog
++
++if TYPE_CHECKING:
++    from chatbot.features.chat.escalation_content import _CWRequest
++    from chatbot.features.chat.pic_store import DealerStore, PicStore
++
++_log = structlog.get_logger(__name__)
++
++
++async def scan_contacts(
++    pic_store: PicStore | None, dealer_store: DealerStore | None
++) -> tuple[list[dict[str, str]], bool]:
++    """(contacts, degraded): ``{"email","name","kind"}`` rows, first entry per address wins."""
++    degraded = False
++    seen: set[str] = set()
++    out: list[dict[str, str]] = []
++
++    def _add(email: str | None, name: str, kind: str) -> None:
++        key = (email or "").strip().lower()
++        if not key or key in seen:
++            return
++        seen.add(key)
++        out.append({"email": key, "name": name, "kind": kind})
++
++    if pic_store is not None:
++        try:
++            pics = await pic_store.list_all()
++        except Exception:
++            _log.warning("escalation_contacts_pic_store_failed")
++            degraded = True
++            pics = []
++        for rec in pics:
++            _add(rec.pic_email, rec.pic_name, "pic")
++            for cc in rec.cc_emails:
++                _add(cc, f"{rec.pic_name} (CC)", "pic")
++
++    if dealer_store is not None:
++        try:
++            dealers = await dealer_store.list_all()
++        except Exception:
++            _log.warning("escalation_contacts_dealer_store_failed")
++            degraded = True
++            dealers = []
++        for rec in dealers:
++            for member in rec.emails:
++                _add(member, rec.dealer, "dealer")
++            # The ladder's named roles. Steps 3 and 4 mail a Dealer Principal
++            # and a Dealer Owner who may appear NOWHERE in the flat group
++            # above -- that is the whole point of the roles. Leaving them off
++            # means their replies are refused as unknown senders, so the
++            # ladder never learns the dealer engaged and climbs anyway.
++            for role, address in (rec.contacts or {}).items():
++                _add(address, f"{rec.dealer} ({role.replace('_', ' ')})", "dealer")
++            # A CC'd manager who hits reply-all is answering the escalation too.
++            for cc in rec.cc_emails:
++                _add(cc, f"{rec.dealer} (CC)", "dealer")
++
++    return out, degraded
++
++
++async def read_agents(chatwoot_request: _CWRequest) -> list[dict[str, Any]]:
++    """Chatwoot agents (``GET /agents``); [] on any failure."""
++    try:
++        data = await chatwoot_request("GET", "/agents", None)
++    except Exception as exc:
++        _log.warning("escalation_agents_read_failed", error=type(exc).__name__)
++        return []
++    rows = data.get("payload") if isinstance(data, dict) else data
++    return [a for a in rows if isinstance(a, dict)] if isinstance(rows, list) else []
++
++
++def staff_contacts(agents: list[dict[str, Any]]) -> list[dict[str, str]]:
++    """CRM staff with an email, as contact rows of kind ``staff``."""
++    out: list[dict[str, str]] = []
++    for agent in agents:
++        email = str(agent.get("email") or "").strip().lower()
++        if not email:
++            continue
++        out.append({"email": email, "name": str(agent.get("name") or email), "kind": "staff"})
++    return out
++
++
++def agent_display_name(agents: list[dict[str, Any]], user_id: int) -> str | None:
++    for agent in agents:
++        if agent.get("id") == user_id:
++            return str(agent.get("name") or "").strip() or None
++    return None
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_content.py b/backend/apps/backend/src/chatbot/features/chat/escalation_content.py
+index 914e738c..d58fe400 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_content.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_content.py
+@@ -189,12 +189,23 @@ def _msg_id(msg: dict[str, Any]) -> int | None:
+     return value if isinstance(value, int) and not isinstance(value, bool) else None
+ 
+ 
+-async def _collect_messages(request: _CWRequest, conv_id: str) -> list[dict[str, Any]]:
+-    """Newest page, then older pages until the conversation start (or the cap)."""
++async def collect_messages(
++    request: _CWRequest,
++    conv_id: str,
++    *,
++    max_fetches: int = _MAX_MESSAGE_FETCHES,
++    enough: Callable[[list[dict[str, Any]]], bool] | None = None,
++) -> list[dict[str, Any]]:
++    """Newest page, then older pages until the conversation start (or the cap).
++
++    ``enough`` (the case history's early stop) is asked after each page with
++    everything collected so far; True ends the paging. The defaults keep the
++    Phase 1 escalation email's behaviour unchanged.
++    """
+     base = f"/conversations/{conv_id}/messages"
+     collected: dict[Any, dict[str, Any]] = {}
+     path = base
+-    for _ in range(_MAX_MESSAGE_FETCHES):
++    for _ in range(max_fetches):
+         page = _messages_of(await _get(request, path, conv_id))
+         fresh = [m for m in page if _msg_id(m) is None or _msg_id(m) not in collected]
+         for m in fresh:
+@@ -203,6 +214,8 @@ async def _collect_messages(request: _CWRequest, conv_id: str) -> list[dict[str,
+         # Empty or short page = start reached; no new rows or ids = no progress.
+         if len(page) < _PAGE_SIZE or not fresh or not ids:
+             break
++        if enough is not None and enough(list(collected.values())):
++            break
+         path = f"{base}?before={min(ids)}"
+     return list(collected.values())
+ 
+@@ -220,7 +233,7 @@ async def build_content(
+     conv = conversation if isinstance(conversation, dict) else None
+     if conv is None:
+         conv = _as_dict(await _get(chatwoot_request, f"/conversations/{conv_id}", conv_id))
+-    messages = await _collect_messages(chatwoot_request, conv_id)
++    messages = await collect_messages(chatwoot_request, conv_id)
+ 
+     try:
+         return await _assemble(
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_email.py b/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
+index 7f75dca7..131d5f45 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
+@@ -17,8 +17,11 @@ dealers, never to the customer.
+ """
+ from __future__ import annotations
+ 
++from collections.abc import Sequence
+ from dataclasses import dataclass
++import re
+ from html import escape
++from typing import Literal
+ 
+ 
+ @dataclass(frozen=True)
+@@ -28,6 +31,20 @@ class TranscriptLine:
+     text: str
+ 
+ 
++HistoryKind = Literal["customer", "agent", "dealer_reply", "team_message", "escalation_sent"]
++
++
++@dataclass(frozen=True)
++class HistoryEntry:
++    """One row of the case history carried by the dealer & team email."""
++
++    at: str  # "10 Dec, 09:02", tenant local time
++    who: str  # "Ahmad", "Yuda", "Proton", "Komang"
++    to: str | None  # agent reply: the customer; team_message/escalation_sent: recipients
++    text: str  # quoted trail removed, at most 2000 characters
++    kind: HistoryKind
++
++
+ @dataclass(frozen=True)
+ class EscalationContent:
+     conv_id: str
+@@ -213,3 +230,166 @@ def render_internal(
+         text=_text(*args),
+         html=_html(*args),
+     )
++
++
++# --- the dealer & team email (reply modes) -----------------------------------
++
++TEAM_REPLY_FOOTER = (
++    "Reply all so everyone keeps the same history. Your reply is added to "
++    "case #{conv_id} and is not sent to the customer."
++)
++
++
++def _team_subject(c: EscalationContent, target_label: str | None) -> str:
++    head = (
++        f"[CASE-{c.conv_id}] Re: Escalation: {target_label}"
++        if target_label
++        else f"[CASE-{c.conv_id}] Case update"
++    )
++    parts = [head, c.customer_name, c.vehicle_model]
++    return _join([" ".join(p.split()) if p else p for p in parts])
++
++
++def _history_who(h: HistoryEntry) -> str:
++    return f"{h.who} \u2192 {h.to}" if h.to else h.who
++
++
++def _team_text(c: EscalationContent, history: Sequence[HistoryEntry], message: str,
++               agent_name: str | None, target_label: str | None, crm_link: str | None) -> str:
++    lines = [f"Case #{c.conv_id} update from Proton Customer Care", ""]
++    if crm_link:
++        lines += [f"Open case #{c.conv_id} in the CRM: {crm_link}", ""]
++    lines += [f"Message from {agent_name or 'the agent'}:", message, ""]
++    lines += [f"{k}: {v}" for k, v in _facts(c, target_label or "") if k != "Sent to"]
++    if history:
++        lines += ["", "Case history (newest first):"]
++        lines += [f"[{h.at}] {_history_who(h)}: {h.text}" for h in history]
++    lines += ["", TEAM_REPLY_FOOTER.format(conv_id=c.conv_id)]
++    return "\n".join(lines) + "\n"
++
++
++def _team_html(c: EscalationContent, history: Sequence[HistoryEntry], message: str,
++               agent_name: str | None, target_label: str | None, crm_link: str | None) -> str:
++    out: list[str] = [
++        f'<h1 style="margin:0;font-size:22px;font-weight:700;color:#18181b">'
++        f"Case #{_e(c.conv_id)} update</h1>"
++    ]
++    if crm_link:
++        out.append(
++            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:18px">'
++            f'<tr><td style="background:#c2410c;border-radius:8px">'
++            f'<a href="{_e(crm_link)}" style="display:inline-block;padding:11px 18px;color:#ffffff;'
++            f'text-decoration:none;font-weight:600;font-size:14px">Open case #{_e(c.conv_id)} in the CRM</a>'
++            "</td></tr></table>"
++        )
++    out.append(
++        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
++        'style="margin-top:18px"><tr><td style="background:#fff7ed;border:1px solid #fed7aa;'
++        'border-radius:10px;padding:14px 16px">'
++        '<div style="font-size:12px;font-weight:600;color:#9a3412;text-transform:uppercase;'
++        f'letter-spacing:0.04em">Message from {_e(agent_name or "the agent")}</div>'
++        '<p style="margin:6px 0 0;font-size:15px;color:#18181b;white-space:pre-wrap">'
++        f"{_e(message)}</p></td></tr></table>"
++    )
++    rows = "".join(
++        f'<tr><th scope="row" align="left" style="width:32%;font-weight:500;color:#71717a;'
++        f'padding:9px 0;border-bottom:1px solid #f4f4f5">{_e(k)}</th>'
++        f'<td style="padding:9px 0;border-bottom:1px solid #f4f4f5">{_e(v)}</td></tr>'
++        for k, v in _facts(c, target_label or "")
++        if k != "Sent to"
++    )
++    out.append(
++        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
++        f'style="margin-top:18px;font-size:14px;color:#18181b">{rows}</table>'
++    )
++    if history:
++        lines = "".join(
++            '<tr><td valign="top" style="width:96px;padding:5px 12px 5px 0;color:#71717a">'
++            f'{_e(h.at)}</td><td style="padding:5px 0;white-space:pre-wrap">'
++            f"<strong>{_e(_history_who(h))}:</strong> {_e(h.text)}</td></tr>"
++            for h in history
++        )
++        out.append(
++            f'<div style="margin-top:18px;{_LABEL}">Case history (newest first)</div>'
++            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
++            f'style="margin-top:6px;font-size:14px;color:#18181b">{lines}</table>'
++        )
++    out.append(
++        '<p style="margin:18px 0 0;padding-top:14px;border-top:1px solid #e4e4e7;font-size:13px;'
++        f'color:#52525b">{_e(TEAM_REPLY_FOOTER.format(conv_id=c.conv_id))}</p>'
++    )
++    return (
++        '<!doctype html><html lang="en"><head><meta charset="utf-8"></head>'
++        f'<body style="margin:0;padding:0;background:#f4f4f5;{_FONT}">'
++        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
++        'style="background:#f4f4f5"><tr><td align="center" style="padding:24px 12px">'
++        '<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" '
++        'style="width:600px;max-width:100%;background:#ffffff;border:1px solid #e4e4e7;border-radius:12px">'
++        '<tr><td style="background:#18181b;color:#ffffff;padding:12px 24px;font-size:13px;'
++        'font-weight:600;letter-spacing:0.02em;border-radius:12px 12px 0 0">'
++        "Proton Customer Care \u00b7 Dealer &amp; team</td></tr>"
++        f'<tr><td style="padding:24px;{_FONT}">{"".join(out)}</td></tr>'
++        "</table></td></tr></table></body></html>"
++    )
++
++
++def render_team_reply(
++    content: EscalationContent,
++    *,
++    history: Sequence[HistoryEntry],
++    message: str,
++    agent_name: str | None,
++    target_label: str | None,
++    crm_link: str | None,
++) -> RenderedEmail:
++    """The dealer & team email: the agent's message, the case facts and the history.
++
++    ``history`` is rendered in the order given (newest first). Internal: it goes
++    to staff and dealers, never to the customer.
++    """
++    args = (content, history, message, agent_name, target_label, crm_link)
++    return RenderedEmail(
++        subject=_team_subject(content, target_label),
++        text=_team_text(*args),
++        html=_team_html(*args),
++    )
++
++
++# --- forwarding a reply to the people it left out ---------------------------
++
++FORWARD_BANNER = "Forwarded by Proton CRM because the reply did not include you. Please reply all."
++_CASE_TAG = re.compile(r"\[CASE-[^\]]*\]")
++
++
++def render_forward(
++    *,
++    conv_id: str,
++    reply_subject: str,
++    sender: str,
++    to: Sequence[str],
++    cc: Sequence[str],
++    text: str,
++) -> RenderedEmail:
++    """A dealer's reply, re-sent to the people it left out. Internal only.
++
++    The banner leads both parts so a forward that comes back (a reply-all to
++    it, an auto-responder) is recognised and never forwarded again."""
++    bare = " ".join(_CASE_TAG.sub(" ", reply_subject or "").split())
++    subject = " ".join(f"[CASE-{conv_id}] Fwd: {bare}".split())
++    head = [f"From: {' '.join(sender.split())}"]
++    head.append(f"To: {', '.join(to)}")
++    if cc:
++        head.append(f"Cc: {', '.join(cc)}")
++    plain = "\n".join([FORWARD_BANNER, "", *head, "", text]) + "\n"
++    lines = "".join(f'<div style="color:#52525b;font-size:13px">{_e(h)}</div>' for h in head)
++    body = (
++        f'<p style="margin:0;font-size:14px;font-weight:600;color:#9a3412">{_e(FORWARD_BANNER)}</p>'
++        f'<div style="margin-top:12px">{lines}</div>'
++        '<p style="margin:14px 0 0;font-size:15px;color:#18181b;white-space:pre-wrap">'
++        f"{_e(text)}</p>"
++    )
++    html = (
++        '<!doctype html><html lang="en"><head><meta charset="utf-8"></head>'
++        f'<body style="margin:0;padding:24px;background:#ffffff;{_FONT}">{body}</body></html>'
++    )
++    return RenderedEmail(subject=subject, text=plain, html=html)
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py b/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
+index cfaeb8d3..b4fd5c67 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
+@@ -37,7 +37,7 @@ from chatbot.features.chat.audit_events import (
+     record_event,
+ )
+ from chatbot.features.chat.case_state import CHATWOOT_CASE_STATE_ATTR, CaseState
+-from chatbot.features.chat.crm_links import crm_case_link
++from chatbot.features.chat.crm_links import case_reply_to, crm_case_link
+ from chatbot.features.chat.escalation_attachments import AttachmentFetcher
+ from chatbot.features.chat.escalation_attachments import collect as collect_attachments
+ from chatbot.features.chat.escalation_email import EscalationContent, render_internal
+@@ -48,6 +48,7 @@ from chatbot.features.chat.escalation_targets import (
+     target_name,
+ )
+ from chatbot.features.chat.settings_facade import get_effective_value
++from chatbot.features.metrics.email_sender import blocked_recipients
+ 
+ # Delivery outcomes recorded on each escalation leg. `delivered` means the SMTP
+ # handoff succeeded -- NOT that the mail was accepted by the recipient's server.
+@@ -236,21 +237,10 @@ class EscalationNotifier:
+     def _reply_to_for(self, conv_id: str) -> str | None:
+         """Correlation Reply-To for this conversation, or None when the
+         template is unset (the default -- mail then goes out untagged, byte-
+-        identical to pre-reply-loop behavior)."""
+-        template = (self._settings.escalation_reply_to_template or "").strip()
+-        if not template:
+-            return None
+-        try:
+-            return template.format(conv_id=conv_id)
+-        except Exception:
+-            # Any .format() failure (bad placeholder name, bad format spec,
+-            # etc.) must fall back to untagged mail here, not bubble up --
+-            # this runs inline while the send()'s subject= is being built,
+-            # before the broad except around the send() call even starts,
+-            # so a narrower catch here would drop the whole email instead
+-            # of just the tag.
+-            _log.warning("escalation_reply_to_template_invalid", template=template)
+-            return None
++        identical to pre-reply-loop behavior). An invalid template also gives
++        None: this runs inline while the send()'s subject= is built, before the
++        broad except around the send() call, so it must never raise."""
++        return case_reply_to(self._settings, conv_id)
+ 
+     def _case_tag(self, conv_id: str) -> str:
+         """`[CASE-n] ` subject prefix, or "" when the reply loop is off.
+@@ -755,6 +745,7 @@ class EscalationNotifier:
+         customer_subject: str | None,
+         audit_ctx: dict[str, Any],
+         attach_files: bool = True,
++        sent_to: dict[str, list[str]] | None = None,
+     ) -> dict[str, bool]:
+         """Email one escalation round to a list of departments and dealers.
+ 
+@@ -774,7 +765,10 @@ class EscalationNotifier:
+         acknowledgement) acknowledges the customer once, as there. Attachments
+         are collected once for every leg, and not at all when ``attach_files``
+         is False. With ``escalation_html_email_enabled`` each leg is the
+-        rendered email; otherwise today's plain-text mail. Never raises.
++        rendered email; otherwise today's plain-text mail. When ``sent_to`` is
++        given, each ok leg gets ``sent_to[key] = to + cc`` as routed (minus
++        blocked addresses, lowercased, de-duplicated, To first); failed legs
++        get no entry. Never raises.
+         """
+         conv_id = content.conv_id
+         if content.escalated_at is None:
+@@ -798,6 +792,7 @@ class EscalationNotifier:
+         escalated_to = join_names([display_name(k) for k in keys])
+         crm_link = crm_case_link(self._settings, conv_id)
+         results: dict[str, bool] = {}
++        blocked = blocked_recipients(self._settings)
+         for key in keys:
+             leg = "dealer" if key.startswith("dealer:") else "pic"
+             to: list[str] = []
+@@ -825,6 +820,9 @@ class EscalationNotifier:
+                 conv_id, leg=leg, recipients=to, transport="email", ok=ok, error=error, **ctx
+             )
+             results[key] = ok
++            if ok and sent_to is not None:
++                routed = dict.fromkeys(a.strip().lower() for a in [*to, *cc])
++                sent_to[key] = [a for a in routed if a and a not in blocked]
+         return results
+ 
+     def _now_label(self) -> str:
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_router.py b/backend/apps/backend/src/chatbot/features/chat/escalation_router.py
+index e3da5645..f0c00569 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_router.py
+@@ -57,6 +57,7 @@ from pydantic import BaseModel
+ 
+ from chatbot.features.chat.audit_events import EVENT_REPLY_LINK, record_event
+ from chatbot.features.chat.escalation_ack import ack_transport
++from chatbot.features.chat.escalation_contacts import read_agents, scan_contacts, staff_contacts
+ from chatbot.features.chat.escalation_content import build_content
+ from chatbot.features.chat.escalation_context import derive_context
+ from chatbot.features.chat.escalation_round_lock import round_lock
+@@ -587,54 +588,16 @@ def build_escalation_router(
+             return result
+ 
+     async def _scan_contacts() -> tuple[dict[str, list[dict[str, str]]], bool]:
+-        degraded = False
+-        seen: set[str] = set()
+-        out: list[dict[str, str]] = []
+-
+-        def _add(email: str | None, name: str, kind: str) -> None:
+-            key = (email or "").strip().lower()
+-            if not key or key in seen:
+-                return
+-            seen.add(key)
+-            out.append({"email": key, "name": name, "kind": kind})
+-
+-        if pic_store is not None:
+-            try:
+-                pics = await pic_store.list_all()
+-            except Exception:
+-                _log.warning("escalation_contacts_pic_store_failed")
+-                degraded = True
+-                pics = []
+-            for rec in pics:
+-                _add(rec.pic_email, rec.pic_name, "pic")
+-                for cc in rec.cc_emails:
+-                    _add(cc, f"{rec.pic_name} (CC)", "pic")
+-
+-        if dealer_store is not None:
+-            try:
+-                dealers = await dealer_store.list_all()
+-            except Exception:
+-                _log.warning("escalation_contacts_dealer_store_failed")
+-                degraded = True
+-                dealers = []
+-            for rec in dealers:
+-                for member in rec.emails:
+-                    _add(member, rec.dealer, "dealer")
+-                # The ladder's named roles. Steps 3 and 4 mail a Dealer
+-                # Principal and a Dealer Owner who may appear NOWHERE in the
+-                # flat group above -- that is the whole point of the roles.
+-                # Leaving them off this list means their replies are refused
+-                # as unknown senders, so the ladder never learns the dealer
+-                # engaged and climbs to the next person anyway: exactly the
+-                # duplicate escalation it exists to prevent.
+-                for role, address in (rec.contacts or {}).items():
+-                    _add(address, f"{rec.dealer} ({role.replace('_', ' ')})", "dealer")
+-                # A CC'd manager who hits reply-all is answering the
+-                # escalation too.
+-                for cc in rec.cc_emails:
+-                    _add(cc, f"{rec.dealer} (CC)", "dealer")
+-
+-        return {"contacts": out}, degraded
++        contacts, degraded = await scan_contacts(pic_store, dealer_store)
++        if settings.team_reply_enabled:
++            # A staff recipient who replies all is linked like a dealer.
++            seen = {c["email"] for c in contacts}
++            contacts += [
++                row
++                for row in staff_contacts(await read_agents(chatwoot_request))
++                if row["email"] not in seen and not seen.add(row["email"])
++            ]
++        return {"contacts": contacts}, degraded
+ 
+     @router.post("/escalation/acknowledge", dependencies=[Depends(auth)])
+     async def acknowledge(payload: _AcknowledgeIn) -> dict[str, str]:
+diff --git a/backend/apps/backend/src/chatbot/features/chat/quoted_trail.py b/backend/apps/backend/src/chatbot/features/chat/quoted_trail.py
+new file mode 100644
+index 00000000..4b37eb25
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/quoted_trail.py
+@@ -0,0 +1,61 @@
++"""Quoted-trail stripping for the case history (a port, not an import).
++
++Copied from ``agent/app/services/escalation_replies.strip_quoted_trail`` with
++the same rules: the two services share no process or package, so the function
++is duplicated and ``contracts/quoted_trail.json`` (run by the agent's test, this
++service's test and the fork's JS copy) keeps them equal. Change all together.
++"""
++
++from __future__ import annotations
++
++import re
++
++_SIMPLE_TRAIL_MARKERS = (
++    re.compile(r"^On .{0,200}\bwrote:\s*$", re.MULTILINE),
++    re.compile(r"^-{2,}\s*Original Message\s*-{2,}\s*$", re.MULTILINE | re.IGNORECASE),
++    re.compile(r"^_{5,}\s*$", re.MULTILINE),
++)
++
++
++def strip_quoted_trail(text: str) -> str:
++    """Drop everything from the first quote marker onward.
++
++    If stripping would leave nothing (a top-quote with no new text), the
++    original is returned (stripped): dropping the whole message is worse than
++    a noisy one.
++    """
++    cut = len(text)
++
++    for marker in _SIMPLE_TRAIL_MARKERS:
++        match = marker.search(text)
++        if match and match.start() < cut:
++            cut = match.start()
++
++    # "From:" counts only when Sent:/To:/Subject: follows within 4 lines, so a
++    # "From: ..." in prose is not cut.
++    for match in re.finditer(r"^From: .+$", text, re.MULTILINE):
++        lines_after = text[match.end() :].split("\n", 5)
++        next_lines = lines_after[1:5]
++        has_header = any(line.lstrip().startswith(("Sent:", "To:", "Subject:")) for line in next_lines)
++        if has_header and match.start() < cut:
++            cut = match.start()
++
++    # A ">" block counts only when it runs to the end of the text; walk back
++    # from the end so an isolated early quote is kept.
++    lines = text.split("\n")
++    last = len(lines) - 1
++    while last >= 0 and not lines[last].strip():
++        last -= 1
++    if last >= 0 and lines[last].lstrip().startswith(">"):
++        start = last
++        while start > 0:
++            prev = lines[start - 1]
++            if not prev.strip() or prev.lstrip().startswith(">"):
++                start -= 1
++            else:
++                break
++        position = sum(len(lines[i]) for i in range(start)) + start
++        cut = min(cut, position)
++
++    stripped = text[:cut].strip()
++    return stripped or text.strip()
+diff --git a/backend/apps/backend/src/chatbot/features/chat/team_reply_recipients.py b/backend/apps/backend/src/chatbot/features/chat/team_reply_recipients.py
+new file mode 100644
+index 00000000..e905b9fe
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/team_reply_recipients.py
+@@ -0,0 +1,141 @@
++"""Who a "Reply to dealer & team" may reach, and who it suggests by default.
++
++Allowed = Escalation Routing contacts (PIC, dealer, their CCs, ladder roles) plus
++CRM staff (Chatwoot agents). Everyone else is refused. Two addresses are always
++removed: the customer's (nothing internal may ever reach the customer, even when
++the same address is also a staff or dealer contact) and our own (the case
++Reply-To and the SMTP From, so a reply-all cannot loop back into the CRM inbox
++as a new case). Store failures give fewer recipients, never an exception.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Mapping, Sequence
++from dataclasses import dataclass
++from email.utils import parseaddr
++from typing import Any, Literal
++
++import structlog
++
++from chatbot.features.chat.case_notes import MarkedNote
++from chatbot.features.chat.crm_links import case_reply_to
++from chatbot.features.chat.escalation_contacts import scan_contacts, staff_contacts
++
++_log = structlog.get_logger(__name__)
++
++
++@dataclass(frozen=True)
++class Recipient:
++    email: str
++    name: str
++    kind: Literal["pic", "dealer", "staff"]
++
++    def as_dict(self) -> dict[str, str]:
++        return {"email": self.email, "name": self.name, "kind": self.kind}
++
++
++def own_addresses(settings: Any, conv_id: str) -> set[str]:
++    out: set[str] = set()
++    reply_to = case_reply_to(settings, conv_id)
++    if reply_to:
++        out.add(parseaddr(reply_to)[1].strip().lower() or reply_to.strip().lower())
++    sender = parseaddr(str(getattr(settings, "smtp_from", "") or ""))[1].strip().lower()
++    if sender:
++        out.add(sender)
++    return out
++
++
++async def allowed_recipients(
++    *,
++    pic_store: Any,
++    dealer_store: Any,
++    agents: list[dict[str, Any]],
++    customer_email: str | None,
++    own: set[str],
++) -> dict[str, Recipient]:
++    """Lowercased email -> Recipient; first entry wins."""
++    contacts, _degraded = await scan_contacts(pic_store, dealer_store)
++    excluded = {a.strip().lower() for a in own} | {(customer_email or "").strip().lower()}
++    excluded.discard("")
++    out: dict[str, Recipient] = {}
++    for row in [*contacts, *staff_contacts(agents)]:
++        email = row["email"].strip().lower()
++        if not email or email in excluded or email in out:
++            continue
++        out[email] = Recipient(email=email, name=row["name"], kind=row["kind"])  # type: ignore[arg-type]
++    return out
++
++
++async def suggested_recipients(
++    notified: dict[str, str],
++    *,
++    pic_store: Any,
++    dealer_store: Any,
++    allowed: dict[str, Recipient],
++) -> tuple[list[Recipient], list[Recipient]]:
++    """(To, Cc) from the targets already notified, in ``notified`` key order."""
++    to: dict[str, Recipient] = {}
++    cc: dict[str, Recipient] = {}
++
++    def _put(bucket: dict[str, Recipient], address: str) -> None:
++        key = (address or "").strip().lower()
++        if key in allowed:
++            bucket.setdefault(key, allowed[key])
++
++    for key in notified:
++        kind, _, slug = key.partition(":")
++        slug = slug.strip()
++        try:
++            if kind == "dept" and pic_store is not None:
++                rec = await pic_store.get(slug)
++                if rec is not None:
++                    _put(to, rec.pic_email)
++                    for address in rec.cc_emails:
++                        _put(cc, address)
++            elif kind == "dealer" and dealer_store is not None:
++                dealer = await dealer_store.get(slug)
++                if dealer is not None:
++                    for address in dealer.emails:
++                        _put(to, address)
++                    for address in dealer.cc_emails:
++                        _put(cc, address)
++        except Exception as exc:
++            _log.warning("team_reply_suggest_failed", kind=kind, error=type(exc).__name__)
++    return list(to.values()), [r for k, r in cc.items() if k not in to]
++
++
++def reply_group(notes: Sequence[MarkedNote], sender: str) -> tuple[str, ...] | None:
++    """The group a reply's sender was part of: ``notes`` newest first, the first
++    group of a ``team_message``/``escalation_sent`` note that contains ``sender``.
++
++    Only marked notes count: they record who an email REALLY went to. The
++    reply's own To/Cc is never trusted (the sender controls it)."""
++    who = (sender or "").strip().lower()
++    for note in notes:
++        if note.kind not in ("team_message", "escalation_sent"):
++            continue
++        for group in note.groups:
++            if who in group:
++                return group
++    return None
++
++
++def missing_recipients(
++    group: Sequence[str],
++    *,
++    to: Sequence[str],
++    cc: Sequence[str],
++    sender: str,
++    excluded: set[str],
++    allowed: Mapping[str, Recipient],
++) -> list[str]:
++    """``group`` minus the reply's own To/Cc, the sender and ``excluded`` (the
++    customer and our own addresses), kept only when still an allowed contact,
++    in group order, lowercased."""
++    skip = {a.strip().lower() for a in [*to, *cc, sender]} | {a.strip().lower() for a in excluded}
++    out: dict[str, None] = {}
++    for raw in group:
++        address = raw.strip().lower()
++        if address and address not in skip and address in allowed:
++            out.setdefault(address, None)
++    return list(out)
+diff --git a/backend/apps/backend/src/chatbot/features/chat/team_reply_router.py b/backend/apps/backend/src/chatbot/features/chat/team_reply_router.py
+new file mode 100644
+index 00000000..7b0e108b
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/team_reply_router.py
+@@ -0,0 +1,469 @@
++"""GET/POST /escalation/team-reply/{id} -- the CRM's "Reply to dealer & team".
++
++Why a second composer next to the customer reply: a case often needs a word
++with the dealer or a colleague ("can you confirm the part ETA?") that the
++customer must never see. The agent writes one message, picks the people, and
++the CRM emails them from the case's Reply-To so every answer lands back on the
++case as a dealer reply (agent service, ``escalation_replies``).
++
++Who may be picked: Escalation Routing contacts and CRM staff only
++(``team_reply_recipients.allowed_recipients``). The customer's address and our
++own (the case Reply-To, the SMTP From) are never allowed, even when they are
++also a staff or dealer address. The server re-checks every address; the
++composer's list is a convenience, not the gate.
++
++POST order, and why it is the order:
++
++1. ``TEAM_REPLY_ENABLED`` off = 404 before anything else.
++2. The caller's own Chatwoot session with ``cases.manage``: the email and the
++   note name a person, so the shared secret is never enough; RBAC off = 401.
++3. A blank message (after strip) is a 422 before Chatwoot is touched.
++4. The conversation is read in the caller's data scope (404 outside it, 502
++   when unreadable): nothing is sent for a case the caller may not see.
++5. ``ESCALATION_REPLY_TO_TEMPLATE`` unset = 409. Without the case Reply-To the
++   answer could never round-trip onto the case, so the send is refused rather
++   than offered. GET refuses the same way so the composer hides the mode.
++6. Addresses are stripped and lowercased, Cc loses anything already in To, and
++   every one must be in ``allowed`` (422 naming the first that is not).
++7. The send and the note that records it run under the conversation's round
++   lock in a shielded task: a caller that disconnects between "sent" and
++   "recorded" must not cancel the note. The lock is the escalation rounds'
++   lock, so a team reply cannot interleave with a round on the same case.
++   A send that was not accepted records NO note (nothing happened); a failed
++   note is logged only (the email went).
++
++No custom attribute and no label is ever written: a team reply is a message,
++not a state change. The one record is the marked private note
++(``case_notes``), which also lets a later dealer reply be forwarded within the
++group this message went to.
++
++GET never sends or writes. It builds the case facts through a reader that
++answers every ``/messages`` path with an empty page, so opening a conversation
++costs no message reads. The subject's customer name goes through the caller's
++``PiiPolicy`` like the Escalate dialog's customer block.
++
++POST /escalation/forward-reply/{id} -- who calls it and why it lives here.
++The agent service calls it (service-to-service, ``x-api-key``; deliberately NOT
++on the public Caddy vhost) when a dealer, PIC or staff reply arrives. The
++backend, not the agent, decides who was left out: the agent only sees the reply
++and cannot know who the original email went to, and a reply's own To/Cc is
++sender-controlled, so only the marked notes (``reply_group``) and the allowed
++set decide. Under the round lock, in a shielded task: read the conversation ->
++the case Reply-To -> the marked notes (up to 5 message reads) -> the sender's
++group -> the allowed set -> ``missing_recipients`` -> ``render_forward`` and
++send -> one UNMARKED private note. The note is unmarked on purpose: the case
++history and later ``reply_group`` lookups must ignore it. It 404s unless both
++TEAM_REPLY_ENABLED and TEAM_REPLY_FORWARD_ENABLED are on.
++
++Chatwoot calls: GET = conversation 1, agents 1, plus the inbox (Twilio only)
++and the contact (no vehicle on the conversation) from ``build_content``.
++POST = conversation 1, agents 1, messages 1-10 (``build_content`` and
++``build_history`` share pages), note 1.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import dataclasses
++from typing import TYPE_CHECKING, Any
++
++import structlog
++from fastapi import APIRouter, Depends, HTTPException, Path, status
++from pydantic import BaseModel, Field
++
++from chatbot.features.authz.data_scope import (
++    Scope,
++    build_scope_dependency,
++    conversation_dimensions,
++)
++from chatbot.features.authz.deps import require_permission_with_identity
++from chatbot.features.chat.case_history import build_history
++from chatbot.features.chat.case_notes import (
++    MarkedNote,
++    build_note,
++    marker_mode,
++    post_note,
++    read_note,
++)
++from chatbot.features.chat.crm_links import case_reply_to, crm_case_link
++from chatbot.features.chat.escalate_dialog_router import _attrs, _one_page_reader
++from chatbot.features.chat.escalation_contacts import agent_display_name, read_agents
++from chatbot.features.chat.escalation_content import build_content, collect_messages
++from chatbot.features.chat.escalation_email import render_forward, render_team_reply
++from chatbot.features.chat.escalation_router import _require_api_key
++from chatbot.features.chat.escalation_round_lock import round_lock
++from chatbot.features.chat.escalation_targets import join_names, notified_targets, target_name
++from chatbot.features.chat.team_reply_recipients import (
++    Recipient,
++    allowed_recipients,
++    missing_recipients,
++    own_addresses,
++    reply_group,
++    suggested_recipients,
++)
++from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
++
++if TYPE_CHECKING:
++    from chatbot.features.authz.identity import TokenValidator
++    from chatbot.features.authz.repository import AuthzRepository
++    from chatbot.features.chat.escalation_router import _CWRequest
++    from chatbot.features.chat.pic_store import DealerStore, PicStore
++    from chatbot.features.metrics.email_sender import SmtpEmailSender
++    from chatbot.platform.config import Settings
++
++_log = structlog.get_logger(__name__)
++
++_NO_REPLY_TO = "Replies could not reach the case: ESCALATION_REPLY_TO_TEMPLATE is not set"
++
++
++class TeamReplyIn(BaseModel):
++    to: list[str] = Field(min_length=1, max_length=20)
++    cc: list[str] = Field(default_factory=list, max_length=20)
++    message: str = Field(min_length=1, max_length=5000)
++    include_history: bool = True
++
++
++class ForwardReplyIn(BaseModel):
++    message_id: int
++    sender: str
++    to: list[str] = Field(default_factory=list, max_length=50)
++    cc: list[str] = Field(default_factory=list, max_length=50)
++    subject: str = Field(default="", max_length=500)
++    text: str = Field(min_length=1, max_length=20000)
++
++
++def _marked_notes(messages: list[dict[str, Any]]) -> list[MarkedNote]:
++    """The marked private notes, newest first."""
++
++    def _order(msg: dict[str, Any]) -> tuple[int, int]:
++        mid = msg.get("id")
++        return (int(msg.get("created_at") or 0), mid if isinstance(mid, int) else 0)
++
++    ordered = sorted(messages, key=_order, reverse=True)
++    return [n for n in (read_note(m) for m in ordered) if n is not None]
++
++
++def _empty_messages(request: _CWRequest) -> _CWRequest:
++    """A view of ``request`` where every ``/messages`` read is an empty page."""
++
++    async def _request(method: str, path: str, payload: Any = None, **kw: Any) -> Any:
++        if method == "GET" and "/messages" in path:
++            return {"payload": []}
++        return await request(method, path, payload, **kw)
++
++    return _request
++
++
++def _customer_email(conv: dict[str, Any]) -> str | None:
++    meta = conv.get("meta")
++    sender = meta.get("sender") if isinstance(meta, dict) else None
++    email = sender.get("email") if isinstance(sender, dict) else None
++    return (str(email).strip().lower() or None) if email else None
++
++
++def _addresses(values: list[str]) -> list[str]:
++    return list(dict.fromkeys(v.strip().lower() for v in values if v and v.strip()))
++
++
++def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers share the closure
++    *,
++    chatwoot_request: _CWRequest,
++    settings: Settings,
++    email_sender: SmtpEmailSender,
++    pic_store: PicStore | None,
++    dealer_store: DealerStore | None,
++    repo: AuthzRepository | None = None,
++    validator: TokenValidator | None = None,
++) -> APIRouter:
++    async def _check_enabled() -> None:  # async: no threadpool hop per request
++        if not settings.team_reply_enabled:
++            raise HTTPException(
++                status_code=status.HTTP_404_NOT_FOUND,
++                detail="Team reply is disabled (TEAM_REPLY_ENABLED=false)",
++            )
++
++    router = APIRouter(tags=["escalation"])
++    identity_dep = require_permission_with_identity(
++        "cases.manage", repo=repo, validator=validator, settings=settings
++    )
++    data_scope = build_scope_dependency(settings, repo=repo, validator=validator)
++    pii_policy = build_pii_dependency(settings, repo=repo, validator=validator)
++
++    async def _read_conversation(conv_id: str) -> dict[str, Any] | None:
++        try:
++            data = await chatwoot_request("GET", f"/conversations/{conv_id}", None)
++        except Exception as exc:
++            _log.warning("team_reply_conversation_read_failed", conv_id=conv_id, error=str(exc))
++            return None
++        return data if isinstance(data, dict) else None
++
++    async def _read_in_scope(conv_id: str, scope: Scope) -> dict[str, Any]:
++        """The conversation; 404 outside the caller's scope (so ids cannot be
++        probed), 502 when Chatwoot cannot be read."""
++        conv = await _read_conversation(conv_id)
++        if not scope.unrestricted and not (conv and scope.permits(conversation_dimensions(conv))):
++            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
++        if conv is None:
++            raise HTTPException(
++                status_code=status.HTTP_502_BAD_GATEWAY,
++                detail="The conversation could not be read from Chatwoot",
++            )
++        return conv
++
++    def _require_reply_to(conv_id: str) -> str:
++        reply_to = case_reply_to(settings, conv_id)
++        if not reply_to:
++            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_NO_REPLY_TO)
++        return reply_to
++
++    async def _allowed(
++        conv_id: str, conv: dict[str, Any], agents: list[dict[str, Any]]
++    ) -> dict[str, Recipient]:
++        return await allowed_recipients(
++            pic_store=pic_store,
++            dealer_store=dealer_store,
++            agents=agents,
++            customer_email=_customer_email(conv),
++            own=own_addresses(settings, conv_id),
++        )
++
++    def _target_label(conv: dict[str, Any]) -> str | None:
++        keys = notified_targets(_attrs(conv), conv.get("labels"))
++        return join_names([target_name(k) for k in keys]) or None
++
++    @router.get("/escalation/team-reply/{conversation_id}/recipients")
++    async def recipients(
++        conversation_id: int = Path(gt=0),
++        _enabled: None = Depends(_check_enabled),
++        _user_id: int = Depends(identity_dep),
++        scope: Scope = Depends(data_scope),  # noqa: B008 - FastAPI dependency
++        pii: PiiPolicy = Depends(pii_policy),  # noqa: B008 - FastAPI dependency
++    ) -> dict[str, Any]:
++        conv_id = str(conversation_id)
++        conv = await _read_in_scope(conv_id, scope)
++        _require_reply_to(conv_id)
++        agents = await read_agents(chatwoot_request)
++        allowed = await _allowed(conv_id, conv, agents)
++        content = await build_content(
++            _empty_messages(chatwoot_request),
++            conv_id,
++            settings=settings,
++            agent_name=None,
++            agent_message=None,
++            conversation=conv,
++        )
++        name = pii.apply({"name": content.customer_name})["name"]
++        masked = dataclasses.replace(content, customer_name=name)
++        subject = render_team_reply(
++            masked,
++            history=[],
++            message="",
++            agent_name=None,
++            target_label=_target_label(conv),
++            crm_link=None,
++        ).subject
++        to, cc = await suggested_recipients(
++            notified_targets(_attrs(conv), conv.get("labels")),
++            pic_store=pic_store,
++            dealer_store=dealer_store,
++            allowed=allowed,
++        )
++        ordered = sorted(allowed.values(), key=lambda r: (r.kind, r.name.lower(), r.email))
++        return {
++            "case_no": conv_id,
++            "subject": subject,
++            "suggested_to": [r.as_dict() for r in to],
++            "suggested_cc": [r.as_dict() for r in cc],
++            "allowed": [r.as_dict() for r in ordered],
++        }
++
++    @router.post("/escalation/team-reply/{conversation_id}")
++    async def team_reply(
++        body: TeamReplyIn,
++        conversation_id: int = Path(gt=0),
++        _enabled: None = Depends(_check_enabled),
++        user_id: int = Depends(identity_dep),
++        scope: Scope = Depends(data_scope),  # noqa: B008 - FastAPI dependency
++    ) -> dict[str, Any]:
++        message = body.message.strip()
++        if not message:
++            raise HTTPException(
++                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="The message is empty"
++            )
++        conv_id = str(conversation_id)
++        conv = await _read_in_scope(conv_id, scope)
++        reply_to = _require_reply_to(conv_id)
++        to = _addresses(body.to)
++        cc = [a for a in _addresses(body.cc) if a not in to]
++        agents = await read_agents(chatwoot_request)
++        allowed = await _allowed(conv_id, conv, agents)
++        for address in [*to, *cc]:
++            if address not in allowed:
++                raise HTTPException(
++                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
++                    detail=f"Not an Escalation Routing contact or CRM staff: {address}",
++                )
++        # shield: a caller that gives up must not cancel between "sent" and
++        # "recorded" (see the module docstring).
++        task = asyncio.ensure_future(
++            _locked_send(
++                conv_id,
++                conv,
++                agent_name=agent_display_name(agents, user_id),
++                to=to,
++                cc=cc,
++                message=message,
++                include_history=body.include_history,
++                reply_to=reply_to,
++            )
++        )
++        return await asyncio.shield(task)
++
++    async def _locked_send(
++        conv_id: str,
++        conv: dict[str, Any],
++        *,
++        agent_name: str | None,
++        to: list[str],
++        cc: list[str],
++        message: str,
++        include_history: bool,
++        reply_to: str,
++    ) -> dict[str, Any]:
++        async with round_lock(conv_id):
++            request = _one_page_reader(chatwoot_request, newest_page_only=False)
++            content = await build_content(
++                request,
++                conv_id,
++                settings=settings,
++                agent_name=agent_name,
++                agent_message=message,
++                conversation=conv,
++            )
++            history = (
++                await build_history(
++                    request, conv_id, settings=settings, customer_name=content.customer_name
++                )
++                if include_history
++                else []
++            )
++            email = render_team_reply(
++                content,
++                history=history,
++                message=message,
++                agent_name=agent_name,
++                target_label=_target_label(conv),
++                crm_link=crm_case_link(settings, conv_id),
++            )
++            accepted = await asyncio.to_thread(
++                email_sender.send,
++                to=to,
++                cc=cc,
++                subject=email.subject,
++                body=email.text,
++                attachments=[],
++                reply_to=reply_to,
++                html=email.html,
++            )
++            if accepted is not True:
++                _log.warning("team_reply_send_refused", conv_id=conv_id)
++                raise HTTPException(
++                    status_code=status.HTTP_502_BAD_GATEWAY,
++                    detail="The email was not sent; nothing was recorded",
++                )
++            await post_note(
++                chatwoot_request,
++                conv_id,
++                build_note(
++                    "team_message",
++                    message,
++                    sender=agent_name or "Proton CRM",
++                    groups=[[*to, *cc]],
++                    mode=marker_mode(settings),
++                ),
++            )
++            _log.info("team_reply_sent", conv_id=conv_id, recipients=len(to) + len(cc))
++            return {"sent": True, "to": to, "cc": cc}
++
++    async def _check_forward_enabled() -> None:
++        if not (settings.team_reply_enabled and settings.team_reply_forward_enabled):
++            raise HTTPException(
++                status_code=status.HTTP_404_NOT_FOUND,
++                detail="Reply forwarding is disabled (TEAM_REPLY_FORWARD_ENABLED=false)",
++            )
++
++    @router.post(
++        "/escalation/forward-reply/{conversation_id}",
++        dependencies=[Depends(_check_forward_enabled), Depends(_require_api_key(settings))],
++    )
++    async def forward_reply(
++        body: ForwardReplyIn, conversation_id: int = Path(gt=0)
++    ) -> dict[str, Any]:
++        task = asyncio.ensure_future(_locked_forward(str(conversation_id), body))
++        return await asyncio.shield(task)
++
++    async def _locked_forward(conv_id: str, body: ForwardReplyIn) -> dict[str, Any]:
++        async with round_lock(conv_id):
++            conv = await _read_conversation(conv_id)
++            if conv is None:
++                raise HTTPException(
++                    status_code=status.HTTP_502_BAD_GATEWAY,
++                    detail="The conversation could not be read from Chatwoot",
++                )
++            reply_to = case_reply_to(settings, conv_id)
++            if not reply_to:
++                return {"forwarded": [], "reason": "no reply address"}
++            sender = body.sender.strip().lower()
++            notes = _marked_notes(await collect_messages(chatwoot_request, conv_id))
++            group = reply_group(notes, sender)
++            if group is None:
++                return {"forwarded": [], "reason": "sender is in no recipient group"}
++            customer = _customer_email(conv)
++            agents = await read_agents(chatwoot_request)
++            allowed = await _allowed(conv_id, conv, agents)
++            missing = missing_recipients(
++                group,
++                to=body.to,
++                cc=body.cc,
++                sender=sender,
++                excluded={a for a in (customer, *own_addresses(settings, conv_id)) if a},
++                allowed=allowed,
++            )
++            if not missing:
++                return {"forwarded": [], "reason": "everyone was included"}
++            email = render_forward(
++                conv_id=conv_id,
++                reply_subject=body.subject,
++                sender=sender,
++                to=body.to,
++                cc=body.cc,
++                text=body.text,
++            )
++            accepted = await asyncio.to_thread(
++                email_sender.send,
++                to=missing,
++                cc=[],
++                subject=email.subject,
++                body=email.text,
++                attachments=[],
++                reply_to=reply_to,
++                html=email.html,
++            )
++            names = ", ".join(missing)
++            note = (
++                f"Forwarded the reply from {sender} to {names} because it did not include them."
++                if accepted is True
++                else f"Could not forward the reply from {sender} to {names}; "
++                "please forward it by hand."
++            )
++            await post_note(
++                chatwoot_request,
++                conv_id,
++                {"content": note, "message_type": "outgoing", "private": True},
++            )
++            _log.info(
++                "team_reply_forwarded", conv_id=conv_id, count=len(missing), sent=accepted is True
++            )
++            return {"forwarded": missing, "sent": accepted is True}
++
++    return router
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index a82a8950..b0f9eda2 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -1388,6 +1388,24 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+             )
+         )
+ 
++        # "Reply to dealer & team" (GET/POST /escalation/team-reply/{id}),
++        # same authz pair; the routes 404 while TEAM_REPLY_ENABLED is off.
++        from chatbot.features.chat.team_reply_router import (  # noqa: PLC0415
++            build_team_reply_router,
++        )
++
++        app.include_router(
++            build_team_reply_router(
++                chatwoot_request=chatwoot_client._request,  # type: ignore[arg-type]
++                settings=settings,
++                email_sender=email_sender,
++                pic_store=pic_store,
++                dealer_store=dealer_store,
++                repo=authz_repo,
++                validator=authz_validator,
++            )
++        )
++
+     @app.on_event("startup")
+     async def _init_authz_db() -> None:
+         engine = getattr(app.state, "authz_engine", None)
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index e75f3abc..ba6b84ef 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -1797,6 +1797,19 @@ class Settings(BaseSettings):
+     # A superadmin's stored choice overrides this; see term_dictionary.py.
+     term_profile: Literal["generic", "automotive"] = "automotive"
+ 
++    # --- Phase 2: reply modes (after the term dictionary on purpose: the phase tests slice fields by anchor) ---
++    # TEAM_REPLY_ENABLED: dealer replies are linked and marked on every
++    # reply, and the Escalate dialog's round note carries who was emailed.
++    # Read by the backend AND the agent. Default off = today's notes.
++    team_reply_enabled: bool = False
++    # CASE_NOTE_MARKER: "first_line" (marker line in the note) or
++    # "content_attributes" (kind carried in content_attributes).
++    case_note_marker: str = "first_line"
++    # TEAM_REPLY_FORWARD_ENABLED: a dealer reply that left people out is
++    # forwarded to them by the backend. Read by the backend AND the agent;
++    # inert without TEAM_REPLY_ENABLED.
++    team_reply_forward_enabled: bool = False
++
+     # Settings configurations
+     model_config = SettingsConfigDict(
+         env_file=".env",

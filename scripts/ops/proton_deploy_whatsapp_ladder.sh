@@ -3,8 +3,10 @@
 #   backend -- backend-whatsapp-ladder.patch via proton_deploy_backend_patch.sh
 #              (NAME=whatsapp-ladder): ladder steps with a "channels" list, the
 #              guarded WhatsApp template sender, several WhatsApp numbers per PIC
-#              and per dealer role, the PIC round WhatsApp. Nothing sends until
-#              ESCALATION_WHATSAPP_ENABLED=true AND both template keys are set.
+#              and per dealer role, the PIC round WhatsApp. The E1 legs send
+#              nothing until ESCALATION_WHATSAPP_ENABLED=true and their template
+#              key is set. EXCEPTION: the AI escalation path sends the pic_alert
+#              template as soon as that key is set, flag and dry run aside.
 # The other half is the Chatwoot image (fork patch 0129, the Escalation Routing
 # drawers): a Cloud Build + pull, see docs/runbooks/proton-whatsapp-ladder-deploy.md.
 # No agent change and no Caddy route (/admin/escalation/* is already routed).
@@ -74,7 +76,7 @@ print("present" if isinstance(m, dict) and m.get(k) else "missing")' "$1"
 env_report() {
   local n
   say "-- env (tenants/proton.env; unset = code default)"
-  for n in ESCALATION_WHATSAPP_ENABLED ESCALATION_POLICY_ENABLED ESCALATION_POLICY_DRY_RUN; do
+  for n in ESCALATION_WHATSAPP_ENABLED ESCALATE_DIALOG_ENABLED ESCALATION_POLICY_ENABLED ESCALATION_POLICY_DRY_RUN; do
     printf '  %-34s %s\n' "$n" "$(classify bool "$(env_value "$n")")"
   done
   for n in ESCALATION_POLICY_STEPS_JSON TWILIO_ACCOUNT_SID TWILIO_AUTH_TOKEN TWILIO_WHATSAPP_NUMBER; do
@@ -86,15 +88,27 @@ env_warnings() {
   local n
   warn() { say "  WARN: $*"; }
   if is_true ESCALATION_WHATSAPP_ENABLED; then
-    if [ "$(sid_key pic_alert)" = missing ] || [ "$(sid_key ladder_reminder)" = missing ]; then
-      warn "ESCALATION_WHATSAPP_ENABLED is true but pic_alert or ladder_reminder is missing from WHATSAPP_TEMPLATE_SIDS_JSON: WhatsApp legs will log no_template and skip"
+    if [ "$(sid_key ladder_reminder)" = missing ]; then
+      warn "ESCALATION_WHATSAPP_ENABLED is true but ladder_reminder is missing from WHATSAPP_TEMPLATE_SIDS_JSON: WhatsApp legs will log no_template and skip"
+    fi
+    # pic_alert is added only when the PIC leg goes live (it also switches the AI path on at once).
+    if [ "$(sid_key pic_alert)" = missing ] && [ "$(classify bool "$(env_value ESCALATION_POLICY_DRY_RUN)")" = false ]; then
+      warn "ESCALATION_POLICY_DRY_RUN is false but pic_alert is missing from WHATSAPP_TEMPLATE_SIDS_JSON: WhatsApp legs will log no_template and skip"
     fi
     for n in TWILIO_ACCOUNT_SID TWILIO_AUTH_TOKEN TWILIO_WHATSAPP_NUMBER; do
       is_set "$n" || warn "ESCALATION_WHATSAPP_ENABLED is true but $n is unset: nothing can be sent"
     done
+    if ! is_true ESCALATE_DIALOG_ENABLED; then
+      warn "ESCALATION_WHATSAPP_ENABLED is true but ESCALATE_DIALOG_ENABLED is false: the PIC leg never runs"
+    fi
     if [ "$(classify bool "$(env_value ESCALATION_POLICY_DRY_RUN)")" = false ]; then
       warn "ESCALATION_POLICY_DRY_RUN=false with WhatsApp on: PIC WhatsApp sends live now"
     fi
+  fi
+  # The kit cannot read the Ladder page's stored dry-run state; the env value
+  # is only the fallback when the page has none, so say what is unknown.
+  if is_true ESCALATION_POLICY_ENABLED && [ "$(classify bool "$(env_value ESCALATION_POLICY_DRY_RUN)")" != false ]; then
+    warn "ESCALATION_POLICY_DRY_RUN is true (or unset) and the Ladder page's stored dry-run state is unknown to this report: if the email ladder is live today, set the Ladder page to Live BEFORE relying on this env value, or the email reminders pause too (runbook step 0)"
   fi
   if is_set ESCALATION_POLICY_STEPS_JSON && ! env_value ESCALATION_POLICY_STEPS_JSON | grep -q '"whatsapp"'; then
     warn 'ESCALATION_POLICY_STEPS_JSON is set but has no "whatsapp" channel: the ladder sends none'
@@ -103,7 +117,9 @@ env_warnings() {
 }
 env_lines() {
   say "-- you: set these in $ENVF (edit in place, sudo nano; never sed -i), then --recreate. Placeholders only:"
-  say '     WHATSAPP_TEMPLATE_SIDS_JSON gains "pic_alert": "<content SID>", "ladder_reminder": "<content SID>" (keep the keys already there)'
+  say '     WHATSAPP_TEMPLATE_SIDS_JSON gains "ladder_reminder": "<content SID>" (keep the keys already there)'
+  say '       "pic_alert" is added LATER, when the PIC leg goes live: it also turns on the AI escalation path WhatsApp at once, flag and dry run aside'
+  say "     ESCALATE_DIALOG_ENABLED=true          (the PIC leg runs only with it)"
   say "     ESCALATION_WHATSAPP_ENABLED=true"
   say "     ESCALATION_POLICY_DRY_RUN=true        (stays true first; false only after the dry-run week)"
   say "     ESCALATION_POLICY_STEPS_JSON=<one line of contracts/ladder_steps_whatsapp.json>"

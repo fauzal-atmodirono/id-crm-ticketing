@@ -115,7 +115,7 @@ for s in AC_secret_sid_value tok-secret-value 10000000000 deadbeef; do echo "$ou
 pass "env report: key presence only, no HX string, no secret value"
 
 # --- 3. warnings: each fires on its case and not otherwise
-BASE=("ESCALATION_WHATSAPP_ENABLED=true" "ESCALATION_POLICY_DRY_RUN=true" "TWILIO_ACCOUNT_SID=AC1" "TWILIO_AUTH_TOKEN=t" "TWILIO_WHATSAPP_NUMBER=whatsapp:+1"
+BASE=("ESCALATION_WHATSAPP_ENABLED=true" "ESCALATE_DIALOG_ENABLED=true" "ESCALATION_POLICY_DRY_RUN=true" "TWILIO_ACCOUNT_SID=AC1" "TWILIO_AUTH_TOKEN=t" "TWILIO_WHATSAPP_NUMBER=whatsapp:+1"
   "WHATSAPP_TEMPLATE_SIDS_JSON={\"pic_alert\":\"$SECRET_SID\",\"ladder_reminder\":\"HXother\"}" 'ESCALATION_POLICY_STEPS_JSON=[{"channels":["whatsapp"]}]')
 write_env "${BASE[@]}"
 out=$(run --dry-run) || fail "healthy env dry run"
@@ -136,10 +136,26 @@ out=$(run --dry-run); echo "$out" | grep -q 'ladder sends none' || fail "no-what
 write_env "ESCALATION_WHATSAPP_ENABLED=false" 'ESCALATION_POLICY_STEPS_JSON=[{"channels":["email"]}]'
 out=$(run --dry-run); echo "$out" | grep -q 'ladder sends none' || fail "no-whatsapp-steps warning with the flag off"
 echo "$out" | grep -q 'no_template\|is unset\|sends live now' && fail "a flag-on warning fired with the flag off"
+# f) flag on, dialog flag off or unset: the PIC leg never runs
+write_env "${BASE[@]/ESCALATE_DIALOG_ENABLED=true/ESCALATE_DIALOG_ENABLED=false}"
+out=$(run --dry-run); echo "$out" | grep -q 'ESCALATE_DIALOG_ENABLED is false: the PIC leg never runs' || fail "dialog-flag warning"
+echo "$out" | grep -q 'ESCALATE_DIALOG_ENABLED  *false' || fail "dialog flag not in the env report"
+write_env "${BASE[@]/ESCALATE_DIALOG_ENABLED=true/UNRELATED=1}"
+out=$(run --dry-run); echo "$out" | grep -q 'the PIC leg never runs' || fail "dialog-flag warning when unset"
+# g) email ladder on with the env dry run true/unset: stored page state is unknown
+write_env "${BASE[@]}" "ESCALATION_POLICY_ENABLED=true"
+out=$(run --dry-run); echo "$out" | grep -q "Ladder page's stored dry-run state is unknown" || fail "stored-state warning"
+write_env "${BASE[@]/ESCALATION_POLICY_DRY_RUN=true/ESCALATION_POLICY_DRY_RUN=false}" "ESCALATION_POLICY_ENABLED=true"
+out=$(run --dry-run); echo "$out" | grep -q "stored dry-run state is unknown" && fail "stored-state warning fired with dry run false"
+# h) pic_alert may be absent during the dry-run week, but not once the dry run is off
+write_env "${BASE[@]/pic_alert/other_key}"
+out=$(run --dry-run); echo "$out" | grep -q 'WARN' && fail "pic_alert missing warned during the dry-run week: $out"
+write_env "${BASE[@]/pic_alert/other_key}"  "ESCALATION_POLICY_DRY_RUN=false"
+out=$(run --dry-run); echo "$out" | grep -q 'pic_alert is missing' || fail "pic_alert missing not warned with dry run off"
 # e) flag off, nothing else set: silent
 write_env "TENANT=proton"
 out=$(run --dry-run); echo "$out" | grep -q 'WARN' && fail "warning on an untouched env"
-pass "the four warnings fire on their case only"
+pass "the warnings fire on their case only"
 
 # --- 4. delegation: stub backend script records its arguments and NAME
 cat > "$T/stub-backend.sh" <<SH

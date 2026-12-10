@@ -4,8 +4,17 @@ Adds WhatsApp to the escalation ladder and to the PIC round: ladder steps can
 declare `channels` (`email`, `whatsapp`, `phone`), a rung with `whatsapp` sends
 the `ladder_reminder` template to the step's recipients, the PIC round sends
 `pic_alert`, and Escalation Routing takes several WhatsApp numbers per PIC and
-per dealer role. Nothing sends until the flag is on **and** both template SIDs
-are set; with no SID and no numbers it logs and sends nothing.
+per dealer role. The new ladder and PIC-round legs send nothing until
+`ESCALATION_WHATSAPP_ENABLED=true` **and** their template SID is set (and, for
+live sends, the dry run is off); with no SID and no numbers they log and send
+nothing.
+
+**One exception, outside the flag and the dry run.** The AI's own escalation
+path (a customer complaint the AI escalates) sends the `pic_alert` template to
+the PIC's first number **the moment `pic_alert` is in
+`WHATSAPP_TEMPLATE_SIDS_JSON`**, even with `ESCALATION_WHATSAPP_ENABLED=false`
+and during the dry-run week. Until then that path sends free text. So the
+`pic_alert` key is added only at step 6.2, when the PIC leg goes live.
 
 | # | Layer | What | Tool |
 |---|-------|------|------|
@@ -56,15 +65,48 @@ cases search), is yours to choose; this runbook only needs 0129 in it.
   section 5, never on the SLA Policies page (it no longer has the field).
 - [ ] The Twilio WhatsApp sender and credentials are already on proton
   (`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_NUMBER`).
+- [ ] **The escalate-dialog backend kit is deployed on proton, and
+  `ESCALATE_DIALOG_ENABLED=true`.** The E1 patch hunks into `notify_targets`,
+  which exists only with the escalate-dialog work, so `--check` fails without
+  it (and the "rebase onto proton's base" fallback cannot work either). The PIC
+  leg runs only through the escalate dialog; with the flag off it never runs and
+  the dry-run week shows no PIC lines and no error.
 - [ ] A clean checkout of the branch for the image build.
+- [ ] **Step 0 below done** (the email ladder's current dry-run state).
+- [ ] Pre-check: no PIC has a stored local-format `pic_whatsapp` (for example
+  `0123456789`). After 0129 it shows as a red chip and the PIC cannot be saved
+  until fixed; the PIC leg skips it.
+- [ ] One backend replica runs the ladder (proton: one container, one uvicorn
+  worker). Do not scale it up.
+
+### Step 0. Read the dry-run state before touching the env
+
+`ESCALATION_POLICY_DRY_RUN` is **shared** by the email ladder and the new PIC
+leg, and it is only the fallback when the Ladder page has no stored value.
+
+1. Read the env value: `sudo bash /tmp/proton_deploy_whatsapp_ladder.sh --dry-run`
+   prints it, and warns when it is true while the stored page state is unknown.
+2. Open the Ladder page and note whether it is stored as **Dry run** or **Live**.
+3. If the email ladder is **live** today (env `false` with no page override, or
+   the page on Live), set the Ladder page **explicitly to Live first**, before
+   any env change. Then the env flip to `true` in section 5 moves only the PIC
+   leg and leaves the email reminders running.
+4. The trade-off, stated plainly: the ladder's dry run covers the **whole rung,
+   email included**. A dry-run week for the ladder WhatsApp therefore either
+   pauses the dealer email reminders too, or the ladder WhatsApp has no dry run
+   (test it on `dealer_testing` only, with a team handset). Pick one before you
+   start.
+5. If the env is currently `false` and you leave it `false`, turning the flag on
+   makes PIC WhatsApp live at once. Do not do that.
 
 ## 1. Copy the files to the VM
 
-From the repo root, to the VM `/tmp`, all three side by side:
+From the repo root, to the VM `/tmp`, all side by side:
 
 ```
 scripts/ops/proton_deploy_whatsapp_ladder.sh
 scripts/ops/proton_deploy_backend_patch.sh
+scripts/ops/proton_deploy_chatwoot_image.sh
 scripts/ops/patches/backend-whatsapp-ladder.patch
 ```
 
@@ -93,6 +135,12 @@ compares each patched file, imports the changed modules, and checks that
 not change yet.
 
 ## 4. Chatwoot image (fork patch 0129)
+
+**Gate before anything is pulled:** the Cloud Build below (it runs the vite
+build) must finish with `SUCCESS`. Patch 0129 has never been compiled; the Vue
+changes are unproven until this build passes. If it fails, stop: do not pull,
+do not edit `CHATWOOT_IMAGE`, and fix the patch first. Also read the build log
+for lint errors (long lines in the dealer drawer).
 
 Build off the VM with Cloud Build (amd64), never on the VM or the Mac, from a
 clean checkout:
@@ -125,16 +173,19 @@ Edit `tenants/proton.env` in place (`sudo nano`, never `sed -i`: a bind mount
 never sees it). Placeholders only here; the real SIDs come from Twilio:
 
 ```
-WHATSAPP_TEMPLATE_SIDS_JSON=<existing map> plus "pic_alert": "<content SID>", "ladder_reminder": "<content SID>"
+WHATSAPP_TEMPLATE_SIDS_JSON=<existing map> plus "ladder_reminder": "<content SID>"   (NOT pic_alert yet)
 ESCALATION_WHATSAPP_ENABLED=true
+ESCALATE_DIALOG_ENABLED=true
 ESCALATION_POLICY_DRY_RUN=true
 ESCALATION_POLICY_STEPS_JSON=<the one line below>
 ```
 
-Keep any keys already in `WHATSAPP_TEMPLATE_SIDS_JSON`. Once `pic_alert` is
-present, the AI's own escalation path also switches from free text to that
-template, which is the intended effect. `ESCALATION_POLICY_DRY_RUN` stays
-`true` first.
+Keep any keys already in `WHATSAPP_TEMPLATE_SIDS_JSON`. **Do not add
+`pic_alert` yet.** The dry-run week needs only the flag (the sender logs
+`has_template` without a SID). Once `pic_alert` is present, the AI's own
+escalation path switches from free text to that template and goes **live
+immediately**, regardless of the flag and the dry run (step 6.2).
+`ESCALATION_POLICY_DRY_RUN` stays `true` first; read step 0 before setting it.
 
 Ladder steps (`contracts/ladder_steps_whatsapp.json`, one line). Steps 3, 4 and
 6 gain `"whatsapp"`, step 5 stays phone only:
@@ -157,16 +208,22 @@ again; no `WARN` should remain.
 
 ## 6. Rollout order (PIC leg dry, ladder dry, then live)
 
-1. **Dry-run week.** Put the Ladder page on Dry run. Escalate test cases to
-   `dealer_testing` with a test PIC whose number is a team handset. Read
+1. **Dry-run week.** Put the Ladder page on Dry run (see the trade-off in step
+   0: this pauses live dealer email reminders too). **Use test PIC numbers
+   only** (team handsets); real PIC numbers go in at step 6.2. Escalate test
+   cases to `dealer_testing` with a test PIC whose number is a team handset. Read
    `escalation_whatsapp_dry_run` (PIC leg) and `escalation_ladder_dry_run` with
    `whatsapp_to` (ladder) in the backend logs:
    `sudo docker logs proton-backend --since 30m 2>&1 | grep -E 'escalation_(whatsapp|ladder)_dry_run'`.
-2. **PIC leg live.** Set `ESCALATION_POLICY_DRY_RUN=false`, then `--recreate`
+2. **PIC leg live.** Enter the real PIC numbers, add `"pic_alert": "<content
+   SID>"` to `WHATSAPP_TEMPLATE_SIDS_JSON` (this also switches the AI path to
+   the template), and set `ESCALATION_POLICY_DRY_RUN=false` (only after the
+   email ladder is explicitly Live on its page, step 0), then `--recreate`
    (the env report warns that PIC WhatsApp sends live now; that is the point).
 3. **Ladder live.** Set the Ladder page to Live. Confirm one template per
    number on the handset, none to the customer's number, and the audit rows
-   (`transport=whatsapp`).
+   (`transport=whatsapp`). A row means Twilio accepted the message (a 2xx); a
+   rejected send logs `escalation_whatsapp_send_failed` and writes no row.
 
 ## 7. E2E and rehearsal
 
@@ -180,15 +237,19 @@ through Chrome after the re-test.
 
 | Step | Rollback | Confirm |
 |------|----------|---------|
-| Flags (soft, first) | `ESCALATION_WHATSAPP_ENABLED=false` (and `ESCALATION_POLICY_DRY_RUN=true`) in `proton.env`, then `sudo bash /tmp/proton_deploy_whatsapp_ladder.sh --recreate` | The env report shows the flag false; no new `transport=whatsapp` rows. |
+| Flags (soft, first) | `ESCALATION_WHATSAPP_ENABLED=false` (and `ESCALATION_POLICY_DRY_RUN=true`) in `proton.env`, then `sudo bash /tmp/proton_deploy_whatsapp_ladder.sh --recreate` | The env report shows the flag false; no new `transport=whatsapp` rows (the AI path writes none, so this does not prove it stopped). |
+| PIC WhatsApp (all of it) | Remove `pic_alert` from `WHATSAPP_TEMPLATE_SIDS_JSON`, then `--recreate`. The flag alone does **not** stop the AI path's `pic_alert` template. | The AI path reverts to free text, which Twilio refuses outside the 24 h window (error 63016): PICs then get no WhatsApp. |
 | Chatwoot image | Put `CHATWOOT_IMAGE` back to the line `--apply` printed (also in `/backups/predeploy-chatwoot-<TAG>-<ts>/rails-image`), then `sudo TAG=<TAG> bash /tmp/proton_deploy_chatwoot_image.sh --rollback` | The routing drawers are back to one number. |
 | Backend | `sudo bash /tmp/proton_deploy_whatsapp_ladder.sh --rollback` | The script reports the `pre-whatsapp-ladder` image and `==> ROLLBACK DONE`. |
 
 A rolled-back backend still reads every PIC correctly: the store kept writing
 the first number to `pic_whatsapp`, so the old single-number field is always
-current. Dealer `whatsapp` keys are simply ignored by the old backend. If
-another backend patch was deployed after this one, roll that back first:
-`pre-whatsapp-ladder` predates it.
+current. Dealer `whatsapp` keys are ignored by the old backend, **and erased on
+any save while rolled back** (the old stores write the whole record, so extra
+PIC numbers and dealer `whatsapp` maps are lost); re-enter them after rolling
+forward. If another backend patch was deployed after this one (reply modes, the
+phone caller-ID layer), roll that back first: `pre-whatsapp-ladder` predates it,
+so rolling back whichever layer was applied first also drops the other.
 
 ## 9. Backups and markers
 

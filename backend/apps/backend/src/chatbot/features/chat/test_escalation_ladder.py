@@ -682,3 +682,37 @@ async def test_all_sends_failing_writes_no_delivered_audit_row() -> None:
     rows = [e for e in await audit.list_for_ticket("42") if e.transport == "whatsapp"]
     assert rows == []
     assert acted[0]["whatsapp_status"] == "failed"
+
+
+async def test_twilio_400_through_the_real_adapter_is_failed_not_delivered() -> None:
+    """I1: the real adapter swallows Twilio errors; the sender must still see them."""
+    import httpx
+    import respx
+
+    from chatbot.features.chat.adapters.twilio_channel import TwilioChannelAdapter
+    from chatbot.features.chat.escalation_whatsapp import send_escalation_whatsapp
+
+    settings = _wa_settings(
+        twilio_account_sid="AC123",
+        twilio_auth_token="tok",
+        twilio_whatsapp_number="whatsapp:+60111111111",
+    )
+    twilio = TwilioChannelAdapter(settings)
+
+    class _RealSender(_Notifier):
+        async def send_whatsapp(self, **kw: Any) -> WhatsAppResult:
+            return await send_escalation_whatsapp(settings, twilio, **kw)
+
+    notifier, audit = _RealSender(), InMemoryAuditLog()
+    with respx.mock:
+        route = respx.post("https://api.twilio.com/2010-04-01/Accounts/AC123/Messages.json").mock(
+            return_value=httpx.Response(400, json={"code": 63016})
+        )
+        acted = await sweep_ladder(
+            [_conv(step=2)], settings=settings, **_wa_deps(notifier, audit=audit)
+        )
+
+    assert route.called
+    assert acted[0]["whatsapp_status"] == "failed"
+    rows = [e for e in await audit.list_for_ticket("42") if e.transport == "whatsapp"]
+    assert rows == []

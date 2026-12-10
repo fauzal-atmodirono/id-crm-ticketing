@@ -7,6 +7,7 @@ import httpx
 import structlog
 
 from chatbot.features.chat.ports import ChatPort
+from chatbot.features.privacy.pii import mask_recipient
 
 if TYPE_CHECKING:
     from chatbot.features.chat.whatsapp_templates import TemplateMessage
@@ -120,15 +121,26 @@ class TwilioChannelAdapter(ChatPort):
             _log.error("twilio_whatsapp_reply_failed", to=conversation_id, error=str(e))
 
     async def send_template(self, to: str, template: TemplateMessage) -> None:
+        """Legacy best-effort send: the outcome is logged, never returned or raised.
+
+        Callers that must know whether Twilio accepted the message (the E1
+        escalation WhatsApp path) use ``send_template_checked`` instead.
+        """
+        await self.send_template_checked(to, template)
+
+    async def send_template_checked(self, to: str, template: TemplateMessage) -> bool:
         """Send an approved WhatsApp template (ContentSid), valid outside the
         24-hour window. Posts ContentSid + ContentVariables and no Body.
 
-        Best-effort like send_message: a failure is logged with Twilio's error
-        code and swallowed. It is deliberately NOT retried as free text -- see
-        whatsapp_templates. Variable values are never logged (they carry case
-        details).
+        Returns True only on a Twilio 2xx. A failure is logged with Twilio's
+        error code, swallowed (never raised) and reported as False, so an audit
+        trail never records a rejected send as delivered. It is deliberately NOT
+        retried as free text -- see whatsapp_templates. Variable values are
+        never logged (they carry case details) and the recipient is logged
+        masked.
         """
-        _log.info("sending_twilio_whatsapp_template", to=to, content_sid=template.content_sid)
+        masked = mask_recipient(to.removeprefix("whatsapp:"))
+        _log.info("sending_twilio_whatsapp_template", to=masked, content_sid=template.content_sid)
         data = {
             "From": self._settings.twilio_whatsapp_number,
             "To": to,
@@ -144,6 +156,7 @@ class TwilioChannelAdapter(ChatPort):
                     timeout=10.0,
                 )
                 res.raise_for_status()
+            return True
         except httpx.HTTPStatusError as e:
             code: Any = None
             try:
@@ -152,7 +165,7 @@ class TwilioChannelAdapter(ChatPort):
                 code = None
             _log.error(
                 "twilio_whatsapp_template_failed",
-                to=to,
+                to=masked,
                 content_sid=template.content_sid,
                 twilio_error_code=code,
                 status=e.response.status_code,
@@ -160,7 +173,8 @@ class TwilioChannelAdapter(ChatPort):
         except Exception as e:
             _log.error(
                 "twilio_whatsapp_template_failed",
-                to=to,
+                to=masked,
                 content_sid=template.content_sid,
                 error=type(e).__name__,
             )
+        return False

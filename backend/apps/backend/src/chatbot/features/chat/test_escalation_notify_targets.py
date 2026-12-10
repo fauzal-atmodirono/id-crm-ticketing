@@ -590,10 +590,11 @@ class _Twilio:
         self.messages: list[Any] = []
         self._explode = explode
 
-    async def send_template(self, to: str, template: Any) -> None:
+    async def send_template_checked(self, to: str, template: Any) -> bool:
         if self._explode:
             raise RuntimeError("twilio down")
         self.templates.append((to, template))
+        return True
 
     async def send_message(self, *a: Any, **k: Any) -> None:
         self.messages.append((a, k))

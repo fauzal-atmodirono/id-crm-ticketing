@@ -83,8 +83,18 @@ async def send_escalation_whatsapp(
     sent: list[str] = []
     for number in targets:
         try:
-            await twilio.send_template("whatsapp:" + number, template)
-            sent.append(number)
+            # The checked send reports Twilio's verdict: only a 2xx counts as sent,
+            # so a rejected template is never audited as delivered.
+            if await twilio.send_template_checked("whatsapp:" + number, template):
+                sent.append(number)
+            else:
+                _log.warning(
+                    "escalation_whatsapp_send_failed",
+                    conv_id=conv_id,
+                    leg=leg,
+                    to=mask_recipient(number),
+                    error="rejected",
+                )
         except Exception as exc:  # noqa: BLE001 - one number must not cost the rest
             _log.warning(
                 "escalation_whatsapp_send_failed",

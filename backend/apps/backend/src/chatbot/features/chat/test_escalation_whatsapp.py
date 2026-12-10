@@ -22,11 +22,12 @@ class _Twilio:
         self.messages: list[Any] = []
         self.fail_first = fail_first
 
-    async def send_template(self, to: str, template: TemplateMessage) -> None:
+    async def send_template_checked(self, to: str, template: TemplateMessage) -> bool:
         if self.fail_first and not self.templates and not getattr(self, "_raised", False):
             self._raised = True
             raise RuntimeError("boom")
         self.templates.append((to, template))
+        return True
 
     async def send_message(self, *a: Any, **k: Any) -> None:
         self.messages.append((a, k))
@@ -119,6 +120,33 @@ async def test_one_failing_number_does_not_stop_the_rest() -> None:
     assert res.status == "sent"
     assert [t[0] for t in tw.templates] == ["whatsapp:+60198765432"]
     assert res.numbers == ["+60198765432"]
+
+
+async def test_real_adapter_logs_masked_number_and_reports_outcome() -> None:
+    """I5: the adapter logs staff numbers masked; I1: True only on a 2xx."""
+    import httpx
+    import respx
+
+    from chatbot.features.chat.adapters.twilio_channel import TwilioChannelAdapter
+
+    settings = Settings(
+        _env_file=None,
+        twilio_account_sid="AC123",
+        twilio_auth_token="tok",
+        twilio_whatsapp_number="whatsapp:+60111111111",
+    )
+    twilio = TwilioChannelAdapter(settings)
+    url = "https://api.twilio.com/2010-04-01/Accounts/AC123/Messages.json"
+    with respx.mock, capture_logs() as logs:
+        respx.post(url).mock(return_value=httpx.Response(201, json={}))
+        assert await twilio.send_template_checked("whatsapp:+60123456789", _TPL) is True
+        respx.post(url).mock(return_value=httpx.Response(400, json={"code": 63016}))
+        assert await twilio.send_template_checked("whatsapp:+60123456789", _TPL) is False
+        respx.post(url).mock(side_effect=httpx.ConnectError("down"))
+        assert await twilio.send_template_checked("whatsapp:+60123456789", _TPL) is False
+    events = {e["event"] for e in logs}
+    assert {"sending_twilio_whatsapp_template", "twilio_whatsapp_template_failed"} <= events
+    assert "60123456789" not in str(logs)
 
 
 def test_example_env_documents_the_flag() -> None:

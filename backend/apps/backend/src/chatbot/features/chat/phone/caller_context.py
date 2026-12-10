@@ -594,6 +594,13 @@ _SAVE = (
     "silent and instant, so do not mention it, and you may call it more than once. "
 )
 
+_DENY = (
+    "If the caller says they are NOT the person you greeted (e.g. 'this is not "
+    "<name>'), call deny_caller_identity at once, apologise briefly, ask their name, "
+    "and from then on treat them as a new caller: never use the earlier name, car or "
+    "dealer. "
+)
+
 
 def _known_instruction(ctx: CallerContext, *, single_car_model: bool = False) -> str:
     """Recognised (R47: personal from the first sentence) or shared number.
@@ -616,7 +623,11 @@ def is_recognised(ctx: CallerContext | None) -> bool:
 
 
 def build_caller_instruction(
-    ctx: CallerContext | None, *, lookup_tool: bool, single_car_model: bool = False
+    ctx: CallerContext | None,
+    *,
+    lookup_tool: bool,
+    single_car_model: bool = False,
+    denial_tool: bool = False,
 ) -> str:
     """The call-flow paragraph appended to the phone system instruction.
     `single_car_model` is PHONE_KB_SINGLE_CAR_MODEL_ENABLED."""
@@ -638,7 +649,8 @@ def build_caller_instruction(
         who = _UNKNOWN
     # The privacy floor exactly once: a recognised paragraph carries it.
     privacy = "" if PRIVACY_FLOOR in who else PRIVACY_FLOOR
-    return _FLOW + privacy + who + _SAVE
+    deny = _DENY if denial_tool and ctx is not None and ctx.candidates else ""
+    return _FLOW + privacy + who + _SAVE + deny
 
 
 _LANGUAGE_NAMES = {
@@ -964,6 +976,7 @@ class CallerContextService:
         details: CallerDetails,
         dealer_slug: str | None,
         contact_writes: bool = False,
+        identity_denied_name: str | None = None,
     ) -> None:
         """Write what the caller said. Never raises; bounded by the caller.
 
@@ -980,6 +993,7 @@ class CallerContextService:
                 details=details,
                 dealer_slug=dealer_slug,
                 contact_writes=contact_writes,
+                identity_denied_name=identity_denied_name,
             )
         except Exception as e:
             _log.warning(
@@ -995,8 +1009,11 @@ class CallerContextService:
         details: CallerDetails,
         dealer_slug: str | None,
         contact_writes: bool,
+        identity_denied_name: str | None = None,
     ) -> None:
         attrs: dict[str, Any] = {}
+        if identity_denied_name:
+            attrs["caller_identity_denied"] = f"Caller said they are not {identity_denied_name}"
         if details.name:
             attrs["caller_name"] = details.name
         if details.plate:

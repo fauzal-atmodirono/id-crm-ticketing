@@ -358,6 +358,9 @@ class PhoneBridge:
         # (R38) this call has already used -- per NUMBER, so re-telling the
         # same number buys no second guess.
         self._spoken_pending: CallerContext | None = None
+        # PHONE_CALLER_ID_DENIAL_ENABLED: the matched contact's name once the
+        # caller said they are not that person (None = never denied).
+        self._identity_denied_name: str | None = None
         self._spoken_tried: set[str] = set()
         # Set once the caller is confirmed (or no longer worth waiting for); a
         # call with no confirmed number defers its conversation create until
@@ -620,6 +623,8 @@ class PhoneBridge:
         reason = handoff.get("reason", "")
         summary = handoff.get("summary", "")
         model, plate = self._caller_vehicle()
+        if self._identity_denied_name:
+            summary = f"{summary} (Caller said they are not {self._identity_denied_name}.)".strip()
         return HandoffNote(
             channel="Phone call",
             reason=reason,
@@ -755,6 +760,40 @@ class PhoneBridge:
             )
         await self._create_ticket_at_start(call_sid)
 
+    def _handle_deny_caller_identity(self) -> dict[str, Any]:
+        """The caller says they are not the matched contact. Mirrors
+        `_unconfirm_spoken` but for ANY confirmed match (caller ID too): the
+        identity, name prefix and contact writes stop for the rest of the
+        call. The phone number and its source stay on the case, no contact
+        data is touched, and the denial is recorded on the case. A conversation
+        that already exists stays on the contact it was created on (Chatwoot
+        cannot move it)."""
+        if (
+            self._caller_service is None
+            or not self._settings.phone_caller_id_denial_enabled
+        ):
+            return {"error": "unknown tool: deny_caller_identity"}
+        ctx = self._caller_ctx
+        if not self._caller_confirmed or ctx is None or not ctx.candidates:
+            return {"status": "nothing_to_clear"}
+        single = ctx.single
+        self._identity_denied_name = (
+            (single.name if single is not None else "") or "the registered contact"
+        )
+        self._caller_ctx = None
+        self._caller_confirmed = False
+        self._confirmed_phone = None
+        if self.ticket_id is None:
+            self._caller_known.clear()
+        _log.info("phone_caller_identity_denied", call_sid=self.call_sid)
+        self._schedule_caller_write()
+        return {
+            "status": "cleared",
+            "guidance": "Apologise briefly, ask the caller's name, and treat them as a new "
+            "caller. Never use the earlier name, car or dealer; call save_caller_details "
+            "with what they tell you.",
+        }
+
     async def _handle_lookup_caller(self, args: dict[str, object]) -> dict[str, Any]:  # noqa: PLR0911 -- one return per tool outcome
         if self._caller_service is None:
             return {"error": "unknown tool: lookup_caller"}
@@ -887,6 +926,12 @@ class PhoneBridge:
                 self._caller_confirmed
                 and self._caller_phone is not None
                 and self._caller_phone == self._confirmed_phone
+            ),
+            # Passed only after a denial so every other save is unchanged.
+            **(
+                {"identity_denied_name": self._identity_denied_name}
+                if self._identity_denied_name
+                else {}
             ),
         )
         # No dealer_<slug> label here, not even on a handoff (controller
@@ -1503,6 +1548,10 @@ class PhoneBridge:
         elif event.name == "save_caller_details" and self._caller_service is not None:
             await self._live.send_tool_response(
                 event.id, event.name, self._handle_save_caller_details(event.args)
+            )
+        elif event.name == "deny_caller_identity" and self._caller_service is not None:
+            await self._live.send_tool_response(
+                event.id, event.name, self._handle_deny_caller_identity()
             )
         elif event.name == "lookup_caller" and self._caller_service is not None:
             result = await self._handle_lookup_caller(event.args)
@@ -2282,6 +2331,8 @@ class PhoneBridge:
                 )
                 if self._caller_service is not None:
                     who, vehicle, dealer = self._caller_summary()
+                    if self._identity_denied_name:
+                        note += f"\nCaller said they are not {self._identity_denied_name}."
                     note += (
                         f"\nCaller: {who or 'not identified'}"
                         f"\nVehicle: {vehicle or 'not given'}"

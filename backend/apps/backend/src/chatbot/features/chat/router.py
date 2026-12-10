@@ -60,7 +60,11 @@ from chatbot.features.chat.phone.call_start_cache import (
     CallerPrefetch,
     PrefetchEntry,
 )
-from chatbot.features.chat.phone.caller_tools import LOOKUP_CALLER_TOOL, SAVE_CALLER_DETAILS_TOOL
+from chatbot.features.chat.phone.caller_tools import (
+    DENY_CALLER_IDENTITY_TOOL,
+    LOOKUP_CALLER_TOOL,
+    SAVE_CALLER_DETAILS_TOOL,
+)
 from chatbot.features.chat.phone.gemini_live import LiveSession, connect_live
 from chatbot.features.chat.phone.handoff_csat_tools import (
     REQUEST_HANDOFF_TOOL,
@@ -2246,10 +2250,13 @@ class ChatRouter:
                     caller_ctx,
                     lookup_tool=caller_ctx is None,
                     single_car_model=settings.phone_kb_single_car_model_enabled,
+                    denial_tool=settings.phone_caller_id_denial_enabled,
                 )
                 caller_tools = [SAVE_CALLER_DETAILS_TOOL]
                 if caller_ctx is None:
                     caller_tools.append(LOOKUP_CALLER_TOOL)
+                elif settings.phone_caller_id_denial_enabled and caller_ctx.candidates:
+                    caller_tools.append(DENY_CALLER_IDENTITY_TOOL)
             lookup_ms = _ms(time.monotonic() - lookup_started)
             # 2026-11-09 language: start in the caller's known language (web
             # call-as persona / stored contact language / the tenant's Live

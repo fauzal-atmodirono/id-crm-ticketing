@@ -66,3 +66,17 @@ LOOKUP_CALLER_TOOL = types.Tool(
         )
     ]
 )
+
+DENY_CALLER_IDENTITY_TOOL = types.Tool(
+    function_declarations=[
+        types.FunctionDeclaration(
+            name="deny_caller_identity",
+            description=(
+                "Call this when the caller says they are NOT the person you greeted (for "
+                "example 'this is not Ahmad', 'I am his wife'). It drops the recognised "
+                "identity for the rest of the call. Follow its `guidance`."
+            ),
+            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        )
+    ]
+)

@@ -10,6 +10,7 @@ patch, no agent change. Every item is behind a setting whose default is today's 
 | P1 `[background]` wording in transcript prompts | #30 | `PHONE_TRANSCRIPT_BACKGROUND_TAG_ENABLED` | false |
 | P2 Translated transcript as a second private note | #31 | `PHONE_TRANSCRIPT_TRANSLATE_TO` | blank (off) |
 | P3 Caller's only car prefixed onto kb_search, "my car" prompt line | #32 | `PHONE_KB_SINGLE_CAR_MODEL_ENABLED` | false |
+| P5 Caller denies the caller-ID identity mid-call | review | `PHONE_CALLER_ID_DENIAL_ENABLED` | false |
 | P4 Phone kb_search on the merged FAQ + pgvector port | roadmap P4 | `PHONE_KB_MERGED_ENABLED` | false, **do not enable yet** |
 
 ## 1. Env lines (`tenants/proton.env`, handed to Yuda)
@@ -19,6 +20,7 @@ GEMINI_LIVE_VAD_PREFIX_PADDING_MS=900
 PHONE_TRANSCRIPT_TRANSLATE_TO=en
 PHONE_TRANSCRIPT_BACKGROUND_TAG_ENABLED=true
 PHONE_KB_SINGLE_CAR_MODEL_ENABLED=true
+PHONE_CALLER_ID_DENIAL_ENABLED=true   # optional; needs PHONE_CALLER_CONTEXT_ENABLED
 ```
 
 - Not `PHONE_KB_MERGED_ENABLED`. Its search runs pgvector, the live FAQ and Vertex one after the
@@ -47,8 +49,13 @@ PHONE_KB_SINGLE_CAR_MODEL_ENABLED=true
    produces none; labels stay `CUSTOMER:` / `AGENT:`.
 7. A single-car caller asks "what is the warranty": the kb_search query log shows
    `Proton X50 warranty`; "S70 price" from the same caller stays `S70 price`.
-8. Caller ID match, then "this is not Ahmad": the caller-ID match cannot be cleared mid-call, so
-   expect the prefix to continue for that call. Only told numbers are un-confirmed. Known gap.
+8. Caller ID match, then "this is not Ahmad" (needs `PHONE_CALLER_ID_DENIAL_ENABLED=true`): the AI
+   calls `deny_caller_identity`, apologises, asks the caller's name, and from then on does not
+   name Ahmad's car or dealer. Pass: kb_search queries lose the model prefix, the case carries
+   `caller_identity_denied` = "Caller said they are not Ahmad ...", the handoff note says so and
+   shows no vehicle from Ahmad's record, and nothing is written to Ahmad's contact. The phone
+   number link stays; the conversation was already created on Ahmad's contact and stays there
+   (Chatwoot cannot move it). Flag off: the old known gap (prefix continues).
 
 ## 3. Rollback
 
@@ -58,3 +65,4 @@ Per item, set the line back and recreate the backend:
 - `[background]` wording: `PHONE_TRANSCRIPT_BACKGROUND_TAG_ENABLED=false`.
 - P2: blank `PHONE_TRANSCRIPT_TRANSLATE_TO`. Existing translation notes stay.
 - P3: `PHONE_KB_SINGLE_CAR_MODEL_ENABLED=false`.
+- P5: `PHONE_CALLER_ID_DENIAL_ENABLED=false`. Denial notes already on cases stay.

@@ -561,6 +561,12 @@ class Settings(BaseSettings):
     # name no Proton model, and the prompt says "my car" means that model.
     # Default False = query and prompt unchanged on every channel.
     phone_kb_single_car_model_enabled: bool = False
+    # Phone only: offers the model a deny_caller_identity tool for when the
+    # caller says "this is not <name>" after a caller-ID / told-number match.
+    # It clears the matched contact for the rest of the call (prefix and
+    # identity stop, the number link stays, the case records the denial).
+    # Default False = tool and prompt text not offered, call unchanged.
+    phone_caller_id_denial_enabled: bool = False
     # The phone AI says a short "let me check" before a kb_search lookup
     # instead of going silent. False = today's system instruction, unchanged.
     phone_kb_filler_enabled: bool = False

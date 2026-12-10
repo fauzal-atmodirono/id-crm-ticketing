@@ -208,6 +208,7 @@ async def test_authorized_user_can_list_upsert_delete_dealer(tmp_path, respx_moc
                     "cc_emails": [],
                     "contacts": {},
                     "region": "",
+                    "whatsapp": {},
                 }
         ]
 
@@ -309,6 +310,7 @@ async def test_upsert_dealer_does_not_wipe_existing_group_on_empty_body(tmp_path
                     "cc_emails": [],
                     "contacts": {},
                     "region": "",
+                    "whatsapp": {},
                 }
         ]
 
@@ -359,3 +361,154 @@ async def test_rbac_disabled_falls_back_to_shared_secret(tmp_path):
             ).status_code
             == 200
         )
+
+
+# ---------------------------------------------------------------------------
+# Several WhatsApp numbers per PIC and dealer role (E1, task 3)
+# ---------------------------------------------------------------------------
+
+_KEY = {"x-api-key": "secret123"}
+
+
+def _wa_client(tmp_path):
+    """Router on the shared-secret path (RBAC off) over an in-memory Firestore."""
+    settings = get_settings().model_copy(
+        update={"rbac_enabled": False, "faq_admin_api_key": "secret123"}
+    )
+    authz_repo = AuthzRepository(
+        build_authz_session_maker(build_authz_engine(f"sqlite+aiosqlite:///{tmp_path}/wa.db"))
+    )
+    pic_store, dealer_store = _build_stores(settings)
+    router = build_pic_admin_router(
+        pic_store, dealer_store, authz_repo, TokenValidator(settings), settings
+    )
+    return _app_with_router(router), pic_store, dealer_store
+
+
+def _pic_body(**kw: Any) -> dict[str, Any]:
+    return {"pic_name": "A", "pic_email": "a@example.com", **kw}
+
+
+@pytest.mark.asyncio
+async def test_pic_numbers_saved_normalised(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = client.put(
+            "/admin/escalation/pics/sales",
+            json=_pic_body(pic_whatsapp=["+60 12-345 6789", "whatsapp:+60198765432"]),
+            headers=_KEY,
+        )
+        assert res.status_code == 200
+        rec = await pic_store.get("sales")
+    assert rec is not None
+    assert rec.pic_whatsapp == ["+60123456789", "+60198765432"]
+
+
+@pytest.mark.asyncio
+async def test_old_drawer_comma_string_round_trips(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = client.put(
+            "/admin/escalation/pics/sales",
+            json=_pic_body(pic_whatsapp="+60123456789,+60198765432"),
+            headers=_KEY,
+        )
+        assert res.status_code == 200
+        rec = await pic_store.get("sales")
+    assert rec is not None
+    assert rec.pic_whatsapp == ["+60123456789", "+60198765432"]
+
+
+@pytest.mark.asyncio
+async def test_local_number_refused_with_its_text(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = client.put(
+            "/admin/escalation/pics/sales",
+            json=_pic_body(pic_whatsapp=["012-345 6789"]),
+            headers=_KEY,
+        )
+        assert res.status_code == 422
+        assert res.json()["detail"].startswith("012-345 6789: not a WhatsApp number")
+        assert await pic_store.get("sales") is None
+
+
+@pytest.mark.asyncio
+async def test_dealer_role_numbers_saved(tmp_path):
+    client, _, dealer_store = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = client.put(
+            "/admin/escalation/dealers/acme",
+            json={
+                "emails": ["acme@example.com"],
+                "whatsapp": {"principal": ["+60 12-345 6789"], "owner": "+60198765432"},
+            },
+            headers=_KEY,
+        )
+        assert res.status_code == 200
+        rec = await dealer_store.get("acme")
+    assert rec is not None
+    assert rec.whatsapp == {"principal": ["+60123456789"], "owner": ["+60198765432"]}
+
+
+@pytest.mark.asyncio
+async def test_dealer_unknown_role_refused(tmp_path):
+    client, _, _ = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = client.put(
+            "/admin/escalation/dealers/acme",
+            json={"emails": ["acme@example.com"], "whatsapp": {"nobody": ["+60123456789"]}},
+            headers=_KEY,
+        )
+    assert res.status_code == 422
+    assert res.json()["detail"] == "unknown role: nobody"
+
+
+@pytest.mark.asyncio
+async def test_dealer_bad_number_refused(tmp_path):
+    client, _, _ = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = client.put(
+            "/admin/escalation/dealers/acme",
+            json={"emails": ["acme@example.com"], "whatsapp": {"owner": ["0123"]}},
+            headers=_KEY,
+        )
+    assert res.status_code == 422
+    assert res.json()["detail"].startswith("0123: not a WhatsApp number")
+
+
+@pytest.mark.asyncio
+async def test_dealer_save_without_whatsapp_keeps_stored_numbers(tmp_path):
+    client, _, dealer_store = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        await dealer_store.set(
+            "acme", ["acme@example.com"], whatsapp={"owner": ["+60123456789"]}
+        )
+        res = client.put(
+            "/admin/escalation/dealers/acme",
+            json={"emails": ["acme@example.com", "second@example.com"]},
+            headers=_KEY,
+        )
+        assert res.status_code == 200
+        rec = await dealer_store.get("acme")
+    assert rec is not None
+    assert rec.emails == ["acme@example.com", "second@example.com"]
+    assert rec.whatsapp == {"owner": ["+60123456789"]}
+
+
+@pytest.mark.asyncio
+async def test_list_pics_returns_numbers_as_list(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        await pic_store.set("sales", "A", "a@example.com", ["+60123456789", "+60198765432"])
+        res = client.get("/admin/escalation/pics", headers=_KEY)
+    assert res.status_code == 200
+    assert res.json()["pics"][0]["pic_whatsapp"] == ["+60123456789", "+60198765432"]

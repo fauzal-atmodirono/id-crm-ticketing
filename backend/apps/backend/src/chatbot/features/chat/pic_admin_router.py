@@ -20,6 +20,12 @@ from chatbot.features.chat.audit_events import (
     changed_fields,
     record_event,
 )
+from chatbot.features.chat.pic_store import DEALER_ROLES
+from chatbot.features.chat.whatsapp_numbers import (
+    invalid_numbers,
+    normalize_e164,
+    split_numbers,
+)
 from chatbot.features.metrics.email_sender import blocked_recipients
 
 if TYPE_CHECKING:
@@ -70,6 +76,19 @@ def _reject_bad_addresses(addresses: list[str], settings: Settings) -> None:
         raise HTTPException(status_code=422, detail=problem)
 
 
+def _reject_bad_numbers(values: list[str]) -> None:
+    """422 naming the first entry that is not an international WhatsApp number."""
+    bad = invalid_numbers(values)
+    if bad:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{bad[0]}: not a WhatsApp number in international format, "
+                "e.g. +60123456789"
+            ),
+        )
+
+
 def _as_dict(rec: Any) -> dict[str, Any] | None:
     if rec is None:
         return None
@@ -92,12 +111,17 @@ async def _current(store: Any, key: str) -> dict[str, Any] | None:
 class PicUpsertBody(BaseModel):
     pic_name: str = Field(min_length=1)
     pic_email: str = Field(min_length=1)
-    pic_whatsapp: str = ""
+    # A list, or one comma-separated string: the pre-0129 drawer posts the
+    # list it received back as a single string and must keep working.
+    pic_whatsapp: list[str] | str = ""
     cc_emails: list[str] = Field(default_factory=list)
     # P2 task 7: who tier-2 wakes up when the first alert went unanswered.
     # Optional -- an unset manager falls back to the PIC themselves.
     escalation_manager_email: str = ""
     escalation_manager_whatsapp: str = ""
+
+    def numbers(self) -> list[str]:
+        return split_numbers(self.pic_whatsapp)
 
 
 class DealerUpsertBody(BaseModel):
@@ -120,6 +144,9 @@ class DealerUpsertBody(BaseModel):
     # somebody" rule below is satisfied by either the group or the roles.
     contacts: dict[str, str] | None = None
     region: str = ""
+    # Role -> WhatsApp numbers. None = "not sent": the stored numbers are kept
+    # (an older client that does not know this field must not wipe them).
+    whatsapp: dict[str, list[str] | str] | None = None
 
     def members(self) -> list[str]:
         merged = [e for e in self.emails if e]
@@ -222,12 +249,16 @@ def build_pic_admin_router(
         _reject_bad_addresses(
             [body.pic_email, *body.cc_emails, body.escalation_manager_email], settings
         )
+        numbers = body.numbers()
+        _reject_bad_numbers(numbers)
         before = await _current(pic_store, department)
         await pic_store.set(
             department,
             pic_name=body.pic_name,
             pic_email=body.pic_email,
-            pic_whatsapp=body.pic_whatsapp,
+            pic_whatsapp=list(
+                dict.fromkeys(n for n in (normalize_e164(x) for x in numbers) if n)
+            ),
             cc_emails=body.cc_emails,
             escalation_manager_email=body.escalation_manager_email,
             escalation_manager_whatsapp=body.escalation_manager_whatsapp,
@@ -272,13 +303,32 @@ def build_pic_admin_router(
             ],
             settings,
         )
+        whatsapp: dict[str, list[str]] | None = None
+        if body.whatsapp is not None:
+            whatsapp = {}
+            for role, value in body.whatsapp.items():
+                if role not in DEALER_ROLES:
+                    raise HTTPException(status_code=422, detail=f"unknown role: {role}")
+                raw = split_numbers(value)
+                _reject_bad_numbers(raw)
+                normalised = [n for n in (normalize_e164(x) for x in raw) if n]
+                if normalised:
+                    whatsapp[role] = list(dict.fromkeys(normalised))
         before = await _current(dealer_store, dealer)
+        if whatsapp is None:
+            kept = (before or {}).get("whatsapp")
+            whatsapp = (
+                {role: list(nums) for role, nums in kept.items()}
+                if isinstance(kept, dict)
+                else None
+            )
         await dealer_store.set(
             dealer,
             emails=body.members(),
             cc_emails=body.cc_emails,
             contacts=body.named_contacts() if body.contacts is not None else None,
             region=body.region,
+            whatsapp=whatsapp,
         )
         _changed()
         await _audit(

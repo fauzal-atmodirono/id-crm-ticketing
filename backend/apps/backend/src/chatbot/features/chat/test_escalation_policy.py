@@ -204,3 +204,124 @@ def test_load_steps_reads_fires_after_reply_default_false() -> None:
     assert [s.fires_after_reply for s in steps] == [False, True]
     assert DEFAULT_STEPS[-1].fires_after_reply is True
     assert all(not s.fires_after_reply for s in DEFAULT_STEPS[:-1])
+
+
+# -- E1 (Task 5): channels ----------------------------------------------------
+
+from pathlib import Path  # noqa: E402
+
+import pytest  # noqa: E402
+
+from chatbot.features.chat.escalation_policy import (  # noqa: E402
+    WHATSAPP,
+    describe,
+    resolve_whatsapp_recipients,
+)
+
+_CONTRACT = Path(__file__).resolve().parents[7] / "contracts" / "ladder_steps_whatsapp.json"
+
+
+def _row(**over: object) -> dict:
+    row = {
+        "step_no": 1,
+        "delay_working_hours": 0,
+        "to_roles": ["principal"],
+        "cc_roles": [],
+        "label": "X",
+    }
+    row.update(over)
+    return row
+
+
+def _contract_steps():
+    return load_steps(_CONTRACT.read_text(encoding="utf-8"))
+
+
+def test_default_steps_channels_unchanged() -> None:
+    by_no = {s.step_no: s for s in DEFAULT_STEPS}
+    for n in (1, 2, 3, 4, 6):
+        assert by_no[n].channels == ("email",)
+    assert by_no[5].channels == ("phone",)
+    assert not any(s.sends_whatsapp for s in DEFAULT_STEPS)
+
+
+def test_channels_row_parses() -> None:
+    (s,) = load_steps(json.dumps([_row(channels=["email", "whatsapp"])]))
+    assert s.channel == "email" and s.sends_whatsapp
+    assert s.channels == ("email", "whatsapp")
+
+
+def test_phone_plus_whatsapp_parses() -> None:
+    (s,) = load_steps(json.dumps([_row(channels=["phone", "whatsapp"])]))
+    assert s.channel == PHONE and s.sends_whatsapp
+
+
+@pytest.mark.parametrize("channels", [["whatsapp"], ["email", "phone"], ["sms"], []])
+def test_bad_channels_fall_back_to_default(channels: list[str]) -> None:
+    assert load_steps(json.dumps([_row(channels=channels)])) == DEFAULT_STEPS
+
+
+def test_legacy_channel_row_unchanged() -> None:
+    (s,) = load_steps(json.dumps([_row(channel="phone")]))
+    assert s.channel == PHONE and s.channels == ("phone",) and not s.sends_whatsapp
+
+
+def test_channels_wins_over_channel_key() -> None:
+    (s,) = load_steps(json.dumps([_row(channel="phone", channels=["email", "whatsapp"])]))
+    assert s.channel == "email"
+
+
+def _wa_dealer() -> DealerRecord:
+    return DealerRecord(
+        dealer="kl",
+        contacts={"principal": "dp@kl.my", "owner": "o@kl.my"},
+        whatsapp={"principal": ["+60111111111"], "owner": ["+60122222222"]},
+    )
+
+
+def test_whatsapp_recipients_to_roles_only() -> None:
+    step = step_by_no(_contract_steps(), 3)
+    assert step is not None
+    # owner is a CC role on step 3: never included
+    assert resolve_whatsapp_recipients(step, _wa_dealer()) == ["+60111111111"]
+
+
+def test_whatsapp_recipients_empty_without_channel() -> None:
+    step = step_by_no(DEFAULT_STEPS, 3)
+    assert step is not None
+    assert resolve_whatsapp_recipients(step, _wa_dealer()) == []
+    wa = step_by_no(_contract_steps(), 3)
+    assert wa is not None and resolve_whatsapp_recipients(wa, None) == []
+
+
+def test_describe_unchanged_without_whatsapp() -> None:
+    step = step_by_no(DEFAULT_STEPS, 3)
+    assert step is not None
+    assert set(describe(step, ["a"], ["b"])) == {"step_no", "label", "channel", "to", "cc"}
+
+
+def test_describe_with_whatsapp_adds_masked_numbers() -> None:
+    step = step_by_no(_contract_steps(), 3)
+    assert step is not None
+    d = describe(step, ["a"], ["b"], whatsapp=["+60111111111"])
+    assert d["channels"] == ["email", "whatsapp"]
+    assert "60111111111" not in str(d["whatsapp_to"])
+
+
+def test_contract_table_parses() -> None:
+    steps = _contract_steps()
+    assert len(steps) == len(DEFAULT_STEPS)
+    for got, want in zip(steps, DEFAULT_STEPS, strict=True):
+        assert (got.step_no, got.delay_working_hours, got.to_roles, got.cc_roles) == (
+            want.step_no,
+            want.delay_working_hours,
+            want.to_roles,
+            want.cc_roles,
+        )
+        assert (got.label, got.fires_after_reply, got.channel) == (
+            want.label,
+            want.fires_after_reply,
+            want.channel,
+        )
+    assert {s.step_no for s in steps if s.sends_whatsapp} == {3, 4, 6}
+    assert WHATSAPP == "whatsapp"

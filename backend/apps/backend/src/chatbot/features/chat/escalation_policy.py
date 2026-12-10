@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from chatbot.features.chat.pic_store import DEALER_ROLES, PRONET_ROLES
+from chatbot.features.chat.whatsapp_numbers import valid_numbers
+from chatbot.features.privacy.pii import mask_recipient
 
 if TYPE_CHECKING:
     from chatbot.features.chat.pic_store import DealerRecord, ProtonNetRecord
@@ -39,6 +41,7 @@ _log = structlog.get_logger(__name__)
 
 EMAIL = "email"
 PHONE = "phone"
+WHATSAPP = "whatsapp"
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,18 @@ class EscalationStep:
     # a dealer who has gone quiet, so a reply ends them; the 48-hour rung
     # reports a case that is STILL unresolved, replied-to or not.
     fires_after_reply: bool = False
+    # E1: every transport the rung uses. Empty means ``(channel,)``, so every
+    # existing constructor, DEFAULT_STEPS and ``dataclasses.replace`` keep
+    # today's meaning. WhatsApp is only ever an addition to email or phone.
+    channels: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.channels:
+            object.__setattr__(self, "channels", (self.channel,))
+
+    @property
+    def sends_whatsapp(self) -> bool:
+        return WHATSAPP in self.channels
 
 
 # The SOP's matrix verbatim. Step 2 is the dealer's own acknowledgement
@@ -141,9 +156,22 @@ def load_steps(raw_json: str) -> tuple[EscalationStep, ...]:
             unknown = (set(to_roles) | set(cc_roles)) - _ALL_ROLES
             if unknown:
                 raise ValueError(f"unknown role(s): {sorted(unknown)}")
-            channel = str(row.get("channel", EMAIL))
-            if channel not in (EMAIL, PHONE):
-                raise ValueError(f"unknown channel: {channel}")
+            channels: tuple[str, ...] = ()
+            if "channels" in row:
+                raw_channels = row["channels"]
+                if not isinstance(raw_channels, list):
+                    raise ValueError("channels must be a list")
+                channels = tuple(str(c) for c in raw_channels)
+                if not channels or set(channels) - {EMAIL, PHONE, WHATSAPP}:
+                    raise ValueError(f"bad channels: {list(channels)}")
+                # Exactly one transport; WhatsApp is only an addition to it.
+                if (EMAIL in channels) == (PHONE in channels):
+                    raise ValueError("channels needs exactly one of email/phone")
+                channel = PHONE if PHONE in channels else EMAIL
+            else:
+                channel = str(row.get("channel", EMAIL))
+                if channel not in (EMAIL, PHONE):
+                    raise ValueError(f"unknown channel: {channel}")
             steps.append(
                 EscalationStep(
                     step_no=int(row["step_no"]),
@@ -152,6 +180,7 @@ def load_steps(raw_json: str) -> tuple[EscalationStep, ...]:
                     cc_roles=cc_roles,
                     label=str(row.get("label", "")),
                     channel=channel,
+                    channels=channels,
                     fires_after_reply=bool(row.get("fires_after_reply", False)),
                 )
             )
@@ -197,6 +226,22 @@ def resolve_recipients(
     to = _collect(step.to_roles)
     cc = [a for a in _collect(step.cc_roles) if a.lower() not in {t.lower() for t in to}]
     return to, cc
+
+
+def resolve_whatsapp_recipients(step: EscalationStep, dealer: DealerRecord | None) -> list[str]:
+    """E.164 numbers a rung's WhatsApp goes to: the To roles only.
+
+    CC roles and PRO-NET roles are never included (the rung chases the To
+    person; PRO-NET roles hold no numbers). [] unless the step asks for
+    WhatsApp and a dealer record exists.
+    """
+    if not step.sends_whatsapp or dealer is None:
+        return []
+    raw: list[str] = []
+    for role in DEALER_ROLES:
+        if role in step.to_roles:
+            raw.extend(dealer.whatsapp_for(role))
+    return valid_numbers(raw)
 
 
 def due_step(
@@ -248,12 +293,18 @@ def step_by_no(steps: tuple[EscalationStep, ...], step_no: int) -> EscalationSte
     return None
 
 
-def describe(step: EscalationStep, to: list[str], cc: list[str]) -> dict[str, Any]:
+def describe(
+    step: EscalationStep, to: list[str], cc: list[str], whatsapp: list[str] | None = None
+) -> dict[str, Any]:
     """A log/dry-run friendly summary of what a step would do."""
-    return {
+    out: dict[str, Any] = {
         "step_no": step.step_no,
         "label": step.label,
         "channel": step.channel,
         "to": to,
         "cc": cc,
     }
+    if whatsapp is not None:
+        out["channels"] = list(step.channels)
+        out["whatsapp_to"] = [mask_recipient(n) for n in whatsapp]
+    return out

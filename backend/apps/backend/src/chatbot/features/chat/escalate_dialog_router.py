@@ -43,7 +43,9 @@ POST order, and why it is the order:
    every leg failed: no target and no stamp are written (nobody was told, so
    the retry is still a first escalation for the targets), but the customer
    is not acknowledged a second time.
-6. One private note summarises the round, failures included.
+6. One private note summarises the round, failures included. With
+   ``TEAM_REPLY_ENABLED`` it is a marked note (``case_notes``) listing who was
+   really emailed, so a later dealer reply can be forwarded within that group.
 
 The locked section runs as a shielded task: a caller that disconnects
 mid-round must not cancel it between "sent" and "recorded", which would email
@@ -88,6 +90,7 @@ from chatbot.features.authz.data_scope import (
     conversation_dimensions,
 )
 from chatbot.features.authz.deps import require_permission_with_identity
+from chatbot.features.chat.case_notes import build_note, marker_mode, post_note
 from chatbot.features.chat.escalation_ack import ack_transport
 from chatbot.features.chat.escalation_attachments import (
     DEFAULT_ALLOWED,
@@ -480,6 +483,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
                 ack = "none" if is_phone_conversation(conv) else ack_transport(_channel_type(conv))
             acked = acknowledges(ack)
 
+            sent_to: dict[str, list[str]] = {}
             try:
                 results = await notifier.notify_targets(
                     content=content,
@@ -493,6 +497,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
                         "actor_source": "escalate_dialog",
                     },
                     attach_files=body.attach_files,
+                    sent_to=sent_to if settings.team_reply_enabled else None,
                 )
             except Exception as exc:  # it never raises; if it did, nobody is recorded
                 _log.error("escalate_dialog_notify_failed", conv_id=conv_id, error=str(exc))
@@ -508,8 +513,22 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
                 preview = _attachment_preview(
                     messages, int(settings.escalation_attachment_budget_bytes or 0)
                 )
+            note_text = _round_note(conv_id, ok, failed, message, preview)
             try:
-                await post_private_note(conv_id, _round_note(conv_id, ok, failed, message, preview))
+                if settings.team_reply_enabled:
+                    await post_note(
+                        chatwoot_request,
+                        conv_id,
+                        build_note(
+                            "escalation_sent",
+                            note_text,
+                            sender=agent_name or "Proton CRM",
+                            groups=[sent_to[k] for k in ok if k in sent_to],
+                            mode=marker_mode(settings),
+                        ),
+                    )
+                else:
+                    await post_private_note(conv_id, note_text)
             except Exception as exc:
                 _log.warning("escalate_dialog_note_failed", conv_id=conv_id, error=str(exc))
 

@@ -543,3 +543,32 @@ async def test_escalated_at_kept_when_given() -> None:
     )
     (pic,) = sender.to("alice@proton.my")
     assert "on 10 Dec 2026, 09:12." in pic["body"]
+
+
+# --- sent_to: who each ok leg really mailed ----------------------------------
+
+
+async def test_notify_targets_reports_sent_to_for_ok_legs_only() -> None:
+    sender = _Sender(refuse={"pj@dealer.example"})
+    notifier = EscalationNotifier(
+        _settings(email_blocked_recipients="Blocked@p.example"),
+        PicRegistry(
+            {
+                "aftersales": PicEntry(
+                    pic_name="Pic",
+                    pic_email="Pic@p.example",
+                    pic_whatsapp="",
+                    cc_emails=["picc@p.example", "blocked@p.example"],
+                )
+            }
+        ),
+        sender,  # type: ignore[arg-type]
+        None,
+        _noop_merge,
+        dealer_store=_DealerStore(),  # type: ignore[arg-type]
+    )
+    sent_to: dict[str, list[str]] = {}
+    results = await _notify(notifier, sent_to=sent_to)
+
+    assert results == {"dept:aftersales": True, "dealer:petaling_jaya": False}
+    assert sent_to == {"dept:aftersales": ["pic@p.example", "picc@p.example"]}

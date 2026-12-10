@@ -48,6 +48,7 @@ from chatbot.features.chat.escalation_targets import (
     target_name,
 )
 from chatbot.features.chat.settings_facade import get_effective_value
+from chatbot.features.metrics.email_sender import blocked_recipients
 
 # Delivery outcomes recorded on each escalation leg. `delivered` means the SMTP
 # handoff succeeded -- NOT that the mail was accepted by the recipient's server.
@@ -755,6 +756,7 @@ class EscalationNotifier:
         customer_subject: str | None,
         audit_ctx: dict[str, Any],
         attach_files: bool = True,
+        sent_to: dict[str, list[str]] | None = None,
     ) -> dict[str, bool]:
         """Email one escalation round to a list of departments and dealers.
 
@@ -774,7 +776,10 @@ class EscalationNotifier:
         acknowledgement) acknowledges the customer once, as there. Attachments
         are collected once for every leg, and not at all when ``attach_files``
         is False. With ``escalation_html_email_enabled`` each leg is the
-        rendered email; otherwise today's plain-text mail. Never raises.
+        rendered email; otherwise today's plain-text mail. When ``sent_to`` is
+        given, each ok leg gets ``sent_to[key] = to + cc`` as routed (minus
+        blocked addresses, lowercased, de-duplicated, To first); failed legs
+        get no entry. Never raises.
         """
         conv_id = content.conv_id
         if content.escalated_at is None:
@@ -798,6 +803,7 @@ class EscalationNotifier:
         escalated_to = join_names([display_name(k) for k in keys])
         crm_link = crm_case_link(self._settings, conv_id)
         results: dict[str, bool] = {}
+        blocked = blocked_recipients(self._settings)
         for key in keys:
             leg = "dealer" if key.startswith("dealer:") else "pic"
             to: list[str] = []
@@ -825,6 +831,9 @@ class EscalationNotifier:
                 conv_id, leg=leg, recipients=to, transport="email", ok=ok, error=error, **ctx
             )
             results[key] = ok
+            if ok and sent_to is not None:
+                routed = dict.fromkeys(a.strip().lower() for a in [*to, *cc])
+                sent_to[key] = [a for a in routed if a and a not in blocked]
         return results
 
     def _now_label(self) -> str:

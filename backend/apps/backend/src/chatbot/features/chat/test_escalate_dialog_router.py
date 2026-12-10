@@ -20,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from chatbot.features.authz.data_scope import Scope
+from chatbot.features.chat.case_notes import read_note
 from chatbot.features.chat.escalate_dialog_router import build_escalate_dialog_router
 from chatbot.features.chat.escalation_targets import TARGETS_ATTR, keys_for
 from chatbot.features.chat.pic_store import DealerRecord, PicRecord
@@ -99,10 +100,12 @@ class FakeChatwoot:
         self.merge_lands = merge_lands
         self.calls: list[tuple[Any, ...]] = []
         self.notes: list[str] = []
+        self.posts: list[tuple[str, str, Any]] = []
 
     async def request(self, method: str, path: str, payload: Any = None, **_: Any) -> Any:
         self.calls.append(("request", method, path))
         if method != "GET":
+            self.posts.append((method, path, copy.deepcopy(payload)))
             return {}
         if path == "/conversations/335":
             return copy.deepcopy(self.conv)
@@ -138,6 +141,10 @@ class FakeNotifier:
         self.calls: list[dict[str, Any]] = []
         self.fail = fail or set()
         self.pause = pause
+        self.routes: dict[str, list[str]] = {
+            "dept:aftersales": ["pic@p.example", "picc@p.example"],
+            "dealer:pj": ["pj@d.example"],
+        }
 
     async def notify_targets(self, **kwargs: Any) -> dict[str, bool]:
         self.calls.append(kwargs)
@@ -145,6 +152,11 @@ class FakeNotifier:
         # reads the conversation right here, before this round records it.
         await asyncio.sleep(self.pause)
         keys = keys_for(kwargs["departments"], kwargs["dealers"])
+        sent_to = kwargs.get("sent_to")
+        if sent_to is not None:
+            for k in keys:
+                if k not in self.fail:
+                    sent_to[k] = self.routes.get(k, [])
         return {k: k not in self.fail for k in keys}
 
 
@@ -817,3 +829,68 @@ def test_404_when_flag_off() -> None:
     assert client.get(_URL).status_code == 404  # before auth, so nothing leaks
     assert notifier.calls == []
     assert cw.calls == []
+
+
+# --- Phase 2: the round note is marked with who was emailed -----------------
+
+
+def _marked_post(cw: FakeChatwoot) -> dict[str, Any]:
+    (post,) = [p for p in cw.posts if p[1] == "/conversations/335/messages"]
+    assert post[0] == "POST"
+    return post[2]
+
+
+def _round(settings: Settings, *, fail: set[str] | None = None) -> FakeChatwoot:
+    cw = FakeChatwoot(_conv())
+    res = _post(
+        _client(
+            cw,
+            FakeNotifier(fail),
+            settings=settings,
+            dealer_store=FakeDealerStore([DealerRecord("pj", ["pj@d.example"])]),
+        ),
+        departments=["aftersales"],
+        dealers=["pj"],
+        attach_files=False,
+    )
+    assert res.status_code == 200
+    return cw
+
+
+def test_escalation_note_is_marked_with_recipients() -> None:
+    cw = _round(_settings(team_reply_enabled=True))
+    payload = _marked_post(cw)
+    assert payload["content"].startswith(
+        "[Escalation sent]\nFrom: Yuda\n"
+        "Recipients: pic@p.example, picc@p.example\nRecipients: pj@d.example\n\n"
+        "Escalation email sent for case #335 to "
+    )
+    assert payload["private"] is True
+    note = read_note(payload)
+    assert note is not None
+    assert note.groups == (("pic@p.example", "picc@p.example"), ("pj@d.example",))
+    assert cw.notes == []  # post_private_note is not used
+
+
+def test_escalation_note_content_attributes_mode() -> None:
+    cw = _round(_settings(team_reply_enabled=True, case_note_marker="content_attributes"))
+    payload = _marked_post(cw)
+    assert payload["content"].startswith("From: Yuda\nRecipients: ")
+    assert payload["content_attributes"] == {
+        "proton_kind": "escalation_sent",
+        "recipients": ["pic@p.example", "picc@p.example", "pj@d.example"],
+    }
+
+
+def test_failed_leg_is_not_in_note_recipients() -> None:
+    cw = _round(_settings(team_reply_enabled=True), fail={"dealer:pj"})
+    payload = _marked_post(cw)
+    assert payload["content"].count("Recipients:") == 1
+    assert "Not sent to: Pj dealer." in payload["content"]
+
+
+def test_round_note_unchanged_with_team_reply_off() -> None:
+    cw = _round(_settings())
+    assert len(cw.notes) == 1
+    assert cw.notes[0].startswith("Escalation email sent for case #335 to ")
+    assert [p for p in cw.posts if p[1] == "/conversations/335/messages"] == []

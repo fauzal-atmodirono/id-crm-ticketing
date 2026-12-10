@@ -1,0 +1,554 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] composer: "Reply to dealer & team" mode (patch 0120)
+
+A third composer mode next to Reply and Private note. It swaps the customer
+editor for a panel with To / Cc chips, a read-only subject, one message box and
+"Send to dealer & team". The send is the backend's POST /escalation/team-reply/
+:id (emails the people from the case Reply-To and records one marked private
+note); it never calls Chatwoot's message API and nothing reaches the customer.
+
+Only people the backend lists (Escalation Routing contacts and CRM staff) can
+be picked: the "+ Add" search runs over GET .../recipients' `allowed` minus
+the chosen, with no free-text entry. The mode appears only when that GET
+answers; any error (404 flag off, 403 no cases.manage, 409 no case Reply-To,
+401, backend down) leaves the stock two-way toggle, so TEAM_REPLY_ENABLED on
+the backend is the one switch. The backend re-checks every address.
+
+New files: api/protonTeamReply.js, composables/useProtonTeamReply.js (one
+module-level state shared by the toggle and the reply box, sequence-numbered
+so a late answer for the previous conversation is dropped),
+components-next/teamReply/ProtonReplyModeToggle.vue and
+ProtonTeamReplyPanel.vue.
+
+ReplyTopPanel.vue and ReplyBox.vue get additions only: the toggle before
+EditorModeToggle (which gains v-else), the panel right after the top panel,
+the editor and bottom panel wrapped in `<template v-if="!...active">` (not
+re-indented, so the hunk stays additions-only), onSendReply() returns early in
+team mode, and setReplyMode() (Alt+L / Alt+P included) leaves it.
+
+---
+diff --git a/app/javascript/dashboard/api/protonTeamReply.js b/app/javascript/dashboard/api/protonTeamReply.js
+new file mode 100644
+index 0000000..1b9e111
+--- /dev/null
++++ b/app/javascript/dashboard/api/protonTeamReply.js
+@@ -0,0 +1,19 @@
++// protonTeamReply.js — OUR file. The two calls behind "Reply to dealer & team"
++// (backend features/chat/team_reply_router.py). Both go through adminRequest,
++// which sends the caller's own Chatwoot token: the backend decides who may be
++// picked and re-checks every address, so nothing here is a gate.
++import { adminRequest } from 'dashboard/api/protonAdmin';
++
++export const fetchTeamReplyRecipients = conversationId =>
++  adminRequest(
++    `/escalation/team-reply/${encodeURIComponent(conversationId)}/recipients`
++  );
++
++export const sendTeamReply = (
++  conversationId,
++  { to, cc, message, includeHistory }
++) =>
++  adminRequest(`/escalation/team-reply/${encodeURIComponent(conversationId)}`, {
++    method: 'POST',
++    body: { to, cc, message, include_history: includeHistory },
++  });
+diff --git a/app/javascript/dashboard/components-next/teamReply/ProtonReplyModeToggle.vue b/app/javascript/dashboard/components-next/teamReply/ProtonReplyModeToggle.vue
+new file mode 100644
+index 0000000..61e68d1
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/teamReply/ProtonReplyModeToggle.vue
+@@ -0,0 +1,63 @@
++<script setup>
++import { computed } from 'vue';
++
++// 0120: replaces the two-way Reply / Private note switch while the team mode
++// is available. "Reply to dealer & team" goes by email, so a closed WhatsApp
++// reply window (isReplyRestricted) disables only "Reply".
++const props = defineProps({
++  mode: { type: String, default: 'REPLY' },
++  teamActive: { type: Boolean, default: false },
++  disabled: { type: Boolean, default: false },
++  isReplyRestricted: { type: Boolean, default: false },
++});
++
++const emit = defineEmits(['setMode']);
++
++const current = computed(() => {
++  if (props.teamActive) return 'team';
++  if (props.isReplyRestricted || props.mode === 'NOTE') return 'note';
++  return 'reply';
++});
++
++const segments = computed(() => [
++  {
++    key: 'reply',
++    label: 'Reply',
++    disabled: props.disabled || props.isReplyRestricted,
++  },
++  { key: 'team', label: 'Reply to dealer & team', disabled: props.disabled },
++  { key: 'note', label: 'Private note', disabled: props.disabled },
++]);
++
++const pick = segment => {
++  if (segment.disabled) return;
++  emit('setMode', segment.key);
++};
++</script>
++
++<template>
++  <div
++    class="flex items-center h-8 gap-0.5 p-0.5 border rounded-full bg-n-alpha-2"
++    role="group"
++    aria-label="Reply mode"
++  >
++    <button
++      v-for="segment in segments"
++      :key="segment.key"
++      type="button"
++      :aria-pressed="current === segment.key ? 'true' : 'false'"
++      :disabled="segment.disabled"
++      class="h-full px-3 text-sm font-medium truncate rounded-full disabled:cursor-not-allowed disabled:opacity-50"
++      :class="
++        current === segment.key
++          ? segment.key === 'team'
++            ? 'bg-n-violet-3 text-n-violet-11'
++            : 'bg-n-solid-1 text-n-slate-12 shadow-sm'
++          : 'text-n-slate-11 hover:enabled:text-n-slate-12'
++      "
++      @click="pick(segment)"
++    >
++      {{ segment.label }}
++    </button>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue b/app/javascript/dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue
+new file mode 100644
+index 0000000..7d4c6c8
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue
+@@ -0,0 +1,222 @@
++<script setup>
++import { computed, ref, watch } from 'vue';
++import { useAlert } from 'dashboard/composables';
++import NextButton from 'dashboard/components-next/button/Button.vue';
++import { sendTeamReply } from 'dashboard/api/protonTeamReply';
++import { useProtonTeamReply } from 'dashboard/composables/useProtonTeamReply';
++
++// 0120: "Reply to dealer & team". This panel replaces the customer editor
++// while the mode is on and never touches Chatwoot's message API: its only
++// send is the backend's POST /escalation/team-reply/:id, which emails the
++// people and records one marked private note. Nothing here reaches the
++// customer. Only addresses in `data.allowed` can be chosen (no free text);
++// the backend re-checks every one.
++const props = defineProps({
++  conversationId: { type: [Number, String], required: true },
++});
++
++const { state } = useProtonTeamReply();
++
++const to = ref([]);
++const cc = ref([]);
++const message = ref('');
++const includeHistory = ref(true);
++const sending = ref(false);
++const error = ref('');
++const picking = ref('');
++const query = ref('');
++
++const seed = () => {
++  to.value = [...(state.data?.suggested_to || [])];
++  cc.value = [...(state.data?.suggested_cc || [])];
++};
++seed();
++watch(() => props.conversationId, seed);
++
++const subject = computed(() => state.data?.subject || '');
++
++const chosen = computed(
++  () => new Set([...to.value, ...cc.value].map(r => r.email))
++);
++
++// The picker offers allowed contacts that are not chosen yet, filtered by the
++// query. There is no way to add an address that is not in `allowed`.
++const options = computed(() => {
++  const needle = query.value.trim().toLowerCase();
++  return (state.data?.allowed || []).filter(
++    r =>
++      !chosen.value.has(r.email) &&
++      (!needle ||
++        `${r.name} ${r.email}`.toLowerCase().includes(needle))
++  );
++});
++
++const canSend = computed(
++  () => to.value.length > 0 && message.value.trim() !== '' && !sending.value
++);
++
++const openPicker = which => {
++  picking.value = picking.value === which ? '' : which;
++  query.value = '';
++};
++
++const add = (which, recipient) => {
++  if (!(state.data?.allowed || []).some(r => r.email === recipient.email)) {
++    return;
++  }
++  if (chosen.value.has(recipient.email)) return;
++  (which === 'to' ? to : cc).value.push(recipient);
++  picking.value = '';
++  query.value = '';
++};
++
++const remove = (which, email) => {
++  const list = which === 'to' ? to : cc;
++  list.value = list.value.filter(r => r.email !== email);
++};
++
++const send = async () => {
++  if (!canSend.value) return;
++  sending.value = true;
++  error.value = '';
++  try {
++    await sendTeamReply(props.conversationId, {
++      to: to.value.map(r => r.email),
++      cc: cc.value.map(r => r.email),
++      message: message.value.trim(),
++      includeHistory: includeHistory.value,
++    });
++    useAlert(
++      `Sent to dealer & team. Added to case #${state.data?.case_no ?? props.conversationId} as a note.`
++    );
++    message.value = '';
++  } catch (err) {
++    error.value = err?.message || 'The message could not be sent. Try again.';
++  } finally {
++    sending.value = false;
++  }
++};
++
++defineExpose({
++  send,
++  add,
++  remove,
++  to,
++  cc,
++  message,
++  options,
++  query,
++  sending,
++  error,
++});
++</script>
++
++<template>
++  <div class="flex flex-col gap-3 px-4 pb-4 pt-1">
++    <div
++      v-for="which in ['to', 'cc']"
++      :key="which"
++      class="flex flex-col gap-1.5"
++    >
++      <div class="flex flex-wrap items-center gap-1.5">
++        <span class="w-6 text-xs font-semibold uppercase text-n-slate-11">
++          {{ which === 'to' ? 'To' : 'Cc' }}
++        </span>
++        <span
++          v-for="recipient in which === 'to' ? to : cc"
++          :key="recipient.email"
++          class="flex items-center gap-1 px-2 py-0.5 text-xs border rounded-full border-n-weak bg-n-alpha-2 text-n-slate-12"
++          :title="recipient.email"
++        >
++          {{ recipient.name }}
++          <button
++            type="button"
++            class="flex items-center text-n-slate-11 hover:text-n-slate-12"
++            :aria-label="`Remove ${recipient.name}`"
++            @click="remove(which, recipient.email)"
++          >
++            <span class="i-lucide-x size-3" aria-hidden="true" />
++          </button>
++        </span>
++        <button
++          type="button"
++          class="px-2 py-0.5 text-xs border border-dashed rounded-full border-n-weak text-n-slate-11 hover:text-n-slate-12"
++          @click="openPicker(which)"
++        >
++          + Add
++        </button>
++      </div>
++      <div
++        v-if="picking === which"
++        class="flex flex-col gap-1.5 p-2 border rounded-lg border-n-weak"
++      >
++        <input
++          v-model="query"
++          type="search"
++          autocomplete="off"
++          placeholder="Search dealers, PICs and colleagues"
++          class="!mb-0"
++        />
++        <div class="flex flex-col overflow-y-auto max-h-40">
++          <button
++            v-for="option in options"
++            :key="option.email"
++            type="button"
++            class="flex items-center gap-2 px-2 py-1.5 text-sm text-start hover:bg-n-alpha-2"
++            @click="add(which, option)"
++          >
++            <span class="flex-1 min-w-0 truncate text-n-slate-12">
++              {{ option.name }}
++            </span>
++            <span class="text-xs truncate text-n-slate-10">
++              {{ option.email }}
++            </span>
++          </button>
++          <p v-if="!options.length" class="px-2 py-1.5 mb-0 text-sm text-n-slate-11">
++            No one else to add.
++          </p>
++        </div>
++      </div>
++    </div>
++
++    <p class="mb-0 text-xs text-n-slate-11">
++      Subject: <span class="text-n-slate-12">{{ subject }}</span>
++    </p>
++
++    <textarea
++      v-model="message"
++      rows="5"
++      maxlength="5000"
++      placeholder="Write to the dealer and your colleagues. The customer will not see this."
++      class="!mb-0 !h-auto resize-y"
++    />
++
++    <label class="flex items-center gap-2 text-sm text-n-slate-12">
++      <input
++        v-model="includeHistory"
++        type="checkbox"
++        class="flex-shrink-0 size-4 !m-0"
++      />
++      <span>Include case history</span>
++    </label>
++
++    <p class="mb-0 text-xs text-n-slate-11">
++      Dealers must reply all so everyone keeps the same history. Nothing here is sent to the customer.
++    </p>
++
++    <p v-if="error" role="alert" class="mb-0 text-sm text-n-ruby-11">
++      {{ error }}
++    </p>
++
++    <div class="flex justify-end">
++      <NextButton
++        type="button"
++        color="blue"
++        label="Send to dealer & team"
++        :is-loading="sending"
++        :disabled="!canSend"
++        @click="send"
++      />
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
+index 06ef0f0..9fb3561 100644
+--- a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
++++ b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
+@@ -15,6 +15,8 @@ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import { callAssist } from 'dashboard/api/protonAssist';
+ import { useUISettings } from 'dashboard/composables/useUISettings';
+ import { useStore } from 'dashboard/composables/store';
++import ProtonReplyModeToggle from 'dashboard/components-next/teamReply/ProtonReplyModeToggle.vue';
++import { useProtonTeamReply } from 'dashboard/composables/useProtonTeamReply';
+ 
+ // Actions intercepted by Proton backend when ai_assist feature is enabled.
+ // A value is either the endpoint name alone (string -- the original three,
+@@ -74,6 +76,7 @@ export default {
+   components: {
+     NextButton,
+     EditorModeToggle,
++    ProtonReplyModeToggle,
+     CopilotMenuBar,
+   },
+   directives: {
+@@ -143,6 +146,25 @@ export default {
+       setReplyMode(newMode);
+     };
+ 
++    // 0120: "Reply to dealer & team". The shared state says whether the
++    // backend offers the mode for this conversation (see the composable).
++    const protonTeamReply = useProtonTeamReply();
++    watch(
++      () => props.conversationId,
++      id => protonTeamReply.load(id),
++      { immediate: true }
++    );
++    const onProtonMode = key => {
++      if (key === 'team') {
++        protonTeamReply.activate();
++        return;
++      }
++      protonTeamReply.deactivate();
++      setReplyMode(
++        key === 'note' ? REPLY_EDITOR_MODES.NOTE : REPLY_EDITOR_MODES.REPLY
++      );
++    };
++
+     const { captainTasksEnabled } = useCaptain();
+     const { backendUrl } = useProtonConfig();
+     // Task 8 (0074): hasFeature now reads the platform switchboard
+@@ -630,6 +652,8 @@ export default {
+     useKeyboardEvents(keyboardEvents);
+ 
+     return {
++      protonTeamReply,
++      onProtonMode,
+       handleModeToggle,
+       handleReplyClick,
+       handleNoteClick,
+@@ -687,7 +711,16 @@ export default {
+   <div
+     class="flex justify-between gap-2 h-[3.25rem] items-center ltr:pl-3 ltr:pr-2 rtl:pr-3 rtl:pl-2"
+   >
++    <ProtonReplyModeToggle
++      v-if="protonTeamReply.state.available"
++      :mode="mode"
++      :team-active="protonTeamReply.state.active"
++      :disabled="disabled"
++      :is-reply-restricted="isReplyRestricted"
++      @set-mode="onProtonMode"
++    />
+     <EditorModeToggle
++      v-else
+       :mode="mode"
+       :disabled="disabled"
+       :is-reply-restricted="isReplyRestricted"
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue b/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
+index dc1c0b8..7f6a6f8 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
+@@ -56,6 +56,8 @@ import { isFileTypeAllowedForChannel } from 'shared/helpers/FileHelper';
+ import { LOCAL_STORAGE_KEYS } from 'dashboard/constants/localStorage';
+ import { LocalStorage } from 'shared/helpers/localStorage';
+ import { emitter } from 'shared/helpers/mitt';
++import ProtonTeamReplyPanel from 'dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue';
++import { useProtonTeamReply } from 'dashboard/composables/useProtonTeamReply';
+ const EmojiIconPicker = defineAsyncComponent(
+   () =>
+     import('dashboard/components-next/emoji-icon-picker/EmojiIconPicker.vue')
+@@ -79,6 +81,7 @@ export default {
+     QuotedEmailPreview,
+     CopilotEditorSection,
+     CopilotReplyBottomPanel,
++    ProtonTeamReplyPanel,
+   },
+   mixins: [inboxMixin, fileUploadMixin, keyboardEventListenerMixins],
+   emits: ['toggleEditorSize'],
+@@ -95,8 +98,10 @@ export default {
+     const messageEditor = useTemplateRef('messageEditor');
+     const copilot = useCopilotReply();
+     const shortcutKey = useKbd(['$mod', '+', 'enter']);
++    const protonTeamReply = useProtonTeamReply();
+ 
+     return {
++      protonTeamReply,
+       uiSettings,
+       isEditorHotKeyEnabled,
+       fetchSignatureFlagFromUISettings,
+@@ -894,6 +899,7 @@ export default {
+           });
+     },
+     async onSendReply() {
++      if (this.protonTeamReply.state.active) return;
+       const undefinedVariables = getUndefinedVariablesInMessage({
+         message: this.message,
+         variables: this.messageVariables,
+@@ -955,6 +961,7 @@ export default {
+       this.hideContentTemplatesModal();
+     },
+     setReplyMode(mode = REPLY_EDITOR_MODES.REPLY) {
++      this.protonTeamReply.deactivate();
+       // Clear attachments when switching between private note and reply modes
+       // This is to prevent from breaking the upload rules
+       if (this.attachedFiles.length > 0) this.attachedFiles = [];
+@@ -1300,6 +1307,11 @@ export default {
+       @execute-copilot-action="executeCopilotAction"
+       @proton-assist-result="onProtonAssistResult"
+     />
++    <ProtonTeamReplyPanel
++      v-if="protonTeamReply.state.active"
++      :conversation-id="conversationIdByRoute"
++    />
++    <template v-if="!protonTeamReply.state.active">
+     <div
+       v-if="protonSources && protonSources.length"
+       class="px-4 pt-1 text-xs text-n-slate-11"
+@@ -1488,6 +1500,7 @@ export default {
+         @toggle-quoted-reply="toggleQuotedReply"
+       />
+     </Transition>
++    </template>
+ 
+     <WhatsappTemplates
+       :inbox-id="inbox.id"
+diff --git a/app/javascript/dashboard/composables/useProtonTeamReply.js b/app/javascript/dashboard/composables/useProtonTeamReply.js
+new file mode 100644
+index 0000000..6c5c50f
+--- /dev/null
++++ b/app/javascript/dashboard/composables/useProtonTeamReply.js
+@@ -0,0 +1,56 @@
++// useProtonTeamReply.js — OUR file. One module-level reactive state shared by
++// ReplyTopPanel (the mode toggle) and ReplyBox (swaps the editor for the team
++// panel), so the two never disagree about which mode is on.
++//
++// `available` means the backend answered GET .../recipients for this
++// conversation: any error (404 flag off, 403 no cases.manage, 409 no case
++// Reply-To, 401, backend down) hides the mode, so TEAM_REPLY_ENABLED on the
++// backend is the one switch.
++import { reactive } from 'vue';
++import { fetchTeamReplyRecipients } from 'dashboard/api/protonTeamReply';
++
++const state = reactive({
++  conversationId: null,
++  available: false,
++  active: false,
++  data: null,
++});
++
++// Every load takes a number; an answer is kept only if no later load started,
++// so a slow answer for the previous conversation can never show here.
++let latest = 0;
++
++async function load(conversationId) {
++  latest += 1;
++  const mine = latest;
++  if (state.conversationId !== conversationId) {
++    state.active = false;
++    state.available = false;
++    state.data = null;
++    state.conversationId = conversationId;
++  }
++  if (!conversationId) return;
++  try {
++    const data = await fetchTeamReplyRecipients(conversationId);
++    if (mine !== latest) return;
++    state.data = data;
++    state.available = true;
++  } catch (error) {
++    if (mine !== latest) return;
++    state.available = false;
++    state.active = false;
++    state.data = null;
++  }
++}
++
++function activate() {
++  if (state.available) state.active = true;
++}
++
++function deactivate() {
++  state.active = false;
++}
++
++export function useProtonTeamReply() {
++  return { state, load, activate, deactivate };
++}

@@ -53,12 +53,21 @@ trackerModule('Case taxonomy', {
       ev.add(`node ${key} saved under ${parent.key}`);
       await ev.shot(page);
       const defs = Api.must(await api.cw('custom_attribute_definitions?attribute_model=0'), 'definitions') as any[];
-      const inDropdown = defs.some(d => (d.attribute_values ?? []).includes(label) || (d.attribute_values ?? []).includes(key));
-      ev.add(`offered in the conversation taxonomy dropdown: ${inDropdown}`);
-      expect(inDropdown, 'new node appears in the conversation taxonomy dropdown').toBeTruthy();
+      // Since FIX-76 the sync writes the cascade's full path
+      // ("Division: Category: Detail"), never the bare label or key.
+      const offered = (ds: any[]) =>
+        ds.flatMap(d => (d.attribute_values ?? []).map((v: string) => ({ attr: d.attribute_key, v })))
+          .find(o => o.v === label || o.v.endsWith(`: ${label}`));
+      const hit = offered(defs);
+      ev.add(hit ? `offered in the conversation dropdown ${hit.attr} as "${hit.v}"` : 'not offered in any conversation dropdown');
+      expect(hit, 'new node appears in the conversation taxonomy dropdown').toBeTruthy();
     } finally {
       await api.be(`/admin/taxonomy/node/${key}/retire`, { method: 'POST' });
     }
+    const after = Api.must(await api.cw('custom_attribute_definitions?attribute_model=0'), 'definitions') as any[];
+    const left = after.some(d => (d.attribute_values ?? []).some((v: string) => v === label || v.endsWith(`: ${label}`)));
+    ev.add(`after retiring the node it is ${left ? 'STILL' : 'no longer'} offered`);
+    expect(left, 'retired node leaves the dropdown').toBe(false);
   },
 
   'TAX-003': async ({ page, api, ev }) => {

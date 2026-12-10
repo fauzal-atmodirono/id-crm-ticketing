@@ -1288,6 +1288,15 @@ class Settings(BaseSettings):
     # pre-reply-loop behavior. `{conv_id}` is the only placeholder.
     escalation_reply_to_template: str = ""
 
+    # --- Phase 2: reply modes -----------------------------------------------
+    # TEAM_REPLY_ENABLED: dealer replies are linked and marked on every
+    # reply, and the Escalate dialog's round note carries who was emailed.
+    # Read by the backend AND the agent. Default off = today's notes.
+    team_reply_enabled: bool = False
+    # CASE_NOTE_MARKER: "first_line" (marker line in the note) or
+    # "content_attributes" (kind carried in content_attributes).
+    case_note_marker: str = "first_line"
+
     # --- P7: AI conversational quality --------------------------------------
     # Nine settings, all default-off/default-zero, so a tenant that sets none
     # of them gets byte-identical behaviour to before P7: sentiment stays

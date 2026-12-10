@@ -222,12 +222,13 @@ http://${HOST_PREFIX}crm.${PUBLIC_IP}.nip.io {
 	# unreachable for that reason alone. Rule of thumb: if you add a router in
 	# main.py that the fork calls, add its prefix here in the same change.
 	#
-	# /escalation/dialog/* ONLY, never /escalation/*: the dialog routes (the
-	# CRM's Escalate button, fork patch 0110) are gated on the caller's own
-	# Chatwoot session and cases.manage. The rest of /escalation/* (notify,
-	# contacts, acknowledge, departments) is service-to-service behind the
-	# shared API key and must stay unreachable from this public vhost.
-	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/* /voice/* /alerts/* /calls/* /escalation/dialog/*
+	# /escalation/dialog/* and /escalation/team-reply/* ONLY, never /escalation/*:
+	# both are gated on the caller's own Chatwoot session and cases.manage (the
+	# CRM's Escalate button, fork patch 0110, and Reply to dealer & team). The
+	# rest of /escalation/* (notify, contacts, acknowledge, departments,
+	# forward-reply) is service-to-service behind the shared API key and must
+	# stay unreachable from this public vhost.
+	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/* /voice/* /alerts/* /calls/* /escalation/dialog/* /escalation/team-reply/*
 	reverse_proxy @proton_backend ${TENANT}-backend:8080
 	reverse_proxy ${TENANT}-chatwoot-rails:3000
 }

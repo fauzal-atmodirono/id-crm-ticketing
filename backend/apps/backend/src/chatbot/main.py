@@ -1388,6 +1388,24 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             )
         )
 
+        # "Reply to dealer & team" (GET/POST /escalation/team-reply/{id}),
+        # same authz pair; the routes 404 while TEAM_REPLY_ENABLED is off.
+        from chatbot.features.chat.team_reply_router import (  # noqa: PLC0415
+            build_team_reply_router,
+        )
+
+        app.include_router(
+            build_team_reply_router(
+                chatwoot_request=chatwoot_client._request,  # type: ignore[arg-type]
+                settings=settings,
+                email_sender=email_sender,
+                pic_store=pic_store,
+                dealer_store=dealer_store,
+                repo=authz_repo,
+                validator=authz_validator,
+            )
+        )
+
     @app.on_event("startup")
     async def _init_authz_db() -> None:
         engine = getattr(app.state, "authz_engine", None)

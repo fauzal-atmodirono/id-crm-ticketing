@@ -23,7 +23,7 @@ ADD_TENANT = REPO / "deploy" / "scripts" / "add-tenant.sh"
 DEFAULT_VHOST = REPO / "deploy" / "caddy" / "tenants" / "default.caddy"
 # How many CRM vhosts (backend matchers) each file carries.
 MATCHERS = {ADD_TENANT: 1, DEFAULT_VHOST: 2}
-WARNING = "/escalation/dialog/* ONLY, never /escalation/*"
+WARNING = "/escalation/dialog/* and /escalation/team-reply/* ONLY, never /escalation/*:"
 
 
 def _matchers(path: Path) -> list[list[str]]:
@@ -41,13 +41,14 @@ def test_every_backend_matcher_routes_the_escalate_dialog(path):
     assert len(matchers) == MATCHERS[path]
     for paths in matchers:
         assert "/escalation/dialog/*" in paths
+        assert "/escalation/team-reply/*" in paths
 
 
 @pytest.mark.parametrize("path", list(MATCHERS), ids=lambda p: p.name)
 def test_no_matcher_exposes_the_rest_of_escalation(path):
     for paths in _matchers(path):
         escalation = [p for p in paths if p.startswith("/escalation")]
-        assert escalation == ["/escalation/dialog/*"], escalation
+        assert escalation == ["/escalation/dialog/*", "/escalation/team-reply/*"], escalation
 
 
 @pytest.mark.parametrize("path", list(MATCHERS), ids=lambda p: p.name)
@@ -58,3 +59,15 @@ def test_the_narrow_route_is_explained_next_to_each_matcher(path):
             comment = "\n".join(lines[max(0, i - 6) : i])
             assert WARNING in comment
             assert "service-to-service" in comment
+
+
+@pytest.mark.parametrize("path", list(MATCHERS), ids=lambda p: p.name)
+def test_forward_reply_is_never_public(path):
+    """The forward route is service-to-service (agent -> backend, x-api-key)."""
+    for paths in _matchers(path):
+        assert not [p for p in paths if p.startswith("/escalation/forward-reply")]
+
+
+@pytest.mark.parametrize("path", list(MATCHERS), ids=lambda p: p.name)
+def test_the_comment_names_forward_reply_as_service_to_service(path):
+    assert "forward-reply" in path.read_text()

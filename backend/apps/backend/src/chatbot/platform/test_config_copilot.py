@@ -5,7 +5,7 @@ from chatbot.platform.config import Settings
 
 def test_copilot_settings_defaults() -> None:
     s = Settings()
-    assert s.copilot_gemini_model == "gemini-2.5-flash"
+    assert s.copilot_gemini_model == "gemini-4-hydrogen"
     assert s.copilot_max_tool_iterations == 5
 
 

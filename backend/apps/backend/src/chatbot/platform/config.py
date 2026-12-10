@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     google_genai_use_vertexai: bool = False
     vertex_project_id: str | None = None
     vertex_location: str = "us-central1"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-4-hydrogen"
     # On a handoff, return the model's own reply alongside the handoff signal
     # (default false: the reply is suppressed and the agent posts the tenant's
     # fixed handoff message). The agent sends this reply to the customer instead
@@ -484,12 +484,16 @@ class Settings(BaseSettings):
 
     # Voice settings
     voice_default_lang: str = "en-US"
-    gemini_tts_model: str = "gemini-2.5-flash-tts"
+    gemini_tts_model: str = "gemini-3.1-flash-tts-preview"
     gemini_tts_voice: str = "Kore"
 
-    # Phone (real-time Gemini Live) settings. Vertex publisher model id — the
-    # AI-Studio name "gemini-live-2.5-flash-preview" is rejected by Vertex (1008).
-    gemini_live_model: str = "gemini-live-2.5-flash-native-audio"
+    # Phone (real-time Gemini Live) settings. Must be a Vertex publisher model
+    # id: an AI-Studio-only name is rejected by Vertex with a 1008 close (that
+    # happened with "gemini-live-2.5-flash-preview"). 2026-12-10: moved off
+    # gemini-live-2.5-flash-native-audio (reported retiring 2026-12-13) to
+    # gemini-3.8-live; gemini-4-live was AI-Studio-only at the time, so not
+    # usable here until Vertex lists it.
+    gemini_live_model: str = "gemini-3.8-live"
     # Barge-in sensitivity for the phone Live session. Gemini's DEFAULT VAD is
     # tuned for clean microphone audio; this bridge only ever carries mu-law
     # 8 kHz telephony, where line noise, a cough or a door closing were enough
@@ -607,7 +611,7 @@ class Settings(BaseSettings):
     # call path. DEPENDS on phone_recording_enabled: with no recording there is
     # nothing to transcribe.
     phone_recording_transcription_enabled: bool = False
-    recording_transcription_model: str = "gemini-2.5-flash"
+    recording_transcription_model: str = "gemini-4-hydrogen"
     # Copy the finished recording and its transcript to a bucket the TENANT
     # owns. Twilio is otherwise the only copy, which puts residency in
     # Twilio's region, makes PHONE_RECORDING_RETENTION_DAYS unenforceable
@@ -837,7 +841,7 @@ class Settings(BaseSettings):
     # gracefully (endpoints return 503) rather than leaving them open.
     proton_backend_key: str = ""
     # Gemini model for summarize/ask; defaults to the same model as the main agent.
-    assist_gemini_model: str = "gemini-2.5-flash"
+    assist_gemini_model: str = "gemini-4-hydrogen"
     # Chatwoot origins allowed to call /assist/* cross-origin. Add each tenant's
     # Chatwoot URL (e.g. http://crm.<IP>.nip.io and proton.crm.<IP>.nip.io).
     assist_cors_origins: list[str] = []
@@ -869,7 +873,7 @@ class Settings(BaseSettings):
 
     # --- Ask Copilot (multi-turn agent) ------------------------------------
     # Model for the copilot tool-calling loop; defaults to the assist model.
-    copilot_gemini_model: str = "gemini-2.5-flash"
+    copilot_gemini_model: str = "gemini-4-hydrogen"
     # Hard cap on tool-call rounds per copilot turn, so a misbehaving model
     # cannot loop forever. Each round is one Gemini call.
     copilot_max_tool_iterations: int = 5

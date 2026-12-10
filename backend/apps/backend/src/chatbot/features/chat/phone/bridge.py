@@ -2043,7 +2043,10 @@ class PhoneBridge:
         if client is None:
             return {}
         try:
-            return await asyncio.wait_for(classify(body, client), timeout=_CLASSIFY_TIMEOUT_SECONDS)
+            return await asyncio.wait_for(
+                classify(body, client, self._settings.gemini_model),
+                timeout=_CLASSIFY_TIMEOUT_SECONDS,
+            )
         except Exception as e:
             _log.error(
                 "phone_transcript_classify_bounded_call_failed",

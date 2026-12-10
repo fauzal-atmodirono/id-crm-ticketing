@@ -44,7 +44,7 @@ class Settings(BaseSettings):
     google_genai_use_vertexai: bool = True
     vertex_project_id: str = ""
     vertex_location: str = "us-central1"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-4-hydrogen"
     agent_mode: str = "suggest"
     # Demo-only. When true, a trailing `[slug]` in a customer message repoints
     # that contact at a different demo persona (app/services/demo_persona.py).

@@ -50,11 +50,11 @@ from chatbot.features.metrics.mapping import CATEGORY_TO_DIVISION
 
 _log = structlog.get_logger(__name__)
 
-# Lightweight, cheap model for a one-shot, best-effort, post-call
-# classification -- not settings-driven, since classify()'s signature is
-# pinned to (transcript, gemini) and there's no per-tenant reason yet to
-# vary it.
-_MODEL = "gemini-2.5-flash"
+# Fallback only. The bridge passes settings.gemini_model, so this one-shot,
+# best-effort post-call classification moves with the tenant's main model
+# instead of silently staying on a hardcoded one when GEMINI_MODEL changes
+# (it was pinned to gemini-2.5-flash until 2026-12-10).
+_MODEL = "gemini-4-hydrogen"
 
 _VALID_CASE_TYPES = frozenset({"Inquiry", "Complaint", "Feedback"})
 _VALID_DIVISIONS = frozenset(CATEGORY_TO_DIVISION.values())
@@ -96,7 +96,7 @@ def _canonical(value: object, valid: frozenset[str]) -> str | None:
     return None
 
 
-async def classify(transcript: str, gemini: Any) -> dict[str, str]:
+async def classify(transcript: str, gemini: Any, model: str = "") -> dict[str, str]:
     """Classify a completed call transcript. Never raises -- any failure
     returns ``{}``. Fields that parse but fail their own vocabulary check
     are dropped individually; the rest of a partially-valid response is
@@ -107,7 +107,7 @@ async def classify(transcript: str, gemini: Any) -> dict[str, str]:
         return {}
     try:
         response = await gemini.aio.models.generate_content(
-            model=_MODEL,
+            model=model or _MODEL,
             contents=_PROMPT_TEMPLATE.format(
                 case_types=", ".join(sorted(_VALID_CASE_TYPES)),
                 divisions=", ".join(sorted(_VALID_DIVISIONS)),

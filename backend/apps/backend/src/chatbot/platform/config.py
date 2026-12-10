@@ -1400,6 +1400,11 @@ class Settings(BaseSettings):
     # Off = no rules exist and no preferences page is mounted, so every agent
     # gets the built-in defaults.
     alert_rules_enabled: bool = False
+    # new_inbound's default channels, comma-separated from sound,desktop,toast
+    # (features/alerts/rules_store.defaults_for). Blank = the built-in
+    # toast-only default. A stored account rule or agent override still wins.
+    # Proton: "sound,desktop,toast" (MOM 10 Dec #10).
+    inbound_alert_default_channels: str = ""
     # Task 4: the hourly channel-volume anomaly detector.
     #
     # Two properties are load-bearing and easy to "simplify" into uselessness.

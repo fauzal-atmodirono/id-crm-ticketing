@@ -206,3 +206,71 @@ async def test_a_store_outage_falls_back_to_the_seeded_defaults():
 
         toast_only = await store.resolve(agent_id=1, event="new_inbound")
         assert toast_only == BUILT_IN_DEFAULTS["new_inbound"]
+
+
+# --- INBOUND_ALERT_DEFAULT_CHANNELS (roadmap Q4, MOM 10 Dec #10) ---------------
+# A tenant's explicit, deploy-time choice of how loudly new customer messages
+# alert. Blank keeps the built-in toast-only default asserted above.
+
+
+def _store_with(channels: str) -> AlertRuleStore:
+    return AlertRuleStore(
+        get_settings().model_copy(update={"inbound_alert_default_channels": channels})
+    )
+
+
+@pytest.mark.asyncio
+async def test_default_channels_from_env():
+    with patch("chatbot.features.alerts.rules_store.firestore.Client", autospec=True) as C:
+        C.return_value = _FakeFirestoreClient()
+        store = _store_with("sound,desktop,toast")
+
+        rule = await store.resolve(agent_id=1, event="new_inbound")
+
+        assert rule.modalities == ("sound", "desktop", "toast")
+        assert rule.scope == "my_inbox"
+        assert rule.enabled is True
+        listed = await store.list_account_rules()
+        assert listed["new_inbound"].modalities == ("sound", "desktop", "toast")
+        # Only new_inbound follows the setting.
+        assert (await store.resolve(agent_id=1, event="sla_warn")).modalities == ("toast",)
+
+
+@pytest.mark.asyncio
+async def test_blank_or_unknown_channels_keep_the_built_in_default():
+    with patch("chatbot.features.alerts.rules_store.firestore.Client", autospec=True) as C:
+        C.return_value = _FakeFirestoreClient()
+        for value in ("", "  ", "loud,beep"):
+            rule = await _store_with(value).resolve(agent_id=1, event="new_inbound")
+            assert rule == BUILT_IN_DEFAULTS["new_inbound"], value
+        rule = await _store_with(" Sound , beep ,toast").resolve(agent_id=1, event="new_inbound")
+        assert rule.modalities == ("sound", "toast")
+
+
+@pytest.mark.asyncio
+async def test_stored_account_rule_and_agent_override_still_win_over_env():
+    with patch("chatbot.features.alerts.rules_store.firestore.Client", autospec=True) as C:
+        C.return_value = _FakeFirestoreClient()
+        store = _store_with("sound,desktop,toast")
+        await store.set_account_rule(
+            AlertRule(event="new_inbound", scope="my_inbox", modalities=("toast",))
+        )
+        assert (await store.resolve(agent_id=1, event="new_inbound")).modalities == ("toast",)
+        await store.set_agent_override(
+            2, AlertRule(event="new_inbound", scope="mine", modalities=("desktop",))
+        )
+        assert (await store.resolve(agent_id=2, event="new_inbound")).modalities == ("desktop",)
+
+
+@pytest.mark.asyncio
+async def test_outage_and_seed_use_the_env_default():
+    with patch("chatbot.features.alerts.rules_store.firestore.Client", autospec=True) as C:
+        C.return_value = _RaisingFirestoreClient()
+        rule = await _store_with("sound,toast").resolve(agent_id=1, event="new_inbound")
+        assert rule.modalities == ("sound", "toast")
+
+        C.return_value = _FakeFirestoreClient()
+        store = _store_with("sound,toast")
+        assert await store.seed() == 6
+        stored = await store.get_account_rule("new_inbound")
+        assert stored is not None and stored.modalities == ("sound", "toast")

@@ -9,6 +9,12 @@ Orchestrates:
 All three are best-effort: a failure in any step logs a warning and does NOT
 propagate — the escalation itself (Chatwoot labels) has already succeeded
 before this is called.
+
+`notify_escalation` is the EM-7 one-PIC/one-dealer fan-out from the label
+path. `notify_targets` is its list-based sibling for the Escalate dialog: same
+recipients, CCs, acknowledgement and audit rows, but for any number of
+departments and dealers, and it returns whether each one was really sent so
+the caller can record who has been told.
 """
 
 from __future__ import annotations
@@ -16,19 +22,29 @@ from __future__ import annotations
 import json
 import textwrap
 from collections.abc import Callable, Coroutine
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import structlog
 
-from chatbot.features.chat.case_state import CHATWOOT_CASE_STATE_ATTR, CaseState
 from chatbot.features.chat import whatsapp_templates
-from chatbot.features.chat.escalation_attachments import AttachmentFetcher
-from chatbot.features.chat.escalation_attachments import collect as collect_attachments
 from chatbot.features.chat.audit_events import (
     EVENT_ESCALATION_NOTIFY,
     mask_recipient,
     record_event,
+)
+from chatbot.features.chat.case_state import CHATWOOT_CASE_STATE_ATTR, CaseState
+from chatbot.features.chat.crm_links import crm_case_link
+from chatbot.features.chat.escalation_attachments import AttachmentFetcher
+from chatbot.features.chat.escalation_attachments import collect as collect_attachments
+from chatbot.features.chat.escalation_email import EscalationContent, render_internal
+from chatbot.features.chat.escalation_targets import (
+    display_name,
+    join_names,
+    keys_for,
+    target_name,
 )
 from chatbot.features.chat.settings_facade import get_effective_value
 
@@ -44,6 +60,9 @@ ESCALATION_FAILED = "failed"
 # could not be sent at all. Its sibling `escalation_bounced_at` is stamped by
 # the agent service when a bounce comes back; the CRM flags either one.
 SEND_FAILED_ATTR = "escalation_send_failed_at"
+
+# The _record_delivery actor kwargs a notify_targets caller may pass in audit_ctx.
+_AUDIT_CTX_KEYS = ("actor_name", "actor_user_id", "sla_status", "actor_source")
 
 # What the SOP asks the recipient of each rung to do. Kept beside the send so
 # a reminder says what a reminder has to say -- "please action this promptly"
@@ -371,6 +390,39 @@ class EscalationNotifier:
             ),
         )
 
+    # The two plain-text bodies below are shared by notify_escalation and the
+    # plain-text mode of notify_targets, so the two paths cannot drift. The
+    # template indentation is load-bearing: dedent() runs after interpolation,
+    # so a multi-line summary leaves every template line indented as written.
+    def _pic_body(self, *, conv_id: str, title: str, body: str, skipped: list[str]) -> str:
+        reference = f"Chatwoot conversation #{conv_id}"
+        email_body = textwrap.dedent(f"""\
+            A case has been escalated to your team.
+
+            Subject  : {title}
+            Reference: {reference}
+
+            --- Summary ---
+            {body}
+
+            Please action this case promptly.
+        """)
+        return self._with_skip_notes(email_body, skipped)
+
+    def _dealer_body(self, *, conv_id: str, title: str, body: str, skipped: list[str]) -> str:
+        email_body = textwrap.dedent(f"""\
+            A case has been escalated and forwarded to your dealership.
+
+            Subject  : {title}
+            Reference: Chatwoot conversation #{conv_id}
+
+            --- Summary ---
+            {body}
+
+            Please action this case promptly.
+        """)
+        return self._with_skip_notes(email_body, skipped)
+
     @staticmethod
     def _with_skip_notes(body: str, skipped: list[str]) -> str:
         """Tell the reader what they did NOT receive.
@@ -393,22 +445,10 @@ class EscalationNotifier:
         skipped: list[str] | None = None,
         recipients: list[str] | None = None,
     ) -> tuple[bool, str]:
-        reference = f"Chatwoot conversation #{conv_id}"
         # CC the department's configured "relevant personnel" (managers / DLs),
         # gated by escalation_cc_pic. Empty list = To-the-PIC only.
         cc = list(pic.cc_emails) if self._settings.escalation_cc_pic else []
-        email_body = textwrap.dedent(f"""\
-            A case has been escalated to your team.
-
-            Subject  : {title}
-            Reference: {reference}
-
-            --- Summary ---
-            {body}
-
-            Please action this case promptly.
-        """)
-        email_body = self._with_skip_notes(email_body, skipped or [])
+        email_body = self._pic_body(conv_id=conv_id, title=title, body=body, skipped=skipped or [])
         try:
             self._email_sender.send(
                 to=list(recipients or [pic.pic_email]),
@@ -684,6 +724,209 @@ class EscalationNotifier:
                     **audit_ctx,
                 )
 
+    async def notify_targets(
+        self,
+        *,
+        content: EscalationContent,
+        departments: list[str],
+        dealers: list[str],
+        ack_transport: str | None,
+        customer_subject: str | None,
+        audit_ctx: dict[str, Any],
+        attach_files: bool = True,
+    ) -> dict[str, bool]:
+        """Email one escalation round to a list of departments and dealers.
+
+        Returns ``{target_key: sent_ok}`` for every distinct department and
+        dealer passed in (``keys_for`` order: departments, then dealers). A
+        leg is ok only when ``send()`` returned True: the caller records ok
+        targets as notified and never mails them again, so a refused send
+        reported as ok would leave someone never told. Choosing who is new,
+        recording them and serialising concurrent rounds is the caller's job.
+
+        Per leg, the same rules as ``notify_escalation``: a department mails
+        its PIC (widened by the on-duty check) and CCs its personnel when
+        ``escalation_cc_pic``, gated by ``escalation_email_enabled``; a dealer
+        mails its group and CCs its personnel when ``escalation_cc_dealer``,
+        never the customer. A target nobody can be mailed at reports False
+        with an audit row saying why. ``ack_transport`` (None = no
+        acknowledgement) acknowledges the customer once, as there. Attachments
+        are collected once for every leg, and not at all when ``attach_files``
+        is False. With ``escalation_html_email_enabled`` each leg is the
+        rendered email; otherwise today's plain-text mail. Never raises.
+        """
+        conv_id = content.conv_id
+        if content.escalated_at is None:
+            content = replace(content, escalated_at=self._now_label())
+        ctx = {k: audit_ctx.get(k) for k in _AUDIT_CTX_KEYS}
+        keys = keys_for(departments, dealers)
+
+        if ack_transport is not None and self._settings.email_escalation_ack_enabled:
+            await self._ack_round(content, ack_transport, customer_subject, ctx)
+
+        attachments: list[tuple[str, bytes, str]] = []
+        skipped: list[str] = []
+        if attach_files:
+            try:
+                attachments, skipped = await self._collect_attachments(conv_id)
+            except Exception as exc:  # collect() is best-effort; belt and braces
+                _log.warning(
+                    "escalation_targets_attachments_failed", conv_id=conv_id, error=str(exc)
+                )
+
+        escalated_to = join_names([display_name(k) for k in keys])
+        crm_link = crm_case_link(self._settings, conv_id)
+        results: dict[str, bool] = {}
+        for key in keys:
+            leg = "dealer" if key.startswith("dealer:") else "pic"
+            to: list[str] = []
+            try:
+                to, cc, error = await self._target_route(key, content)
+                ok = False
+                if to:
+                    ok, error = self._send_strict(
+                        "escalation_target_send_failed",
+                        conv_id,
+                        to=to,
+                        cc=cc,
+                        attachments=list(attachments),
+                        reply_to=self._reply_to_for(conv_id),
+                        **self._target_mail(
+                            key, content, escalated_to, crm_link, attachments, skipped
+                        ),
+                    )
+            except Exception as exc:  # a dead store costs this leg, not the round
+                _log.warning(
+                    "escalation_target_failed", conv_id=conv_id, target=key, error=str(exc)
+                )
+                ok, error = False, str(exc)
+            await self._record_delivery(
+                conv_id, leg=leg, recipients=to, transport="email", ok=ok, error=error, **ctx
+            )
+            results[key] = ok
+        return results
+
+    def _now_label(self) -> str:
+        """Now as the email shows it, "10 Dec 2026, 09:12", tenant-local."""
+        name = getattr(self._settings, "reporting_timezone", "UTC") or "UTC"
+        try:
+            tz = ZoneInfo(name)
+        except Exception:
+            tz = ZoneInfo("UTC")
+        now = datetime.now(tz)
+        return f"{now.day} {now:%b %Y, %H:%M}"
+
+    async def _ack_round(
+        self,
+        content: EscalationContent,
+        ack_transport: str,
+        customer_subject: str | None,
+        ctx: dict[str, Any],
+    ) -> None:
+        """notify_escalation's acknowledgement for one round. The mail ack is
+        sent through _send_strict, not _send_customer_ack, so its audit row
+        carries send()'s real verdict; subject and body are the same."""
+        conv_id = content.conv_id
+        if ack_transport == "conversation":
+            await self._send_chat_ack(conv_id, title=content.title)
+            return
+        if ack_transport != "email" or not content.customer_email:
+            return
+        ok, error = self._send_strict(
+            "escalation_customer_ack_failed",
+            conv_id,
+            to=[content.customer_email],
+            cc=[],
+            subject=customer_subject or f"Update on your case: {content.title}",
+            body=await self._resolve_ack_template(),
+            attachments=[],
+            reply_to=self._reply_to_for(conv_id),
+            in_reply_to=content.customer_in_reply_to,
+        )
+        await self._record_delivery(
+            conv_id,
+            leg="customer_ack",
+            recipients=[content.customer_email],
+            transport="email",
+            ok=ok,
+            error=error,
+            **ctx,
+        )
+
+    async def _target_route(
+        self, key: str, content: EscalationContent
+    ) -> tuple[list[str], list[str], str]:
+        """``(to, cc, reason)`` for one target key; ``reason`` says why nobody
+        can be mailed, and ``to`` is then empty."""
+        kind, _, slug = key.partition(":")
+        if kind == "dealer":
+            to, cc = await self._dealer_route(
+                slug, conv_id=content.conv_id, customer_email=content.customer_email
+            )
+            return to, cc, "" if to else "no dealer email configured"
+        if not self._settings.escalation_email_enabled:
+            return [], [], "PIC escalation email is switched off"
+        pic = await self._resolve_pic(slug)
+        if pic is None:
+            return [], [], f"no PIC configured for department {slug}"
+        to = await self._pic_recipients(pic, slug)
+        cc = list(pic.cc_emails) if self._settings.escalation_cc_pic else []
+        return to, cc, "" if to else "the PIC has no email address"
+
+    def _target_mail(
+        self,
+        key: str,
+        content: EscalationContent,
+        escalated_to: str,
+        crm_link: str | None,
+        attachments: list[tuple[str, bytes, str]],
+        skipped: list[str],
+    ) -> dict[str, Any]:
+        """Subject, body and (flag on) html of one leg."""
+        conv_id = content.conv_id
+        if getattr(self._settings, "escalation_html_email_enabled", False):
+            rendered = render_internal(
+                content,
+                target_label=target_name(key),
+                escalated_to=escalated_to,
+                crm_link=crm_link,
+                attachment_names=[a[0] for a in attachments],
+                skipped=skipped,
+            )
+            return {"subject": rendered.subject, "body": rendered.text, "html": rendered.html}
+        # Today's mail: the summary is the transcript as the agent service
+        # builds it ("Sender: text" lines), led by the agent's own message.
+        summary = "\n".join(f"{t.sender}: {t.text}" for t in content.transcript) or (
+            f"Conversation #{conv_id} was escalated by an agent."
+        )
+        if content.agent_message:
+            who = content.agent_name or "the agent"
+            summary = f"Message from {who}: {content.agent_message}\n\n{summary}"
+        dealer = key.startswith("dealer:")
+        prefix = "[Escalation - Dealer Forward]" if dealer else "[Escalation]"
+        build = self._dealer_body if dealer else self._pic_body
+        return {
+            "subject": f"{prefix} {self._case_tag(conv_id)}{content.title}",
+            "body": build(conv_id=conv_id, title=content.title, body=summary, skipped=skipped),
+        }
+
+    def _send_strict(self, event: str, conv_id: str, **mail: Any) -> tuple[bool, str]:
+        """One notify_targets send: ok only when send() returned True.
+
+        The legacy helpers count "did not raise" as delivered, but send()
+        returns False without raising when there is no SMTP host, every
+        recipient is blocked or the server refuses. Here that is a failure.
+        """
+        try:
+            accepted = self._email_sender.send(**mail)
+        except Exception as exc:
+            _log.warning(event, conv_id=conv_id, error=str(exc))
+            return False, str(exc)
+        if accepted is True:
+            return True, ""
+        _log.warning(event, conv_id=conv_id, error="not accepted")
+        return False, "the mail server did not accept the message"
+
     async def _resolve_ack_template(self) -> str:
         """Operator-edited template from the tenant store, else the env
         default -- mirrors assist/router.py's `_resolve_model` pattern.
@@ -759,12 +1002,11 @@ class EscalationNotifier:
         except Exception as exc:
             _log.warning("escalation_chat_ack_failed", conv_id=conv_id, error=str(exc))
 
-    async def _send_dealer_forward(
-        self, dealer_slug: str, *, conv_id: str, title: str, body: str,
-        customer_email: str | None = None,
-        attachments: list | None = None,
-        skipped: list[str] | None = None,
-    ) -> tuple[bool, str, list[str]]:
+    async def _dealer_route(
+        self, dealer_slug: str, *, conv_id: str, customer_email: str | None
+    ) -> tuple[list[str], list[str]]:
+        """(To, CC) of a dealer forward; ``([], [])`` when the dealer has no
+        address. Store record first, then the env map."""
         emails: list[str] = []
         cc: list[str] = []
         if self._dealer_store is not None:
@@ -779,20 +1021,7 @@ class EscalationNotifier:
         if not emails:
             emails = list(self._dealer_email_map.get(dealer_slug.lower()) or [])
         if not emails:
-            _log.info("escalation_dealer_unmapped", dealer=dealer_slug)
-            return False, "no dealer email configured", []
-        email_body = textwrap.dedent(f"""\
-            A case has been escalated and forwarded to your dealership.
-
-            Subject  : {title}
-            Reference: Chatwoot conversation #{conv_id}
-
-            --- Summary ---
-            {body}
-
-            Please action this case promptly.
-        """)
-        email_body = self._with_skip_notes(email_body, skipped or [])
+            return [], []
         # This mail carries the full transcript. If the dealer's CC list happens
         # to hold the customer's own address, that transcript would go straight
         # back to them -- drop it rather than trust the routing config.
@@ -806,6 +1035,23 @@ class EscalationNotifier:
                     conv_id=conv_id,
                 )
             cc = kept
+        return emails, cc
+
+    async def _send_dealer_forward(
+        self, dealer_slug: str, *, conv_id: str, title: str, body: str,
+        customer_email: str | None = None,
+        attachments: list | None = None,
+        skipped: list[str] | None = None,
+    ) -> tuple[bool, str, list[str]]:
+        emails, cc = await self._dealer_route(
+            dealer_slug, conv_id=conv_id, customer_email=customer_email
+        )
+        if not emails:
+            _log.info("escalation_dealer_unmapped", dealer=dealer_slug)
+            return False, "no dealer email configured", []
+        email_body = self._dealer_body(
+            conv_id=conv_id, title=title, body=body, skipped=skipped or []
+        )
 
         try:
             self._email_sender.send(

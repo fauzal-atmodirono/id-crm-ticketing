@@ -629,6 +629,26 @@ def run_sla_scan_job(
 _DEPT_LABEL_PREFIX = "dept_"
 
 
+def _alert_email(
+    settings: Settings, ticket_id: str, subject: str, remark: str
+) -> tuple[str, str]:
+    """(subject, body) for an SLA or tier-2 alert email.
+
+    With ``sla_alert_case_link_enabled`` on, the subject leads with
+    ``[CASE-n]`` (the token the agent's escalation-reply linker matches, so a
+    reply lands on the case) and the body gains the public CRM link when
+    ``crm_public_url`` is set (MOM 10 Dec #16). Off: today's text exactly.
+    """
+    body = f"{remark}\n\nReference: Chatwoot conversation #{ticket_id}"
+    # getattr: tier-2 callers and tests pass narrow settings stubs.
+    if not getattr(settings, "sla_alert_case_link_enabled", False):
+        return subject, body
+    link = whatsapp_templates.crm_case_link(settings, ticket_id)
+    if link and link != "-":
+        body += f"\nOpen case #{ticket_id} in the CRM: {link}"
+    return f"[CASE-{ticket_id}] {subject}", body
+
+
 def _build_pic_alert(
     settings: Settings,
     twilio_adapter: TwilioChannelAdapter | None,
@@ -708,11 +728,14 @@ def _build_pic_alert(
                     # (escalation_notifier.py) -- one setting governs whether
                     # the "relevant personnel" CC group is used anywhere.
                     cc = list(pic.cc_emails or []) if settings.escalation_cc_pic else []
+                    subject, body = _alert_email(
+                        settings, ticket_id, f"[SLA] {to_state} on case {ticket_id}", remark
+                    )
                     email_sender.send(
                         to=[pic.pic_email],
                         cc=cc,
-                        subject=f"[SLA] {to_state} on case {ticket_id}",
-                        body=f"{remark}\n\nReference: Chatwoot conversation #{ticket_id}",
+                        subject=subject,
+                        body=body,
                         attachments=[],
                     )
                 except Exception as e:
@@ -804,11 +827,17 @@ def _build_level2_alert(
             if manager:
                 try:
                     assert email_sender is not None  # want_manager implies this
+                    subject, body = _alert_email(
+                        settings,
+                        ticket_id,
+                        f"[TIER-2] Unanswered escalation on case {ticket_id}",
+                        remark,
+                    )
                     email_sender.send(
                         to=[manager],
                         cc=[],
-                        subject=f"[TIER-2] Unanswered escalation on case {ticket_id}",
-                        body=f"{remark}\n\nReference: Chatwoot conversation #{ticket_id}",
+                        subject=subject,
+                        body=body,
                         attachments=[],
                     )
                 except Exception as exc:

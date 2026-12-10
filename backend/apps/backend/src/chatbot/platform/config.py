@@ -124,6 +124,10 @@ class Settings(BaseSettings):
     # (WhatsApp-only, or nothing if sla_pic_whatsapp is also empty).
     sla_alert_email_enabled: bool = False
     sla_alert_note_enabled: bool = False
+    # SLA and tier-2 alert emails lead the subject with [CASE-n] (so a reply
+    # links to the case) and add the CRM link when crm_public_url is set
+    # (MOM 10 Dec #16). Default False = today's subject and body exactly.
+    sla_alert_case_link_enabled: bool = False
 
     # --- Task Timers & Agent Reminders (Phase 6) ---
     # How many minutes before SLA breach the My-Tasks app shows a warning colour

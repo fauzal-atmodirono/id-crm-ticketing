@@ -620,6 +620,10 @@ class Settings(BaseSettings):
     # nothing to transcribe.
     phone_recording_transcription_enabled: bool = False
     recording_transcription_model: str = "gemini-4-hydrogen"
+    # Auto-translate post-call transcripts into this language code (e.g. "en"
+    # for Proton, MOM 10 Dec #31) as a second private note when the transcript
+    # is in another language. Blank = disabled (no second note).
+    phone_transcript_translate_to: str = ""
     # Copy the finished recording and its transcript to a bucket the TENANT
     # owns. Twilio is otherwise the only copy, which puts residency in
     # Twilio's region, makes PHONE_RECORDING_RETENTION_DAYS unenforceable

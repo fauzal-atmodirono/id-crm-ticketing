@@ -269,3 +269,150 @@ async def test_redelivery_after_delete_leaves_archive_untouched(settings):
         assert await process_recording(no_transcript, AsyncMock(), "42", _URL, "CA1", recording_sid=_RE) is False
     up.assert_not_called()
     remove.assert_not_awaited()
+
+
+# --- P2: post-call transcript auto-translation (MOM 10 Dec #31) --------------
+
+
+async def test_translation_note_posted_when_language_differs(settings):
+    s = settings.model_copy(
+        update={
+            "phone_recording_transcription_enabled": True,
+            "phone_recording_archive_enabled": False,
+            "phone_transcript_translate_to": "en",
+        }
+    )
+    log_port = AsyncMock()
+    translate = AsyncMock(
+        return_value={
+            "detected_source_language": "ms",
+            "translation": "CUSTOMER: My car has an engine warning light.\nAGENT: Let me check.",
+        }
+    )
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio")), patch(
+        f"{_T}._transcribe_sync",
+        return_value="CUSTOMER: Lampu enjin kereta saya menyala.\nAGENT: Baik saya semak.",
+    ), patch(
+        "chatbot.platform.metered_genai.build_metered_genai_client", return_value=object()
+    ), patch("chatbot.features.assist.translate_router.translate_text", new=translate):
+        assert await process_recording(s, log_port, "42", _URL, "CA1") is True
+
+    assert log_port.append_conversation_comment.await_count == 2
+    first_note = log_port.append_conversation_comment.await_args_list[0].args[1]
+    second_note = log_port.append_conversation_comment.await_args_list[1].args[1]
+    assert "Lampu enjin" in first_note
+    assert second_note.startswith("[Translation ms \u2192 en]\n\n")
+    assert "CUSTOMER: My car has an engine warning light." in second_note
+    assert "AGENT: Let me check." in second_note
+
+
+async def test_translation_skipped_when_already_in_target_language(settings):
+    s = settings.model_copy(
+        update={
+            "phone_recording_transcription_enabled": True,
+            "phone_recording_archive_enabled": False,
+            "phone_transcript_translate_to": "en",
+        }
+    )
+    log_port = AsyncMock()
+    translate = AsyncMock(
+        return_value={
+            "detected_source_language": "en",
+            "translation": "CUSTOMER: Hello\nAGENT: Hi",
+        }
+    )
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio")), patch(
+        f"{_T}._transcribe_sync", return_value="CUSTOMER: Hello\nAGENT: Hi"
+    ), patch(
+        "chatbot.platform.metered_genai.build_metered_genai_client", return_value=object()
+    ), patch("chatbot.features.assist.translate_router.translate_text", new=translate):
+        assert await process_recording(s, log_port, "42", _URL, "CA1") is True
+
+    assert log_port.append_conversation_comment.await_count == 1
+
+
+async def test_long_transcript_chunked(settings):
+    s = settings.model_copy(
+        update={
+            "phone_recording_transcription_enabled": True,
+            "phone_recording_archive_enabled": False,
+            "phone_transcript_translate_to": "en",
+        }
+    )
+    # 13,000+ chars across multiple turns -> 3 chunks at 6,000 chars.
+    turns = [f"CUSTOMER: Kereta saya bermasalah baris {i} " + ("x" * 180) for i in range(65)]
+    long_text = "\n".join(turns)
+    log_port = AsyncMock()
+    seen_chunks: list[str] = []
+
+    async def _fake_translate(_client, _model, chunk, _target):
+        seen_chunks.append(chunk)
+        return {"detected_source_language": "ms", "translation": chunk.replace("Kereta", "Car")}
+
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio")), patch(
+        f"{_T}._transcribe_sync", return_value=long_text
+    ), patch(
+        "chatbot.platform.metered_genai.build_metered_genai_client", return_value=object()
+    ), patch("chatbot.features.assist.translate_router.translate_text", side_effect=_fake_translate):
+        await process_recording(s, log_port, "42", _URL, "CA1")
+
+    assert len(seen_chunks) >= 3
+    assert all(len(c) <= 6000 for c in seen_chunks)
+    second_note = log_port.append_conversation_comment.await_args_list[1].args[1]
+    assert second_note.startswith("[Translation ms \u2192 en]\n\n")
+    assert "baris 0" in second_note and "baris 64" in second_note
+
+
+async def test_labels_preserved(settings):
+    """Even when the model localises or lowercases speaker prefixes, the posted
+    note keeps CUSTOMER: and AGENT: verbatim."""
+    s = settings.model_copy(
+        update={
+            "phone_recording_transcription_enabled": True,
+            "phone_recording_archive_enabled": False,
+            "phone_transcript_translate_to": "en",
+        }
+    )
+    log_port = AsyncMock()
+    translate = AsyncMock(
+        return_value={
+            "detected_source_language": "ms",
+            "translation": "Pelanggan: Engine light is on.\nEjen: We will book a slot.",
+        }
+    )
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio")), patch(
+        f"{_T}._transcribe_sync",
+        return_value="CUSTOMER: Lampu enjin menyala.\nAGENT: Kami akan tempah slot.",
+    ), patch(
+        "chatbot.platform.metered_genai.build_metered_genai_client", return_value=object()
+    ), patch("chatbot.features.assist.translate_router.translate_text", new=translate):
+        await process_recording(s, log_port, "42", _URL, "CA1")
+
+    second_note = log_port.append_conversation_comment.await_args_list[1].args[1]
+    lines = second_note.splitlines()[2:]
+    assert lines == [
+        "CUSTOMER: Engine light is on.",
+        "AGENT: We will book a slot.",
+    ]
+
+
+async def test_translation_failure_keeps_transcript_note(settings):
+    s = settings.model_copy(
+        update={
+            "phone_recording_transcription_enabled": True,
+            "phone_recording_archive_enabled": False,
+            "phone_transcript_translate_to": "en",
+        }
+    )
+    log_port = AsyncMock()
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio")), patch(
+        f"{_T}._transcribe_sync", return_value="CUSTOMER: Salam"
+    ), patch(
+        "chatbot.platform.metered_genai.build_metered_genai_client", return_value=object()
+    ), patch(
+        "chatbot.features.assist.translate_router.translate_text",
+        side_effect=RuntimeError("gemini timeout"),
+    ):
+        assert await process_recording(s, log_port, "42", _URL, "CA1") is True
+
+    assert log_port.append_conversation_comment.await_count == 1

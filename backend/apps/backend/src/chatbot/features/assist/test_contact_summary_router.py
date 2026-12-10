@@ -189,7 +189,7 @@ async def test_scope_applied(tmp_path, respx_mock):
         return_value=httpx.Response(200, json={"id": 4})
     )
     chatwoot = AsyncMock()
-    chatwoot.get_conversation.return_value = {"id": 40, "meta": {"sender": {"id": 80}}}
+    chatwoot.get_conversation.return_value = {"id": 40, "inbox_id": 1, "meta": {"sender": {"id": 80}}}
     chatwoot.list_contact_conversations.return_value = [
         {"id": 40, "inbox_id": 1},
         {"id": 41, "status": "open", "inbox_id": 1, "last_activity_at": 100},

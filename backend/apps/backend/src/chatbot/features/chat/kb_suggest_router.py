@@ -34,6 +34,11 @@ def build_kb_suggest_router(
     embedder: Embedder | None = None,
 ) -> APIRouter:
     router = APIRouter(tags=["kb"])
+    # Agent drafts ride in ?q= -- keep them out of the uvicorn access log, with
+    # the same filter Customer 360 uses (imported lazily: that module is heavy).
+    from chatbot.features.chat.customer360_router import install_customer360_access_log_redaction
+
+    install_customer360_access_log_redaction()
 
     async def _live_faq_suggestions(query: str, limit: int) -> list[dict[str, Any]]:
         """Semantic live-FAQ hits, or [] if the store/embedder is unavailable."""
@@ -49,7 +54,7 @@ def build_kb_suggest_router(
             # second retrieval path), so raw is all there is here.
             hits = await live_faq_store.search(query_embedding, limit, query_text=query)
         except Exception as e:
-            _log.error("live_faq_suggest_failed", query=query, error=str(e))
+            _log.error("live_faq_suggest_failed", query_length=len(query), error=str(e))
             return []
         return [
             {

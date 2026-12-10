@@ -237,6 +237,12 @@ class Settings(BaseSettings):
     # Sidebar AI customer summary & latest cases (roadmap M2, MOM 10 Dec #7, #8):
     # GET /assist/contact-summary?conversation_id=. Default False = 404 (card hides).
     contact_summary_enabled: bool = False
+    # FAQ suggestions while the agent types (fork patch 0118, MOM 10 Dec #37).
+    # Each typing pause costs one embedding call plus one Vertex search, so it
+    # has its own flag instead of riding on faq_suggestion_popup_enabled.
+    # Exposed to the SPA as the switchboard feature `faq_typing_suggestions`,
+    # which is listed only while this is true. Default False = byte-identical.
+    faq_typing_suggestions_enabled: bool = False
     # Which environment this deployment is. Its ONLY consumer is the mock-DMS
     # sandbox guard: `main.py` passes it to `MockDmsClient(environment=...)`,
     # which refuses to construct unless it is one of "sandbox", "test" or

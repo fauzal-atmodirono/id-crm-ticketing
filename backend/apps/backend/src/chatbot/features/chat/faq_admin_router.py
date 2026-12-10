@@ -171,7 +171,13 @@ def build_faq_admin_router(
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, str]:
         _authorize(x_api_key)
-        fields = payload.model_dump(exclude_unset=True)
+        # exclude_none: an explicit null for question/answer/keywords/tags/
+        # active must not reach the store (it would write None or embed the
+        # string "None"). valid_until is the one field where null is meaningful
+        # -- it clears the expiry -- so it is added back when the caller sent it.
+        fields = payload.model_dump(exclude_none=True)
+        if "valid_until" in payload.model_fields_set:
+            fields["valid_until"] = payload.valid_until
         await _require_store().update(entry_id, fields)
         return {"id": entry_id, "status": "ok"}
 

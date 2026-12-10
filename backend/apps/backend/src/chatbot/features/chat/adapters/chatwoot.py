@@ -744,6 +744,16 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         payload = (res or {}).get("payload") if isinstance(res, dict) else None
         return [c for c in (payload or []) if isinstance(c, dict)]
 
+    async def get_contact(self, contact_id: int) -> dict[str, Any] | None:
+        """GET one contact (Customer 360 pick-list selection); None on any
+        failure or absence. Chatwoot wraps the record in ``payload``."""
+        res = await self._request("GET", f"/contacts/{int(contact_id)}", None)
+        if not isinstance(res, dict):
+            return None
+        payload = res.get("payload")
+        contact = payload if isinstance(payload, dict) else res
+        return contact if contact.get("id") is not None else None
+
     async def list_contact_conversations(self, contact_id: int) -> list[dict[str, Any]]:
         """Return ALL conversations (any status, any inbox) for a contact.
 

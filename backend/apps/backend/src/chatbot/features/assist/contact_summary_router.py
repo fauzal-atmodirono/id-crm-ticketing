@@ -9,12 +9,21 @@ GET /assist/contact-summary?conversation_id=<id>
   gemini-4-hydrogen) only for the rest.
 - Cached per (contact_id, scope_key, newest_message_id) so re-opening the same
   conversation makes no second model call.
-- Returns "No earlier cases" with zero model calls for a new customer.
+- Returns "No earlier cases" with zero model calls for a new customer, and for
+  a current conversation outside the caller's data scope (same response, no
+  transcript fetch, no model call -- indistinguishable on purpose).
+- A failed, empty or timed-out model call is NOT cached and reads "Summary
+  unavailable" (plus the latest cases): never raw transcript lines, and the next
+  open retries the model. `ai_generated` tells the card to label real summaries.
+- Contact conversations are read with the backend's admin token, so only the
+  backend data scope narrows them (not Chatwoot's own inbox membership); see
+  docs/runbooks/proton-workspace-ai-deploy.md for the condition this implies.
 - Also returns up to 5 latest earlier cases (id, status, category, date, link).
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Any
@@ -37,6 +46,11 @@ _log = structlog.get_logger(__name__)
 _CACHE_MAX_ENTRIES = 512
 _MAX_SUMMARY_CASES = 3
 _MAX_LATEST_CASES = 5
+# Budget for the one Gemini call. A slow model must not hold the sidebar; on
+# timeout the request behaves exactly like a model failure.
+_MODEL_BUDGET_SECONDS = 20.0
+_NO_EARLIER = "No earlier cases"
+_UNAVAILABLE = "Summary unavailable"
 
 _SUMMARY_PROMPT = (
     "You are summarising a customer's recent support history for a Proton customer "
@@ -117,6 +131,10 @@ def _case_row(conv: dict[str, Any], settings: Any) -> dict[str, Any]:
     }
 
 
+def _empty_response() -> dict[str, Any]:
+    return {"summary": _NO_EARLIER, "latest_cases": [], "ai_generated": False}
+
+
 def build_contact_summary_router(
     *,
     chatwoot: Any,
@@ -144,10 +162,13 @@ def build_contact_summary_router(
             return ""
         prompt = "\n\n".join(case_blocks)
         try:
-            res = await genai_client.aio.models.generate_content(
-                model=settings.assist_gemini_model,
-                contents=prompt,
-                config={"system_instruction": _SUMMARY_PROMPT},
+            res = await asyncio.wait_for(
+                genai_client.aio.models.generate_content(
+                    model=settings.assist_gemini_model,
+                    contents=prompt,
+                    config={"system_instruction": _SUMMARY_PROMPT},
+                ),
+                timeout=_MODEL_BUDGET_SECONDS,
             )
             return (getattr(res, "text", None) or "").strip()
         except Exception as exc:
@@ -156,17 +177,21 @@ def build_contact_summary_router(
 
     @router.get("/contact-summary", dependencies=[Depends(_check_enabled), Depends(view_cases)])
     async def contact_summary(
-        conversation_id: str = Query(min_length=1),
+        conversation_id: str = Query(pattern=r"^\d{1,12}$"),
         scope: Scope = Depends(data_scope),
         pii: PiiPolicy = Depends(pii_policy),
     ) -> dict[str, Any]:
         if scope.deny_all:
-            return {"summary": "No earlier cases", "latest_cases": [], "cached": False}
+            return {**_empty_response(), "cached": False}
 
         conv = await chatwoot.get_conversation(conversation_id)
+        # The CURRENT conversation must be inside the caller's scope too, as in
+        # the sibling /dms endpoint (R59); out of scope reads as a new customer.
+        if not isinstance(conv, dict) or not apply_scope([conv], scope, conversation_dimensions):
+            return {**_empty_response(), "cached": False}
         contact_id = _extract_contact_id(conv)
         if contact_id is None:
-            return {"summary": "No earlier cases", "latest_cases": [], "cached": False}
+            return {**_empty_response(), "cached": False}
 
         all_convs = await chatwoot.list_contact_conversations(contact_id)
         scoped = apply_scope(all_convs or [], scope, conversation_dimensions)
@@ -174,7 +199,7 @@ def build_contact_summary_router(
         earlier.sort(key=_activity_ts, reverse=True)
 
         if not earlier:
-            return pii.apply({"summary": "No earlier cases", "latest_cases": [], "cached": False})
+            return pii.apply({**_empty_response(), "cached": False})
 
         last_three = earlier[:_MAX_SUMMARY_CASES]
         latest_cases = [_case_row(c, settings) for c in earlier[:_MAX_LATEST_CASES]]
@@ -194,13 +219,13 @@ def build_contact_summary_router(
             except Exception as exc:
                 _log.warning("contact_summary_stored_lookup_failed", error_type=type(exc).__name__)
 
-        missing_blocks: list[str] = []
-        stored_lines: list[str] = []
-        for c in last_three:
+        stored_lines = [
+            f"Case #{c['id']}: {stored[str(c['id'])]}" for c in last_three if str(c["id"]) in stored
+        ]
+        unsummarised = [c for c in last_three if str(c["id"]) not in stored]
+
+        async def _block(c: dict[str, Any]) -> str:
             cid = str(c["id"])
-            if cid in stored:
-                stored_lines.append(f"Case #{cid}: {stored[cid]}")
-                continue
             lines: list[str] = []
             if transcript_port is not None:
                 try:
@@ -208,27 +233,35 @@ def build_contact_summary_router(
                 except Exception:
                     lines = []
             if lines:
-                missing_blocks.append(f"Case #{cid} ({c.get('status') or 'open'}):\n" + "\n".join(lines[-10:]))
-            else:
-                cat = (c.get("custom_attributes") or {}).get("case_category") or "general"
-                missing_blocks.append(f"Case #{cid} ({c.get('status') or 'open'}, {cat})")
+                return f"Case #{cid} ({c.get('status') or 'open'}):\n" + "\n".join(lines[-10:])
+            cat = (c.get("custom_attributes") or {}).get("case_category") or "general"
+            return f"Case #{cid} ({c.get('status') or 'open'}, {cat})"
 
-        summary_parts: list[str] = []
-        if stored_lines:
-            summary_parts.extend(stored_lines)
+        # Independent reads: gather instead of one round trip per case.
+        missing_blocks = list(await asyncio.gather(*(_block(c) for c in unsummarised)))
+
+        summary_parts = list(stored_lines)
         if missing_blocks:
             ai_text = await _summarize_with_model(missing_blocks)
-            if ai_text:
-                summary_parts.append(ai_text)
-            elif not summary_parts:
-                summary_parts.append(" · ".join(missing_blocks))
+            if not ai_text:
+                # Never cached (a transient model error must not pin the card)
+                # and never a raw transcript dump.
+                return pii.apply(
+                    {
+                        "summary": _UNAVAILABLE,
+                        "latest_cases": latest_cases,
+                        "cached": False,
+                        "ai_generated": False,
+                    }
+                )
+            summary_parts.append(ai_text)
 
-        summary_text = "\n".join(summary_parts) if summary_parts else "No earlier cases"
-        entry = {"summary": summary_text}
+        summary_text = "\n".join(summary_parts) if summary_parts else _NO_EARLIER
+        entry = {"summary": summary_text, "ai_generated": bool(summary_parts)}
         cache[key] = entry
         if len(cache) > _CACHE_MAX_ENTRIES:
             cache.popitem(last=False)
 
-        return pii.apply({"summary": summary_text, "latest_cases": latest_cases, "cached": False})
+        return pii.apply({**entry, "latest_cases": latest_cases, "cached": False})
 
     return router

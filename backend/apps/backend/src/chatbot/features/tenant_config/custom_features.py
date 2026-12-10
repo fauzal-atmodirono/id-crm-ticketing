@@ -70,6 +70,7 @@ CUSTOM_FEATURE_REGISTRY: dict[str, CustomFeature] = {
         _f("ai_assist", "AI reply suggestions", "AI", None),
         _f("copilot", "Ask Copilot panel", "AI", None),
         _f("faq_suggestion_popup", "FAQ suggestion strip", "AI", None),
+        _f("faq_typing_suggestions", "FAQ suggestions while typing", "AI", None),
         _f("translate", "Message translation", "AI", "translation.use"),
         _f("knowledge", "Knowledge Base console", "Knowledge", "knowledge.edit"),
         _f("reports_departments", "Departments report", "Reports", None),
@@ -124,11 +125,35 @@ BEHAVIOR_FLAGS: dict[str, str] = {
 }
 
 
-def enabled_features(stored: dict[str, bool]) -> list[str]:
+# Surfaces that also need an env flag. The switchboard toggle alone is not
+# enough: each typing pause of an agent costs an embedding call plus a Vertex
+# search, so the cost-bearing behaviour has a deploy-level kill switch that
+# works without Firestore access. Flag off = never listed, even if toggled on.
+ENV_GATED_FEATURES: dict[str, str] = {
+    "faq_typing_suggestions": "faq_typing_suggestions_enabled",
+}
+
+
+def feature_live(key: str, stored: dict[str, bool], settings: Settings) -> bool:
+    """Is `key` on for this tenant: toggled in the store AND, where the
+    feature has one, its env flag on."""
+    if not stored.get(key, False):
+        return False
+    attr = ENV_GATED_FEATURES.get(key)
+    return attr is None or bool(getattr(settings, attr, False))
+
+
+def enabled_features(stored: dict[str, bool], settings: Settings | None = None) -> list[str]:
     """Registered keys that the store says are on. Unknown keys are ignored
     rather than raising -- a key left behind by a retired feature must not be
     able to 500 every page load in the tenant that still has it stored."""
-    return sorted(k for k, v in stored.items() if v and k in CUSTOM_FEATURE_REGISTRY)
+    return sorted(
+        k
+        for k, v in stored.items()
+        if v
+        and k in CUSTOM_FEATURE_REGISTRY
+        and (settings is None or feature_live(k, stored, settings))
+    )
 
 
 class CustomFeatureStore:

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from chatbot.platform.config import Settings
 
 _log = structlog.get_logger(__name__)
+_BAD_VALID_UNTIL_LOGGED: set[str] = set()
 
 # Cosine scores below this are treated as "not a real semantic match" and
 # dropped, so a query with no relevant FAQ returns nothing rather than noise.
@@ -316,6 +317,16 @@ class FirestoreLiveFaqStore:
 
     @staticmethod
     def _to_entry(doc_id: str, data: dict[str, Any]) -> LiveFaqEntry:
+        # One hand-edited bad date must not raise out of list_active/list_all
+        # (which swallow it and return []), hiding every FAQ. Per document:
+        # log once, treat as "no expiry".
+        try:
+            valid_until = _parse_valid_until(data.get("valid_until"))
+        except (ValueError, TypeError):
+            if doc_id not in _BAD_VALID_UNTIL_LOGGED:
+                _BAD_VALID_UNTIL_LOGGED.add(doc_id)
+                _log.warning("live_faq_bad_valid_until", entry_id=doc_id)
+            valid_until = None
         return LiveFaqEntry(
             id=doc_id,
             question=str(data.get("question", "")),
@@ -325,7 +336,7 @@ class FirestoreLiveFaqStore:
             embedding=[float(v) for v in (data.get("embedding") or [])],
             active=bool(data.get("active", True)),
             updated_at=str(data.get("updated_at", "")),
-            valid_until=_parse_valid_until(data.get("valid_until")),
+            valid_until=valid_until,
         )
 
     async def create(self, entry: LiveFaqEntry) -> str:

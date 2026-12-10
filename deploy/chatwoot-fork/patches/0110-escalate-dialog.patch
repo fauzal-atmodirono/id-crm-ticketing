@@ -17,6 +17,12 @@ it off the header is today's plus one 404 probe per conversation opened.
 Answers that arrive after the agent has moved on are dropped (each load is
 numbered), and a refresh that fails keeps the last good state.
 
+The CRM vhost must route /escalation/dialog/* (and only that, not the
+service-to-service rest of /escalation/*) to the backend: see the
+@proton_backend matcher in deploy/scripts/add-tenant.sh. Misrouted, the GET
+gets Chatwoot's HTML 404 and the button stays hidden; warnIfMisrouted then
+says so once in the browser console (status only, no body or headers).
+
 The dialog (components-next/dialog/Dialog.vue):
 - "Escalate case #335", or "Add people to case #335" once anyone was
   notified; subtitle customer · vehicle · channel.
@@ -51,17 +57,17 @@ under its per-conversation lock. Strings live in the components, as in the
 fork's other Proton components (no i18n changes). No v-html.
 
 Files: api/protonEscalation.js (new; fetchEscalationDialog,
-submitEscalation, through protonAdmin's adminRequest so the Chatwoot
-session reaches the backend), components-next/escalation/
+submitEscalation and warnIfMisrouted, through protonAdmin's adminRequest
+so the Chatwoot session reaches the backend), components-next/escalation/
 ProtonEscalateButton.vue and ProtonEscalateDialog.vue (new), and
 ConversationHeader.vue (upstream; one import, one element).
 ---
 diff --git a/app/javascript/dashboard/api/protonEscalation.js b/app/javascript/dashboard/api/protonEscalation.js
 new file mode 100644
-index 0000000..f799cde
+index 0000000..0ca8842
 --- /dev/null
 +++ b/app/javascript/dashboard/api/protonEscalation.js
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,66 @@
 +// protonEscalation.js — OUR file (patch 0110). The conversation header's
 +// Escalate dialog talks to the backend's GET/POST /escalation/dialog/:id
 +// (features/chat/escalate_dialog_router.py).
@@ -82,6 +88,27 @@ index 0000000..f799cde
 +// attachments the email would carry. Read-only on the backend.
 +export function fetchEscalationDialog(conversationId) {
 +  return adminRequest(dialogPath(conversationId));
++}
++
++// A tenant vhost that does not route /escalation/dialog/* to the backend
++// hands the request to Chatwoot, which answers with its own HTML 404 page
++// (protonError's `.detail` then starts with "<"). The button hides on ANY
++// error, so without this the feature is silently invisible; one console
++// warning per page load names the fix. Only the status is logged, never the
++// body or a header. Returns whether it warned.
++let misrouteWarned = false;
++
++export function warnIfMisrouted(err) {
++  const detail = typeof err?.detail === 'string' ? err.detail.trimStart() : '';
++  if (misrouteWarned || !detail.startsWith('<')) return false;
++  misrouteWarned = true;
++  // eslint-disable-next-line no-console
++  console.warn(
++    `[Proton] The Escalate button is hidden: GET /escalation/dialog/ was ` +
++      `answered by the CRM itself (HTTP ${err.status}), not the backend. ` +
++      `The tenant's Caddy vhost must route /escalation/dialog/* to the backend.`
++  );
++  return true;
 +}
 +
 +// One escalation round. The backend emails only the targets not notified
@@ -109,10 +136,10 @@ index 0000000..f799cde
 +}
 diff --git a/app/javascript/dashboard/components-next/escalation/ProtonEscalateButton.vue b/app/javascript/dashboard/components-next/escalation/ProtonEscalateButton.vue
 new file mode 100644
-index 0000000..26802c8
+index 0000000..e4ae750
 --- /dev/null
 +++ b/app/javascript/dashboard/components-next/escalation/ProtonEscalateButton.vue
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,96 @@
 +<script setup>
 +// ProtonEscalateButton.vue — OUR file (patch 0110). "Escalate" in the
 +// conversation header, just before the ⋮ menu; "Escalated" once anyone has
@@ -133,7 +160,10 @@ index 0000000..26802c8
 +import { ref, computed, watch, onMounted } from 'vue';
 +import NextButton from 'dashboard/components-next/button/Button.vue';
 +import ProtonEscalateDialog from './ProtonEscalateDialog.vue';
-+import { fetchEscalationDialog } from 'dashboard/api/protonEscalation';
++import {
++  fetchEscalationDialog,
++  warnIfMisrouted,
++} from 'dashboard/api/protonEscalation';
 +
 +const props = defineProps({
 +  conversationId: {
@@ -157,8 +187,11 @@ index 0000000..26802c8
 +    if (mine !== loadSeq) return;
 +    if (data && typeof data === 'object') state.value = data;
 +    else if (!refresh) state.value = null;
-+  } catch (_err) {
-+    // Not available for this agent or this tenant: render nothing.
++  } catch (err) {
++    // Not available for this agent or this tenant: render nothing. An HTML
++    // answer means the vhost never reached the backend; say so once in the
++    // console, since the hidden button would otherwise be the only sign.
++    warnIfMisrouted(err);
 +    if (mine === loadSeq && !refresh) state.value = null;
 +  }
 +}

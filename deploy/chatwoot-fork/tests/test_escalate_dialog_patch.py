@@ -110,6 +110,7 @@ def test_api_exports_and_path(tree):
     src = (tree / API).read_text()
     assert "export function fetchEscalationDialog(" in src
     assert "export function submitEscalation(" in src
+    assert "export function warnIfMisrouted(" in src
     assert "/escalation/dialog/" in src
     assert "import { adminRequest } from 'dashboard/api/protonAdmin';" in src
 
@@ -201,6 +202,7 @@ def test_button_shape(tree):
         "'Escalated'",
         "'Escalate'",
         "fetchEscalationDialog(",
+        "warnIfMisrouted(err);",
         "onMounted(",
         "watch(",
         "props.conversationId",
@@ -330,6 +332,41 @@ def test_api_request_bodies(tree, tmp_path):
         "attach_files": True,
         "notify_customer": True,
     }
+
+
+@needs_node
+def test_misrouted_html_answer_warns_once(tree, tmp_path):
+    """A vhost that does not route /escalation/dialog/* to the backend gets
+    Chatwoot's HTML 404. The button hides on any error, so the only trace is
+    one console warning: status and the fix, never the body or a header."""
+    script = (
+        "const adminRequest = async () => ({});\n"
+        "const warns = [];\n"
+        "console.warn = (...args) => warns.push(args.map(String).join(' '));\n"
+        + _strip_imports((tree / API).read_text())
+        + """
+const html = Object.assign(new Error('x'), {
+  status: 404, detail: '\\n  <!DOCTYPE html><html><body>secret-page</body></html>',
+});
+const json = Object.assign(new Error('x'), {
+  status: 404, detail: '{"detail":"Escalate dialog is disabled"}',
+});
+const results = [
+  warnIfMisrouted(json),
+  warnIfMisrouted(new Error('network')),
+  warnIfMisrouted(undefined),
+  warnIfMisrouted(html),
+  warnIfMisrouted(html),
+];
+console.log(JSON.stringify({ results, warns }));
+"""
+    )
+    out = _run_node(tmp_path, "misroute.mjs", script)
+    assert out["results"] == [False, False, False, True, False]
+    assert len(out["warns"]) == 1
+    warning = out["warns"][0]
+    assert "/escalation/dialog/*" in warning and "404" in warning
+    assert "<" not in warning and "secret-page" not in warning
 
 
 _FIRST_STATE = {
@@ -698,6 +735,8 @@ def _button(tmp_path, tree, name: str, body: str) -> dict:
         + "const pending = [];\n"
         + "const fetchEscalationDialog = id => { fetches.push(id); "
         + "return new Promise((resolve, reject) => pending.push({ id, resolve, reject })); };\n"
+        + "const misrouteChecks = [];\n"
+        + "const warnIfMisrouted = err => { misrouteChecks.push(err && err.status); return false; };\n"
         + _strip_imports(_script((tree / BUTTON).read_text()))
         + "\nconst dialogLog = [];\n"
         + "dialogRef.value = { open: () => dialogLog.push('open'), close: () => dialogLog.push('close') };\n"
@@ -736,8 +775,12 @@ def test_button_probes_and_hides_on_any_error(tree, tmp_path):
         await tick();
         out.label3 = label.value;
         out.watchSource = watchers[0][0]();
+        out.misrouteChecks = misrouteChecks;
         """,
     )
+    # Every GET failure goes past the misroute check (it decides whether
+    # the answer was Chatwoot's HTML); the button still hides.
+    assert out["misrouteChecks"] == [404]
     assert out["fetches"] == [1]
     assert out["before"] is None
     assert out["label"] == "Escalate"
@@ -786,11 +829,14 @@ def test_button_refresh_keeps_state_on_error_and_open_refetches(tree, tmp_path):
         out.label = label.value;
         load({ refresh: true });
         out.kept = state.value && state.value.case_no;
-        pending[2].reject(new Error('502'));
+        const bad = new Error('502'); bad.status = 502;
+        pending[2].reject(bad);
         await tick();
         out.afterError = state.value && state.value.case_no;
+        out.misrouteChecks = misrouteChecks;
         """,
     )
+    assert out["misrouteChecks"] == [502]
     assert out["log"] == ["open"]
     assert out["fetches"] == [1, 1]
     assert out["label"] == "Escalated"

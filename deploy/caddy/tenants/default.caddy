@@ -2,7 +2,10 @@ http://crm.127-0-0-1.nip.io {
 	import strip_underscore_forwarding
 	# Proton AI backend paths are proxied same-origin so the Chatwoot SPA
 	# reaches the backend without CORS or a browser-unreachable internal host.
-	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/*
+	# /escalation/dialog/* ONLY, never /escalation/*: the rest of /escalation/*
+	# (notify, contacts, acknowledge, departments) is service-to-service behind
+	# the shared API key and must stay unreachable from this public vhost.
+	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/* /escalation/dialog/*
 	reverse_proxy @proton_backend default-backend:8080
 	reverse_proxy default-chatwoot-rails:3000
 }
@@ -23,7 +26,10 @@ http://mail.127-0-0-1.nip.io {
 http://crm.localhost {
 	# Proton AI backend paths are proxied same-origin so the Chatwoot SPA
 	# reaches the backend without CORS or a browser-unreachable internal host.
-	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/*
+	# /escalation/dialog/* ONLY, never /escalation/*: the rest of /escalation/*
+	# (notify, contacts, acknowledge, departments) is service-to-service behind
+	# the shared API key and must stay unreachable from this public vhost.
+	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/* /escalation/dialog/*
 	reverse_proxy @proton_backend default-backend:8080
 	reverse_proxy default-chatwoot-rails:3000
 }

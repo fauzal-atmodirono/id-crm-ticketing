@@ -1,0 +1,2391 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/crm_links.py b/backend/apps/backend/src/chatbot/features/chat/crm_links.py
+new file mode 100644
+index 00000000..367a929d
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/crm_links.py
+@@ -0,0 +1,23 @@
++"""One builder for the public CRM link to a case.
++
++Shared by the WhatsApp alert templates and the escalation email so the two can
++never drift apart. Pure function of settings: no I/O, nothing to race.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++
++def crm_case_link(settings: Any, conv_id: str) -> str | None:
++    """Public CRM link to the case, or None when crm_public_url is unset.
++
++    Never falls back to chatwoot_api_url: that is an internal address that does
++    not open from a phone. Callers choose their own placeholder for None (the
++    WhatsApp templates use "-").
++    """
++    base = (getattr(settings, "crm_public_url", "") or "").strip().rstrip("/")
++    if not base:
++        return None
++    account = getattr(settings, "chatwoot_account_id", 1)
++    return f"{base}/app/accounts/{account}/conversations/{conv_id}"
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py b/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py
+new file mode 100644
+index 00000000..59830c77
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py
+@@ -0,0 +1,552 @@
++"""GET/POST /escalation/dialog/{id} -- the CRM's Escalate dialog.
++
++Why a dialog API at all: an escalation is no longer "label the case and one
++PIC gets one email". The agent picks several departments and dealers, writes
++a message, and a second round on the same case must email only the people the
++first round did not reach. GET tells the dialog who can be picked and who was
++already told; POST runs one round. Who was told lives on the conversation
++(``escalation_targets.TARGETS_ATTR``), not here, so the record survives a
++restart and the agent service's label path can read the same record.
++
++POST order, and why it is the order:
++
++1. Every requested department and dealer is checked against the routing
++   stores first: an unknown target is a 422 before Chatwoot is touched.
++2. The rest runs under the conversation's round lock
++   (``escalation_round_lock.round_lock``). A double click is two POSTs racing;
++   without the lock both read "nobody notified yet" and both email everyone.
++   The lock is shared with the label path (``/escalation/notify`` with
++   department/dealer lists), so a dialog round and a hand-added label cannot
++   interleave either. One lock per process is enough ONLY because the backend
++   runs a single uvicorn worker (see that module before scaling out).
++3. The conversation is read inside the lock, so the "already notified" split
++   sees every earlier round. Nothing new: nothing is sent or written.
++4. Send through ``EscalationNotifier.notify_targets``, which reports per
++   target whether ``send()`` really accepted the mail.
++5. Record the targets that were sent (and ``escalation_notified_at`` if
++   absent) BEFORE adding any label. Each label fires a ``conversation_updated``
++   that re-enters the agent service's ``maybe_escalate``; with the stamp
++   already on the conversation that echo is skipped instead of emailing the
++   same people a second time. The merge writer swallows Chatwoot errors, so
++   the record is read back and the labels are skipped when it did not land
++   (the same rule as ``escalation_router._label_dealer``): losing a label is
++   the lesser failure, the email went. Failed legs are never recorded, so the
++   next round retries exactly them. A round that acknowledged the customer
++   also writes ``escalation_customer_ack_at`` in the same attribute write, and
++   the acknowledgement is only sent while it is absent. That matters when
++   every leg failed: no target and no stamp are written (nobody was told, so
++   the retry is still a first escalation for the targets), but the customer
++   is not acknowledged a second time.
++6. One private note summarises the round, failures included.
++
++The locked section runs as a shielded task: a caller that disconnects
++mid-round must not cancel it between "sent" and "recorded", which would email
++the same people again on the next click.
++
++GET must never send or write. It needs only the customer facts (none of which
++come from messages) and the newest message page (for the attachment list), so
++it reads one message page rather than paging back like an email build does --
++the CRM calls it every time an agent opens a conversation.
++
++Chatwoot calls: GET = conversation 1, messages 1, plus the inbox (Twilio only)
++and the contact (no vehicle on the conversation) from ``build_content``.
++POST with nothing new = conversation 1. POST with new targets = conversation
++1, agents 1, messages 1-5 (``build_content``, inbox/contact as above), the
++notifier's own calls, merge 2 (the adapter's read + write), read-back 1,
++2 per new label (the adapter's read + write), note 1.
++
++Auth: ``cases.manage`` with the caller's own Chatwoot session
++(``require_permission_with_identity``): the audit trail and the email name a
++person, so the shared secret is never enough, and with RBAC off every call
++401s. ``ESCALATE_DIALOG_ENABLED`` off = every route 404s before auth. Data
++scope and PII masking follow ``case_fields_router``: a conversation outside
++the caller's scope is a 404 on both routes (checked on the conversation the
++route reads, before anything is sent), and GET's customer block goes through
++the caller's ``PiiPolicy``.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from collections.abc import Awaitable, Callable
++from datetime import UTC, datetime
++from typing import TYPE_CHECKING, Any
++
++import structlog
++from fastapi import APIRouter, Depends, HTTPException, Path, status
++from pydantic import BaseModel, Field
++
++from chatbot.features.authz.data_scope import (
++    Scope,
++    build_scope_dependency,
++    conversation_dimensions,
++)
++from chatbot.features.authz.deps import require_permission_with_identity
++from chatbot.features.chat.escalation_ack import ack_transport
++from chatbot.features.chat.escalation_attachments import (
++    DEFAULT_ALLOWED,
++    _mimetype,
++    _name,
++    _rows,
++)
++from chatbot.features.chat.escalation_content import build_content
++from chatbot.features.chat.escalation_round_lock import round_lock
++from chatbot.features.chat.escalation_targets import (
++    NOTIFIED_ATTR,
++    TARGETS_ATTR,
++    acknowledges,
++    display_name,
++    is_first_escalation,
++    join_names,
++    keys_for,
++    parse_targets,
++    round_update,
++    split_new,
++    split_sent,
++    target_key,
++    target_name,
++    target_slugs,
++)
++from chatbot.features.chat.handoff_note import is_phone_conversation
++from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
++
++if TYPE_CHECKING:
++    from chatbot.features.authz.identity import TokenValidator
++    from chatbot.features.authz.repository import AuthzRepository
++    from chatbot.features.chat.escalation_notifier import EscalationNotifier
++    from chatbot.features.chat.escalation_router import _AddLabel, _CWRequest, _MergeAttrs
++    from chatbot.features.chat.pic_store import DealerStore, PicStore
++    from chatbot.platform.config import Settings
++
++_log = structlog.get_logger(__name__)
++
++_ESCALATE_LABEL = "escalate"
++_LABEL_PREFIX = {"dept": "dept_", "dealer": "dealer_"}
++_KIND_WORD = {"dept": "department", "dealer": "dealer"}
++
++
++class EscalateIn(BaseModel):
++    departments: list[str] = Field(default_factory=list, max_length=10)
++    dealers: list[str] = Field(default_factory=list, max_length=10)
++    message: str = Field(default="", max_length=2000)
++    attach_files: bool = True
++    notify_customer: bool = True
++
++
++def _attrs(conv: dict[str, Any]) -> dict[str, Any]:
++    attrs = conv.get("custom_attributes")
++    return attrs if isinstance(attrs, dict) else {}
++
++
++def _slug(value: Any) -> str:
++    return str(value or "").strip().lower()
++
++
++def _channel_type(conv: dict[str, Any]) -> str | None:
++    """The raw Chatwoot channel, read the way escalation_content reads it."""
++    raw_meta, raw_inbox = conv.get("meta"), conv.get("inbox")
++    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
++    inbox: dict[str, Any] = raw_inbox if isinstance(raw_inbox, dict) else {}
++    value = (
++        meta.get("channel")
++        or conv.get("channel")
++        or conv.get("channel_type")
++        or inbox.get("channel_type")
++    )
++    return str(value) if value else None
++
++
++def _now() -> str:
++    """ISO-8601 UTC like the agent's stamp, to the second (what the dialog shows)."""
++    return datetime.now(UTC).replace(microsecond=0).isoformat()
++
++
++def _one_page_reader(request: _CWRequest, *, newest_page_only: bool) -> _CWRequest:
++    """A per-request view of ``chatwoot_request`` that fetches each GET path
++    once, so the attachment list reuses the message page ``build_content``
++    already read. With ``newest_page_only`` older pages (``?before=``) read as
++    empty: the dialog's GET needs no title or transcript, so paging back would
++    be wasted calls on every conversation the agent opens."""
++    seen: dict[str, Any] = {}
++
++    async def _request(method: str, path: str, payload: Any = None, **kw: Any) -> Any:
++        if method != "GET":
++            return await request(method, path, payload, **kw)
++        if newest_page_only and "?before=" in path:
++            return {"payload": []}
++        if path not in seen:
++            seen[path] = await request(method, path, payload, **kw)
++        return seen[path]
++
++    return _request
++
++
++def _attachment_preview(messages: Any, budget_bytes: int) -> list[tuple[str, int | None, str]]:
++    """``(name, size, mimetype)`` of what the notifier would attach, by the
++    same rules as ``escalation_attachments.collect`` (newest first, the same
++    names, allowlist and declared-size budget) but without downloading
++    anything; its private helpers are reused so the name the dialog shows is
++    the file name the email carries. A zero budget attaches nothing, so
++    nothing is offered. ``size`` is None when Chatwoot did not say."""
++    if budget_bytes <= 0:
++        return []
++    rows = messages.get("payload") if isinstance(messages, dict) else messages
++    out: list[tuple[str, int | None, str]] = []
++    used = 0
++    for index, (_stamp, attachment) in enumerate(_rows(rows if isinstance(rows, list) else []), 1):
++        mimetype = _mimetype(attachment)
++        if mimetype not in DEFAULT_ALLOWED:
++            continue
++        if not (attachment.get("data_url") or attachment.get("thumb_url")):
++            continue
++        declared = attachment.get("file_size")
++        size = (
++            int(declared)
++            if isinstance(declared, (int, float)) and not isinstance(declared, bool)
++            else None
++        )
++        if size is not None and used + size > budget_bytes:
++            continue
++        used += size or 0
++        out.append((_name(attachment, index), size, mimetype))
++    return out
++
++
++def _attached_phrase(preview: list[tuple[str, int | None, str]]) -> str:
++    if len(preview) > 1:
++        return f"{len(preview)} files attached."
++    return "Photo attached." if preview[0][2].startswith("image/") else "File attached."
++
++
++def _round_note(
++    conv_id: str,
++    ok: list[str],
++    failed: list[str],
++    message: str | None,
++    preview: list[tuple[str, int | None, str]],
++) -> str:
++    """The round's one private note. Failures are always named (ruling R14)."""
++    if ok:
++        parts = [
++            f"Escalation email sent for case #{conv_id} to "
++            f"{join_names([display_name(k) for k in ok])}."
++        ]
++    else:
++        parts = [f"Escalation email for case #{conv_id} was not sent."]
++    if message:
++        parts.append(f'Message: "{message}".')
++    if ok and preview:
++        parts.append(_attached_phrase(preview))
++    if failed:
++        parts.append(f"Not sent to: {join_names([display_name(k) for k in failed])}.")
++    return " ".join(parts)
++
++
++def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handlers share the closure
++    *,
++    notifier: EscalationNotifier,
++    chatwoot_request: _CWRequest,
++    settings: Settings,
++    pic_store: PicStore | None,
++    dealer_store: DealerStore | None,
++    merge_attributes: _MergeAttrs,
++    add_label: _AddLabel,
++    post_private_note: Callable[[str, str], Awaitable[Any]],
++    repo: AuthzRepository | None = None,
++    validator: TokenValidator | None = None,
++) -> APIRouter:
++    """``pic_store``/``dealer_store`` None (ruling R6): that list is empty
++    and a request naming one of its targets is a 422."""
++
++    async def _check_enabled() -> None:  # async: no threadpool hop per request
++        if not settings.escalate_dialog_enabled:
++            raise HTTPException(
++                status_code=status.HTTP_404_NOT_FOUND,
++                detail="Escalate dialog is disabled (ESCALATE_DIALOG_ENABLED=false)",
++            )
++
++    # Router-level, so the flag answers before the session is even looked at.
++    router = APIRouter(tags=["escalation"], dependencies=[Depends(_check_enabled)])
++    identity_dep = require_permission_with_identity(
++        "cases.manage", repo=repo, validator=validator, settings=settings
++    )
++    # Same pair as case_fields_router: which conversations the caller may act
++    # on (DATA_SCOPED_RBAC_ENABLED) and whether their view of the customer is
++    # masked (PII_MASKING_ENABLED). Both flags off: unrestricted, unmasked,
++    # no extra lookup.
++    data_scope = build_scope_dependency(settings, repo=repo, validator=validator)
++    pii_policy = build_pii_dependency(settings, repo=repo, validator=validator)
++
++    async def _read_conversation(conv_id: str) -> dict[str, Any] | None:
++        try:
++            data = await chatwoot_request("GET", f"/conversations/{conv_id}", None)
++        except Exception as exc:
++            _log.warning(
++                "escalate_dialog_conversation_read_failed", conv_id=conv_id, error=str(exc)
++            )
++            return None
++        return data if isinstance(data, dict) else None
++
++    async def _read_in_scope(conv_id: str, scope: Scope) -> dict[str, Any]:
++        """The conversation, or 404 when it is outside the caller's data
++        scope -- 404 rather than 403 so an out-of-scope caller cannot probe
++        which case ids exist (case_fields_router's rule, including: a scoped
++        caller whose read fails gets 404, since an unreadable conversation
++        cannot be shown to be theirs). Otherwise 502 when Chatwoot could not
++        be read: without the conversation nobody knows who was already told,
++        so nothing is sent blind."""
++        conv = await _read_conversation(conv_id)
++        if not scope.unrestricted and not (conv and scope.permits(conversation_dimensions(conv))):
++            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
++        if conv is None:
++            raise HTTPException(
++                status_code=status.HTTP_502_BAD_GATEWAY,
++                detail="The conversation could not be read from Chatwoot",
++            )
++        return conv
++
++    async def _options() -> dict[str, dict[str, str]]:
++        """``{"dept": {key: name}, "dealer": {key: name}}`` of the targets
++        somebody can actually be emailed at: departments whose PIC has an
++        email, dealers with at least one email. The same lists GET offers
++        and POST validates against, so the two cannot disagree."""
++        out: dict[str, dict[str, str]] = {"dept": {}, "dealer": {}}
++        if pic_store is not None:
++            try:
++                pics = await pic_store.list_all()
++            except Exception as exc:
++                _log.warning("escalate_dialog_pic_store_failed", error=str(exc))
++                pics = []
++            for pic in pics:
++                key = _slug(pic.department)
++                if key and str(pic.pic_email or "").strip():
++                    out["dept"][key] = target_name(target_key("dept", key))
++        if dealer_store is not None:
++            try:
++                dealers = await dealer_store.list_all()
++            except Exception as exc:
++                _log.warning("escalate_dialog_dealer_store_failed", error=str(exc))
++                dealers = []
++            for dealer in dealers:
++                key = _slug(dealer.dealer)
++                if key and any(str(e or "").strip() for e in dealer.emails or []):
++                    out["dealer"][key] = target_name(target_key("dealer", key))
++        return out
++
++    def _listed(options: dict[str, str], first: str | None = None) -> list[dict[str, str]]:
++        ordered = sorted(options.items(), key=lambda kv: (kv[0] != first, kv[1].lower()))
++        return [{"key": key, "name": name} for key, name in ordered]
++
++    async def _agent_name(user_id: int) -> str | None:
++        """The escalating agent as Chatwoot names them; None (the email then
++        signs off as the brand) when the list cannot be read."""
++        try:
++            # A JSON list in practice, whatever _CWRequest's annotation says.
++            agents: Any = await chatwoot_request("GET", "/agents", None)
++        except Exception as exc:
++            _log.warning("escalate_dialog_agents_read_failed", error=str(exc))
++            return None
++        agent: Any
++        for agent in agents if isinstance(agents, list) else []:
++            if isinstance(agent, dict) and agent.get("id") == user_id:
++                name = agent.get("name") or agent.get("available_name")
++                return str(name) if name else None
++        return None
++
++    @router.get("/escalation/dialog/{conversation_id}")
++    async def dialog_state(
++        conversation_id: int = Path(gt=0),
++        _user_id: int = Depends(identity_dep),
++        scope: Scope = Depends(data_scope),  # noqa: B008 - FastAPI dependency
++        pii: PiiPolicy = Depends(pii_policy),  # noqa: B008 - FastAPI dependency
++    ) -> dict[str, Any]:
++        conv_id = str(conversation_id)
++        conv = await _read_in_scope(conv_id, scope)
++        attrs = _attrs(conv)
++        request = _one_page_reader(chatwoot_request, newest_page_only=True)
++        options, content = await asyncio.gather(
++            _options(),
++            build_content(
++                request,
++                conv_id,
++                settings=settings,
++                agent_name=None,
++                agent_message=None,
++                conversation=conv,
++            ),
++        )
++        messages = await request("GET", f"/conversations/{conv_id}/messages", None)
++        suggested = _slug(attrs.get("suggested_department"))
++        customer_dealer = _slug(attrs.get("caller_dealer"))
++        customer_dealer_or_none = customer_dealer if customer_dealer in options["dealer"] else None
++        notified = parse_targets(attrs.get(TARGETS_ATTR))
++        return {
++            "case_no": conv_id,
++            # The tenant's display masking, as case_fields applies it: a
++            # caller without pii.view sees identifier-shaped values masked (a
++            # contact named by its phone number); a person's name and the
++            # vehicle stay readable by privacy/pii.py's own rules.
++            "customer": pii.apply(
++                {
++                    "name": content.customer_name,
++                    "vehicle": content.vehicle,
++                    "channel": content.channel,
++                }
++            ),
++            "departments": _listed(options["dept"]),
++            "dealers": _listed(options["dealer"], first=customer_dealer_or_none),
++            "suggested_department": suggested if suggested in options["dept"] else None,
++            "customer_dealer": customer_dealer_or_none,
++            "notified": [
++                {"key": key, "name": display_name(key), "at": at} for key, at in notified.items()
++            ],
++            "attachments": [
++                {"name": name, "size": size}
++                for name, size, _type in _attachment_preview(
++                    messages, int(settings.escalation_attachment_budget_bytes or 0)
++                )
++            ],
++            "first_escalation": not notified and not attrs.get(NOTIFIED_ATTR),
++        }
++
++    @router.post("/escalation/dialog/{conversation_id}")
++    async def escalate(
++        body: EscalateIn,
++        conversation_id: int = Path(gt=0),
++        user_id: int = Depends(identity_dep),
++        scope: Scope = Depends(data_scope),  # noqa: B008 - FastAPI dependency
++    ) -> dict[str, Any]:
++        requested = keys_for(body.departments, body.dealers)
++        options = await _options()
++        unknown = [
++            f"{_KIND_WORD[kind]} '{slug}'"
++            for kind, _, slug in (key.partition(":") for key in requested)
++            if slug not in options[kind]
++        ]
++        if unknown:
++            raise HTTPException(
++                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
++                detail=f"Nobody to email for {', '.join(unknown)}",
++            )
++        # shield: a caller that gives up must not cancel the round between
++        # "sent" and "recorded" (see the module docstring).
++        task = asyncio.ensure_future(
++            _locked_round(str(conversation_id), body, requested, user_id, scope)
++        )
++        return await asyncio.shield(task)
++
++    async def _locked_round(
++        conv_id: str, body: EscalateIn, requested: list[str], user_id: int, scope: Scope
++    ) -> dict[str, Any]:
++        async with round_lock(conv_id):
++            # Scope is checked on the conversation the round acts on, read
++            # under the lock: nothing is sent for a case the caller may not see.
++            conv = await _read_in_scope(conv_id, scope)
++            attrs = _attrs(conv)
++            notified = parse_targets(attrs.get(TARGETS_ATTR))
++            new, already = split_new(requested, notified)
++            out_already = [
++                {"key": key, "name": display_name(key), "at": notified[key]} for key in already
++            ]
++            if not new:
++                return {"sent": [], "already": out_already}
++
++            agent_name = await _agent_name(user_id)
++            message = body.message.strip() or None
++            request = _one_page_reader(chatwoot_request, newest_page_only=False)
++            content = await build_content(
++                request,
++                conv_id,
++                settings=settings,
++                agent_name=agent_name,
++                agent_message=message,
++                conversation=conv,
++            )
++            ack: str | None = None
++            if body.notify_customer and is_first_escalation(attrs, notified):
++                ack = "none" if is_phone_conversation(conv) else ack_transport(_channel_type(conv))
++            acked = acknowledges(ack)
++
++            try:
++                results = await notifier.notify_targets(
++                    content=content,
++                    departments=target_slugs(new, "dept"),
++                    dealers=target_slugs(new, "dealer"),
++                    ack_transport=ack,
++                    customer_subject=f"Update on your case (#{conv_id})",
++                    audit_ctx={
++                        "actor_name": agent_name,
++                        "actor_user_id": user_id,
++                        "actor_source": "escalate_dialog",
++                    },
++                    attach_files=body.attach_files,
++                )
++            except Exception as exc:  # it never raises; if it did, nobody is recorded
++                _log.error("escalate_dialog_notify_failed", conv_id=conv_id, error=str(exc))
++                results = {}
++            ok, failed = split_sent(new, results)
++
++            if ok or acked:
++                await _record_and_label(conv_id, conv, notified, ok, acked=acked)
++
++            preview: list[tuple[str, int | None, str]] = []
++            if body.attach_files:
++                messages = await request("GET", f"/conversations/{conv_id}/messages", None)
++                preview = _attachment_preview(
++                    messages, int(settings.escalation_attachment_budget_bytes or 0)
++                )
++            try:
++                await post_private_note(conv_id, _round_note(conv_id, ok, failed, message, preview))
++            except Exception as exc:
++                _log.warning("escalate_dialog_note_failed", conv_id=conv_id, error=str(exc))
++
++            _log.info("escalate_dialog_round", conv_id=conv_id, sent=ok, failed=failed)
++            return {
++                "sent": [{"key": key, "name": display_name(key), "ok": key in ok} for key in new],
++                "already": out_already,
++            }
++
++    async def _record_and_label(
++        conv_id: str,
++        conv: dict[str, Any],
++        notified: dict[str, str],
++        ok: list[str],
++        *,
++        acked: bool,
++    ) -> None:
++        """Record the sent targets (and the acknowledgement) in ONE attribute
++        write, confirm the targets landed, THEN label -- the order the label
++        echo depends on (module docstring, step 5). With no target sent only
++        the acknowledgement is recorded, and nothing is labelled."""
++        update = round_update(_attrs(conv), notified, ok, acked=acked, now=_now())
++        try:
++            await merge_attributes(conv_id, update)
++        except Exception as exc:
++            _log.warning("escalate_dialog_record_failed", conv_id=conv_id, error=str(exc))
++        if not ok:
++            return
++        after = await _read_conversation(conv_id)
++        stored = parse_targets(_attrs(after or {}).get(TARGETS_ATTR))
++        if (
++            after is None
++            or not all(key in stored for key in ok)
++            or not _attrs(after).get(NOTIFIED_ATTR)
++        ):
++            _log.warning("escalate_dialog_labels_skipped_unrecorded", conv_id=conv_id)
++            return
++
++        present = {str(label) for label in conv.get("labels") or []}
++        wanted = [_LABEL_PREFIX[key.partition(":")[0]] + key.partition(":")[2] for key in ok] + [
++            _ESCALATE_LABEL
++        ]
++        for label in wanted:
++            if label in present:
++                continue
++            try:
++                await add_label(conv_id, label)
++            except Exception as exc:
++                _log.warning(
++                    "escalate_dialog_label_failed", conv_id=conv_id, label=label, error=str(exc)
++                )
++
++    return router
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_attachments.py b/backend/apps/backend/src/chatbot/features/chat/escalation_attachments.py
+index b6401bf6..947248b8 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_attachments.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_attachments.py
+@@ -17,6 +17,7 @@ recent evidence is the most relevant to whatever was just escalated.
+ from __future__ import annotations
+ 
+ from typing import Any, Protocol
++from urllib.parse import urlparse
+ 
+ import structlog
+ 
+@@ -95,9 +96,38 @@ def _rows(messages: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+     return out
+ 
+ 
++def _mimetype(attachment: dict[str, Any]) -> str:
++    """The real MIME type of a Chatwoot attachment, or ``""``.
++
++    Chatwoot puts a *category* ("image", "file") in ``file_type`` and the MIME
++    type in ``content_type``. Reading ``file_type`` first skipped every real
++    photo as "unsupported type image", so only a value containing ``/`` counts.
++    """
++    for key in ("content_type", "file_type"):
++        value = attachment.get(key)
++        if isinstance(value, str) and "/" in value:
++            return value
++    return ""
++
++
+ def _name(attachment: dict[str, Any], index: int) -> str:
++    """Name the file as the PIC should see it.
++
++    Chatwoot payloads carry no file name, so derive it from the blob URL's last
++    path segment, then fall back to ``attachment-N.<extension>``.
++    """
+     raw = attachment.get("file_name") or attachment.get("filename")
+-    return str(raw) if raw else f"attachment-{index}"
++    if raw:
++        return str(raw)
++    url = attachment.get("data_url") or attachment.get("thumb_url")
++    if url:
++        last = urlparse(str(url)).path.rsplit("/", 1)[-1]
++        if "." in last:
++            return last
++    extension = attachment.get("extension")
++    if extension:
++        return f"attachment-{index}.{str(extension).lstrip('.')}"
++    return f"attachment-{index}"
+ 
+ 
+ async def collect(
+@@ -132,7 +162,7 @@ async def collect(
+ 
+     for index, (_stamp, attachment) in enumerate(_rows(messages), start=1):
+         name = _name(attachment, index)
+-        mimetype = str(attachment.get("file_type") or attachment.get("content_type") or "")
++        mimetype = _mimetype(attachment)
+         url = attachment.get("data_url") or attachment.get("thumb_url")
+ 
+         if mimetype not in allowed:
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_content.py b/backend/apps/backend/src/chatbot/features/chat/escalation_content.py
+new file mode 100644
+index 00000000..914e738c
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_content.py
+@@ -0,0 +1,312 @@
++"""Structured case content for the escalation email, built from Chatwoot.
++
++Why a separate builder: the renderer (``escalation_email``) is pure and
++knows nothing about Chatwoot; the Escalate dialog API needs the same case
++facts (title, transcript, customer, vehicle, channel) whichever channel
++the conversation arrived on. Keeping the Chatwoot reads here means one
++place decides what is shown and what is dropped.
++
++Failure model: this runs in a request that must still send the email, so
++every Chatwoot problem (None result, exception, missing key) degrades to
++less content -- at worst ``Escalated conversation #<id>`` with an empty
++transcript -- and never raises. Logs carry ids only, never message bodies
++or contact details.
++
++Message paging: GET .../messages returns only the newest page (20 rows,
++private notes and activity included), so one page can hold fewer than 10
++public lines and, in a long conversation, misses the first incoming message
++(the title and the email threading id come from it). The builder therefore
++pages backwards with ``?before=<oldest message id>`` until the start of the
++conversation is reached (an empty or short page), de-duplicating by message
++id, and stops after ``_MAX_MESSAGE_FETCHES`` (5) fetches in total: that cap
++bounds the cost of one Escalate click. At the cap the earliest incoming
++message seen is used, which in a very long conversation is not the true
++first one. A failure on a later page keeps what was already collected.
++
++Chatwoot calls per build: messages (1 to 5), the conversation (only when
++not passed in, 1), the inbox (only for a Twilio channel whose medium the
++payload lacks, 1), the contact (only when the conversation carries no
++vehicle attributes and names a contact id, 1). No state is kept, so
++concurrent builds are independent.
++"""
++
++from __future__ import annotations
++
++import re
++from collections.abc import Callable, Coroutine
++from datetime import datetime
++from typing import TYPE_CHECKING, Any
++from zoneinfo import ZoneInfo
++
++import structlog
++
++from chatbot.features.chat.escalation_email import EscalationContent, TranscriptLine
++from chatbot.features.chat.handoff_note import is_phone_conversation
++
++if TYPE_CHECKING:
++    from chatbot.platform.config import Settings
++
++_log = structlog.get_logger(__name__)
++
++# Same shape as escalation_router._CWRequest; redeclared to avoid importing
++# the router (which pulls in FastAPI wiring) for a type alias.
++_CWRequest = Callable[..., Coroutine[Any, Any, dict[str, Any] | None]]
++
++_TRANSCRIPT_LIMIT = 10
++_PAGE_SIZE = 20  # Chatwoot's messages page size
++_MAX_MESSAGE_FETCHES = 5
++_TITLE_LIMIT = 100
++_WS = re.compile(r"\s+")
++_PLATE = re.compile(r"^([A-Za-z]+)\s*(\d+)$")
++_DEMO_PREFIX = "[DEMO] "
++
++_CHANNELS = {
++    "Channel::Whatsapp": "WhatsApp",
++    "Channel::Email": "Email",
++    "Channel::FacebookPage": "Facebook",
++    "Channel::Instagram": "Instagram",
++}
++
++
++def _single_line(text: str, limit: int = _TITLE_LIMIT) -> str:
++    """Collapse to one line and cut at ``limit`` on a word boundary.
++
++    Ported from agent/app/services/sync.py (a different service, so copied,
++    not imported). Collapsing rather than truncating at the first newline
++    keeps the leading content of a multi-line email body; the word-boundary
++    cut avoids a title ending mid-word.
++    """
++    flat = _WS.sub(" ", text or "").strip()
++    if len(flat) <= limit:
++        return flat
++    cut = flat[:limit]
++    if flat[limit] != " " and " " in cut:
++        cut = cut.rsplit(" ", 1)[0]
++    return cut.rstrip()
++
++
++def _as_dict(value: Any) -> dict[str, Any]:
++    return value if isinstance(value, dict) else {}
++
++
++def _format_plate(raw: Any) -> str | None:
++    text = str(raw or "").strip()
++    if not text:
++        return None
++    match = _PLATE.match(text)
++    return f"{match.group(1).upper()} {match.group(2)}" if match else text.upper()
++
++
++async def _channel(request: _CWRequest, conv_id: str, conv: dict[str, Any]) -> str | None:
++    meta = _as_dict(conv.get("meta"))
++    inbox = _as_dict(conv.get("inbox"))
++    ctype = str(
++        meta.get("channel")
++        or conv.get("channel")
++        or conv.get("channel_type")
++        or inbox.get("channel_type")
++        or ""
++    )
++    if ctype == "Channel::TwilioSms":
++        extra = _as_dict(conv.get("additional_attributes"))
++        medium = str(extra.get("medium") or conv.get("medium") or inbox.get("medium") or "").lower()
++        if not medium and conv.get("inbox_id") is not None:
++            # Chatwoot's conversation payload never carries the Twilio medium;
++            # only the inbox does. Twilio-only extra call.
++            data = await _get(request, f"/inboxes/{conv['inbox_id']}", conv_id)
++            medium = str(_as_dict(data).get("medium") or "").lower()
++        if "whatsapp" in medium:
++            return "WhatsApp"
++        return "SMS" if medium == "sms" else "WhatsApp / SMS"
++    if ctype in {"Channel::Api", "Channel::Voice"}:
++        return "Phone" if is_phone_conversation(conv) or ctype == "Channel::Voice" else None
++    return _CHANNELS.get(ctype)
++
++
++def _strip_demo(name: str) -> str:
++    name = name.strip()
++    return name[len(_DEMO_PREFIX) :].strip() if name.startswith(_DEMO_PREFIX) else name
++
++
++def _sender_name(msg: dict[str, Any], contact_name: str | None) -> str:
++    sender = _as_dict(msg.get("sender"))
++    if msg.get("message_type") == 0:
++        return _strip_demo(str(sender.get("name") or "")) or contact_name or "Customer"
++    if sender.get("type") == "agent_bot":
++        return "Proton"
++    return str(sender.get("name") or "Proton")
++
++
++def _message_text(msg: dict[str, Any]) -> str:
++    text = str(msg.get("content") or "").strip()
++    if text:
++        return text
++    attachments = [a for a in (msg.get("attachments") or []) if isinstance(a, dict)]
++    if not attachments:
++        return ""
++    first = attachments[0]
++    is_image = first.get("file_type") == "image" or str(first.get("content_type") or "").startswith(
++        "image/"
++    )
++    return "sent a photo" if is_image else "sent a file"
++
++
++def _zone(name: str) -> ZoneInfo:
++    try:
++        return ZoneInfo(name)
++    except Exception:
++        return ZoneInfo("UTC")
++
++
++def _stamp(value: Any, tz: ZoneInfo) -> str:
++    try:
++        moment = datetime.fromtimestamp(int(value), tz)
++    except (TypeError, ValueError, OverflowError, OSError):
++        return ""
++    return f"{moment.day} {moment:%b, %H:%M}"
++
++
++async def _get(request: _CWRequest, path: str, conv_id: str) -> Any:
++    try:
++        return await request("GET", path, None)
++    except Exception as exc:
++        _log.warning(
++            "escalation_content_fetch_failed",
++            conv_id=conv_id,
++            kind=path.split("/")[1],
++            error=type(exc).__name__,
++        )
++        return None
++
++
++def _messages_of(data: Any) -> list[dict[str, Any]]:
++    rows = data.get("payload") if isinstance(data, dict) else data
++    return [m for m in rows if isinstance(m, dict)] if isinstance(rows, list) else []
++
++
++def _msg_id(msg: dict[str, Any]) -> int | None:
++    value = msg.get("id")
++    return value if isinstance(value, int) and not isinstance(value, bool) else None
++
++
++async def _collect_messages(request: _CWRequest, conv_id: str) -> list[dict[str, Any]]:
++    """Newest page, then older pages until the conversation start (or the cap)."""
++    base = f"/conversations/{conv_id}/messages"
++    collected: dict[Any, dict[str, Any]] = {}
++    path = base
++    for _ in range(_MAX_MESSAGE_FETCHES):
++        page = _messages_of(await _get(request, path, conv_id))
++        fresh = [m for m in page if _msg_id(m) is None or _msg_id(m) not in collected]
++        for m in fresh:
++            collected[_msg_id(m) if _msg_id(m) is not None else id(m)] = m
++        ids = [i for i in (_msg_id(m) for m in page) if i is not None]
++        # Empty or short page = start reached; no new rows or ids = no progress.
++        if len(page) < _PAGE_SIZE or not fresh or not ids:
++            break
++        path = f"{base}?before={min(ids)}"
++    return list(collected.values())
++
++
++async def build_content(
++    chatwoot_request: _CWRequest,
++    conv_id: str,
++    *,
++    settings: Settings,
++    agent_name: str | None,
++    agent_message: str | None,
++    conversation: dict[str, Any] | None = None,
++) -> EscalationContent:
++    """Build the email's case content. Never raises."""
++    conv = conversation if isinstance(conversation, dict) else None
++    if conv is None:
++        conv = _as_dict(await _get(chatwoot_request, f"/conversations/{conv_id}", conv_id))
++    messages = await _collect_messages(chatwoot_request, conv_id)
++
++    try:
++        return await _assemble(
++            chatwoot_request,
++            conv_id,
++            conv,
++            messages,
++            settings,
++            agent_name,
++            agent_message,
++        )
++    except Exception as exc:  # defensive: malformed payloads must not break the send
++        _log.warning("escalation_content_build_failed", conv_id=conv_id, error=type(exc).__name__)
++        return EscalationContent(
++            conv_id=conv_id,
++            title=f"Escalated conversation #{conv_id}",
++            transcript=(),
++            agent_name=agent_name,
++            agent_message=agent_message,
++        )
++
++
++async def _assemble(
++    request: _CWRequest,
++    conv_id: str,
++    conv: dict[str, Any],
++    messages: list[dict[str, Any]],
++    settings: Settings,
++    agent_name: str | None,
++    agent_message: str | None,
++) -> EscalationContent:
++    tz = _zone(getattr(settings, "reporting_timezone", "UTC") or "UTC")
++    sender = _as_dict(_as_dict(conv.get("meta")).get("sender"))
++    customer_name = _strip_demo(str(sender.get("name") or "")) or None
++
++    public = sorted(
++        (m for m in messages if not m.get("private") and m.get("message_type") in (0, 1)),
++        key=lambda m: m.get("created_at") or 0,
++    )
++    lines = [
++        TranscriptLine(_stamp(m.get("created_at"), tz), _sender_name(m, customer_name), text)
++        for m in public
++        if (text := _message_text(m))
++    ]
++
++    first_in = next(
++        (m for m in public if m.get("message_type") == 0 and str(m.get("content") or "").strip()),
++        None,
++    )
++    title = _single_line(str(first_in["content"])) if first_in else ""
++    first_incoming = next((m for m in public if m.get("message_type") == 0), None)
++    in_reply_to = (
++        str(first_incoming.get("source_id"))
++        if first_incoming and first_incoming.get("source_id")
++        else None
++    )
++
++    model, plate = _vehicle_from(_as_dict(conv.get("custom_attributes")), "vehicle_plate")
++    if not (model or plate) and sender.get("id") is not None:
++        data = await _get(request, f"/contacts/{sender['id']}", conv_id)
++        contact = (
++            _as_dict(data.get("payload"))
++            if isinstance(data, dict) and "payload" in data
++            else _as_dict(data)
++        )
++        model, plate = _vehicle_from(_as_dict(contact.get("custom_attributes")), "vehicle_no")
++    vehicle = " · ".join(p for p in (model, plate) if p) or None
++
++    priority = str(conv.get("priority") or "").strip()
++    return EscalationContent(
++        conv_id=conv_id,
++        title=title or f"Escalated conversation #{conv_id}",
++        transcript=tuple(lines[-_TRANSCRIPT_LIMIT:]),
++        customer_name=customer_name,
++        customer_phone=str(sender.get("phone_number") or "") or None,
++        customer_email=str(sender.get("email") or "") or None,
++        vehicle=vehicle,
++        vehicle_model=model,
++        channel=await _channel(request, conv_id, conv),
++        priority=priority.capitalize() or None,
++        agent_name=agent_name,
++        agent_message=agent_message,
++        customer_in_reply_to=in_reply_to,
++    )
++
++
++def _vehicle_from(attrs: dict[str, Any], plate_key: str) -> tuple[str | None, str | None]:
++    model = str(attrs.get("vehicle_model") or "").strip() or None
++    return model, _format_plate(attrs.get(plate_key))
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_email.py b/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
+new file mode 100644
+index 00000000..d6ccf947
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
+@@ -0,0 +1,211 @@
++"""Render the internal escalation email (plain text + HTML). Pure, no I/O.
++
++Why a separate module: the notifier decides *who* to email and *what* to
++attach; this module only turns already-gathered facts into a message, so it
++can be tested without SMTP, Chatwoot or settings.
++
++The HTML is deliberately old-school: table layout and inline styles only,
++because Outlook and Gmail drop <style> blocks and ignore flexbox. No external
++images or fonts (they are blocked by default and leak opens). Every
++interpolated value goes through ``html.escape`` -- customer messages and the
++agent's note are untrusted text, and the CRM link is escaped for its
++attribute. The text part carries the same facts in the same order, so a
++client that cannot show HTML loses nothing.
++
++The CRM link and the transcript are internal: this email goes to staff and
++dealers, never to the customer.
++"""
++from __future__ import annotations
++
++from dataclasses import dataclass
++from html import escape
++
++
++@dataclass(frozen=True)
++class TranscriptLine:
++    at: str  # "10 Dec, 09:02", tenant local time
++    sender: str  # "Ahmad", "Proton", "Yuda"
++    text: str
++
++
++@dataclass(frozen=True)
++class EscalationContent:
++    conv_id: str
++    title: str  # first incoming message, one line, <=100 chars
++    transcript: tuple[TranscriptLine, ...]  # oldest first, at most 10
++    customer_name: str | None = None
++    customer_phone: str | None = None
++    customer_email: str | None = None
++    vehicle: str | None = None  # "Proton X50 · DMO 1101"
++    vehicle_model: str | None = None
++    channel: str | None = None  # "WhatsApp", "Email", "Phone", "Facebook", ...
++    priority: str | None = None
++    agent_name: str | None = None
++    agent_message: str | None = None
++    escalated_at: str | None = None  # "10 Dec 2026, 09:12"
++    customer_in_reply_to: str | None = None
++
++
++@dataclass(frozen=True)
++class RenderedEmail:
++    subject: str
++    text: str
++    html: str
++
++
++def _e(value: str) -> str:
++    return escape(value, quote=True)
++
++
++def _join(parts: list[str | None], sep: str = " · ") -> str:
++    return sep.join(p for p in parts if p)
++
++
++def _subject(c: EscalationContent, target_label: str) -> str:
++    # Customer and model are dropped (with their separator) when unknown, so
++    # the subject never shows an empty "·" slot.
++    # Whitespace (CR/LF included) is collapsed in every part: names come from
++    # contact data, and a newline in a header is an injection, not a subject.
++    parts = [f"[CASE-{c.conv_id}] Escalation: {target_label}", c.customer_name, c.vehicle_model]
++    return _join([" ".join(p.split()) if p else p for p in parts])
++
++
++def _facts(c: EscalationContent, target_label: str) -> list[tuple[str, str]]:
++    case = _join([f"#{c.conv_id}", c.channel, f"Priority {c.priority}" if c.priority else None])
++    customer = _join([c.customer_name, c.customer_phone, c.customer_email])
++    rows = [("Case", case), ("Customer", customer), ("Vehicle", c.vehicle or ""),
++            ("Sent to", target_label)]
++    return [(k, v) for k, v in rows if v]
++
++
++def _who_when(c: EscalationContent, escalated_to: str) -> str:
++    who = c.agent_name or "An agent"
++    when = f" on {c.escalated_at}" if c.escalated_at else ""
++    return f"{who} escalated this case to {escalated_to}{when}."
++
++
++def _text(c: EscalationContent, target_label: str, escalated_to: str, crm_link: str | None,
++          attachment_names: list[str], skipped: list[str], hint: str) -> str:
++    lines = [f"Case #{c.conv_id} needs your action", _who_when(c, escalated_to), ""]
++    if crm_link:
++        lines += [f"Open case #{c.conv_id} in the CRM: {crm_link}", ""]
++    if c.agent_message:
++        lines += [f"Message from {c.agent_name or 'the agent'}:", c.agent_message, ""]
++    lines += [f"{k}: {v}" for k, v in _facts(c, target_label)]
++    if c.transcript:
++        lines += ["", "What the customer said:"]
++        lines += [f"[{t.at}] {t.sender}: {t.text}" for t in c.transcript]
++    if attachment_names or skipped:
++        lines += ["", "Attachments:"]
++        lines += [f"- {n}" for n in attachment_names]
++        lines += [f"- Not attached: {s}" for s in skipped]
++    lines += ["", hint]
++    return "\n".join(lines) + "\n"
++
++
++_LABEL = "font-size:12px;font-weight:600;color:#52525b;text-transform:uppercase;letter-spacing:0.04em"
++_FONT = "font-family:Arial,Helvetica,sans-serif"
++
++
++def _html(c: EscalationContent, target_label: str, escalated_to: str, crm_link: str | None,
++          attachment_names: list[str], skipped: list[str], hint: str) -> str:
++    out: list[str] = []
++    out.append(
++        f'<h1 style="margin:0;font-size:22px;font-weight:700;color:#18181b">'
++        f"Case #{_e(c.conv_id)} needs your action</h1>"
++        f'<p style="margin:6px 0 0;font-size:14px;color:#52525b">{_e(_who_when(c, escalated_to))}</p>'
++    )
++    if crm_link:
++        out.append(
++            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:18px">'
++            f'<tr><td style="background:#c2410c;border-radius:8px">'
++            f'<a href="{_e(crm_link)}" style="display:inline-block;padding:11px 18px;color:#ffffff;'
++            f'text-decoration:none;font-weight:600;font-size:14px">Open case #{_e(c.conv_id)} in the CRM</a>'
++            "</td></tr></table>"
++        )
++    if c.agent_message:
++        out.append(
++            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
++            'style="margin-top:18px"><tr><td style="background:#fff7ed;border:1px solid #fed7aa;'
++            'border-radius:10px;padding:14px 16px">'
++            '<div style="font-size:12px;font-weight:600;color:#9a3412;text-transform:uppercase;'
++            f'letter-spacing:0.04em">Message from {_e(c.agent_name or "the agent")}</div>'
++            f'<p style="margin:6px 0 0;font-size:15px;color:#18181b">{_e(c.agent_message)}</p>'
++            "</td></tr></table>"
++        )
++    rows = "".join(
++        f'<tr><th scope="row" align="left" style="width:32%;font-weight:500;color:#71717a;'
++        f'padding:9px 0;border-bottom:1px solid #f4f4f5">{_e(k)}</th>'
++        f'<td style="padding:9px 0;border-bottom:1px solid #f4f4f5">{_e(v)}</td></tr>'
++        for k, v in _facts(c, target_label)
++    )
++    out.append(
++        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
++        f'style="margin-top:18px;font-size:14px;color:#18181b">{rows}</table>'
++    )
++    if c.transcript:
++        lines = "".join(
++            '<tr><td valign="top" style="width:96px;padding:5px 12px 5px 0;color:#71717a">'
++            f'{_e(t.at)}</td><td style="padding:5px 0"><strong>{_e(t.sender)}:</strong> {_e(t.text)}</td></tr>'
++            for t in c.transcript
++        )
++        out.append(
++            f'<div style="margin-top:18px;{_LABEL}">What the customer said</div>'
++            f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
++            f'style="margin-top:6px;font-size:14px;color:#18181b">{lines}</table>'
++        )
++    if attachment_names or skipped:
++        items = "".join(
++            f'<tr><td style="padding:3px 0;font-weight:600">{_e(n)}</td></tr>' for n in attachment_names
++        ) + "".join(
++            f'<tr><td style="padding:3px 0;color:#52525b">Not attached: {_e(s)}</td></tr>' for s in skipped
++        )
++        out.append(
++            f'<div style="margin-top:18px;{_LABEL}">Attachments</div>'
++            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
++            f'style="margin-top:6px;font-size:14px;color:#18181b">{items}</table>'
++        )
++    out.append(
++        '<p style="margin:18px 0 0;padding-top:14px;border-top:1px solid #e4e4e7;font-size:13px;'
++        f'color:#52525b">{_e(hint)}</p>'
++    )
++    body = "".join(out)
++    return (
++        '<!doctype html><html lang="en"><head><meta charset="utf-8"></head>'
++        f'<body style="margin:0;padding:0;background:#f4f4f5;{_FONT}">'
++        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
++        'style="background:#f4f4f5"><tr><td align="center" style="padding:24px 12px">'
++        '<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" '
++        'style="width:600px;max-width:100%;background:#ffffff;border:1px solid #e4e4e7;border-radius:12px">'
++        '<tr><td style="background:#18181b;color:#ffffff;padding:12px 24px;font-size:13px;'
++        'font-weight:600;letter-spacing:0.02em;border-radius:12px 12px 0 0">'
++        "Proton Customer Care · Escalation</td></tr>"
++        f'<tr><td style="padding:24px;{_FONT}">{body}</td></tr>'
++        "</table></td></tr></table></body></html>"
++    )
++
++
++def render_internal(
++    content: EscalationContent,
++    *,
++    target_label: str,
++    escalated_to: str,
++    crm_link: str | None,
++    attachment_names: list[str],
++    skipped: list[str],
++) -> RenderedEmail:
++    """Build subject, text and HTML for one department/dealer leg.
++
++    ``target_label`` and ``escalated_to`` are supplied by the caller and
++    rendered as given (escaped in the HTML).
++    """
++    hint = (
++        f"Reply to this email to update the case. Your reply is added to case "
++        f"#{content.conv_id} for the agent. Please keep [CASE-{content.conv_id}] in the subject."
++    )
++    args = (content, target_label, escalated_to, crm_link, attachment_names, skipped, hint)
++    return RenderedEmail(
++        subject=_subject(content, target_label),
++        text=_text(*args),
++        html=_html(*args),
++    )
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py b/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
+index de81af9a..89c8cc22 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
+@@ -9,27 +9,44 @@ Orchestrates:
+ All three are best-effort: a failure in any step logs a warning and does NOT
+ propagate — the escalation itself (Chatwoot labels) has already succeeded
+ before this is called.
++
++`notify_escalation` is the EM-7 one-PIC/one-dealer fan-out from the label
++path. `notify_targets` is its list-based sibling for the Escalate dialog: same
++recipients, CCs, acknowledgement and audit rows, but for any number of
++departments and dealers, and it returns whether each one was really sent so
++the caller can record who has been told.
+ """
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import json
+ import textwrap
+ from collections.abc import Callable, Coroutine
++from dataclasses import replace
+ from datetime import UTC, datetime
+ from typing import TYPE_CHECKING, Any
++from zoneinfo import ZoneInfo
+ 
+ import structlog
+ 
+-from chatbot.features.chat.case_state import CHATWOOT_CASE_STATE_ATTR, CaseState
+ from chatbot.features.chat import whatsapp_templates
+-from chatbot.features.chat.escalation_attachments import AttachmentFetcher
+-from chatbot.features.chat.escalation_attachments import collect as collect_attachments
+ from chatbot.features.chat.audit_events import (
+     EVENT_ESCALATION_NOTIFY,
+     mask_recipient,
+     record_event,
+ )
++from chatbot.features.chat.case_state import CHATWOOT_CASE_STATE_ATTR, CaseState
++from chatbot.features.chat.crm_links import crm_case_link
++from chatbot.features.chat.escalation_attachments import AttachmentFetcher
++from chatbot.features.chat.escalation_attachments import collect as collect_attachments
++from chatbot.features.chat.escalation_email import EscalationContent, render_internal
++from chatbot.features.chat.escalation_targets import (
++    display_name,
++    join_names,
++    keys_for,
++    target_name,
++)
+ from chatbot.features.chat.settings_facade import get_effective_value
+ 
+ # Delivery outcomes recorded on each escalation leg. `delivered` means the SMTP
+@@ -45,6 +62,9 @@ ESCALATION_FAILED = "failed"
+ # the agent service when a bounce comes back; the CRM flags either one.
+ SEND_FAILED_ATTR = "escalation_send_failed_at"
+ 
++# The _record_delivery actor kwargs a notify_targets caller may pass in audit_ctx.
++_AUDIT_CTX_KEYS = ("actor_name", "actor_user_id", "sla_status", "actor_source")
++
+ # What the SOP asks the recipient of each rung to do. Kept beside the send so
+ # a reminder says what a reminder has to say -- "please action this promptly"
+ # is the right line for a first contact and far too soft for a 2nd reminder
+@@ -371,6 +391,39 @@ class EscalationNotifier:
+             ),
+         )
+ 
++    # The two plain-text bodies below are shared by notify_escalation and the
++    # plain-text mode of notify_targets, so the two paths cannot drift. The
++    # template indentation is load-bearing: dedent() runs after interpolation,
++    # so a multi-line summary leaves every template line indented as written.
++    def _pic_body(self, *, conv_id: str, title: str, body: str, skipped: list[str]) -> str:
++        reference = f"Chatwoot conversation #{conv_id}"
++        email_body = textwrap.dedent(f"""\
++            A case has been escalated to your team.
++
++            Subject  : {title}
++            Reference: {reference}
++
++            --- Summary ---
++            {body}
++
++            Please action this case promptly.
++        """)
++        return self._with_skip_notes(email_body, skipped)
++
++    def _dealer_body(self, *, conv_id: str, title: str, body: str, skipped: list[str]) -> str:
++        email_body = textwrap.dedent(f"""\
++            A case has been escalated and forwarded to your dealership.
++
++            Subject  : {title}
++            Reference: Chatwoot conversation #{conv_id}
++
++            --- Summary ---
++            {body}
++
++            Please action this case promptly.
++        """)
++        return self._with_skip_notes(email_body, skipped)
++
+     @staticmethod
+     def _with_skip_notes(body: str, skipped: list[str]) -> str:
+         """Tell the reader what they did NOT receive.
+@@ -393,22 +446,10 @@ class EscalationNotifier:
+         skipped: list[str] | None = None,
+         recipients: list[str] | None = None,
+     ) -> tuple[bool, str]:
+-        reference = f"Chatwoot conversation #{conv_id}"
+         # CC the department's configured "relevant personnel" (managers / DLs),
+         # gated by escalation_cc_pic. Empty list = To-the-PIC only.
+         cc = list(pic.cc_emails) if self._settings.escalation_cc_pic else []
+-        email_body = textwrap.dedent(f"""\
+-            A case has been escalated to your team.
+-
+-            Subject  : {title}
+-            Reference: {reference}
+-
+-            --- Summary ---
+-            {body}
+-
+-            Please action this case promptly.
+-        """)
+-        email_body = self._with_skip_notes(email_body, skipped or [])
++        email_body = self._pic_body(conv_id=conv_id, title=title, body=body, skipped=skipped or [])
+         try:
+             self._email_sender.send(
+                 to=list(recipients or [pic.pic_email]),
+@@ -684,6 +725,216 @@ class EscalationNotifier:
+                     **audit_ctx,
+                 )
+ 
++    async def notify_targets(
++        self,
++        *,
++        content: EscalationContent,
++        departments: list[str],
++        dealers: list[str],
++        ack_transport: str | None,
++        customer_subject: str | None,
++        audit_ctx: dict[str, Any],
++        attach_files: bool = True,
++    ) -> dict[str, bool]:
++        """Email one escalation round to a list of departments and dealers.
++
++        Returns ``{target_key: sent_ok}`` for every distinct department and
++        dealer passed in (``keys_for`` order: departments, then dealers). A
++        leg is ok only when ``send()`` returned True: the caller records ok
++        targets as notified and never mails them again, so a refused send
++        reported as ok would leave someone never told. Choosing who is new,
++        recording them and serialising concurrent rounds is the caller's job.
++
++        Per leg, the same rules as ``notify_escalation``: a department mails
++        its PIC (widened by the on-duty check) and CCs its personnel when
++        ``escalation_cc_pic``, gated by ``escalation_email_enabled``; a dealer
++        mails its group and CCs its personnel when ``escalation_cc_dealer``,
++        never the customer. A target nobody can be mailed at reports False
++        with an audit row saying why. ``ack_transport`` (None = no
++        acknowledgement) acknowledges the customer once, as there. Attachments
++        are collected once for every leg, and not at all when ``attach_files``
++        is False. With ``escalation_html_email_enabled`` each leg is the
++        rendered email; otherwise today's plain-text mail. Never raises.
++        """
++        conv_id = content.conv_id
++        if content.escalated_at is None:
++            content = replace(content, escalated_at=self._now_label())
++        ctx = {k: audit_ctx.get(k) for k in _AUDIT_CTX_KEYS}
++        keys = keys_for(departments, dealers)
++
++        if ack_transport is not None and self._settings.email_escalation_ack_enabled:
++            await self._ack_round(content, ack_transport, customer_subject, ctx)
++
++        attachments: list[tuple[str, bytes, str]] = []
++        skipped: list[str] = []
++        if attach_files:
++            try:
++                attachments, skipped = await self._collect_attachments(conv_id)
++            except Exception as exc:  # collect() is best-effort; belt and braces
++                _log.warning(
++                    "escalation_targets_attachments_failed", conv_id=conv_id, error=str(exc)
++                )
++
++        escalated_to = join_names([display_name(k) for k in keys])
++        crm_link = crm_case_link(self._settings, conv_id)
++        results: dict[str, bool] = {}
++        for key in keys:
++            leg = "dealer" if key.startswith("dealer:") else "pic"
++            to: list[str] = []
++            try:
++                to, cc, error = await self._target_route(key, content)
++                ok = False
++                if to:
++                    ok, error = await self._send_strict(
++                        "escalation_target_send_failed",
++                        conv_id,
++                        to=to,
++                        cc=cc,
++                        attachments=list(attachments),
++                        reply_to=self._reply_to_for(conv_id),
++                        **self._target_mail(
++                            key, content, escalated_to, crm_link, attachments, skipped
++                        ),
++                    )
++            except Exception as exc:  # a dead store costs this leg, not the round
++                _log.warning(
++                    "escalation_target_failed", conv_id=conv_id, target=key, error=str(exc)
++                )
++                ok, error = False, str(exc)
++            await self._record_delivery(
++                conv_id, leg=leg, recipients=to, transport="email", ok=ok, error=error, **ctx
++            )
++            results[key] = ok
++        return results
++
++    def _now_label(self) -> str:
++        """Now as the email shows it, "10 Dec 2026, 09:12", tenant-local."""
++        name = getattr(self._settings, "reporting_timezone", "UTC") or "UTC"
++        try:
++            tz = ZoneInfo(name)
++        except Exception:
++            tz = ZoneInfo("UTC")
++        now = datetime.now(tz)
++        return f"{now.day} {now:%b %Y, %H:%M}"
++
++    async def _ack_round(
++        self,
++        content: EscalationContent,
++        ack_transport: str,
++        customer_subject: str | None,
++        ctx: dict[str, Any],
++    ) -> None:
++        """notify_escalation's acknowledgement for one round. The mail ack is
++        sent through _send_strict, not _send_customer_ack, so its audit row
++        carries send()'s real verdict; subject and body are the same."""
++        conv_id = content.conv_id
++        if ack_transport == "conversation":
++            await self._send_chat_ack(conv_id, title=content.title)
++            return
++        if ack_transport != "email" or not content.customer_email:
++            return
++        ok, error = await self._send_strict(
++            "escalation_customer_ack_failed",
++            conv_id,
++            to=[content.customer_email],
++            cc=[],
++            subject=customer_subject or f"Update on your case: {content.title}",
++            body=await self._resolve_ack_template(),
++            attachments=[],
++            reply_to=self._reply_to_for(conv_id),
++            in_reply_to=content.customer_in_reply_to,
++        )
++        await self._record_delivery(
++            conv_id,
++            leg="customer_ack",
++            recipients=[content.customer_email],
++            transport="email",
++            ok=ok,
++            error=error,
++            **ctx,
++        )
++
++    async def _target_route(
++        self, key: str, content: EscalationContent
++    ) -> tuple[list[str], list[str], str]:
++        """``(to, cc, reason)`` for one target key; ``reason`` says why nobody
++        can be mailed, and ``to`` is then empty."""
++        kind, _, slug = key.partition(":")
++        if kind == "dealer":
++            to, cc = await self._dealer_route(
++                slug, conv_id=content.conv_id, customer_email=content.customer_email
++            )
++            return to, cc, "" if to else "no dealer email configured"
++        if not self._settings.escalation_email_enabled:
++            return [], [], "PIC escalation email is switched off"
++        pic = await self._resolve_pic(slug)
++        if pic is None:
++            return [], [], f"no PIC configured for department {slug}"
++        to = await self._pic_recipients(pic, slug)
++        cc = list(pic.cc_emails) if self._settings.escalation_cc_pic else []
++        return to, cc, "" if to else "the PIC has no email address"
++
++    def _target_mail(
++        self,
++        key: str,
++        content: EscalationContent,
++        escalated_to: str,
++        crm_link: str | None,
++        attachments: list[tuple[str, bytes, str]],
++        skipped: list[str],
++    ) -> dict[str, Any]:
++        """Subject, body and (flag on) html of one leg."""
++        conv_id = content.conv_id
++        if getattr(self._settings, "escalation_html_email_enabled", False):
++            rendered = render_internal(
++                content,
++                target_label=target_name(key),
++                escalated_to=escalated_to,
++                crm_link=crm_link,
++                attachment_names=[a[0] for a in attachments],
++                skipped=skipped,
++            )
++            return {"subject": rendered.subject, "body": rendered.text, "html": rendered.html}
++        # Today's mail: the summary is the transcript as the agent service
++        # builds it ("Sender: text" lines), led by the agent's own message.
++        summary = "\n".join(f"{t.sender}: {t.text}" for t in content.transcript) or (
++            f"Conversation #{conv_id} was escalated by an agent."
++        )
++        if content.agent_message:
++            who = content.agent_name or "the agent"
++            summary = f"Message from {who}: {content.agent_message}\n\n{summary}"
++        dealer = key.startswith("dealer:")
++        prefix = "[Escalation - Dealer Forward]" if dealer else "[Escalation]"
++        build = self._dealer_body if dealer else self._pic_body
++        return {
++            "subject": f"{prefix} {self._case_tag(conv_id)}{content.title}",
++            "body": build(conv_id=conv_id, title=content.title, body=summary, skipped=skipped),
++        }
++
++    async def _send_strict(self, event: str, conv_id: str, **mail: Any) -> tuple[bool, str]:
++        """One notify_targets send: ok only when send() returned True.
++
++        The legacy helpers count "did not raise" as delivered, but send()
++        returns False without raising when there is no SMTP host, every
++        recipient is blocked or the server refuses. Here that is a failure.
++
++        The send runs in a worker thread: SMTP is blocking I/O (connect,
++        STARTTLS, login, upload of the attachments) and notify_targets is
++        called from a request handler on the backend's single event loop,
++        which the phone bridge's live audio shares. Thread-safe because
++        SmtpEmailSender keeps no per-send state: settings are only read and
++        each send builds its own message and opens its own connection.
++        """
++        try:
++            accepted = await asyncio.to_thread(self._email_sender.send, **mail)
++        except Exception as exc:
++            _log.warning(event, conv_id=conv_id, error=str(exc))
++            return False, str(exc)
++        if accepted is True:
++            return True, ""
++        _log.warning(event, conv_id=conv_id, error="not accepted")
++        return False, "the mail server did not accept the message"
++
+     async def _resolve_ack_template(self) -> str:
+         """Operator-edited template from the tenant store, else the env
+         default -- mirrors assist/router.py's `_resolve_model` pattern.
+@@ -759,12 +1010,11 @@ class EscalationNotifier:
+         except Exception as exc:
+             _log.warning("escalation_chat_ack_failed", conv_id=conv_id, error=str(exc))
+ 
+-    async def _send_dealer_forward(
+-        self, dealer_slug: str, *, conv_id: str, title: str, body: str,
+-        customer_email: str | None = None,
+-        attachments: list | None = None,
+-        skipped: list[str] | None = None,
+-    ) -> tuple[bool, str, list[str]]:
++    async def _dealer_route(
++        self, dealer_slug: str, *, conv_id: str, customer_email: str | None
++    ) -> tuple[list[str], list[str]]:
++        """(To, CC) of a dealer forward; ``([], [])`` when the dealer has no
++        address. Store record first, then the env map."""
+         emails: list[str] = []
+         cc: list[str] = []
+         if self._dealer_store is not None:
+@@ -779,20 +1029,7 @@ class EscalationNotifier:
+         if not emails:
+             emails = list(self._dealer_email_map.get(dealer_slug.lower()) or [])
+         if not emails:
+-            _log.info("escalation_dealer_unmapped", dealer=dealer_slug)
+-            return False, "no dealer email configured", []
+-        email_body = textwrap.dedent(f"""\
+-            A case has been escalated and forwarded to your dealership.
+-
+-            Subject  : {title}
+-            Reference: Chatwoot conversation #{conv_id}
+-
+-            --- Summary ---
+-            {body}
+-
+-            Please action this case promptly.
+-        """)
+-        email_body = self._with_skip_notes(email_body, skipped or [])
++            return [], []
+         # This mail carries the full transcript. If the dealer's CC list happens
+         # to hold the customer's own address, that transcript would go straight
+         # back to them -- drop it rather than trust the routing config.
+@@ -806,6 +1043,23 @@ class EscalationNotifier:
+                     conv_id=conv_id,
+                 )
+             cc = kept
++        return emails, cc
++
++    async def _send_dealer_forward(
++        self, dealer_slug: str, *, conv_id: str, title: str, body: str,
++        customer_email: str | None = None,
++        attachments: list | None = None,
++        skipped: list[str] | None = None,
++    ) -> tuple[bool, str, list[str]]:
++        emails, cc = await self._dealer_route(
++            dealer_slug, conv_id=conv_id, customer_email=customer_email
++        )
++        if not emails:
++            _log.info("escalation_dealer_unmapped", dealer=dealer_slug)
++            return False, "no dealer email configured", []
++        email_body = self._dealer_body(
++            conv_id=conv_id, title=title, body=body, skipped=skipped or []
++        )
+ 
+         try:
+             self._email_sender.send(
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_round_lock.py b/backend/apps/backend/src/chatbot/features/chat/escalation_round_lock.py
+new file mode 100644
+index 00000000..955ba4c7
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_round_lock.py
+@@ -0,0 +1,57 @@
++"""One lock per conversation for every path that runs an escalation round.
++
++An escalation round is read -> split -> send -> record: read who was already
++told (``escalation_targets.TARGETS_ATTR``), email only the new targets, then
++write the record back. Two rounds on the same conversation that interleave
++both read "nobody notified yet", both email the same people, and the later
++record write can drop the earlier one's targets (the Chatwoot merge writer is
++a read-modify-write), so the next round emails them a third time.
++
++Two paths run rounds: the Escalate dialog (``escalate_dialog_router``, a
++double click is two racing POSTs) and the label path (``escalation_router``'s
++``/escalation/notify`` with department/dealer lists, fired by the agent
++service when a ``dept_``/``dealer_`` label is added). A dialog round and a
++hand-added label can land at the same moment, so the two routers must share
++ONE lock per conversation, not one each -- that is why the lock lives here
++rather than in either router's closure.
++
++One process is enough ONLY because the backend runs a single uvicorn worker
++(backend/apps/backend/Dockerfile, the CMD has no ``--workers``). More workers
++or replicas make this lock per-worker and the race comes back; revisit this
++(a Chatwoot-side or Firestore compare-and-set) before scaling out.
++
++The dict holds only conversations with a round in flight: each entry counts
++its holder and waiters and is dropped when the last one leaves, so it never
++grows with the number of conversations ever escalated, and no lock outlives
++the event loop that used it.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++
++# conv_id -> (lock, holder + waiters).
++_locks: dict[str, tuple[asyncio.Lock, int]] = {}
++
++
++@asynccontextmanager
++async def round_lock(conv_id: str) -> AsyncIterator[None]:
++    """Hold the conversation's round lock for the ``async with`` body."""
++    lock, users = _locks.get(conv_id) or (asyncio.Lock(), 0)
++    _locks[conv_id] = (lock, users + 1)
++    try:
++        async with lock:
++            yield
++    finally:
++        lock, users = _locks[conv_id]
++        if users <= 1:
++            del _locks[conv_id]
++        else:
++            _locks[conv_id] = (lock, users - 1)
++
++
++def rounds_in_flight() -> int:
++    """How many conversations hold or wait on a round lock right now."""
++    return len(_locks)
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_router.py b/backend/apps/backend/src/chatbot/features/chat/escalation_router.py
+index 997017c7..7b32d9fc 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_router.py
+@@ -9,6 +9,15 @@ autonomous escalation path (fired from ChatwootAdapter._fire_escalation) and
+ never reaches this endpoint -- the codebase already suppresses the `escalate`
+ label on AI-driven escalations to avoid the two paths colliding.
+ 
++With ESCALATE_DIALOG_ENABLED the agent's call also carries every department
++and dealer label as lists, and the call becomes one escalation round of the
++same kind the Escalate dialog runs: only the targets missing from the
++conversation's ``escalation_notified_targets`` record are emailed, and only
++the ones that really went are recorded. A dealer label added by hand after
++the dialog therefore emails only that dealer, and the dialog's own label echo
++emails nobody. See ``_notify_lists``. Without the lists, or with the flag
++off, the call runs today's single-department/dealer path unchanged.
++
+ GET /escalation/contacts exists because escalation mail now carries a
+ correlation token (Reply-To + [CASE-n] subject, see escalation_notifier.py)
+ so a dealer/PIC's reply can be matched back onto the conversation it came
+@@ -44,7 +53,21 @@ from pydantic import BaseModel
+ 
+ from chatbot.features.chat.audit_events import EVENT_REPLY_LINK, record_event
+ from chatbot.features.chat.escalation_ack import ack_transport
++from chatbot.features.chat.escalation_content import build_content
+ from chatbot.features.chat.escalation_context import derive_context
++from chatbot.features.chat.escalation_round_lock import round_lock
++from chatbot.features.chat.escalation_targets import (
++    NOTIFIED_ATTR,
++    TARGETS_ATTR,
++    acknowledges,
++    is_first_escalation,
++    keys_for,
++    parse_targets,
++    round_update,
++    split_new,
++    split_sent,
++    target_slugs,
++)
+ from chatbot.features.chat.handoff_note import is_phone_conversation
+ from chatbot.features.chat.sla import ACKNOWLEDGED_STATE
+ 
+@@ -60,10 +83,10 @@ _CWRequest = Callable[..., Coroutine[Any, Any, dict[str, Any] | None]]
+ _MergeAttrs = Callable[[str, dict[str, Any]], Coroutine[Any, Any, None]]
+ _AddLabel = Callable[[str, str], Coroutine[Any, Any, None]]
+ 
+-# The agent service's once-per-escalation stamp (agent/app/services/sync.py
+-# _NOTIFIED_ATTR). Written here only when this endpoint itself adds a
+-# dealer_<slug> label -- see _fill_dealer.
+-_NOTIFIED_ATTR = "escalation_notified_at"
++# NOTIFIED_ATTR (escalation_targets), the agent service's once-per-escalation
++# stamp, is written here when this endpoint itself adds a dealer_<slug> label
++# (see _label_dealer) and, if absent, by the list path together with the
++# targets it records (see _notify_lists).
+ _SLUG_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+ 
+ 
+@@ -93,6 +116,12 @@ class _NotifyIn(BaseModel):
+     actor_name: str | None = None
+     actor_user_id: int | None = None
+     sla_status: str | None = None
++    # Task 8: EVERY department and dealer label on the conversation (the two
++    # fields above carry only the first of each). Read only with
++    # ESCALATE_DIALOG_ENABLED -- see _notify_lists. Absent (an older agent
++    # service) or with the flag off, today's path runs.
++    departments: list[str] | None = None
++    dealers: list[str] | None = None
+ 
+ 
+ class _AcknowledgeIn(BaseModel):
+@@ -200,19 +229,31 @@ def build_escalation_router(
+     add_label: _AddLabel | None = None,
+ ) -> APIRouter:
+     """``merge_attributes`` / ``add_label`` (merge-safe Chatwoot writers) are
+-    used only with ``handoff_note_enabled``, by the one-click dealer
+-    escalation in ``_do_notify``."""
++    used with ``handoff_note_enabled`` by the one-click dealer escalation in
++    ``_do_notify``; ``merge_attributes`` also records the list path's
++    targets (``escalate_dialog_enabled``, see ``_notify_lists``), which
++    without it falls back to today's path."""
+     router = APIRouter()
+     auth = _require_api_key(settings)
+     # key -> (monotonic start time, shared task). The task, not the result, is
+     # stored so a retry arriving while the first call is still running joins it
+     # instead of starting a second send.
+-    inflight: dict[tuple[str, str, str, str, str], tuple[float, asyncio.Task[dict[str, str]]]] = {}
++    inflight: dict[tuple[str, ...], tuple[float, asyncio.Task[dict[str, str]]]] = {}
+     cache = contacts_cache if contacts_cache is not None else ContactsCache()
+ 
++    def _list_path_keys(payload: _NotifyIn) -> list[str]:
++        """The targets the list path will run a round for, or [] when
++        today's path runs: the request carries lists, ESCALATE_DIALOG_ENABLED
++        is on and there is a writer to record the round with. The ONE
++        condition both the idempotency key and ``_do_notify`` use (ruling
++        R26), so with the flag off neither sees the lists."""
++        if not settings.escalate_dialog_enabled or merge_attributes is None:
++            return []
++        return keys_for(payload.departments or [], payload.dealers or [])
++
+     @router.post("/escalation/notify", dependencies=[Depends(auth)])
+     async def notify(payload: _NotifyIn) -> dict[str, str]:
+-        key = (
++        key: tuple[str, ...] = (
+             payload.conversation_id,
+             (payload.department or "").strip().lower(),
+             (payload.dealer or "").strip().lower(),
+@@ -223,6 +264,18 @@ def build_escalation_router(
+             # identical payload (a timeout retry) is suppressed.
+             hashlib.sha256(f"{payload.title}\x00{payload.body}".encode()).hexdigest()[:16],
+         )
++        listed = _list_path_keys(payload)
++        if listed:
++            # Task 8: the label lists, sorted, but ONLY when the list path
++            # will run (R26). There a department or dealer label added since
++            # the last call is a new request, not a retry of it. Otherwise the
++            # key stays exactly today's: with the flag off, two unstamped
++            # events that differ only in their label sets are one escalation
++            # and the second joins the first.
++            key += (
++                ",".join(sorted(k for k in listed if k.startswith("dept:"))),
++                ",".join(sorted(k for k in listed if k.startswith("dealer:"))),
++            )
+         now = time.monotonic()
+         for k in [k for k, (t, _) in inflight.items() if now - t > NOTIFY_IDEMPOTENCY_WINDOW_SECONDS]:
+             del inflight[k]
+@@ -268,14 +321,14 @@ def build_escalation_router(
+             return
+         try:
+             stamp = datetime.now(UTC).isoformat()
+-            await merge_attributes(conv_id, {_NOTIFIED_ATTR: stamp})
++            await merge_attributes(conv_id, {NOTIFIED_ATTR: stamp})
+             # The merge writer swallows Chatwoot errors (fail-open), so
+             # confirm the stamp landed before labelling: a label without it
+             # lets the agent's echo send the dealer email and ack again.
+             # Losing the label is the lesser failure (the email went).
+             conv = await _read_conversation(conv_id)
+             attrs = (conv or {}).get("custom_attributes") or {}
+-            if not isinstance(attrs, dict) or not attrs.get(_NOTIFIED_ATTR):
++            if not isinstance(attrs, dict) or not attrs.get(NOTIFIED_ATTR):
+                 _log.warning("escalation_notify_dealer_label_skipped_unstamped", conv_id=conv_id)
+                 return
+             await add_label(conv_id, f"dealer_{slug}")
+@@ -284,38 +337,13 @@ def build_escalation_router(
+                 "escalation_notify_dealer_label_failed", conv_id=conv_id, error=str(e)
+             )
+ 
+-    async def _do_notify(payload: _NotifyIn) -> dict[str, str]:
+-        transport = (
+-            "email" if payload.channel_type is None else ack_transport(payload.channel_type)
+-        )
+-        dealer = payload.dealer
+-        filled_dealer: str | None = None
+-        if settings.handoff_note_enabled and (
+-            transport == "conversation" or not (dealer or payload.department)
+-        ):
+-            # 2026-11-09 brief 3 (features/chat/handoff_note.py): a phone
+-            # call sits in the API inbox, so its channel type says
+-            # "conversation" -- but there is no thread to write to; the
+-            # caller was spoken to. And `escalate` alone escalates to the
+-            # dealer the customer confirmed.
+-            conv = await _read_conversation(payload.conversation_id)
+-            if transport == "conversation" and is_phone_conversation(conv):
+-                transport = "none"
+-            # Ruling: a department escalation (escalate + dept_<x>) is
+-            # internal and never reaches the dealer.
+-            if not dealer and not payload.department:
+-                filled_dealer = _confirmed_dealer(conv)
+-                dealer = filled_dealer
+-        customer_email = (
+-            await _resolve_customer_email(chatwoot_request, payload.conversation_id)
+-            if transport == "email"
+-            else None
+-        )
+-        # Only forwarded when known, so a call without them is identical to the
+-        # pre-FIX-17 call. The agent service sends none of these today, so with
+-        # an audit store wired the backend derives them (escalation_context):
+-        # the SLA status from the case's own trail, the actor from the
+-        # conversation's "<name> added escalate" activity.
++    async def _audit_context(payload: _NotifyIn) -> dict[str, Any]:
++        """Who escalated and where the SLA stood, for the audit rows. Only
++        forwarded when known, so a call without them is identical to the
++        pre-FIX-17 call. The agent service sends none of these today, so with
++        an audit store wired the backend derives them (escalation_context):
++        the SLA status from the case's own trail, the actor from the
++        conversation's "<name> added escalate" activity."""
+         actor_name = payload.actor_name
+         actor_user_id = payload.actor_user_id
+         sla_status = payload.sla_status
+@@ -334,7 +362,7 @@ def build_escalation_router(
+                 actor_source = None
+             if sla_status is None:
+                 sla_status = derived_sla
+-        audit_ctx = {
++        return {
+             k: v
+             for k, v in (
+                 ("actor_name", actor_name),
+@@ -344,6 +372,38 @@ def build_escalation_router(
+             )
+             if v is not None
+         }
++
++    async def _do_notify(payload: _NotifyIn) -> dict[str, str]:
++        requested = _list_path_keys(payload)
++        if requested and merge_attributes is not None:
++            return await _notify_lists(payload, requested, merge_attributes)
++        transport = (
++            "email" if payload.channel_type is None else ack_transport(payload.channel_type)
++        )
++        dealer = payload.dealer
++        filled_dealer: str | None = None
++        if settings.handoff_note_enabled and (
++            transport == "conversation" or not (dealer or payload.department)
++        ):
++            # 2026-11-09 brief 3 (features/chat/handoff_note.py): a phone
++            # call sits in the API inbox, so its channel type says
++            # "conversation" -- but there is no thread to write to; the
++            # caller was spoken to. And `escalate` alone escalates to the
++            # dealer the customer confirmed.
++            conv = await _read_conversation(payload.conversation_id)
++            if transport == "conversation" and is_phone_conversation(conv):
++                transport = "none"
++            # Ruling: a department escalation (escalate + dept_<x>) is
++            # internal and never reaches the dealer.
++            if not dealer and not payload.department:
++                filled_dealer = _confirmed_dealer(conv)
++                dealer = filled_dealer
++        customer_email = (
++            await _resolve_customer_email(chatwoot_request, payload.conversation_id)
++            if transport == "email"
++            else None
++        )
++        audit_ctx = await _audit_context(payload)
+         await notifier.notify_escalation(
+             conv_id=payload.conversation_id,
+             title=payload.title,
+@@ -360,6 +420,105 @@ def build_escalation_router(
+             await _label_dealer(payload.conversation_id, filled_dealer)
+         return {"status": "ok"}
+ 
++    async def _notify_lists(
++        payload: _NotifyIn, requested: list[str], record: _MergeAttrs
++    ) -> dict[str, str]:
++        """One escalation round for the label path: email only the department
++        and dealer labels nobody has been sent yet, and record who was.
++
++        The same round as the Escalate dialog's, under the same
++        per-conversation lock (``escalation_round_lock``): read the
++        conversation, split the requested targets against
++        ``TARGETS_ATTR``, send the new ones, write the record. Inside the
++        lock, so a dialog round or a second label landing at the same moment
++        reads this round's record instead of "nobody notified yet". Failed
++        legs are never recorded, so on a case that has a record the next
++        label event retries exactly them. (A first round where every leg
++        failed records no target; the agent then stamps its guard on this
++        200 and does not retry -- the same as today's path, which answers 200
++        whatever the legs did.) No label is written here: the labels already
++        exist (they are why the agent called).
++
++        The customer is acknowledged only on a first escalation -- no target
++        recorded, no ``escalation_notified_at``, no
++        ``escalation_customer_ack_at`` -- and an acknowledgement stamps
++        ``escalation_customer_ack_at`` in the same attribute write as the
++        targets, so a round that reached nobody does not acknowledge twice
++        on its retry (the dialog's rule, ruling R20).
++
++        Reached only with at least one department or dealer: ``escalate``
++        alone keeps today's path, which acknowledges the customer and (with
++        ``handoff_note_enabled``) fills the dealer the customer confirmed --
++        an empty round here would tell nobody.
++
++        An unreadable conversation is a 502, not a 200: without it nobody
++        knows who was already told, so nothing is sent blind, and the agent
++        does not stamp its guard on a failed call, so the next event retries.
++
++        The email names no escalating agent ("An agent escalated this case"):
++        the label's author is not known here, and the assignee or the person
++        who added ``escalate`` may not be who added this label.
++        """
++        conv_id = payload.conversation_id
++        async with round_lock(conv_id):
++            conv = await _read_conversation(conv_id)
++            if conv is None:
++                raise HTTPException(
++                    status_code=502, detail="The conversation could not be read from Chatwoot"
++                )
++            raw_attrs = conv.get("custom_attributes")
++            attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
++            notified = parse_targets(attrs.get(TARGETS_ATTR))
++            new, _already = split_new(requested, notified)
++            if not new:
++                _log.info("escalation_notify_lists_nothing_new", conv_id=conv_id)
++                return {"status": "ok"}
++
++            ack: str | None = None
++            if is_first_escalation(attrs, notified):
++                if is_phone_conversation(conv):
++                    ack = "none"
++                elif payload.channel_type is None:
++                    ack = "email"
++                else:
++                    ack = ack_transport(payload.channel_type)
++            acked = acknowledges(ack)
++
++            audit_ctx = await _audit_context(payload)
++            content = await build_content(
++                chatwoot_request,
++                conv_id,
++                settings=settings,
++                agent_name=None,
++                agent_message=None,
++                conversation=conv,
++            )
++            try:
++                results = await notifier.notify_targets(
++                    content=content,
++                    departments=target_slugs(new, "dept"),
++                    dealers=target_slugs(new, "dealer"),
++                    ack_transport=ack,
++                    customer_subject=payload.customer_subject,
++                    audit_ctx=audit_ctx,
++                )
++            except Exception as exc:  # it never raises; if it did, nobody is recorded
++                _log.error("escalation_notify_lists_failed", conv_id=conv_id, error=str(exc))
++                results = {}
++            ok, failed = split_sent(new, results)
++
++            now = datetime.now(UTC).replace(microsecond=0).isoformat()
++            update = round_update(attrs, notified, ok, acked=acked, now=now)
++            if update:
++                try:
++                    await record(conv_id, update)
++                except Exception as exc:
++                    _log.warning(
++                        "escalation_notify_lists_record_failed", conv_id=conv_id, error=str(exc)
++                    )
++            _log.info("escalation_notify_lists_round", conv_id=conv_id, sent=ok, failed=failed)
++            return {"status": "ok"}
++
+     @router.get("/escalation/contacts", dependencies=[Depends(auth)])
+     async def contacts() -> dict[str, list[dict[str, str]]]:
+         """Every address the escalation mail can reach, for the agent
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_targets.py b/backend/apps/backend/src/chatbot/features/chat/escalation_targets.py
+new file mode 100644
+index 00000000..6274c46e
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_targets.py
+@@ -0,0 +1,179 @@
++"""Who on a case has already been sent the escalation email. Pure, no I/O.
++
++Why a record per target: an escalation is no longer one email to one PIC.
++The Escalate dialog (and, later, a label added by hand) can name several
++departments and dealers, and a second round on the same case must email only
++the people the first round did not reach. So the conversation carries a
++custom attribute, ``TARGETS_ATTR``, mapping each notified target to when it
++was notified: ``{"dept:aftersales": "2026-12-10T01:12:00+00:00", ...}``.
++
++Keys are the comparison unit across requests, so every way of naming a
++target (``dept_Aftersales``, ``aftersales``) collapses to one key here; a key
++that changed shape between two clicks would email the same person twice.
++
++Reading is deliberately tolerant: the attribute lives in Chatwoot where an
++operator can edit it, so a malformed value is dropped rather than raised.
++A *valid* key whose timestamp is odd is kept, because dropping it would
++re-send to someone already told. Writing the record (and doing so before the
++labels, so the label echo finds it) is the caller's job; this module never
++touches Chatwoot, so there is nothing here to race.
++
++The rules of one round -- who counts as sent, when the customer is
++acknowledged, what the round writes back -- also live here, because two
++callers run rounds (the Escalate dialog and the label path of
++``/escalation/notify``) and a rule copied into both would drift: a failed leg
++recorded as sent, or a second customer acknowledgement.
++"""
++
++from __future__ import annotations
++
++from typing import Any, Literal
++
++TARGETS_ATTR = "escalation_notified_targets"
++# The once-per-escalation stamp. The agent service's label echo skips a case
++# that carries it and no target record (agent/app/services/sync.py).
++NOTIFIED_ATTR = "escalation_notified_at"
++# When the customer was acknowledged. Separate from the stamp because a round
++# can acknowledge the customer yet reach nobody (every leg failed); the retry
++# must still email the targets but must not acknowledge twice (ruling R20).
++ACK_ATTR = "escalation_customer_ack_at"
++
++_KINDS = ("dept", "dealer")
++_LABEL_PREFIX = {"dept": "dept_", "dealer": "dealer_"}
++_SUFFIX = {"dept": " PIC", "dealer": " dealer"}
++# Department slugs whose title-cased form reads wrong.
++_DEPT_NAMES = {"cs": "Customer Service", "pre_sales": "Pre-sales"}
++
++
++def target_key(kind: Literal["dept", "dealer"], slug: str) -> str:
++    """``target_key("dept", "aftersales") -> "dept:aftersales"``."""
++    return f"{kind}:{slug}"
++
++
++def _slug(raw: str, kind: str) -> str:
++    return raw.strip().lower().removeprefix(_LABEL_PREFIX[kind]).strip()
++
++
++def keys_for(departments: list[str], dealers: list[str]) -> list[str]:
++    """Target keys for one request: departments first, then dealers, each in
++    the order given. ``dept_``/``dealer_`` label prefixes are stripped, slugs
++    lowercased, blanks dropped and duplicates kept once."""
++    keys: list[str] = []
++    for kind, names in (("dept", departments), ("dealer", dealers)):
++        for raw in names:
++            slug = _slug(str(raw), kind)
++            key = f"{kind}:{slug}"
++            if slug and key not in keys:
++                keys.append(key)
++    return keys
++
++
++def _split(key: str) -> tuple[str, str]:
++    kind, _, slug = key.partition(":")
++    return kind, slug
++
++
++def parse_targets(attrs: dict[Any, Any] | None) -> dict[str, str]:
++    """Read a stored ``TARGETS_ATTR`` value. Anything that is not a mapping
++    reads as "nobody notified yet"; keys that are not ``dept:``/``dealer:``
++    plus a slug are dropped."""
++    if not isinstance(attrs, dict):
++        return {}
++    out: dict[str, str] = {}
++    for raw_key, raw_at in attrs.items():
++        if not isinstance(raw_key, str):
++            continue
++        kind, slug = _split(raw_key.strip().lower())
++        if kind not in _KINDS or not slug.strip():
++            continue
++        out[f"{kind}:{slug.strip()}"] = "" if raw_at is None else str(raw_at)
++    return out
++
++
++def split_new(requested: list[str], notified: dict[str, str]) -> tuple[list[str], list[str]]:
++    """``(new, already)``: requested keys not yet notified, and those that
++    were, each in request order."""
++    new = [k for k in requested if k not in notified]
++    already = [k for k in requested if k in notified]
++    return new, already
++
++
++def target_name(key: str) -> str:
++    """The target as a person reads it: ``"dept:pre_sales" -> "Pre-sales"``,
++    ``"dealer:petaling_jaya" -> "Petaling Jaya"``."""
++    kind, slug = _split(key)
++    if kind == "dept" and slug in _DEPT_NAMES:
++        return _DEPT_NAMES[slug]
++    words = (slug or key).replace("-", " ").replace("_", " ").split()
++    return " ".join(w.capitalize() for w in words)
++
++
++def display_name(key: str) -> str:
++    """``target_name`` plus who is reached there: ``"Aftersales PIC"``,
++    ``"Petaling Jaya dealer"``."""
++    kind, _ = _split(key)
++    return target_name(key) + _SUFFIX.get(kind, "")
++
++
++def join_names(names: list[str]) -> str:
++    """``["A", "B", "C"] -> "A, B and C"``; the round's "escalated to" line."""
++    if len(names) <= 1:
++        return "".join(names)
++    return f"{', '.join(names[:-1])} and {names[-1]}"
++
++
++def target_slugs(keys: list[str], kind: Literal["dept", "dealer"]) -> list[str]:
++    """The slugs of one kind, in key order, as ``notify_targets`` takes them:
++    ``target_slugs(["dept:cs", "dealer:pj"], "dept") -> ["cs"]``."""
++    return [slug for k, slug in (_split(key) for key in keys) if k == kind]
++
++
++def is_first_escalation(attrs: dict[str, Any], notified: dict[str, str]) -> bool:
++    """Whether a round is the case's first escalation, which is the only
++    round that acknowledges the customer (ruling R20): nobody recorded, no
++    once-per-escalation stamp and no acknowledgement stamp. The last matters
++    when every leg of the first round failed: nobody was recorded, so the
++    retry is still a first escalation for the targets, never for the
++    customer."""
++    return not notified and not attrs.get(NOTIFIED_ATTR) and not attrs.get(ACK_ATTR)
++
++
++def acknowledges(ack_transport: str | None) -> bool:
++    """Whether a round sent with this acknowledgement transport tells the
++    customer, and so stamps ``ACK_ATTR``. None is no acknowledgement
++    requested; ``"none"`` is a phone call, where the caller was already
++    spoken to."""
++    return ack_transport is not None and ack_transport != "none"
++
++
++def split_sent(new: list[str], results: dict[str, bool]) -> tuple[list[str], list[str]]:
++    """``(ok, failed)`` in request order. A leg is ok only when the notifier
++    reported exactly True; anything else, including a key missing because
++    the send raised, is failed -- and a failed leg is never recorded, so the
++    next round retries exactly it."""
++    ok = [key for key in new if results.get(key) is True]
++    return ok, [key for key in new if key not in ok]
++
++
++def round_update(
++    attrs: dict[str, Any],
++    notified: dict[str, str],
++    ok: list[str],
++    *,
++    acked: bool,
++    now: str,
++) -> dict[str, Any]:
++    """The ONE attribute write that records a round: the earlier targets
++    plus the ones sent now, the stamp when the case has none, and the
++    acknowledgement when the customer was told. One write, so no reader sees
++    the targets without the acknowledgement or the other way round. Failed
++    legs are never in ``ok``; with nothing sent and no acknowledgement the
++    update is empty (nothing to write)."""
++    update: dict[str, Any] = {}
++    if ok:
++        update[TARGETS_ATTR] = {**notified, **dict.fromkeys(ok, now)}
++        if not attrs.get(NOTIFIED_ATTR):
++            update[NOTIFIED_ATTR] = now
++    if acked:
++        update[ACK_ATTR] = now
++    return update
+diff --git a/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py b/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
+index 77790f52..6eb6987d 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
++++ b/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
+@@ -28,6 +28,8 @@ from typing import Any
+ 
+ import structlog
+ 
++from chatbot.features.chat.crm_links import crm_case_link as _crm_case_link
++
+ _log = structlog.get_logger(__name__)
+ 
+ # dealer_alert is RESERVED: it has a builder but no send site yet (the planned
+@@ -101,14 +103,10 @@ def build(settings: Any, key: str, values: list[object]) -> TemplateMessage | No
+ def crm_case_link(settings: Any, conv_id: str) -> str:
+     """Public CRM link to the case, or "-" when crm_public_url is unset.
+ 
+-    Never falls back to chatwoot_api_url: that is an internal address that does
+-    not open from a phone.
++    Thin wrapper over crm_links.crm_case_link (which returns None): the
++    template variable must never be empty, so a missing link renders "-".
+     """
+-    base = (getattr(settings, "crm_public_url", "") or "").strip().rstrip("/")
+-    if not base:
+-        return "-"
+-    account = getattr(settings, "chatwoot_account_id", 1)
+-    return f"{base}/app/accounts/{account}/conversations/{conv_id}"
++    return _crm_case_link(settings, conv_id) or "-"
+ 
+ 
+ def pic_alert(
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/email_sender.py b/backend/apps/backend/src/chatbot/features/metrics/email_sender.py
+index 5b5bc7d8..3a0751f2 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/email_sender.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/email_sender.py
+@@ -66,8 +66,17 @@ class SmtpEmailSender:
+         *,
+         reply_to: str | None = None,
+         in_reply_to: str | None = None,
+-    ) -> None:
+-        """Send an email synchronously. Swallows and logs all errors.
++        html: str | None = None,
++    ) -> bool:
++        """Send an email synchronously. Never raises; logs errors.
++
++        Returns True only when the SMTP server accepted the message, False when
++        there was nothing to send (no recipients, no host, all blocked) or the
++        send raised. Callers that need an honest per-leg result read it; the
++        older callers ignore it and behave as before.
++
++        ``html`` adds a text/html alternative next to the plain ``body``, so a
++        client that cannot render HTML still gets the same facts.
+ 
+         ``reply_to`` carries the escalation correlation token (see
+         escalation_notifier); omitted by default so existing callers produce
+@@ -82,7 +91,7 @@ class SmtpEmailSender:
+         unbracketed header is not a valid msg-id.
+         """
+         if not to or not self._s.smtp_host:
+-            return
++            return False
+ 
+         blocked = _blocked(self._s)
+         if blocked:
+@@ -92,39 +101,45 @@ class SmtpEmailSender:
+                 # Every recipient was blocked: there is no mail to send, and
+                 # promoting a CC into the To line would defeat the block.
+                 _log.warning("email_send_blocked", subject=subject)
+-                return
+-
+-        msg = EmailMessage()
+-        msg["From"] = self._s.smtp_from
+-        msg["To"] = ", ".join(to)
+-        if cc:
+-            msg["Cc"] = ", ".join(cc)
+-        if reply_to:
+-            msg["Reply-To"] = reply_to
+-        if in_reply_to:
+-            token = in_reply_to.strip()
+-            if not token.startswith("<"):
+-                token = f"<{token}>"
+-            msg["In-Reply-To"] = token
+-            # Gmail and Outlook thread on References; In-Reply-To alone is
+-            # honoured inconsistently. One id is a valid References chain.
+-            msg["References"] = token
+-        msg["Subject"] = subject
+-        msg.set_content(body)
+-        for filename, content, mimetype in attachments:
+-            maintype, _, subtype = mimetype.partition("/")
+-            msg.add_attachment(
+-                content,
+-                maintype=maintype or "application",
+-                subtype=subtype or "octet-stream",
+-                filename=filename,
+-            )
++                return False
++
++        # Construction is inside the guard: a header value with CR/LF (a contact
++        # name from Chatwoot, say) makes EmailMessage raise, and send() must not.
+         try:
++            msg = EmailMessage()
++            msg["From"] = self._s.smtp_from
++            msg["To"] = ", ".join(to)
++            if cc:
++                msg["Cc"] = ", ".join(cc)
++            if reply_to:
++                msg["Reply-To"] = reply_to
++            if in_reply_to:
++                token = in_reply_to.strip()
++                if not token.startswith("<"):
++                    token = f"<{token}>"
++                msg["In-Reply-To"] = token
++                # Gmail and Outlook thread on References; In-Reply-To alone is
++                # honoured inconsistently. One id is a valid References chain.
++                msg["References"] = token
++            msg["Subject"] = subject
++            msg.set_content(body)
++            if html is not None:
++                msg.add_alternative(html, subtype="html")
++            for filename, content, mimetype in attachments:
++                maintype, _, subtype = mimetype.partition("/")
++                msg.add_attachment(
++                    content,
++                    maintype=maintype or "application",
++                    subtype=subtype or "octet-stream",
++                    filename=filename,
++                )
+             with self._smtp(self._s.smtp_host, self._s.smtp_port) as smtp:
+                 smtp.starttls()
+                 if self._s.smtp_user:
+                     smtp.login(self._s.smtp_user, self._s.smtp_password)
+                 smtp.send_message(msg)
+             _log.info("email_sent", to_count=len(to), cc_count=len(cc), subject=subject)
++            return True
+         except Exception as exc:
+             _log.warning("email_send_failed", subject=subject, error=str(exc))
++            return False
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index 3a519491..67303cb7 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -713,8 +713,10 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+                 dealer_store=dealer_store,
+                 audit=audit_log,
+                 contacts_cache=escalation_contacts_cache,
+-                # Used only with handoff_note_enabled (one-click dealer
+-                # escalation from caller_dealer); merge-safe writers.
++                # Merge-safe writers. Used with handoff_note_enabled (one-click
++                # dealer escalation from caller_dealer); merge_attributes also
++                # records the label path's notified targets with
++                # escalate_dialog_enabled.
+                 merge_attributes=chatwoot_client._merge_custom_attributes,
+                 add_label=chatwoot_client.add_ticket_tag,
+             )
+@@ -1353,6 +1355,35 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+         )
+     )
+ 
++    # The CRM's Escalate dialog (GET/POST /escalation/dialog/{id}). Mounted
++    # here for the same reason as the softphone router: it gates on
++    # require_permission_with_identity, so it needs the authz pair the RBAC
++    # block above built (None pair = every call 401s). Chatwoot-only: the
++    # notifier exists only on that path. The routes 404 themselves while
++    # ESCALATE_DIALOG_ENABLED is off.
++    if chatwoot_client is not None:
++        from chatbot.features.chat.escalate_dialog_router import (  # noqa: PLC0415
++            build_escalate_dialog_router,
++        )
++
++        app.include_router(
++            build_escalate_dialog_router(
++                notifier=escalation_notifier,
++                chatwoot_request=chatwoot_client._request,  # type: ignore[arg-type]
++                settings=settings,
++                pic_store=pic_store,
++                dealer_store=dealer_store,
++                # Merge-safe writers: a bare POST would replace every other
++                # attribute / label on the conversation.
++                merge_attributes=chatwoot_client._merge_custom_attributes,
++                add_label=chatwoot_client.add_ticket_tag,
++                # (conv_id, text) -> a private note; fail-open (returns FAILED).
++                post_private_note=chatwoot_client.append_conversation_comment,
++                repo=authz_repo,
++                validator=authz_validator,
++            )
++        )
++
+     @app.on_event("startup")
+     async def _init_authz_db() -> None:
+         engine = getattr(app.state, "authz_engine", None)
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index a463ae3b..cae855b4 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -1232,6 +1232,16 @@ class Settings(BaseSettings):
+     # -- never a half-parsed ladder with a rung silently missing.
+     escalation_policy_steps_json: str = ""
+ 
++    # Send escalation mail as a designed HTML email (case number, CRM link, the
++    # agent's message, the customer's photo) alongside the plain-text part.
++    # Off (default) = the plain-text mail, byte-identical to today.
++    escalation_html_email_enabled: bool = False
++
++    # The CRM's Escalate dialog API (GET/POST /escalation/dialog/{id}): pick
++    # departments and dealers, email only those not yet notified. Off (default)
++    # = both routes 404. Needs RBAC on: callers act as themselves (cases.manage).
++    escalate_dialog_enabled: bool = False
++
+     # Reply-To template for escalation mail, e.g.
+     # "support+case{conv_id}@proton.example". Empty (default) means no
+     # Reply-To and no [CASE-n] subject tag -- mail is byte-identical to

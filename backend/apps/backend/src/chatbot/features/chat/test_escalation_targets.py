@@ -8,14 +8,21 @@ a key that changed shape between two clicks would email the same person twice.
 from __future__ import annotations
 
 from chatbot.features.chat.escalation_targets import (
+    ACK_ATTR,
+    NOTIFIED_ATTR,
     TARGETS_ATTR,
+    acknowledges,
     display_name,
+    is_first_escalation,
     join_names,
     keys_for,
     parse_targets,
+    round_update,
     split_new,
+    split_sent,
     target_key,
     target_name,
+    target_slugs,
 )
 
 
@@ -89,3 +96,71 @@ def test_join_names() -> None:
     assert join_names(["A"]) == "A"
     assert join_names(["A", "B"]) == "A and B"
     assert join_names(["A", "B", "C"]) == "A, B and C"
+
+
+# --- one round's rules, shared by the Escalate dialog and the label path -----
+
+_AT = "2026-12-10T01:12:00+00:00"
+_NOW = "2026-12-10T02:00:00+00:00"
+
+
+def test_attribute_names() -> None:
+    assert NOTIFIED_ATTR == "escalation_notified_at"
+    assert ACK_ATTR == "escalation_customer_ack_at"
+
+
+def test_target_slugs_by_kind_in_key_order() -> None:
+    keys = ["dept:aftersales", "dealer:petaling_jaya", "dept:cs"]
+    assert target_slugs(keys, "dept") == ["aftersales", "cs"]
+    assert target_slugs(keys, "dealer") == ["petaling_jaya"]
+
+
+def test_first_escalation_needs_no_record_no_stamp_and_no_ack() -> None:
+    """R20: the customer is acknowledged once. A round that acknowledged the
+    customer but reached nobody leaves only the ack stamp; the retry is
+    still a first escalation for the targets, never for the customer."""
+    assert is_first_escalation({}, {})
+    assert not is_first_escalation({}, {"dept:aftersales": _AT})
+    assert not is_first_escalation({NOTIFIED_ATTR: _AT}, {})
+    assert not is_first_escalation({ACK_ATTR: _AT}, {})
+
+
+def test_acknowledges_only_a_real_transport() -> None:
+    assert acknowledges("email")
+    assert acknowledges("conversation")
+    assert not acknowledges(None)  # no acknowledgement requested
+    assert not acknowledges("none")  # a phone call: the caller was spoken to
+
+
+def test_split_sent_counts_only_true_as_sent() -> None:
+    new = ["dept:aftersales", "dealer:petaling_jaya", "dealer:shah_alam"]
+    results = {"dept:aftersales": True, "dealer:petaling_jaya": False}
+    assert split_sent(new, results) == (
+        ["dept:aftersales"],
+        ["dealer:petaling_jaya", "dealer:shah_alam"],
+    )
+    assert split_sent(new, {}) == ([], new)
+
+
+def test_round_update_first_round_writes_targets_stamp_and_ack() -> None:
+    update = round_update({}, {}, ["dept:aftersales"], acked=True, now=_NOW)
+    assert update == {
+        TARGETS_ATTR: {"dept:aftersales": _NOW},
+        NOTIFIED_ATTR: _NOW,
+        ACK_ATTR: _NOW,
+    }
+
+
+def test_round_update_keeps_earlier_targets_and_the_stamp() -> None:
+    attrs = {NOTIFIED_ATTR: _AT}
+    update = round_update(
+        attrs, {"dept:aftersales": _AT}, ["dealer:petaling_jaya"], acked=False, now=_NOW
+    )
+    assert update == {
+        TARGETS_ATTR: {"dept:aftersales": _AT, "dealer:petaling_jaya": _NOW},
+    }
+
+
+def test_round_update_never_records_a_failed_leg() -> None:
+    assert round_update({}, {}, [], acked=True, now=_NOW) == {ACK_ATTR: _NOW}
+    assert round_update({}, {}, [], acked=False, now=_NOW) == {}

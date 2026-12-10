@@ -244,7 +244,9 @@ def _notified_target_keys(attrs: dict) -> set[str] | None:
     return keys or None
 
 
-async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> None:
+async def _maybe_notify_escalation(
+    conversation_id: int, labels: list[str], payload: dict
+) -> None:
     """EM-7: ask the backend to send the escalation (customer ack + PIC/dealer
     forward) for a conversation an agent has labelled `escalate`.
 
@@ -298,28 +300,50 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
     # after the channel check so a conversation we are not escalating is
     # never stamped.
     #
-    #   record present            -> call only if some dept_/dealer_ label
-    #                                is missing from it (the backend emails
-    #                                just those); the dialog's own label echo
-    #                                and a bare `escalate` therefore send
-    #                                nothing
+    #   record present            -> call only for the dept_/dealer_ labels
+    #                                ADDED in this event (the `label_list`
+    #                                change in `changed_attributes`) that the
+    #                                record does not hold, and send only
+    #                                those (ruling R27). An event with no
+    #                                label change -- the dialog's own record
+    #                                write, an SLA flip (null
+    #                                `changed_attributes`), a bare `escalate`
+    #                                re-add -- sends nothing. A label that
+    #                                predates the record (a case escalated
+    #                                before it existed) is never re-sent: it
+    #                                is not missing from the record, it was
+    #                                handled by the escalation that stamped
+    #                                the case.
     #   no record, stamp present  -> skip: an escalation from before the
     #                                record existed, exactly as today
-    #   neither                   -> today's first-escalation call
+    #   neither                   -> today's first-escalation call, with
+    #                                every label as lists
     #
     # The record is written only by the backend with ESCALATE_DIALOG_ENABLED
     # on, so with that flag off this is today's stamp-only guard.
     existing = (conversation or {}).get("custom_attributes") or {}
-    label_keys = _label_target_keys(labels)
     notified = _notified_target_keys(existing)
     if notified is not None:
-        if all(key in notified for key in label_keys):
+        send_keys = [
+            key
+            for key in _label_target_keys(_labels_added(payload))
+            if key not in notified
+        ]
+        if not send_keys:
             logger.info(
-                "maybe_escalate: every department/dealer label on conversation %s "
-                "was already notified, skipping",
+                "maybe_escalate: no department/dealer label added on conversation %s "
+                "that was not already notified, skipping",
                 conversation_id,
             )
             return
+        # The single fields name the same people, so a backend with the flag
+        # off (a rollback) emails the new target, not an earlier one again.
+        department = next(
+            (k.split(":", 1)[1] for k in send_keys if k.startswith("dept:")), None
+        )
+        dealer = next(
+            (k.split(":", 1)[1] for k in send_keys if k.startswith("dealer:")), None
+        )
     elif existing.get(_NOTIFIED_ATTR):
         logger.info(
             "maybe_escalate: conversation %s already notified for this escalation, "
@@ -327,13 +351,14 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
             conversation_id,
         )
         return
-
-    department = next(
-        (m.group(1) for lbl in labels if (m := _DEPT_LABEL.match(lbl))), None
-    )
-    dealer = next(
-        (m.group(1) for lbl in labels if (m := _DEALER_LABEL.match(lbl))), None
-    )
+    else:
+        send_keys = _label_target_keys(labels)
+        department = next(
+            (m.group(1) for lbl in labels if (m := _DEPT_LABEL.match(lbl))), None
+        )
+        dealer = next(
+            (m.group(1) for lbl in labels if (m := _DEALER_LABEL.match(lbl))), None
+        )
 
     title = f"Escalated conversation #{conversation_id}"
     body = f"Conversation #{conversation_id} was escalated by an agent."
@@ -400,11 +425,13 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
         # str(): the attribute is operator-editable and may hold a number;
         # the backend field is a string. Empty/absent -> None (not sent).
         sla_status=(str(existing["sla_status"]) if existing.get("sla_status") else None),
-        # Every department/dealer label, not just the first of each. With
-        # ESCALATE_DIALOG_ENABLED the backend emails only those missing from
-        # the record and records them; with it off it ignores these.
-        departments=[k.split(":", 1)[1] for k in label_keys if k.startswith("dept:")],
-        dealers=[k.split(":", 1)[1] for k in label_keys if k.startswith("dealer:")],
+        # Every department/dealer to escalate to (all labels on a first
+        # escalation, only the newly added ones on a recorded case), not just
+        # the first of each. With ESCALATE_DIALOG_ENABLED the backend emails
+        # only those missing from the record and records them; with it off
+        # it ignores these.
+        departments=[k.split(":", 1)[1] for k in send_keys if k.startswith("dept:")],
+        dealers=[k.split(":", 1)[1] for k in send_keys if k.startswith("dealer:")],
     )
     if not sent:
         # Deliberately notify-then-stamp, and only on a confirmed send.
@@ -446,33 +473,61 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
         )
 
 
-def _escalate_removed(payload: dict) -> bool:
-    """Whether THIS event took the `escalate` label off the conversation.
+def _as_labels(value: object) -> list[str]:
+    """A `label_list` value as a list: Chatwoot sends arrays, but a
+    comma-joined string is read too; anything else (including null) is no
+    labels."""
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    if isinstance(value, list):
+        return [str(label).strip() for label in value]
+    return []
+
+
+def _label_change(payload: dict) -> tuple[list[str], list[str]] | None:
+    """`(previous, current)` labels if THIS event changed the labels, else
+    None.
 
     Chatwoot reports what changed under `changed_attributes`: its webhook
     listener maps the model's `previous_changes` to a list of single-key
     dicts, and a label edit is the `label_list` entry with the label arrays
-    before and after. Every `conversation_updated` carries the list (the
-    model dispatches that event only for a non-empty change set), so "removed"
-    means `escalate` was in the previous labels. The caller has already seen
-    that it is not in the current ones.
-
-    A payload with no `changed_attributes` at all (never sent by Chatwoot for
-    this event; a hand-built or replayed one can lack it) keeps the old rule:
-    `escalate` absent counts as removed.
+    before and after. The value can also be null: Chatwoot's applied SLA
+    (enterprise applied_sla.rb) dispatches `conversation_updated` with no
+    change set on every SLA status change, and proton runs SLA policies.
+    Null, absent, not a list, or no `label_list` entry all mean "this event
+    did not change the labels" -- never a guess at what did.
     """
     changes = payload.get("changed_attributes")
     if not isinstance(changes, list):
-        return True
+        return None
     for change in changes:
         labels = change.get("label_list") if isinstance(change, dict) else None
-        if not isinstance(labels, dict):
-            continue
-        previous = labels.get("previous_value")
-        if isinstance(previous, str):
-            previous = [part.strip() for part in previous.split(",")]
-        return isinstance(previous, list) and _ESCALATE_LABEL in previous
-    return False
+        if isinstance(labels, dict):
+            return (
+                _as_labels(labels.get("previous_value")),
+                _as_labels(labels.get("current_value")),
+            )
+    return None
+
+
+def _labels_added(payload: dict) -> list[str]:
+    """The labels THIS event added, in their current order; none when the
+    event did not change the labels (see `_label_change`)."""
+    change = _label_change(payload)
+    if change is None:
+        return []
+    previous, current = change
+    return [label for label in current if label not in previous]
+
+
+def _escalate_removed(payload: dict) -> bool:
+    """Whether THIS event took the `escalate` label off the conversation:
+    it was in the event's previous labels (the caller has already seen that
+    it is not in the current ones). An event without a label change -- an
+    attribute write, or an SLA flip whose `changed_attributes` is null -- is
+    never a removal."""
+    change = _label_change(payload)
+    return change is not None and _ESCALATE_LABEL in change[0]
 
 
 async def _rearm_escalation_guard(conversation_id: int, payload: dict) -> None:
@@ -496,7 +551,9 @@ async def _rearm_escalation_guard(conversation_id: int, payload: dict) -> None:
       adds before `escalate`, arrive with the record and without the label.
       Clearing on those wiped the round the dialog had just recorded, and the
       `escalate` label's echo then found an unrecorded case and emailed
-      everyone a second time. The cost: a removal whose clear fails is not
+      everyone a second time. The same holds for an event with no label
+      change at all, such as an SLA status flip (null `changed_attributes`)
+      landing in that window. The cost: a removal whose clear fails is not
       retried, so the next escalation emails only people not yet told (never
       a dropped escalation for anyone new).
 
@@ -571,7 +628,7 @@ async def maybe_escalate(payload: dict) -> None:
         await _rearm_escalation_guard(conversation_id, payload)
         return
 
-    await _maybe_notify_escalation(conversation_id, labels)
+    await _maybe_notify_escalation(conversation_id, labels, payload)
 
 
 def _arrival_time(created: object) -> datetime:

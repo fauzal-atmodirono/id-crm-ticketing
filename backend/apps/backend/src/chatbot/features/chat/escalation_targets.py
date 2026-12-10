@@ -17,6 +17,12 @@ A *valid* key whose timestamp is odd is kept, because dropping it would
 re-send to someone already told. Writing the record (and doing so before the
 labels, so the label echo finds it) is the caller's job; this module never
 touches Chatwoot, so there is nothing here to race.
+
+The rules of one round -- who counts as sent, when the customer is
+acknowledged, what the round writes back -- also live here, because two
+callers run rounds (the Escalate dialog and the label path of
+``/escalation/notify``) and a rule copied into both would drift: a failed leg
+recorded as sent, or a second customer acknowledgement.
 """
 
 from __future__ import annotations
@@ -24,6 +30,13 @@ from __future__ import annotations
 from typing import Any, Literal
 
 TARGETS_ATTR = "escalation_notified_targets"
+# The once-per-escalation stamp. The agent service's label echo skips a case
+# that carries it and no target record (agent/app/services/sync.py).
+NOTIFIED_ATTR = "escalation_notified_at"
+# When the customer was acknowledged. Separate from the stamp because a round
+# can acknowledge the customer yet reach nobody (every leg failed); the retry
+# must still email the targets but must not acknowledge twice (ruling R20).
+ACK_ATTR = "escalation_customer_ack_at"
 
 _KINDS = ("dept", "dealer")
 _LABEL_PREFIX = {"dept": "dept_", "dealer": "dealer_"}
@@ -107,3 +120,60 @@ def join_names(names: list[str]) -> str:
     if len(names) <= 1:
         return "".join(names)
     return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def target_slugs(keys: list[str], kind: Literal["dept", "dealer"]) -> list[str]:
+    """The slugs of one kind, in key order, as ``notify_targets`` takes them:
+    ``target_slugs(["dept:cs", "dealer:pj"], "dept") -> ["cs"]``."""
+    return [slug for k, slug in (_split(key) for key in keys) if k == kind]
+
+
+def is_first_escalation(attrs: dict[str, Any], notified: dict[str, str]) -> bool:
+    """Whether a round is the case's first escalation, which is the only
+    round that acknowledges the customer (ruling R20): nobody recorded, no
+    once-per-escalation stamp and no acknowledgement stamp. The last matters
+    when every leg of the first round failed: nobody was recorded, so the
+    retry is still a first escalation for the targets, never for the
+    customer."""
+    return not notified and not attrs.get(NOTIFIED_ATTR) and not attrs.get(ACK_ATTR)
+
+
+def acknowledges(ack_transport: str | None) -> bool:
+    """Whether a round sent with this acknowledgement transport tells the
+    customer, and so stamps ``ACK_ATTR``. None is no acknowledgement
+    requested; ``"none"`` is a phone call, where the caller was already
+    spoken to."""
+    return ack_transport is not None and ack_transport != "none"
+
+
+def split_sent(new: list[str], results: dict[str, bool]) -> tuple[list[str], list[str]]:
+    """``(ok, failed)`` in request order. A leg is ok only when the notifier
+    reported exactly True; anything else, including a key missing because
+    the send raised, is failed -- and a failed leg is never recorded, so the
+    next round retries exactly it."""
+    ok = [key for key in new if results.get(key) is True]
+    return ok, [key for key in new if key not in ok]
+
+
+def round_update(
+    attrs: dict[str, Any],
+    notified: dict[str, str],
+    ok: list[str],
+    *,
+    acked: bool,
+    now: str,
+) -> dict[str, Any]:
+    """The ONE attribute write that records a round: the earlier targets
+    plus the ones sent now, the stamp when the case has none, and the
+    acknowledgement when the customer was told. One write, so no reader sees
+    the targets without the acknowledgement or the other way round. Failed
+    legs are never in ``ok``; with nothing sent and no acknowledgement the
+    update is empty (nothing to write)."""
+    update: dict[str, Any] = {}
+    if ok:
+        update[TARGETS_ATTR] = {**notified, **dict.fromkeys(ok, now)}
+        if not attrs.get(NOTIFIED_ATTR):
+            update[NOTIFIED_ATTR] = now
+    if acked:
+        update[ACK_ATTR] = now
+    return update

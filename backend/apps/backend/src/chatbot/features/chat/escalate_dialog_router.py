@@ -92,14 +92,20 @@ from chatbot.features.chat.escalation_attachments import (
 from chatbot.features.chat.escalation_content import build_content
 from chatbot.features.chat.escalation_round_lock import round_lock
 from chatbot.features.chat.escalation_targets import (
+    NOTIFIED_ATTR,
     TARGETS_ATTR,
+    acknowledges,
     display_name,
+    is_first_escalation,
     join_names,
     keys_for,
     parse_targets,
+    round_update,
     split_new,
+    split_sent,
     target_key,
     target_name,
+    target_slugs,
 )
 from chatbot.features.chat.handoff_note import is_phone_conversation
 from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
@@ -114,13 +120,6 @@ if TYPE_CHECKING:
 
 _log = structlog.get_logger(__name__)
 
-# The agent service's once-per-escalation stamp (agent/app/services/sync.py
-# _NOTIFIED_ATTR); its label echo skips a conversation that carries it.
-_NOTIFIED_ATTR = "escalation_notified_at"
-# When the customer was acknowledged. Separate from the stamp above because a
-# round can acknowledge the customer yet reach nobody (every leg failed); the
-# retry must still email the targets but must not acknowledge twice.
-_ACK_ATTR = "escalation_customer_ack_at"
 _ESCALATE_LABEL = "escalate"
 _LABEL_PREFIX = {"dept": "dept_", "dealer": "dealer_"}
 _KIND_WORD = {"dept": "department", "dealer": "dealer"}
@@ -407,7 +406,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
                     messages, int(settings.escalation_attachment_budget_bytes or 0)
                 )
             ],
-            "first_escalation": not notified and not attrs.get(_NOTIFIED_ATTR),
+            "first_escalation": not notified and not attrs.get(NOTIFIED_ATTR),
         }
 
     @router.post("/escalation/dialog/{conversation_id}")
@@ -463,20 +462,16 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
                 agent_message=message,
                 conversation=conv,
             )
-            first_escalation = not notified and not attrs.get(_NOTIFIED_ATTR)
             ack: str | None = None
-            if body.notify_customer and first_escalation and not attrs.get(_ACK_ATTR):
+            if body.notify_customer and is_first_escalation(attrs, notified):
                 ack = "none" if is_phone_conversation(conv) else ack_transport(_channel_type(conv))
-            acked = ack is not None and ack != "none"
-
-            def _slugs(kind: str) -> list[str]:
-                return [k.partition(":")[2] for k in new if k.startswith(f"{kind}:")]
+            acked = acknowledges(ack)
 
             try:
                 results = await notifier.notify_targets(
                     content=content,
-                    departments=_slugs("dept"),
-                    dealers=_slugs("dealer"),
+                    departments=target_slugs(new, "dept"),
+                    dealers=target_slugs(new, "dealer"),
                     ack_transport=ack,
                     customer_subject=f"Update on your case (#{conv_id})",
                     audit_ctx={
@@ -489,8 +484,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             except Exception as exc:  # it never raises; if it did, nobody is recorded
                 _log.error("escalate_dialog_notify_failed", conv_id=conv_id, error=str(exc))
                 results = {}
-            ok = [key for key in new if results.get(key) is True]
-            failed = [key for key in new if key not in ok]
+            ok, failed = split_sent(new, results)
 
             if ok or acked:
                 await _record_and_label(conv_id, conv, notified, ok, acked=acked)
@@ -524,14 +518,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
         write, confirm the targets landed, THEN label -- the order the label
         echo depends on (module docstring, step 5). With no target sent only
         the acknowledgement is recorded, and nothing is labelled."""
-        now = _now()
-        update: dict[str, Any] = {}
-        if ok:
-            update[TARGETS_ATTR] = {**notified, **dict.fromkeys(ok, now)}
-            if not _attrs(conv).get(_NOTIFIED_ATTR):
-                update[_NOTIFIED_ATTR] = now
-        if acked:
-            update[_ACK_ATTR] = now
+        update = round_update(_attrs(conv), notified, ok, acked=acked, now=_now())
         try:
             await merge_attributes(conv_id, update)
         except Exception as exc:
@@ -543,7 +530,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
         if (
             after is None
             or not all(key in stored for key in ok)
-            or not _attrs(after).get(_NOTIFIED_ATTR)
+            or not _attrs(after).get(NOTIFIED_ATTR)
         ):
             _log.warning("escalate_dialog_labels_skipped_unrecorded", conv_id=conv_id)
             return

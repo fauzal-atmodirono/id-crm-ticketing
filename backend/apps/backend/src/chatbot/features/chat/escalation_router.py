@@ -57,10 +57,16 @@ from chatbot.features.chat.escalation_content import build_content
 from chatbot.features.chat.escalation_context import derive_context
 from chatbot.features.chat.escalation_round_lock import round_lock
 from chatbot.features.chat.escalation_targets import (
+    NOTIFIED_ATTR,
     TARGETS_ATTR,
+    acknowledges,
+    is_first_escalation,
     keys_for,
     parse_targets,
+    round_update,
     split_new,
+    split_sent,
+    target_slugs,
 )
 from chatbot.features.chat.handoff_note import is_phone_conversation
 from chatbot.features.chat.sla import ACKNOWLEDGED_STATE
@@ -77,14 +83,10 @@ _CWRequest = Callable[..., Coroutine[Any, Any, dict[str, Any] | None]]
 _MergeAttrs = Callable[[str, dict[str, Any]], Coroutine[Any, Any, None]]
 _AddLabel = Callable[[str, str], Coroutine[Any, Any, None]]
 
-# The agent service's once-per-escalation stamp (agent/app/services/sync.py
-# _NOTIFIED_ATTR). Written here when this endpoint itself adds a
-# dealer_<slug> label (see _label_dealer) and, if absent, by the list path
-# together with the targets it records (see _notify_lists).
-_NOTIFIED_ATTR = "escalation_notified_at"
-# When the customer was acknowledged; the list path acknowledges only while it
-# is absent, exactly like the Escalate dialog (escalate_dialog_router._ACK_ATTR).
-_ACK_ATTR = "escalation_customer_ack_at"
+# NOTIFIED_ATTR (escalation_targets), the agent service's once-per-escalation
+# stamp, is written here when this endpoint itself adds a dealer_<slug> label
+# (see _label_dealer) and, if absent, by the list path together with the
+# targets it records (see _notify_lists).
 _SLUG_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 
@@ -239,10 +241,19 @@ def build_escalation_router(
     inflight: dict[tuple[str, ...], tuple[float, asyncio.Task[dict[str, str]]]] = {}
     cache = contacts_cache if contacts_cache is not None else ContactsCache()
 
+    def _list_path_keys(payload: _NotifyIn) -> list[str]:
+        """The targets the list path will run a round for, or [] when
+        today's path runs: the request carries lists, ESCALATE_DIALOG_ENABLED
+        is on and there is a writer to record the round with. The ONE
+        condition both the idempotency key and ``_do_notify`` use (ruling
+        R26), so with the flag off neither sees the lists."""
+        if not settings.escalate_dialog_enabled or merge_attributes is None:
+            return []
+        return keys_for(payload.departments or [], payload.dealers or [])
+
     @router.post("/escalation/notify", dependencies=[Depends(auth)])
     async def notify(payload: _NotifyIn) -> dict[str, str]:
-        listed = keys_for(payload.departments or [], payload.dealers or [])
-        key = (
+        key: tuple[str, ...] = (
             payload.conversation_id,
             (payload.department or "").strip().lower(),
             (payload.dealer or "").strip().lower(),
@@ -252,11 +263,19 @@ def build_escalation_router(
             # department/dealer within the window must send again. Only an
             # identical payload (a timeout retry) is suppressed.
             hashlib.sha256(f"{payload.title}\x00{payload.body}".encode()).hexdigest()[:16],
-            # Task 8: the label lists, sorted. A department or dealer label
-            # added since the last call is a new request, not a retry of it.
-            ",".join(sorted(k for k in listed if k.startswith("dept:"))),
-            ",".join(sorted(k for k in listed if k.startswith("dealer:"))),
         )
+        listed = _list_path_keys(payload)
+        if listed:
+            # Task 8: the label lists, sorted, but ONLY when the list path
+            # will run (R26). There a department or dealer label added since
+            # the last call is a new request, not a retry of it. Otherwise the
+            # key stays exactly today's: with the flag off, two unstamped
+            # events that differ only in their label sets are one escalation
+            # and the second joins the first.
+            key += (
+                ",".join(sorted(k for k in listed if k.startswith("dept:"))),
+                ",".join(sorted(k for k in listed if k.startswith("dealer:"))),
+            )
         now = time.monotonic()
         for k in [k for k, (t, _) in inflight.items() if now - t > NOTIFY_IDEMPOTENCY_WINDOW_SECONDS]:
             del inflight[k]
@@ -302,14 +321,14 @@ def build_escalation_router(
             return
         try:
             stamp = datetime.now(UTC).isoformat()
-            await merge_attributes(conv_id, {_NOTIFIED_ATTR: stamp})
+            await merge_attributes(conv_id, {NOTIFIED_ATTR: stamp})
             # The merge writer swallows Chatwoot errors (fail-open), so
             # confirm the stamp landed before labelling: a label without it
             # lets the agent's echo send the dealer email and ack again.
             # Losing the label is the lesser failure (the email went).
             conv = await _read_conversation(conv_id)
             attrs = (conv or {}).get("custom_attributes") or {}
-            if not isinstance(attrs, dict) or not attrs.get(_NOTIFIED_ATTR):
+            if not isinstance(attrs, dict) or not attrs.get(NOTIFIED_ATTR):
                 _log.warning("escalation_notify_dealer_label_skipped_unstamped", conv_id=conv_id)
                 return
             await add_label(conv_id, f"dealer_{slug}")
@@ -355,8 +374,8 @@ def build_escalation_router(
         }
 
     async def _do_notify(payload: _NotifyIn) -> dict[str, str]:
-        requested = keys_for(payload.departments or [], payload.dealers or [])
-        if requested and settings.escalate_dialog_enabled and merge_attributes is not None:
+        requested = _list_path_keys(payload)
+        if requested and merge_attributes is not None:
             return await _notify_lists(payload, requested, merge_attributes)
         transport = (
             "email" if payload.channel_type is None else ack_transport(payload.channel_type)
@@ -456,14 +475,14 @@ def build_escalation_router(
                 return {"status": "ok"}
 
             ack: str | None = None
-            if not notified and not attrs.get(_NOTIFIED_ATTR) and not attrs.get(_ACK_ATTR):
+            if is_first_escalation(attrs, notified):
                 if is_phone_conversation(conv):
                     ack = "none"
                 elif payload.channel_type is None:
                     ack = "email"
                 else:
                     ack = ack_transport(payload.channel_type)
-            acked = ack is not None and ack != "none"
+            acked = acknowledges(ack)
 
             audit_ctx = await _audit_context(payload)
             content = await build_content(
@@ -474,15 +493,11 @@ def build_escalation_router(
                 agent_message=None,
                 conversation=conv,
             )
-
-            def _slugs(kind: str) -> list[str]:
-                return [k.partition(":")[2] for k in new if k.startswith(f"{kind}:")]
-
             try:
                 results = await notifier.notify_targets(
                     content=content,
-                    departments=_slugs("dept"),
-                    dealers=_slugs("dealer"),
+                    departments=target_slugs(new, "dept"),
+                    dealers=target_slugs(new, "dealer"),
                     ack_transport=ack,
                     customer_subject=payload.customer_subject,
                     audit_ctx=audit_ctx,
@@ -490,19 +505,10 @@ def build_escalation_router(
             except Exception as exc:  # it never raises; if it did, nobody is recorded
                 _log.error("escalation_notify_lists_failed", conv_id=conv_id, error=str(exc))
                 results = {}
-            ok = [key for key in new if results.get(key) is True]
-            failed = [key for key in new if key not in ok]
+            ok, failed = split_sent(new, results)
 
-            # One write: the targets (and the stamp, if absent) together with
-            # the acknowledgement, so no reader can see one without the other.
             now = datetime.now(UTC).replace(microsecond=0).isoformat()
-            update: dict[str, Any] = {}
-            if ok:
-                update[TARGETS_ATTR] = {**notified, **dict.fromkeys(ok, now)}
-                if not attrs.get(_NOTIFIED_ATTR):
-                    update[_NOTIFIED_ATTR] = now
-            if acked:
-                update[_ACK_ATTR] = now
+            update = round_update(attrs, notified, ok, acked=acked, now=now)
             if update:
                 try:
                     await record(conv_id, update)

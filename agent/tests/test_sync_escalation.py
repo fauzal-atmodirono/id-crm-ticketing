@@ -658,15 +658,20 @@ async def test_new_dealer_label_after_escalation_calls_backend_with_lists(monkey
             "id": 9,
             "labels": ["escalate", "dept_apps", "dealer_kl_pj"],
             "custom_attributes": dict(attrs),
+            "changed_attributes": _labels_change(
+                ["escalate", "dept_apps"], ["escalate", "dept_apps", "dealer_kl_pj"]
+            ),
         }
     )
 
     assert notify_route.call_count == 1
     sent = json.loads(notify_route.calls[0].request.content)
-    assert sent["departments"] == ["apps"]
+    # R27: on a recorded case only the label added in this event is sent.
+    assert sent["departments"] == []
     assert sent["dealers"] == ["kl_pj"]
-    # The single fields stay as today, for a backend with the flag off.
-    assert sent["department"] == "apps"
+    # The single fields name the same person, so a backend with the flag
+    # off (a rollback) emails the new dealer, not the department again.
+    assert sent["department"] is None
     assert sent["dealer"] == "kl_pj"
     # The escalation's original stamp is kept, and nothing else is written:
     # the backend recorded the new target itself.
@@ -761,7 +766,15 @@ async def test_recorded_case_without_a_stamp_is_stamped_after_a_new_label(monkey
         return_value=httpx.Response(200, json={"status": "ok"})
     )
 
-    await sync.maybe_escalate({"id": 9, "labels": ["escalate", "dept_apps", "dealer_kl_pj"]})
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["escalate", "dept_apps", "dealer_kl_pj"],
+            "changed_attributes": _labels_change(
+                ["escalate", "dept_apps"], ["escalate", "dept_apps", "dealer_kl_pj"]
+            ),
+        }
+    )
 
     assert notify_route.call_count == 1
     assert state["custom_attributes"].get(_STAMP)
@@ -878,4 +891,147 @@ async def test_dialog_first_round_echoes_email_nobody(monkeypatch):
     assert not notify_route.called
     assert _attr_writes() == []
     assert state["custom_attributes"] == attrs
+    get_proton_config_client.cache_clear()
+
+
+# --- fix round 1: SLA events (null changed_attributes) and older escalations --
+
+
+@respx.mock
+async def test_null_changed_attributes_does_not_rearm_a_recorded_case(monkeypatch):
+    """I1: Chatwoot's applied SLA dispatches `conversation_updated` with no
+    change set on every SLA status flip, so the webhook carries
+    `"changed_attributes": null`. Landing between the dialog's record write
+    and its `escalate` label, that must not wipe the round just recorded."""
+    attrs = {_TARGETS: {"dept:apps": _AT}, _STAMP: _AT, _ACK: _AT}
+    _stateful_email_conversation(monkeypatch, attrs=attrs)
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["dept_apps"],
+            "custom_attributes": dict(attrs),
+            "changed_attributes": None,
+        }
+    )
+
+    assert _attr_writes() == []
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_sla_style_null_event_on_a_recorded_case_sends_nothing(monkeypatch):
+    """R27: with no label change in the event there is nothing new to tell
+    anyone, even if some label predates the record."""
+    attrs = {_TARGETS: {"dept:apps": _AT}, _STAMP: _AT}
+    _stateful_email_conversation(monkeypatch, attrs=attrs)
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["escalate", "dept_apps", "dealer_new"],
+            "custom_attributes": dict(attrs),
+            "changed_attributes": None,
+        }
+    )
+
+    assert not notify_route.called
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_case_escalated_before_the_record_is_not_re_emailed_by_a_dialog_round(
+    monkeypatch,
+):
+    """I3: a case escalated before the record existed (stamp, `escalate`,
+    `dept_old`, no record). A dialog round to dealer X records only
+    {dealer:x}. Neither the echo of that write nor the `dealer_x` label's
+    echo may email dept_old's PIC a second time."""
+    state = _stateful_email_conversation(monkeypatch, attrs={_STAMP: _AT})
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+    # The dialog's round: its one attribute write...
+    state["custom_attributes"][_TARGETS] = {"dealer:x": _AT}
+    before = ["escalate", "dept_old"]
+    after = [*before, "dealer_x"]
+    current = dict(state["custom_attributes"])
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": before,
+            "custom_attributes": current,
+            "changed_attributes": [
+                {"custom_attributes": {"previous_value": {_STAMP: _AT}, "current_value": current}}
+            ],
+        }
+    )
+    # ...then its dealer_x label.
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": after,
+            "custom_attributes": current,
+            "changed_attributes": _labels_change(before, after),
+        }
+    )
+
+    assert not notify_route.called
+    assert _attr_writes() == []
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_hand_added_dealer_on_a_recorded_case_sends_only_that_dealer(monkeypatch):
+    """R27: the candidates are the labels this event ADDED, minus the
+    record. `dept_old` (from before the record) and `dept_apps` (recorded)
+    are not sent; only `dealer_y` is."""
+    attrs = {_TARGETS: {"dept:apps": _AT}, _STAMP: _AT}
+    _stateful_email_conversation(monkeypatch, attrs=attrs)
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+    before = ["escalate", "dept_old", "dept_apps"]
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": [*before, "dealer_y"],
+            "custom_attributes": dict(attrs),
+            "changed_attributes": _labels_change(before, [*before, "dealer_y"]),
+        }
+    )
+
+    sent = json.loads(notify_route.calls[0].request.content)
+    assert sent["departments"] == []
+    assert sent["dealers"] == ["y"]
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_label_change_given_as_comma_strings_is_read(monkeypatch):
+    attrs = {_TARGETS: {"dept:apps": _AT}, _STAMP: _AT}
+    _stateful_email_conversation(monkeypatch, attrs=attrs)
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["escalate", "dept_apps", "dealer_y"],
+            "custom_attributes": dict(attrs),
+            "changed_attributes": _labels_change(
+                "escalate, dept_apps", "escalate, dept_apps, dealer_y"
+            ),
+        }
+    )
+
+    sent = json.loads(notify_route.calls[0].request.content)
+    assert sent["departments"] == []
+    assert sent["dealers"] == ["y"]
     get_proton_config_client.cache_clear()

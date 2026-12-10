@@ -595,3 +595,19 @@ def test_notify_idempotency_key_includes_the_lists() -> None:
     assert len(notifier.target_calls) == 2
     assert notifier.target_calls[1]["departments"] == []
     assert notifier.target_calls[1]["dealers"] == ["petaling_jaya"]
+
+
+def test_flag_off_idempotency_key_is_todays() -> None:
+    """R26: the lists join the key only when the list path will run. With
+    the flag off two unstamped events with the same first department and
+    dealer but different label sets are one escalation, as before this
+    branch: the second joins the first instead of mailing everyone again."""
+    cw = _ListCw()
+    notifier = _ListNotifier()
+    client = _list_client(cw, notifier, on=False)
+
+    _notify_lists(client)
+    _notify_lists(client, dealers=["petaling_jaya", "shah_alam"])
+
+    assert len(notifier.legacy_calls) == 1
+    assert notifier.target_calls == []

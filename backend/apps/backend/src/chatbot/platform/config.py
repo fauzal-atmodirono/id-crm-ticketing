@@ -938,7 +938,7 @@ class Settings(BaseSettings):
     # Phase 2 — dept→PIC mapping. JSON object keyed by department slug
     # (matches the dept_<x> label key, e.g. "apps", "sales"). Each value:
     # {pic_name, pic_email, pic_whatsapp, chatwoot_team_id?,
-    # cc_emails?}. cc_emails is a list of extra addresses CC'd on the escalation
+    # cc_emails?}. pic_whatsapp may be a string or a list of E.164 numbers. cc_emails is a list of extra addresses CC'd on the escalation
     # email (the "relevant personnel"), used when escalation_cc_pic is true.
     # Empty string disables PIC routing (no lookup attempted).
     pic_map_json: str = ""

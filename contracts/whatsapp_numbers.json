@@ -1,0 +1,17 @@
+{
+  "_comment": "Shared by backend and fork tests; change both together. Expected values pin backend features/chat/whatsapp_numbers.normalize_e164.",
+  "cases": [
+    {"raw": "+60123456789", "e164": "+60123456789"},
+    {"raw": "whatsapp:+60123456789", "e164": "+60123456789"},
+    {"raw": "+60 12-345 6789", "e164": "+60123456789"},
+    {"raw": "(+60) 12.345.6789", "e164": "+60123456789"},
+    {"raw": "whatsapp:+60 12-345 6789", "e164": "+60123456789"},
+    {"raw": "012-345 6789", "e164": null},
+    {"raw": "0060123456789", "e164": null},
+    {"raw": "+0123456789", "e164": null},
+    {"raw": "+6012", "e164": null},
+    {"raw": "+6012345678901234", "e164": null},
+    {"raw": "", "e164": null},
+    {"raw": "abc", "e164": null}
+  ]
+}

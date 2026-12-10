@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from google.cloud import firestore
 
+from chatbot.features.chat.whatsapp_numbers import split_numbers
+
 if TYPE_CHECKING:
     from chatbot.platform.config import Settings
 
@@ -39,13 +41,23 @@ class PicRecord:
     department: str
     pic_name: str
     pic_email: str
-    pic_whatsapp: str
+    # Raw operator-typed numbers. A legacy single string is coerced to a list
+    # in __post_init__ so every older construction site keeps working.
+    pic_whatsapp: list[str]
     cc_emails: list[str] = field(default_factory=list)
     # P2 task 7: who tier-2 wakes up when the first alert went unanswered.
     # Empty (every record written before P2) falls back to the PIC themselves
     # -- better the same people twice than nobody.
     escalation_manager_email: str = ""
     escalation_manager_whatsapp: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "pic_whatsapp", split_numbers(self.pic_whatsapp))
+
+    @property
+    def primary_whatsapp(self) -> str:
+        """The first number, or "" -- what single-number legacy paths use."""
+        return self.pic_whatsapp[0] if self.pic_whatsapp else ""
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, PicRecord):
@@ -54,13 +66,19 @@ class PicRecord:
             self.department == other.department
             and self.pic_name == other.pic_name
             and self.pic_email == other.pic_email
-            and self.pic_whatsapp == other.pic_whatsapp
+            and list(self.pic_whatsapp) == list(other.pic_whatsapp)
             and list(self.cc_emails) == list(other.cc_emails)
         )
 
     def __hash__(self) -> int:
         return hash(
-            (self.department, self.pic_name, self.pic_email, self.pic_whatsapp, tuple(self.cc_emails))
+            (
+                self.department,
+                self.pic_name,
+                self.pic_email,
+                tuple(self.pic_whatsapp),
+                tuple(self.cc_emails),
+            )
         )
 
 
@@ -169,6 +187,18 @@ def _dealer_record_from_dict(data: dict[str, Any], fallback_key: str) -> DealerR
     )
 
 
+def _pic_numbers(data: dict[str, Any]) -> list[str]:
+    """A PIC document's numbers, whichever shape it was written in.
+
+    ``pic_whatsapp_numbers`` (list) is authoritative when present; older
+    documents only carry ``pic_whatsapp`` (a string, possibly comma-joined).
+    """
+    listed = data.get("pic_whatsapp_numbers")
+    if isinstance(listed, list):
+        return split_numbers(listed)
+    return split_numbers(data.get("pic_whatsapp"))
+
+
 class PicStore:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -202,7 +232,7 @@ class PicStore:
                 department=str(data.get("department", department)),
                 pic_name=str(data.get("pic_name", "")),
                 pic_email=str(data.get("pic_email", "")),
-                pic_whatsapp=str(data.get("pic_whatsapp", "")),
+                pic_whatsapp=_pic_numbers(data),
                 cc_emails=list(data.get("cc_emails") or []),
                 escalation_manager_email=str(data.get("escalation_manager_email", "")),
                 escalation_manager_whatsapp=str(data.get("escalation_manager_whatsapp", "")),
@@ -216,11 +246,12 @@ class PicStore:
         department: str,
         pic_name: str,
         pic_email: str,
-        pic_whatsapp: str,
+        pic_whatsapp: str | list[str],
         cc_emails: list[str] | None = None,
         escalation_manager_email: str = "",
         escalation_manager_whatsapp: str = "",
     ) -> None:
+        numbers = split_numbers(pic_whatsapp)
         try:
             await asyncio.to_thread(
                 self._doc_ref(department).set,
@@ -228,7 +259,10 @@ class PicStore:
                     "department": department,
                     "pic_name": pic_name,
                     "pic_email": pic_email,
-                    "pic_whatsapp": pic_whatsapp,
+                    # First number under the old key: a rolled-back backend
+                    # still reads a plain string here.
+                    "pic_whatsapp": numbers[0] if numbers else "",
+                    "pic_whatsapp_numbers": numbers,
                     "cc_emails": cc_emails or [],
                     "escalation_manager_email": escalation_manager_email,
                     "escalation_manager_whatsapp": escalation_manager_whatsapp,
@@ -260,7 +294,7 @@ class PicStore:
                         department=str(department),
                         pic_name=str(data.get("pic_name", "")),
                         pic_email=str(data.get("pic_email", "")),
-                        pic_whatsapp=str(data.get("pic_whatsapp", "")),
+                        pic_whatsapp=_pic_numbers(data),
                         cc_emails=list(data.get("cc_emails") or []),
                         escalation_manager_email=str(
                             data.get("escalation_manager_email", "")

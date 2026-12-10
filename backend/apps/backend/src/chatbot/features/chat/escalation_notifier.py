@@ -597,7 +597,7 @@ class EscalationNotifier:
     ) -> None:
         if self._twilio is None:
             return
-        to = "whatsapp:" + pic.pic_whatsapp.removeprefix("whatsapp:")
+        to = "whatsapp:" + pic.primary_whatsapp.removeprefix("whatsapp:")
         text = f"🔔 New escalation (case {conv_id}): {title}. Please review and action."
         try:
             tmpl = whatsapp_templates.pic_alert(

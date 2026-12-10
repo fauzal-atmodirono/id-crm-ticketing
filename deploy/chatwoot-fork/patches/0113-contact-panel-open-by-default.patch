@@ -1,0 +1,120 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] contact panel and "Previous conversations" open by default for agents with no saved choice (MOM #9)
+
+MOM 10 Dec #9 / decision 3: the contact panel should be open by default.
+0004 made ConversationView mount the sidebar when is_contact_sidebar_open is
+unset, but ConversationSidebar.vue still read unset as closed, so the panel
+was mounted and hidden (md:hidden, v-show false) for every agent who had
+never touched the toggle. This patch makes every reader agree that unset
+means open, and an explicit choice still persists and wins:
+
+- ConversationSidebar.vue: activeTab is 0 when the value is unset; the
+  small-screen click-outside close keys on what is shown, so an unset panel
+  can still be dismissed there.
+- SidepanelSwitch.vue: the toggle shows pressed when unset and its first
+  click closes the panel.
+- InboxView.vue: same default as ConversationView (0004).
+- ContactPanel.vue: "Previous conversations" starts open (only an explicit
+  false keeps it shut). It gets its own toggle because the shared
+  toggleSidebarUIState flips the raw value, and !undefined would re-open it
+  on the first click.
+---
+diff --git a/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue b/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue
+index 779165c..45d24e6 100644
+--- a/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue
++++ b/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue
+@@ -19,8 +19,10 @@ const showCopilotTab = computed(() =>
+ );
+ 
+ const { uiSettings } = useUISettings();
++// Proton (0113): unset = open, matching the panel itself, so the button shows
++// pressed and the first click closes it.
+ const isContactSidebarOpen = computed(
+-  () => uiSettings.value.is_contact_sidebar_open
++  () => uiSettings.value.is_contact_sidebar_open ?? true
+ );
+ const isCopilotPanelOpen = computed(
+   () => uiSettings.value.is_copilot_panel_open
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationSidebar.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationSidebar.vue
+index 89b01cb..9f85452 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationSidebar.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationSidebar.vue
+@@ -19,7 +19,10 @@ const { width: windowWidth } = useWindowSize();
+ const activeTab = computed(() => {
+   const { is_contact_sidebar_open: isContactSidebarOpen } = uiSettings.value;
+ 
+-  if (isContactSidebarOpen) {
++  // Proton (0113): no saved preference yet = open, as ConversationView's
++  // shouldShowSidebar already decides (0004). Without this the sidebar was
++  // mounted but hidden (md:hidden, v-show false) for every new agent.
++  if (isContactSidebarOpen || isContactSidebarOpen === undefined) {
+     return 0;
+   }
+   return null;
+@@ -30,7 +33,8 @@ const isSmallScreen = computed(
+ );
+ 
+ const closeContactPanel = () => {
+-  if (isSmallScreen.value && uiSettings.value?.is_contact_sidebar_open) {
++  // Proton (0113): what is shown, so an unset (= open) panel also closes.
++  if (isSmallScreen.value && activeTab.value === 0) {
+     updateUISettings({
+       is_contact_sidebar_open: false,
+       is_copilot_panel_open: false,
+diff --git a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
+index d4c806b..358ca3d 100644
+--- a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
++++ b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
+@@ -42,12 +42,24 @@ const props = defineProps({
+ });
+ 
+ const {
++  uiSettings,
+   updateUISettings,
+   isContactSidebarItemOpen,
+   conversationSidebarItemsOrder,
+   toggleSidebarUIState,
+ } = useUISettings();
+ 
++// Proton (0113, MOM 10 Dec #9): "Previous conversations" starts open, so an
++// agent sees the customer's earlier cases without a click. Only an explicit
++// close (false) keeps it shut; the toggle writes the opposite of what is
++// shown, because the shared toggleSidebarUIState flips the raw value and
++// !undefined would re-open it on the first click.
++const isPreviousConvOpen = computed(
++  () => uiSettings.value.is_previous_conv_open !== false
++);
++const togglePreviousConv = () =>
++  updateUISettings({ is_previous_conv_open: !isPreviousConvOpen.value });
++
+ const dragging = ref(false);
+ const conversationSidebarItems = ref([]);
+ 
+@@ -235,11 +247,9 @@ onMounted(() => {
+               :title="
+                 $t('CONVERSATION_SIDEBAR.ACCORDION.PREVIOUS_CONVERSATION')
+               "
+-              :is-open="isContactSidebarItemOpen('is_previous_conv_open')"
++              :is-open="isPreviousConvOpen"
+               compact
+-              @toggle="
+-                value => toggleSidebarUIState('is_previous_conv_open', value)
+-              "
++              @toggle="togglePreviousConv"
+             >
+               <ContactConversations
+                 :contact-id="contact.id"
+diff --git a/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue b/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue
+index 3891727..2b7acba 100644
+--- a/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue
++++ b/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue
+@@ -69,7 +69,8 @@ const activeNotificationIndex = computed(() => {
+ const isContactPanelOpen = computed(() => {
+   if (currentChat.value.id) {
+     const { is_contact_sidebar_open: isContactSidebarOpen } = uiSettings.value;
+-    return isContactSidebarOpen;
++    // Proton (0113): unset = open, as in ConversationView (0004).
++    return isContactSidebarOpen ?? true;
+   }
+   return false;
+ });

@@ -26,6 +26,7 @@ background-task error and change nothing for the better.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -54,6 +55,9 @@ _log = structlog.get_logger(__name__)
 # comfortably inside the model's inline-audio limit, and the codec loss is
 # irrelevant against telephony audio that is already mu-law 8 kHz.
 _RECORDING_FORMAT = ".mp3"
+_TRANSLATE_CHUNK_CHARS = 6000
+_SPEAKER_PREFIX_RE = re.compile(r"^(CUSTOMER|AGENT):\s*")
+_ANY_SPEAKER_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]{0,24}:\s*")
 
 # The original prompt, byte-identical, used on every tenant that has not
 # turned on PHONE_TRANSCRIPT_GLOSSARY_ENABLED.
@@ -63,8 +67,9 @@ _TRANSCRIBE_PROMPT = (
     "the call and a human agent for the rest). Transcribe the entire call "
     "verbatim in the language actually spoken -- the callers code-switch between "
     "English, Bahasa Melayu and Chinese, so do NOT translate. Label every turn "
-    "as CUSTOMER: or AGENT:. If a passage is genuinely unintelligible write "
-    "[inaudible] rather than guessing at words."
+    "as CUSTOMER: or AGENT:. Transcribe only the main speaker on each channel; "
+    "mark other voices as [background]. If a passage is genuinely unintelligible "
+    "write [inaudible] rather than guessing at words."
 )
 
 
@@ -208,6 +213,111 @@ async def _stamp_archive_attributes(
         _log.error("recording_archive_attribute_failed", ticket_id=ticket_id, error=str(e))
 
 
+def _chunk_transcript(text: str, max_chars: int = _TRANSLATE_CHUNK_CHARS) -> list[str]:
+    """Split a transcript into chunks of at most `max_chars` characters,
+    preferring line boundaries so speaker turns stay intact."""
+    if len(text) <= max_chars:
+        return [text]
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for line in text.splitlines():
+        if len(line) > max_chars:
+            if current:
+                chunks.append("\n".join(current))
+                current, current_len = [], 0
+            for i in range(0, len(line), max_chars):
+                chunks.append(line[i : i + max_chars])
+            continue
+        added = len(line) + (1 if current else 0)
+        if current and current_len + added > max_chars:
+            chunks.append("\n".join(current))
+            current, current_len = [line], len(line)
+        else:
+            current.append(line)
+            current_len += added
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+def _preserve_speaker_labels(original: str, translated: str) -> str:
+    """Keep CUSTOMER:/AGENT: prefixes verbatim on every turn, even if the
+    translation model localised or lowercased them (e.g. PELANGGAN:/Customer:)."""
+    orig_lines = original.splitlines()
+    trans_lines = translated.splitlines()
+    if len(orig_lines) == len(trans_lines):
+        out: list[str] = []
+        for o_line, t_line in zip(orig_lines, trans_lines, strict=True):
+            m = _SPEAKER_PREFIX_RE.match(o_line)
+            if not m:
+                out.append(t_line)
+                continue
+            label = m.group(1)
+            stripped = _SPEAKER_PREFIX_RE.sub("", t_line)
+            if stripped == t_line:
+                stripped = _ANY_SPEAKER_PREFIX_RE.sub("", t_line)
+            out.append(f"{label}: {stripped}".rstrip())
+        return "\n".join(out)
+    # Fallback when the model changed line count: normalise case on known labels.
+    return re.sub(
+        r"(?mi)^(customer|agent)\s*:\s*",
+        lambda m: f"{m.group(1).upper()}: ",
+        translated,
+    )
+
+
+def _same_language(detected: str, target: str) -> bool:
+    d = (detected or "").strip().lower().split("-")[0]
+    t = (target or "").strip().lower().split("-")[0]
+    return bool(d and t and d == t)
+
+
+async def _maybe_post_translation(
+    settings: Settings, log_port: Any, ticket_id: str, transcript: str
+) -> bool:
+    """Post a second private note with the translated transcript when
+    `phone_transcript_translate_to` is set and the call was in another
+    language (MOM 10 Dec #31). Fail-open: never raises."""
+    target = (getattr(settings, "phone_transcript_translate_to", "") or "").strip().lower()
+    if not target:
+        return False
+    try:
+        from chatbot.features.assist.translate_router import translate_text  # noqa: PLC0415
+        from chatbot.platform.metered_genai import (  # noqa: PLC0415
+            SURFACE_ASSIST_TRANSLATE,
+            build_metered_genai_client,
+        )
+
+        client = build_metered_genai_client(settings, surface=SURFACE_ASSIST_TRANSLATE)
+        if client is None:
+            return False
+        chunks = _chunk_transcript(transcript)
+        translated_parts: list[str] = []
+        source_lang: str | None = None
+        for chunk in chunks:
+            res = await translate_text(client, settings.assist_gemini_model, chunk, target)
+            detected = (res.get("detected_source_language") or "").strip().lower()
+            if detected and not _same_language(detected, target) and source_lang is None:
+                source_lang = detected
+            translated_parts.append(_preserve_speaker_labels(chunk, res.get("translation") or ""))
+        if source_lang is None:
+            return False
+        body = f"[Translation {source_lang} \u2192 {target}]\n\n" + "\n".join(translated_parts)
+        await log_port.append_conversation_comment(ticket_id, body)
+        _log.info(
+            "recording_transcript_translated",
+            ticket_id=ticket_id,
+            source=source_lang,
+            target=target,
+            chunks=len(chunks),
+        )
+        return True
+    except Exception as e:
+        _log.warning("recording_transcript_translate_failed", ticket_id=ticket_id, error=str(e))
+        return False
+
+
 async def process_recording(
     settings: Settings,
     log_port: Any,
@@ -252,6 +362,7 @@ async def process_recording(
                 )
                 _log.info("recording_transcript_attached", ticket_id=ticket_id)
                 wrote = True
+                await _maybe_post_translation(settings, log_port, ticket_id, text)
             except Exception as e:
                 _log.error("recording_transcript_attach_failed", ticket_id=ticket_id, error=str(e))
 

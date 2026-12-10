@@ -45,10 +45,9 @@ def test_vad_defaults_to_low_sensitivity_for_telephony():
     assert vad.start_of_speech_sensitivity == types.StartSensitivity.START_SENSITIVITY_LOW
     assert vad.end_of_speech_sensitivity == types.EndSensitivity.END_SENSITIVITY_LOW
     assert vad.silence_duration_ms == 900
-    # 2026-11-09: prefix padding is the speech needed BEFORE a start of
-    # speech is committed; 300 ms let a cough or background voice barge in
-    # (27 Oct call: noise transcribed as Hindi interrupted the answer).
-    assert vad.prefix_padding_ms == 600
+    # 2026-11-09: 300 -> 600 ms; 2026-12-10 (MOM #30): 600 -> 900 ms to
+    # suppress background office voices on 8 kHz telephony audio.
+    assert vad.prefix_padding_ms == 900
     # barge-in stays on by default
     assert cfg.realtime_input_config.activity_handling is None
 

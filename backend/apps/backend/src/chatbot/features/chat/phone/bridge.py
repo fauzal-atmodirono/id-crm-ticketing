@@ -1429,12 +1429,27 @@ class PhoneBridge:
                 outcome=outcome,
             )
 
+    def _single_vehicle_model(self) -> str:
+        """The caller's car model when they have exactly one known car, else ''."""
+        single = self._caller_ctx.single if self._caller_ctx is not None else None
+        if single is None:
+            return ""
+        known = [v for v in single.vehicles if v.model or v.plate]
+        if len(known) != 1:
+            return ""
+        return (known[0].model or "").strip()
+
     async def _dispatch_tool_call(self, event: ToolCall) -> str:
         """Run the tool and answer it; returns the phone_tool_timing outcome
         ("ok", or kb_search's "timeout"/"error" status)."""
         if event.name == "kb_search":
+            args = event.args
+            model = self._single_vehicle_model()
+            query = str(args.get("query") or "").strip()
+            if model and query and model.casefold() not in query.casefold():
+                args = {**args, "query": f"{model} {query}"}
             result = await dispatch_kb_search(
-                event.args,
+                args,
                 self._knowledge,
                 timeout_seconds=self._settings.phone_kb_search_timeout_seconds,
             )

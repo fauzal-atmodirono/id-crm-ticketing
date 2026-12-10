@@ -676,3 +676,74 @@ async def test_a_caller_id_number_is_not_marked_unverified() -> None:
     await bridge.pump()
     await bridge.finalize()
     assert "(unverified)" not in _handoff_notes(log)[0]
+
+
+# --- P3: single-car model in kb_search (MOM 10 Dec #32) ----------------------
+
+
+class _RecordingKnowledge(_FakeKnowledge):
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    async def search_kb(self, query: str, limit: int = 3) -> list[Any]:
+        self.queries.append(query)
+        return []
+
+
+async def test_single_car_model_added_to_query() -> None:
+    ctx = CallerContext.from_candidates(PHONE, "caller_id", [AHMAD])
+    kb = _RecordingKnowledge()
+    live = _FakeLive([
+        ToolCall(id="k1", name="kb_search", args={"query": "service interval"}),
+        ToolCall(id="k2", name="kb_search", args={"query": "Proton X50 warranty"}),
+    ])
+
+    async def send(_: dict[str, object]) -> None:
+        return None
+
+    bridge = PhoneBridge(
+        live,
+        kb,
+        _Log(),
+        send,
+        _settings(),
+        caller_service=_Service(ctx),  # type: ignore[arg-type]
+        caller_context=ctx,
+    )
+    await bridge.handle_twilio(_start())
+    await bridge.pump()
+    await bridge.finalize()
+    assert kb.queries == ["Proton X50 service interval", "Proton X50 warranty"]
+
+
+async def test_two_cars_query_unchanged() -> None:
+    two_cars = {
+        "contact_id": 12,
+        "name": "Lim",
+        "vehicles": [
+            {"plate": "DMO1103", "model": "Proton X70"},
+            {"plate": "DMO1104", "model": "Proton Persona"},
+        ],
+        "last_dealer": "",
+        "open_cases": 0,
+    }
+    ctx = CallerContext.from_candidates(PHONE, "caller_id", [two_cars])
+    kb = _RecordingKnowledge()
+    live = _FakeLive([ToolCall(id="k1", name="kb_search", args={"query": "service interval"})])
+
+    async def send(_: dict[str, object]) -> None:
+        return None
+
+    bridge = PhoneBridge(
+        live,
+        kb,
+        _Log(),
+        send,
+        _settings(),
+        caller_service=_Service(ctx),  # type: ignore[arg-type]
+        caller_context=ctx,
+    )
+    await bridge.handle_twilio(_start())
+    await bridge.pump()
+    await bridge.finalize()
+    assert kb.queries == ["service interval"]

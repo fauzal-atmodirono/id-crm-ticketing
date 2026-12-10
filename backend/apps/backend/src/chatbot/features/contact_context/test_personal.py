@@ -54,6 +54,8 @@ def test_recognised_single_greets_by_first_name_with_the_car(channel: str) -> No
     # the old confirm-only wording is gone
     assert "Am I speaking" not in text and "confirm identity" not in text
     assert PRIVACY_FLOOR in text
+    expected_who = "caller" if channel == "call" else "customer"
+    assert f"When the {expected_who} says 'my car', they mean their Proton X50." in text
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
@@ -62,6 +64,7 @@ def test_recognised_several_cars_greets_and_asks_which(channel: str) -> None:
     assert "Hi Lim" in text
     assert "which car" in text
     assert "Proton X70" in text and "Proton Persona" in text
+    assert "says 'my car'" not in text
     assert PRIVACY_FLOOR in text
 
 

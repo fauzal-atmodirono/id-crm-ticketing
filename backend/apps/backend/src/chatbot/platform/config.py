@@ -521,7 +521,8 @@ class Settings(BaseSettings):
     # prefix_padding_ms): the higher, the less a short noise counts as the
     # caller talking. 2026-11-09: raised 300 -> 600 after a 27 Oct call where
     # background noise (transcribed as Hindi) barged in and cut the answer.
-    gemini_live_vad_prefix_padding_ms: int = 600
+    # 2026-12-10 (MOM #30): raised 600 -> 900 to suppress office chatter.
+    gemini_live_vad_prefix_padding_ms: int = 900
     # Silence required before the caller's turn is considered over. Twilio's
     # default is far shorter; on a phone call that produced the model talking
     # over a caller who simply paused to think.
@@ -534,6 +535,11 @@ class Settings(BaseSettings):
     # 0 = no cap (today's behaviour). Over the cap the tool answers with no
     # results and the AI answers without the KB instead of staying silent.
     phone_kb_search_timeout_seconds: float = 0.0
+    # Point the phone's kb_search tool at the merged CRM FAQ + pgvector port
+    # (assist_knowledge_port) so phone answers match chat answers (roadmap P4).
+    # Default False = keeps orchestrator._knowledge_port unchanged. Measure
+    # added latency on a rehearsal call before enabling.
+    phone_kb_merged_enabled: bool = False
     # The phone AI says a short "let me check" before a kb_search lookup
     # instead of going silent. False = today's system instruction, unchanged.
     phone_kb_filler_enabled: bool = False
@@ -623,6 +629,10 @@ class Settings(BaseSettings):
     # nothing to transcribe.
     phone_recording_transcription_enabled: bool = False
     recording_transcription_model: str = "gemini-4-hydrogen"
+    # Auto-translate post-call transcripts into this language code (e.g. "en"
+    # for Proton, MOM 10 Dec #31) as a second private note when the transcript
+    # is in another language. Blank = disabled (no second note).
+    phone_transcript_translate_to: str = ""
     # Copy the finished recording and its transcript to a bucket the TENANT
     # owns. Twilio is otherwise the only copy, which puts residency in
     # Twilio's region, makes PHONE_RECORDING_RETENTION_DAYS unenforceable

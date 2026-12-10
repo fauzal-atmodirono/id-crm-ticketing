@@ -1,0 +1,604 @@
+"""The Escalate dialog API: who is offered, who is emailed, and what is
+recorded on the conversation, in which order.
+
+The fakes record every Chatwoot side effect in ONE ordered list, so the tests
+can pin the order the label echo depends on (targets written before any label)
+as well as the effects themselves. The notifier fake yields once mid-send, so
+two requests that are not serialised really do interleave.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from chatbot.features.chat.escalate_dialog_router import build_escalate_dialog_router
+from chatbot.features.chat.escalation_targets import TARGETS_ATTR, keys_for
+from chatbot.features.chat.pic_store import DealerRecord, PicRecord
+from chatbot.platform.config import Settings
+
+_AUTH = {
+    "x-chatwoot-access-token": "tok",
+    "x-chatwoot-client": "cli",
+    "x-chatwoot-uid": "agent@proton.local",
+}
+_URL = "/escalation/dialog/335"
+_AT = "2026-12-10T01:12:00+00:00"
+
+
+def _settings(**kw: Any) -> Settings:
+    base: dict[str, Any] = {
+        "rbac_enabled": True,
+        "escalate_dialog_enabled": True,
+        "escalation_attachment_budget_bytes": 5_000_000,
+    }
+    base.update(kw)
+    return Settings(_env_file=None, **base)
+
+
+def _conv(
+    *,
+    channel: str = "Channel::Whatsapp",
+    attrs: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+    labels: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": 335,
+        "inbox_id": 4,
+        "meta": {
+            "channel": channel,
+            "sender": {"id": 77, "name": "Ahmad", "email": "ahmad@customer.example"},
+        },
+        "custom_attributes": {
+            "vehicle_model": "Proton X50",
+            "vehicle_plate": "dmo1101",
+            **(attrs or {}),
+        },
+        "additional_attributes": extra or {},
+        "labels": list(labels or []),
+    }
+
+
+_MESSAGES = [
+    {
+        "id": 1,
+        "message_type": 0,
+        "content": "My dashboard light is on",
+        "created_at": 1765328400,
+        "sender": {"name": "Ahmad"},
+        "attachments": [
+            {
+                "file_type": "image",
+                "content_type": "image/jpeg",
+                "data_url": "https://storage.example/blobs/dashboard.jpg",
+                "file_size": 1200000,
+            }
+        ],
+    }
+]
+
+
+class FakeChatwoot:
+    """Stateful Chatwoot: merges really change the conversation, so a second
+    request sees what the first one recorded."""
+
+    def __init__(self, conv: dict[str, Any], *, merge_lands: bool = True) -> None:
+        self.conv = conv
+        self.messages = copy.deepcopy(_MESSAGES)
+        self.agents = [{"id": 3, "name": "Other"}, {"id": 17, "name": "Yuda"}]
+        self.merge_lands = merge_lands
+        self.calls: list[tuple[Any, ...]] = []
+        self.notes: list[str] = []
+
+    async def request(self, method: str, path: str, payload: Any = None, **_: Any) -> Any:
+        self.calls.append(("request", method, path))
+        if method != "GET":
+            return {}
+        if path == "/conversations/335":
+            return copy.deepcopy(self.conv)
+        if path.startswith("/conversations/335/messages"):
+            return {"payload": [] if "before=" in path else copy.deepcopy(self.messages)}
+        if path == "/agents":
+            return copy.deepcopy(self.agents)
+        return None
+
+    async def merge(self, conv_id: str, attrs: dict[str, Any]) -> None:
+        self.calls.append(("merge", conv_id, copy.deepcopy(attrs)))
+        if self.merge_lands:
+            self.conv["custom_attributes"].update(copy.deepcopy(attrs))
+
+    async def add_label(self, conv_id: str, label: str) -> None:
+        self.calls.append(("label", conv_id, label))
+        if label not in self.conv["labels"]:
+            self.conv["labels"].append(label)
+
+    async def note(self, conv_id: str, text: str) -> None:
+        self.calls.append(("note", conv_id, text))
+        self.notes.append(text)
+
+    def writes(self) -> list[tuple[Any, ...]]:
+        return [c for c in self.calls if c[0] in ("merge", "label", "note")]
+
+    def labels_added(self) -> list[str]:
+        return [c[2] for c in self.calls if c[0] == "label"]
+
+
+class FakeNotifier:
+    def __init__(self, fail: set[str] | None = None, *, pause: float = 0.0) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.fail = fail or set()
+        self.pause = pause
+
+    async def notify_targets(self, **kwargs: Any) -> dict[str, bool]:
+        self.calls.append(kwargs)
+        # Suspend mid-send, as SMTP does: an unserialised second request
+        # reads the conversation right here, before this round records it.
+        await asyncio.sleep(self.pause)
+        keys = keys_for(kwargs["departments"], kwargs["dealers"])
+        return {k: k not in self.fail for k in keys}
+
+
+class FakePicStore:
+    def __init__(self, records: list[PicRecord]) -> None:
+        self.records = records
+
+    async def list_all(self) -> list[PicRecord]:
+        return list(self.records)
+
+
+class FakeDealerStore:
+    def __init__(self, records: list[DealerRecord]) -> None:
+        self.records = records
+
+    async def list_all(self) -> list[DealerRecord]:
+        return list(self.records)
+
+
+def _pics() -> FakePicStore:
+    return FakePicStore(
+        [
+            PicRecord("pre_sales", "Priya", "priya@proton.example", ""),
+            PicRecord("aftersales", "Aina", "aina@proton.example", ""),
+            PicRecord("sales", "Sam", "", "+60123"),  # no email: not offered
+        ]
+    )
+
+
+def _dealers() -> FakeDealerStore:
+    return FakeDealerStore(
+        [
+            DealerRecord("shah_alam", ["sa@dealer.example"]),
+            DealerRecord("petaling_jaya", ["pj@dealer.example"]),
+            DealerRecord("ampang", []),  # no email: not offered
+            DealerRecord("bangsar", ["bangsar@dealer.example"]),
+        ]
+    )
+
+
+def _app(
+    cw: FakeChatwoot,
+    notifier: FakeNotifier,
+    settings: Settings | None = None,
+    *,
+    perms: frozenset[str] = frozenset({"cases.manage"}),
+    pic_store: Any = "default",
+    dealer_store: Any = "default",
+) -> FastAPI:
+    validator = AsyncMock()
+    validator.resolve_identity.return_value = (17, False)
+    repo = AsyncMock()
+    repo.permissions_for_user.return_value = set(perms)
+    app = FastAPI()
+    app.include_router(
+        build_escalate_dialog_router(
+            notifier=notifier,  # type: ignore[arg-type]
+            chatwoot_request=cw.request,
+            settings=settings or _settings(),
+            pic_store=_pics() if pic_store == "default" else pic_store,
+            dealer_store=_dealers() if dealer_store == "default" else dealer_store,
+            merge_attributes=cw.merge,
+            add_label=cw.add_label,
+            post_private_note=cw.note,
+            repo=repo,
+            validator=validator,
+        )
+    )
+    return app
+
+
+def _client(cw: FakeChatwoot, notifier: FakeNotifier, **kw: Any) -> TestClient:
+    return TestClient(_app(cw, notifier, **kw))
+
+
+def _post(client: TestClient, **body: Any) -> httpx.Response:
+    return client.post(_URL, json=body, headers=_AUTH)
+
+
+# --- GET: the dialog's state -------------------------------------------------
+
+
+def test_state_lists_departments_with_pic_and_dealers_with_email() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    res = _client(cw, notifier).get(_URL, headers=_AUTH)
+
+    assert res.status_code == 200
+    assert res.json() == {
+        "case_no": "335",
+        "customer": {"name": "Ahmad", "vehicle": "Proton X50 · DMO 1101", "channel": "WhatsApp"},
+        "departments": [
+            {"key": "aftersales", "name": "Aftersales"},
+            {"key": "pre_sales", "name": "Pre-sales"},
+        ],
+        "dealers": [
+            {"key": "bangsar", "name": "Bangsar"},
+            {"key": "petaling_jaya", "name": "Petaling Jaya"},
+            {"key": "shah_alam", "name": "Shah Alam"},
+        ],
+        "suggested_department": None,
+        "customer_dealer": None,
+        "notified": [],
+        "attachments": [{"name": "dashboard.jpg", "size": 1200000}],
+        "first_escalation": True,
+    }
+    # Opening the dialog sends nothing and writes nothing.
+    assert notifier.calls == []
+    assert cw.writes() == []
+    assert all(c[1] == "GET" for c in cw.calls)
+
+
+def test_state_offers_no_attachment_when_the_budget_is_zero() -> None:
+    """A zero budget means the notifier attaches nothing, so the dialog must
+    not offer a photo it will not send."""
+    cw = FakeChatwoot(_conv())
+    res = _client(cw, FakeNotifier(), settings=_settings(escalation_attachment_budget_bytes=0)).get(
+        _URL, headers=_AUTH
+    )
+    assert res.json()["attachments"] == []
+
+
+def test_state_with_no_stores_offers_nobody() -> None:
+    """R6: a tenant without the routing stores gets empty lists, not a 500."""
+    cw = FakeChatwoot(_conv())
+    res = _client(cw, FakeNotifier(), pic_store=None, dealer_store=None).get(_URL, headers=_AUTH)
+    assert res.status_code == 200
+    assert res.json()["departments"] == []
+    assert res.json()["dealers"] == []
+
+
+def test_state_marks_suggested_department_and_customer_dealer() -> None:
+    cw = FakeChatwoot(
+        _conv(attrs={"suggested_department": "aftersales", "caller_dealer": "shah_alam"})
+    )
+    body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
+
+    assert body["suggested_department"] == "aftersales"
+    assert body["customer_dealer"] == "shah_alam"
+    # The customer's own dealer leads the list; the rest stay sorted by name.
+    assert [d["key"] for d in body["dealers"]] == ["shah_alam", "bangsar", "petaling_jaya"]
+
+
+def test_state_drops_a_suggestion_or_dealer_nobody_can_be_emailed_at() -> None:
+    cw = FakeChatwoot(_conv(attrs={"suggested_department": "sales", "caller_dealer": "ampang"}))
+    body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
+    assert body["suggested_department"] is None
+    assert body["customer_dealer"] is None
+
+
+def test_state_reports_notified_targets() -> None:
+    cw = FakeChatwoot(
+        _conv(attrs={TARGETS_ATTR: {"dept:aftersales": _AT}, "escalation_notified_at": _AT})
+    )
+    body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
+    assert body["notified"] == [{"key": "dept:aftersales", "name": "Aftersales PIC", "at": _AT}]
+    assert body["first_escalation"] is False
+
+
+def test_state_legacy_stamp_alone_is_not_a_first_escalation() -> None:
+    """A case escalated before the targets record existed has only the stamp."""
+    cw = FakeChatwoot(_conv(attrs={"escalation_notified_at": _AT}))
+    body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
+    assert body["notified"] == []
+    assert body["first_escalation"] is False
+
+
+# --- POST: one escalation round ----------------------------------------------
+
+
+def test_escalate_sends_only_new_targets() -> None:
+    cw = FakeChatwoot(
+        _conv(attrs={TARGETS_ATTR: {"dept:aftersales": _AT}, "escalation_notified_at": _AT})
+    )
+    notifier = FakeNotifier()
+    res = _post(
+        _client(cw, notifier),
+        departments=["aftersales"],
+        dealers=["petaling_jaya"],
+        message="  Please call him today  ",
+    )
+
+    assert res.status_code == 200
+    assert res.json() == {
+        "sent": [{"key": "dealer:petaling_jaya", "name": "Petaling Jaya dealer", "ok": True}],
+        "already": [{"key": "dept:aftersales", "name": "Aftersales PIC", "at": _AT}],
+    }
+    assert len(notifier.calls) == 1
+    call = notifier.calls[0]
+    assert call["departments"] == []
+    assert call["dealers"] == ["petaling_jaya"]
+    assert call["customer_subject"] == "Update on your case (#335)"
+    assert call["audit_ctx"] == {
+        "actor_name": "Yuda",
+        "actor_user_id": 17,
+        "actor_source": "escalate_dialog",
+    }
+    assert call["attach_files"] is True
+    assert call["content"].conv_id == "335"
+    assert call["content"].agent_name == "Yuda"
+    assert call["content"].agent_message == "Please call him today"
+    stored = cw.conv["custom_attributes"][TARGETS_ATTR]
+    assert set(stored) == {"dept:aftersales", "dealer:petaling_jaya"}
+    assert stored["dept:aftersales"] == _AT  # the earlier record is kept as it was
+
+
+def test_escalate_without_a_known_agent_or_message() -> None:
+    cw = FakeChatwoot(_conv())
+    cw.agents = []
+    notifier = FakeNotifier()
+    _post(_client(cw, notifier), departments=["aftersales"], message="   ", attach_files=False)
+    call = notifier.calls[0]
+    assert call["content"].agent_name is None
+    assert call["content"].agent_message is None
+    assert call["audit_ctx"]["actor_name"] is None
+    assert call["attach_files"] is False
+
+
+def test_second_escalate_with_same_targets_sends_nothing() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    client = _client(cw, notifier)
+    first = _post(client, departments=["aftersales"], dealers=["petaling_jaya"])
+    assert first.status_code == 200
+    writes_after_first = len(cw.writes())
+
+    second = _post(client, departments=["dept_Aftersales"], dealers=["dealer_petaling_jaya"])
+
+    assert second.status_code == 200
+    assert second.json()["sent"] == []
+    assert [a["key"] for a in second.json()["already"]] == [
+        "dept:aftersales",
+        "dealer:petaling_jaya",
+    ]
+    assert len(notifier.calls) == 1
+    assert len(cw.writes()) == writes_after_first  # no merge, label or note
+
+
+def test_targets_written_before_labels() -> None:
+    cw = FakeChatwoot(_conv(labels=["vip"]))
+    _post(_client(cw, FakeNotifier()), departments=["aftersales"], dealers=["petaling_jaya"])
+
+    merges = [i for i, c in enumerate(cw.calls) if c[0] == "merge"]
+    labels = [i for i, c in enumerate(cw.calls) if c[0] == "label"]
+    assert len(merges) == 1
+    assert labels and merges[0] < labels[0]
+    written = cw.calls[merges[0]][2]
+    assert set(written[TARGETS_ATTR]) == {"dept:aftersales", "dealer:petaling_jaya"}
+    assert written["escalation_notified_at"]
+    assert cw.labels_added() == ["dept_aftersales", "dealer_petaling_jaya", "escalate"]
+
+
+def test_existing_stamp_and_labels_are_not_rewritten() -> None:
+    cw = FakeChatwoot(
+        _conv(attrs={"escalation_notified_at": _AT}, labels=["escalate", "dept_aftersales"])
+    )
+    _post(_client(cw, FakeNotifier()), departments=["aftersales"], dealers=["petaling_jaya"])
+    merge = next(c for c in cw.calls if c[0] == "merge")
+    assert "escalation_notified_at" not in merge[2]
+    assert cw.conv["custom_attributes"]["escalation_notified_at"] == _AT
+    assert cw.labels_added() == ["dealer_petaling_jaya"]
+
+
+def test_labels_skipped_when_the_targets_write_did_not_land() -> None:
+    """The merge writer swallows Chatwoot errors. A label without the record
+    would let the agent's label echo email the same people a second time, so
+    the labels wait for the record to be confirmed."""
+    cw = FakeChatwoot(_conv(), merge_lands=False)
+    res = _post(_client(cw, FakeNotifier()), departments=["aftersales"])
+    assert res.status_code == 200
+    assert cw.labels_added() == []
+    assert len(cw.notes) == 1  # the agent is still told who was emailed
+
+
+def test_failed_leg_is_not_recorded_as_notified() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier(fail={"dealer:petaling_jaya"})
+    client = _client(cw, notifier)
+    res = _post(client, departments=["aftersales"], dealers=["petaling_jaya"])
+
+    assert res.json()["sent"] == [
+        {"key": "dept:aftersales", "name": "Aftersales PIC", "ok": True},
+        {"key": "dealer:petaling_jaya", "name": "Petaling Jaya dealer", "ok": False},
+    ]
+    assert set(cw.conv["custom_attributes"][TARGETS_ATTR]) == {"dept:aftersales"}
+    assert "dealer_petaling_jaya" not in cw.labels_added()
+
+    # The next attempt retries only the one who was not reached.
+    notifier.fail = set()
+    _post(client, departments=["aftersales"], dealers=["petaling_jaya"])
+    assert notifier.calls[1]["departments"] == []
+    assert notifier.calls[1]["dealers"] == ["petaling_jaya"]
+
+
+def test_nothing_recorded_when_every_leg_fails() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier(fail={"dept:aftersales"})
+    _post(_client(cw, notifier), departments=["aftersales"])
+    assert [c[0] for c in cw.writes()] == ["note"]
+    assert TARGETS_ATTR not in cw.conv["custom_attributes"]
+    assert "escalation_notified_at" not in cw.conv["custom_attributes"]
+
+
+@pytest.mark.parametrize(
+    ("conv", "expected"),
+    [
+        (_conv(channel="Channel::Whatsapp"), "conversation"),
+        (_conv(channel="Channel::Email"), "email"),
+        (_conv(channel="Channel::Api", attrs={"external_id": "phone-CA123"}), "none"),
+    ],
+)
+def test_ack_transport_follows_channel_on_first_escalation_only(
+    conv: dict[str, Any], expected: str
+) -> None:
+    cw = FakeChatwoot(conv)
+    notifier = FakeNotifier()
+    client = _client(cw, notifier)
+    _post(client, departments=["aftersales"])
+    _post(client, dealers=["petaling_jaya"])
+
+    assert notifier.calls[0]["ack_transport"] == expected
+    assert notifier.calls[1]["ack_transport"] is None  # not the first escalation
+
+
+def test_no_ack_when_the_agent_unticks_notify_customer() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    _post(_client(cw, notifier), departments=["aftersales"], notify_customer=False)
+    assert notifier.calls[0]["ack_transport"] is None
+
+
+def test_private_note_summarises_round() -> None:
+    cw = FakeChatwoot(_conv())
+    _post(
+        _client(cw, FakeNotifier()),
+        departments=["aftersales"],
+        dealers=["petaling_jaya"],
+        message="Please call him today",
+    )
+    assert cw.notes == [
+        "Escalation email sent for case #335 to Aftersales PIC and Petaling Jaya dealer. "
+        'Message: "Please call him today". Photo attached.'
+    ]
+    assert cw.calls[-1][0] == "note"  # the round's last write
+
+
+def test_private_note_names_failed_targets() -> None:
+    cw = FakeChatwoot(_conv())
+    _post(
+        _client(cw, FakeNotifier(fail={"dealer:petaling_jaya"})),
+        departments=["aftersales"],
+        dealers=["petaling_jaya"],
+        attach_files=False,
+    )
+    assert cw.notes == [
+        "Escalation email sent for case #335 to Aftersales PIC. Not sent to: Petaling Jaya dealer."
+    ]
+
+
+def test_private_note_when_nothing_was_sent() -> None:
+    cw = FakeChatwoot(_conv())
+    _post(_client(cw, FakeNotifier(fail={"dept:aftersales"})), departments=["aftersales"])
+    assert cw.notes == ["Escalation email for case #335 was not sent. Not sent to: Aftersales PIC."]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"departments": ["warranty"]},
+        {"departments": ["sales"]},  # configured, but nobody to email
+        {"dealers": ["warranty"]},
+        {"dealers": ["ampang"]},
+    ],
+)
+def test_unknown_department_is_422(body: dict[str, Any]) -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    res = _post(_client(cw, notifier), **body)
+    assert res.status_code == 422
+    name = (body.get("departments") or body.get("dealers"))[0]
+    assert name in res.json()["detail"]
+    assert notifier.calls == []
+    assert cw.calls == []  # refused before Chatwoot is touched
+
+
+def test_targets_are_422_when_the_stores_are_missing() -> None:
+    cw = FakeChatwoot(_conv())
+    res = _post(
+        _client(cw, FakeNotifier(), pic_store=None, dealer_store=None), departments=["aftersales"]
+    )
+    assert res.status_code == 422
+
+
+def test_message_over_2000_chars_is_422() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    res = _post(_client(cw, notifier), departments=["aftersales"], message="x" * 2001)
+    assert res.status_code == 422
+    assert notifier.calls == []
+
+
+def test_unreadable_conversation_sends_nothing() -> None:
+    """Without the conversation there is no way to know who was already
+    told, so the round is refused rather than sent blind."""
+    cw = FakeChatwoot(_conv())
+
+    async def _down(*_: Any, **__: Any) -> Any:
+        return None  # what ChatwootAdapter._request returns on any failure
+
+    cw.request = _down  # type: ignore[method-assign]
+    notifier = FakeNotifier()
+    client = _client(cw, notifier)
+    assert _post(client, departments=["aftersales"]).status_code == 502
+    assert client.get(_URL, headers=_AUTH).status_code == 502
+    assert notifier.calls == []
+
+
+async def test_concurrent_escalations_send_once() -> None:
+    """Review focus 1: a double click. Each person gets exactly one email."""
+    cw = FakeChatwoot(_conv())
+    # The pause dwarfs the second request's own path to its read, so without
+    # the lock it always reads "nobody notified" while the first is sending.
+    notifier = FakeNotifier(pause=0.2)
+    transport = httpx.ASGITransport(app=_app(cw, notifier))
+    body = {"departments": ["aftersales"], "dealers": ["petaling_jaya"]}
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        first, second = await asyncio.gather(
+            client.post(_URL, json=body, headers=_AUTH),
+            client.post(_URL, json=body, headers=_AUTH),
+        )
+
+    assert first.status_code == second.status_code == 200
+    sent = [k for call in notifier.calls for k in keys_for(call["departments"], call["dealers"])]
+    assert sorted(sent) == ["dealer:petaling_jaya", "dept:aftersales"]
+    assert sorted(len(r.json()["sent"]) for r in (first, second)) == [0, 2]
+    assert len(cw.notes) == 1
+
+
+def test_requires_cases_manage() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    client = _client(cw, notifier, perms=frozenset({"cases.view"}))
+    assert client.get(_URL, headers=_AUTH).status_code == 403
+    assert _post(client, departments=["aftersales"]).status_code == 403
+    # No session at all is a 401, and the shared secret is not a session.
+    assert client.get(_URL, headers={"x-api-key": "shared"}).status_code == 401
+    assert notifier.calls == []
+    assert cw.calls == []
+
+
+def test_404_when_flag_off() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    client = _client(cw, notifier, settings=_settings(escalate_dialog_enabled=False))
+    assert client.get(_URL, headers=_AUTH).status_code == 404
+    assert _post(client, departments=["aftersales"]).status_code == 404
+    assert client.get(_URL).status_code == 404  # before auth, so nothing leaks
+    assert notifier.calls == []
+    assert cw.calls == []

@@ -1353,6 +1353,35 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         )
     )
 
+    # The CRM's Escalate dialog (GET/POST /escalation/dialog/{id}). Mounted
+    # here for the same reason as the softphone router: it gates on
+    # require_permission_with_identity, so it needs the authz pair the RBAC
+    # block above built (None pair = every call 401s). Chatwoot-only: the
+    # notifier exists only on that path. The routes 404 themselves while
+    # ESCALATE_DIALOG_ENABLED is off.
+    if chatwoot_client is not None:
+        from chatbot.features.chat.escalate_dialog_router import (  # noqa: PLC0415
+            build_escalate_dialog_router,
+        )
+
+        app.include_router(
+            build_escalate_dialog_router(
+                notifier=escalation_notifier,
+                chatwoot_request=chatwoot_client._request,  # type: ignore[arg-type]
+                settings=settings,
+                pic_store=pic_store,
+                dealer_store=dealer_store,
+                # Merge-safe writers: a bare POST would replace every other
+                # attribute / label on the conversation.
+                merge_attributes=chatwoot_client._merge_custom_attributes,
+                add_label=chatwoot_client.add_ticket_tag,
+                # (conv_id, text) -> a private note; fail-open (returns FAILED).
+                post_private_note=chatwoot_client.append_conversation_comment,
+                repo=authz_repo,
+                validator=authz_validator,
+            )
+        )
+
     @app.on_event("startup")
     async def _init_authz_db() -> None:
         engine = getattr(app.state, "authz_engine", None)

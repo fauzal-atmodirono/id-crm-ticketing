@@ -1237,6 +1237,11 @@ class Settings(BaseSettings):
     # Off (default) = the plain-text mail, byte-identical to today.
     escalation_html_email_enabled: bool = False
 
+    # The CRM's Escalate dialog API (GET/POST /escalation/dialog/{id}): pick
+    # departments and dealers, email only those not yet notified. Off (default)
+    # = both routes 404. Needs RBAC on: callers act as themselves (cases.manage).
+    escalate_dialog_enabled: bool = False
+
     # Reply-To template for escalation mail, e.g.
     # "support+case{conv_id}@proton.example". Empty (default) means no
     # Reply-To and no [CASE-n] subject tag -- mail is byte-identical to

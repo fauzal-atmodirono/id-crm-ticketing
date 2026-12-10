@@ -28,6 +28,8 @@ from typing import Any
 
 import structlog
 
+from chatbot.features.chat.crm_links import crm_case_link as _crm_case_link
+
 _log = structlog.get_logger(__name__)
 
 # dealer_alert is RESERVED: it has a builder but no send site yet (the planned
@@ -101,14 +103,10 @@ def build(settings: Any, key: str, values: list[object]) -> TemplateMessage | No
 def crm_case_link(settings: Any, conv_id: str) -> str:
     """Public CRM link to the case, or "-" when crm_public_url is unset.
 
-    Never falls back to chatwoot_api_url: that is an internal address that does
-    not open from a phone.
+    Thin wrapper over crm_links.crm_case_link (which returns None): the
+    template variable must never be empty, so a missing link renders "-".
     """
-    base = (getattr(settings, "crm_public_url", "") or "").strip().rstrip("/")
-    if not base:
-        return "-"
-    account = getattr(settings, "chatwoot_account_id", 1)
-    return f"{base}/app/accounts/{account}/conversations/{conv_id}"
+    return _crm_case_link(settings, conv_id) or "-"
 
 
 def pic_alert(

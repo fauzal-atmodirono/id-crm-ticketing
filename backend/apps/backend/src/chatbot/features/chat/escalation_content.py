@@ -13,7 +13,8 @@ transcript -- and never raises. Logs carry ids only, never message bodies
 or contact details.
 
 Chatwoot calls per build: messages (always, 1), the conversation (only when
-not passed in, 1), the contact (only when the conversation carries no
+not passed in, 1), the inbox (only for a Twilio channel whose medium the
+payload lacks, 1), the contact (only when the conversation carries no
 vehicle attributes and names a contact id, 1). No state is kept, so
 concurrent builds are independent.
 """
@@ -83,12 +84,12 @@ def _format_plate(raw: Any) -> str | None:
     return f"{match.group(1).upper()} {match.group(2)}" if match else text.upper()
 
 
-def _channel(conv: dict[str, Any]) -> str | None:
+async def _channel(request: _CWRequest, conv_id: str, conv: dict[str, Any]) -> str | None:
     meta = _as_dict(conv.get("meta"))
     inbox = _as_dict(conv.get("inbox"))
     ctype = str(
-        conv.get("channel")
-        or meta.get("channel")
+        meta.get("channel")
+        or conv.get("channel")
         or conv.get("channel_type")
         or inbox.get("channel_type")
         or ""
@@ -96,7 +97,14 @@ def _channel(conv: dict[str, Any]) -> str | None:
     if ctype == "Channel::TwilioSms":
         extra = _as_dict(conv.get("additional_attributes"))
         medium = str(extra.get("medium") or conv.get("medium") or inbox.get("medium") or "").lower()
-        return "WhatsApp" if "whatsapp" in medium else "SMS"
+        if not medium and conv.get("inbox_id") is not None:
+            # Chatwoot's conversation payload never carries the Twilio medium;
+            # only the inbox does. Twilio-only extra call.
+            data = await _get(request, f"/inboxes/{conv['inbox_id']}", conv_id)
+            medium = str(_as_dict(data).get("medium") or "").lower()
+        if "whatsapp" in medium:
+            return "WhatsApp"
+        return "SMS" if medium == "sms" else "WhatsApp / SMS"
     if ctype in {"Channel::Api", "Channel::Voice"}:
         return "Phone" if is_phone_conversation(conv) or ctype == "Channel::Voice" else None
     return _CHANNELS.get(ctype)
@@ -253,7 +261,7 @@ async def _assemble(
         customer_email=str(sender.get("email") or "") or None,
         vehicle=vehicle,
         vehicle_model=model,
-        channel=_channel(conv),
+        channel=await _channel(request, conv_id, conv),
         priority=priority.capitalize() or None,
         agent_name=agent_name,
         agent_message=agent_message,

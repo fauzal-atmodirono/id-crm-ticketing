@@ -196,3 +196,48 @@ async def test_chatwoot_failure_degrades():
 
     c = await build_content(none, "335", settings=SETTINGS, agent_name=None, agent_message=None)
     assert c.title == "Escalated conversation #335" and c.transcript == ()
+
+
+def _twilio_request(inbox: Any, calls: list):
+    conv = _conv(
+        channel="Channel::TwilioSms",
+        meta={"channel": "Channel::TwilioSms", "sender": {}},
+        inbox_id=4,
+    )
+
+    async def request(_method: str, path: str, _body: Any = None) -> Any:
+        calls.append(path)
+        if path.endswith("/messages"):
+            return {"payload": []}
+        if path.startswith("/inboxes/"):
+            if isinstance(inbox, Exception):
+                raise inbox
+            return inbox
+        return conv
+
+    return request
+
+
+@pytest.mark.parametrize(
+    ("inbox", "expected"),
+    [
+        ({"medium": "whatsapp"}, "WhatsApp"),
+        ({"medium": "sms"}, "SMS"),
+        (RuntimeError("down"), "WhatsApp / SMS"),
+        (None, "WhatsApp / SMS"),
+        ({}, "WhatsApp / SMS"),
+    ],
+)
+async def test_twilio_channel_reads_inbox_medium(inbox, expected):
+    calls: list = []
+    c = await build_content(
+        _twilio_request(inbox, calls), "335", settings=SETTINGS, agent_name=None, agent_message=None
+    )
+    assert c.channel == expected
+    assert calls.count("/inboxes/4") == 1
+
+
+async def test_non_twilio_makes_no_inbox_call():
+    calls: list = []
+    await _build(conv=_conv(inbox_id=4), calls=calls)
+    assert not any(p.startswith("/inboxes/") for _, p in calls)

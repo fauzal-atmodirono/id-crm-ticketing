@@ -1,0 +1,355 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] Escalation Routing: several WhatsApp numbers per PIC and dealer role (patch 0129)
+
+PICs and dealer ladder roles can now hold several WhatsApp numbers. The PIC
+drawer's single WhatsApp text box becomes a chip field (PhoneChips.vue,
+EmailChips' twin: Enter, comma, semicolon or a pasted list adds chips, spaces
+are not separators). A valid number is stored in international format
+(+60123456789); an invalid one stays visible as a red chip and blocks Save.
+Each dealer ladder role (CRE, Sales/Aftersales Mgr, Principal, Owner) gets its
+own chip field under its email.
+
+Why: Proton wants the escalation alert and the ladder reminders to reach every
+person on a team by WhatsApp, not one number per department (roadmap E1,
+PRONET feedback #12, #13).
+
+Backend contract (WhatsApp ladder reminders, tasks 1-3): GET returns
+pic_whatsapp as a list and a dealer's whatsapp as {role: [numbers]}; PUT takes
+the same, and an old single or comma-joined string still loads as a list.
+routingHelpers.js gains normalizeE164 / isE164 / splitNumbers / whatsappFrom,
+which follow the backend rules and contracts/whatsapp_numbers.json (ASCII
+digits only). A dealer is still valid only through its email leg: numbers alone
+do not make one. No flag here: the fields only store numbers; nothing is sent
+unless ESCALATION_WHATSAPP_ENABLED is on in the backend.
+
+Files: new escalationRouting/PhoneChips.vue; modified routingHelpers.js,
+PicDrawer.vue, DealerDrawer.vue (all created by 0101, chain 0101 only).
+
+---
+diff --git a/app/javascript/dashboard/views/escalationRouting/DealerDrawer.vue b/app/javascript/dashboard/views/escalationRouting/DealerDrawer.vue
+index 44948d5..a34a658 100644
+--- a/app/javascript/dashboard/views/escalationRouting/DealerDrawer.vue
++++ b/app/javascript/dashboard/views/escalationRouting/DealerDrawer.vue
+@@ -8,7 +8,8 @@ import { useAlert } from 'dashboard/composables';
+ import { upsertDealer, deleteDealer } from 'dashboard/api/protonAdmin';
+ import RecordDrawer from './RecordDrawer.vue';
+ import EmailChips from './EmailChips.vue';
+-import { contactsFrom, dealerMembers, isEmail } from './routingHelpers';
++import PhoneChips from './PhoneChips.vue';
++import { contactsFrom, dealerMembers, isEmail, splitNumbers, whatsappFrom } from './routingHelpers';
+ 
+ const props = defineProps({
+   open: { type: Boolean, default: false },
+@@ -18,9 +19,24 @@ const props = defineProps({
+ });
+ const emit = defineEmits(['close', 'saved']);
+ 
+-const blank = () => ({ dealer: '', region: '', emails: [], cre: '', sales_aftersales_mgr: '', principal: '', owner: '' });
++const blank = () => ({
++  dealer: '',
++  region: '',
++  emails: [],
++  cre: '',
++  sales_aftersales_mgr: '',
++  principal: '',
++  owner: '',
++  cre_wa: [],
++  sales_aftersales_mgr_wa: [],
++  principal_wa: [],
++  owner_wa: [],
++});
+ const form = ref(blank());
+ const membersInvalid = ref(false);
++// role key -> its WhatsApp chips hold an invalid number
++const waBad = ref({});
++const anyWaBad = computed(() => Object.values(waBad.value).some(Boolean));
+ const saving = ref(false);
+ const isNew = computed(() => !props.dealer);
+ const partner = computed(() => props.labels.partnerTitle || 'Dealer');
+@@ -41,6 +57,10 @@ watch(
+           sales_aftersales_mgr: c.sales_aftersales_mgr || '',
+           principal: c.principal || '',
+           owner: c.owner || '',
++          cre_wa: splitNumbers(d.whatsapp?.cre),
++          sales_aftersales_mgr_wa: splitNumbers(d.whatsapp?.sales_aftersales_mgr),
++          principal_wa: splitNumbers(d.whatsapp?.principal),
++          owner_wa: splitNumbers(d.whatsapp?.owner),
+         }
+       : blank();
+   },
+@@ -54,7 +74,7 @@ const somebody = computed(
+   () => form.value.emails.length > 0 || Object.keys(contactsFrom(form.value)).length > 0
+ );
+ const canSave = computed(
+-  () => Boolean(form.value.dealer.trim()) && somebody.value && !membersInvalid.value && !badContacts.value.length
++  () => Boolean(form.value.dealer.trim()) && somebody.value && !membersInvalid.value && !anyWaBad.value && !badContacts.value.length
+ );
+ 
+ async function save() {
+@@ -68,6 +88,7 @@ async function save() {
+       emails: form.value.emails.map(e => e.trim()),
+       contacts: contactsFrom(form.value),
+       region: form.value.region,
++      whatsapp: whatsappFrom(form.value),
+     });
+     useAlert(isNew.value ? `${partner.value} saved.` : `${partner.value} updated.`);
+     emit('saved');
+@@ -138,21 +159,29 @@ const input =
+       <p class="text-xs leading-relaxed text-n-slate-11">
+         Each reminder goes to someone more senior. A blank role means that step is skipped, never sent to someone else.
+       </p>
+-      <label
++      <div
+         v-for="role in roles"
+         :key="role.key"
+-        class="grid items-center gap-2.5 grid-cols-[150px_minmax(0,1fr)]"
++        class="grid items-start gap-2.5 grid-cols-[150px_minmax(0,1fr)]"
+       >
+-        <span class="flex flex-col">
++        <span class="flex flex-col pt-2">
+           <span class="text-sm font-medium text-n-slate-12">{{ role.label }}</span>
+           <span class="text-xs text-n-slate-11">{{ role.rung }}</span>
+         </span>
+-        <input
+-          v-model="form[role.key]"
+-          type="email"
+-          :class="[input, badContacts.includes(role.key) ? 'border-n-ruby-9' : 'border-n-weak']"
+-        />
+-      </label>
++        <div class="flex flex-col gap-1.5 min-w-0">
++          <input
++            v-model="form[role.key]"
++            type="email"
++            :aria-label="`${role.label} email`"
++            :class="[input, badContacts.includes(role.key) ? 'border-n-ruby-9' : 'border-n-weak']"
++          />
++          <PhoneChips
++            v-model="form[`${role.key}_wa`]"
++            :label="`${role.label} WhatsApp`"
++            @invalid="waBad[role.key] = $event"
++          />
++        </div>
++      </div>
+       <p v-if="!somebody" class="text-xs text-n-ruby-11">
+         Add at least one member email or one named contact.
+       </p>
+diff --git a/app/javascript/dashboard/views/escalationRouting/PhoneChips.vue b/app/javascript/dashboard/views/escalationRouting/PhoneChips.vue
+new file mode 100644
+index 0000000..25e4d8e
+--- /dev/null
++++ b/app/javascript/dashboard/views/escalationRouting/PhoneChips.vue
+@@ -0,0 +1,87 @@
++<script setup>
++// WhatsApp numbers as removable chips (patch 0129), EmailChips' twin. Enter,
++// comma, semicolon, new line or blur turns the typed text into a chip; a
++// pasted "+60 11-111 1111, +60 12-222 2222" becomes two. Spaces are NOT a
++// separator (a number contains them). A valid number is stored normalised
++// (+601111111111); an invalid one stays as a red chip and reports `invalid`
++// so the drawer can block Save -- it is never silently dropped.
++import { computed, ref, watch } from 'vue';
++import { isE164, normalizeE164 } from './routingHelpers';
++
++const props = defineProps({
++  modelValue: { type: Array, default: () => [] },
++  label: { type: String, required: true },
++  placeholder: { type: String, default: 'Type a number, press Enter' },
++});
++const emit = defineEmits(['update:modelValue', 'invalid']);
++
++const draft = ref('');
++const bad = computed(() => props.modelValue.filter(n => !isE164(n)));
++watch(bad, list => emit('invalid', list.length > 0), { immediate: true });
++
++function commit() {
++  const parts = draft.value
++    .split(/[,;\n]+/)
++    .map(s => s.trim())
++    .filter(Boolean);
++  if (!parts.length) return;
++  const next = [...props.modelValue];
++  parts.forEach(p => {
++    const value = normalizeE164(p) || p;
++    if (!next.includes(value)) next.push(value);
++  });
++  emit('update:modelValue', next);
++  draft.value = '';
++}
++
++function remove(number) {
++  emit('update:modelValue', props.modelValue.filter(n => n !== number));
++}
++
++function onKeydown(event) {
++  if (event.key === 'Enter' || event.key === ',' || event.key === ';') {
++    event.preventDefault();
++    commit();
++  } else if (event.key === 'Backspace' && !draft.value && props.modelValue.length) {
++    remove(props.modelValue[props.modelValue.length - 1]);
++  }
++}
++</script>
++
++<template>
++  <div class="flex flex-col gap-1.5">
++    <div
++      class="flex flex-wrap items-center gap-1.5 p-2 min-h-10 border rounded-lg bg-n-alpha-black2"
++      :class="bad.length ? 'border-n-ruby-9' : 'border-n-weak'"
++    >
++      <span
++        v-for="number in modelValue"
++        :key="number"
++        class="inline-flex items-center gap-1 py-1 pl-2.5 pr-1 text-sm rounded-full"
++        :class="isE164(number) ? 'bg-n-alpha-2 text-n-slate-12' : 'bg-n-ruby-3 text-n-ruby-11'"
++      >
++        {{ number }}
++        <button
++          type="button"
++          :aria-label="`Remove ${number}`"
++          class="flex items-center justify-center rounded-full size-5 hover:bg-n-alpha-black1"
++          @click="remove(number)"
++        >
++          <span class="i-lucide-x size-3" aria-hidden="true" />
++        </button>
++      </span>
++      <input
++        v-model="draft"
++        type="text"
++        :aria-label="label"
++        :placeholder="modelValue.length ? '' : placeholder"
++        class="flex-1 min-w-[140px] !mb-0 !p-0 text-sm bg-transparent border-0 outline-none !h-auto text-n-slate-12"
++        @keydown="onKeydown"
++        @blur="commit"
++      />
++    </div>
++    <p v-if="bad.length" class="text-xs text-n-ruby-11">
++      "{{ bad[0] }}" is not a WhatsApp number in international format (e.g. +60123456789). Fix or remove it to save.
++    </p>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/views/escalationRouting/PicDrawer.vue b/app/javascript/dashboard/views/escalationRouting/PicDrawer.vue
+index 34329d4..f392fec 100644
+--- a/app/javascript/dashboard/views/escalationRouting/PicDrawer.vue
++++ b/app/javascript/dashboard/views/escalationRouting/PicDrawer.vue
+@@ -7,7 +7,8 @@ import { useAlert } from 'dashboard/composables';
+ import { upsertPic, deletePic } from 'dashboard/api/protonAdmin';
+ import RecordDrawer from './RecordDrawer.vue';
+ import EmailChips from './EmailChips.vue';
+-import { isEmail, splitEmails } from './routingHelpers';
++import PhoneChips from './PhoneChips.vue';
++import { isEmail, splitEmails, splitNumbers } from './routingHelpers';
+ 
+ const props = defineProps({
+   open: { type: Boolean, default: false },
+@@ -20,12 +21,13 @@ const blank = () => ({
+   department: '',
+   pic_name: '',
+   pic_email: '',
+-  pic_whatsapp: '',
++  pic_whatsapp: [],
+   cc_emails: [],
+   escalation_manager_email: '',
+ });
+ const form = ref(blank());
+ const ccInvalid = ref(false);
++const waInvalid = ref(false);
+ const saving = ref(false);
+ const isNew = computed(() => !props.pic);
+ 
+@@ -39,7 +41,7 @@ watch(
+           department: p.department,
+           pic_name: p.pic_name || '',
+           pic_email: p.pic_email || '',
+-          pic_whatsapp: p.pic_whatsapp || '',
++          pic_whatsapp: splitNumbers(p.pic_whatsapp),
+           cc_emails: splitEmails(p.cc_emails),
+           escalation_manager_email: p.escalation_manager_email || '',
+         }
+@@ -56,7 +58,8 @@ const canSave = computed(
+     Boolean(form.value.department.trim() && form.value.pic_name.trim()) &&
+     isEmail(form.value.pic_email) &&
+     managerOk.value &&
+-    !ccInvalid.value
++    !ccInvalid.value &&
++    !waInvalid.value
+ );
+ 
+ async function save() {
+@@ -70,7 +73,7 @@ async function save() {
+     await upsertPic(isNew.value ? form.value.department.trim() : props.pic.department, {
+       pic_name: form.value.pic_name,
+       pic_email: form.value.pic_email.trim(),
+-      pic_whatsapp: form.value.pic_whatsapp,
++      pic_whatsapp: splitNumbers(form.value.pic_whatsapp),
+       cc_emails: splitEmails(form.value.cc_emails),
+       escalation_manager_email: form.value.escalation_manager_email.trim(),
+     });
+@@ -132,12 +135,15 @@ const input =
+         <span class="text-sm font-medium text-n-slate-12">Email</span>
+         <input v-model="form.pic_email" type="email" required :class="input" />
+       </label>
+-      <label class="flex flex-col gap-1.5">
++      <div class="flex flex-col gap-1.5">
+         <span class="text-sm font-medium text-n-slate-12">
+-          WhatsApp <span class="font-normal text-n-slate-11">(optional)</span>
++          WhatsApp numbers <span class="font-normal text-n-slate-11">(optional)</span>
+         </span>
+-        <input v-model="form.pic_whatsapp" type="text" placeholder="+60…" :class="input" />
+-      </label>
++        <PhoneChips v-model="form.pic_whatsapp" label="Add a WhatsApp number" @invalid="waInvalid = $event" />
++        <span class="text-xs text-n-slate-11">
++          Each number gets the escalation alert on WhatsApp when WhatsApp alerts are switched on.
++        </span>
++      </div>
+     </fieldset>
+ 
+     <fieldset class="flex flex-col gap-2">
+diff --git a/app/javascript/dashboard/views/escalationRouting/routingHelpers.js b/app/javascript/dashboard/views/escalationRouting/routingHelpers.js
+index d0165e3..2413e2f 100644
+--- a/app/javascript/dashboard/views/escalationRouting/routingHelpers.js
++++ b/app/javascript/dashboard/views/escalationRouting/routingHelpers.js
+@@ -50,6 +50,45 @@ export function contactsFrom(form) {
+   return out;
+ }
+ 
++// WhatsApp numbers (patch 0129). The rules mirror the backend's
++// features/chat/whatsapp_numbers.py and the shared golden file
++// contracts/whatsapp_numbers.json: strip a "whatsapp:" prefix and spaces,
++// hyphens, dots, parentheses, then require +, a non-zero digit and 7-14 more
++// ASCII digits. [0-9] is explicit so the intent matches the backend, where \d
++// would also accept other scripts' digits.
++const E164_RE = /^\+[1-9][0-9]{7,14}$/;
++export function normalizeE164(value) {
++  let text = String(value ?? '').trim();
++  if (text.toLowerCase().startsWith('whatsapp:')) text = text.slice('whatsapp:'.length);
++  text = text.replace(/[\s\-.()]/g, '');
++  return E164_RE.test(text) ? text : null;
++}
++
++export function isE164(value) {
++  return normalizeE164(value) !== null;
++}
++
++// A list, or the old single/comma-joined string a pre-0129 record may hold.
++export function splitNumbers(value) {
++  const items = Array.isArray(value) ? value : String(value ?? '').split(/[,;\n]/);
++  return items.map(s => String(s ?? '').trim()).filter(Boolean);
++}
++
++// { role: [numbers] } for the roles that have at least one valid number. An
++// invalid chip never reaches here: the drawer blocks Save while one is shown.
++export function whatsappFrom(form) {
++  const out = {};
++  DEALER_ROLES.forEach(({ key }) => {
++    const numbers = [];
++    splitNumbers(form[`${key}_wa`]).forEach(raw => {
++      const n = normalizeE164(raw);
++      if (n && !numbers.includes(n)) numbers.push(n);
++    });
++    if (numbers.length) out[key] = numbers;
++  });
++  return out;
++}
++
+ export function dealerMembers(dealer) {
+   if (Array.isArray(dealer?.emails)) return dealer.emails;
+   return dealer?.email ? [dealer.email] : [];

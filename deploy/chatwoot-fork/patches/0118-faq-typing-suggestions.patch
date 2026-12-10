@@ -1,0 +1,86 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] composer: debounced FAQ suggestions while typing (patch 0118, MOM #38)
+
+MOM 10 Dec #38: surface FAQ/KB suggestions while an agent is typing a
+customer reply. Watches ReplyTopPanel's existing editorContent and mode
+props: debounces 600 ms, requires at least 12 characters, skips private-note
+mode, queries /kb/suggest?q=&limit=3, and displays any suggestion scoring
+>= 0.65 in the existing 0056 suggestion strip (clicking Apply inserts it).
+---
+diff --git a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
+index 4cd6700..0d0ee49 100644
+--- a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
++++ b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
+@@ -65,6 +65,9 @@ const PROTON_ACTION_MODE = {
+ // items never do), so an undefined score always fails this check --
+ // Vertex-only results are never shown as a popup, by construction.
+ const FAQ_SUGGESTION_CONFIDENCE_THRESHOLD = 0.65;
++// M3 (MOM 10 Dec #38): live FAQ suggestions while the agent types a reply.
++const FAQ_TYPING_DEBOUNCE_MS = 600;
++const FAQ_TYPING_MIN_CHARS = 12;
+ 
+ export default {
+   name: 'ReplyTopPanel',
+@@ -323,6 +326,62 @@ export default {
+       { immediate: true }
+     );
+ 
++    // M3 (MOM 10 Dec #38): debounce draft typing (600 ms, >= 12 chars, never
++    // in private-note mode) and query /kb/suggest?q=&limit=3 for suggestions
++    // scoring >= 0.65, displayed in the existing 0056 strip.
++    let typingSuggestTimer = null;
++    let typingSuggestSeq = 0;
++
++    const fetchDraftFaqSuggestion = async draftText => {
++      if (
++        !faqSuggestionPopupEnabled.value ||
++        props.mode === REPLY_EDITOR_MODES.NOTE
++      ) {
++        return;
++      }
++      const seq = ++typingSuggestSeq;
++      try {
++        const url = `${backendUrl}/kb/suggest?q=${encodeURIComponent(
++          draftText
++        )}&limit=3`;
++        const res = await fetch(url);
++        if (!res.ok || seq !== typingSuggestSeq) return;
++        const data = await res.json();
++        const top = (data.suggestions || []).find(
++          item =>
++            typeof item?.score === 'number' &&
++            item.score >= FAQ_SUGGESTION_CONFIDENCE_THRESHOLD
++        );
++        if (top) {
++          faqSuggestion.value = { ...top, messageId: `draft:${seq}` };
++        }
++      } catch (_err) {
++        // fail-open: never disturb typing
++      }
++    };
++
++    watch(
++      () => [props.editorContent, props.mode],
++      ([content, mode]) => {
++        if (typingSuggestTimer) {
++          clearTimeout(typingSuggestTimer);
++          typingSuggestTimer = null;
++        }
++        if (
++          !faqSuggestionPopupEnabled.value ||
++          mode === REPLY_EDITOR_MODES.NOTE
++        ) {
++          return;
++        }
++        const draft = String(content || '').trim();
++        if (draft.length < FAQ_TYPING_MIN_CHARS) return;
++        typingSuggestTimer = setTimeout(() => {
++          typingSuggestTimer = null;
++          fetchDraftFaqSuggestion(draft);
++        }, FAQ_TYPING_DEBOUNCE_MS);
++      }
++    );
++
+     const showCopilotMenu = ref(false);
+     const copilotToggleRef = ref(null);
+ 

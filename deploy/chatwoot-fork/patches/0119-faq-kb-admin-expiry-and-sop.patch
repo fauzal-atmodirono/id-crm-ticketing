@@ -1,0 +1,308 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] knowledge admin: FAQ valid_until date field, KB active toggle, expiry, and SOP filter (patch 0119, MOM #37)
+
+MOM 10 Dec #37: expose FAQ/KB active status, expiry date (valid_until), and
+SOP document kind in the Knowledge admin pages:
+
+- protonKnowledge.js: listKnowledge(docType) supports optional ?doc_type=,
+  and updateKnowledge(id, body) calls PATCH /kb/knowledge/:id.
+- KnowledgeFaqs.vue: adds a "Valid until" column and an optional date input
+  in the create/edit modal (sent as ISO UTC end-of-day or null).
+- KnowledgeUploads.vue: adds an All / Documents / SOPs kind filter in the
+  toolbar, Kind / Active (live toggle via PATCH) / Valid until columns in
+  the table, and Kind + Valid until inputs in the Add text modal.
+---
+diff --git a/app/javascript/dashboard/api/protonKnowledge.js b/app/javascript/dashboard/api/protonKnowledge.js
+index 8fdec08..914cfd7 100644
+--- a/app/javascript/dashboard/api/protonKnowledge.js
++++ b/app/javascript/dashboard/api/protonKnowledge.js
+@@ -80,11 +80,20 @@ export async function listDocuments() {
+ // ── pgvector uploads ──────────────────────────────────────────────────────────
+ 
+ // GET /kb/knowledge -> [{id,title,source_type,status,error,char_count,chunk_count,created_at}]
+-export async function listKnowledge() {
+-  const data = await kbRequest('/kb/knowledge');
++export async function listKnowledge(docType) {
++  const qs = docType ? `?doc_type=${encodeURIComponent(docType)}` : '';
++  const data = await kbRequest(`/kb/knowledge${qs}`);
+   return Array.isArray(data.documents) ? data.documents : [];
+ }
+ 
++// PATCH /kb/knowledge/:id  (M3: toggle active, set valid_until or doc_type)
++export function updateKnowledge(id, body) {
++  return kbRequest(`/kb/knowledge/${encodeURIComponent(id)}`, {
++    method: 'PATCH',
++    body,
++  });
++}
++
+ // POST /kb/knowledge/text  (paste text)
+ export function createKnowledgeText(body) {
+   return kbRequest('/kb/knowledge/text', { method: 'POST', body });
+diff --git a/app/javascript/dashboard/components/proton/KnowledgeFaqs.vue b/app/javascript/dashboard/components/proton/KnowledgeFaqs.vue
+index 4688e30..1b83114 100644
+--- a/app/javascript/dashboard/components/proton/KnowledgeFaqs.vue
++++ b/app/javascript/dashboard/components/proton/KnowledgeFaqs.vue
+@@ -29,7 +29,7 @@ const bulkRejected = ref(null);
+ const modalOpen = ref(false);
+ const saving = ref(false);
+ const editingId = ref(null);
+-const form = ref({ question: '', answer: '', keywords: '', tags: '', active: true });
++const form = ref({ question: '', answer: '', keywords: '', tags: '', active: true, valid_until: '' });
+ 
+ const modalTitle = computed(() =>
+   editingId.value ? 'Edit knowledge entry' : 'New knowledge entry'
+@@ -73,7 +73,7 @@ const parseList = value =>
+ 
+ const openNew = () => {
+   editingId.value = null;
+-  form.value = { question: '', answer: '', keywords: '', tags: '', active: true };
++  form.value = { question: '', answer: '', keywords: '', tags: '', active: true, valid_until: '' };
+   modalOpen.value = true;
+ };
+ 
+@@ -85,6 +85,7 @@ const openEdit = entry => {
+     keywords: (entry.keywords || []).join(', '),
+     tags: (entry.tags || []).join(', '),
+     active: entry.active !== false,
++    valid_until: entry.valid_until ? String(entry.valid_until).slice(0, 10) : '',
+   };
+   modalOpen.value = true;
+ };
+@@ -106,6 +107,9 @@ const save = async () => {
+     keywords: parseList(form.value.keywords),
+     tags: parseList(form.value.tags),
+     active: form.value.active,
++    valid_until: form.value.valid_until
++      ? `${form.value.valid_until}T23:59:59Z`
++      : null,
+   };
+   saving.value = true;
+   try {
+@@ -311,6 +315,7 @@ onMounted(load);
+               <th class="px-3 py-2 font-medium text-n-slate-11">Keywords</th>
+               <th class="px-3 py-2 font-medium text-n-slate-11">Tags</th>
+               <th class="px-3 py-2 font-medium text-n-slate-11">Active</th>
++              <th class="px-3 py-2 font-medium text-n-slate-11">Valid until</th>
+               <th class="px-3 py-2 font-medium text-n-slate-11">
+                 Agent rating
+               </th>
+@@ -352,6 +357,9 @@ onMounted(load);
+               <td class="px-3 py-2 text-n-slate-11">
+                 {{ entry.active === false ? 'no' : 'yes' }}
+               </td>
++              <td class="px-3 py-2 text-n-slate-11 whitespace-nowrap">
++                {{ entry.valid_until ? String(entry.valid_until).slice(0, 10) : '—' }}
++              </td>
+               <td class="px-3 py-2 text-n-slate-11 whitespace-nowrap">
+                 <!-- FIX-23: 1-5 average of agents' thumbs (up = 5, down = 1). -->
+                 <span v-if="entry.rating_count">
+@@ -433,6 +441,20 @@ onMounted(load);
+               class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black1 text-n-slate-12 focus:outline-none"
+             />
+           </div>
++          <div>
++            <label
++              for="faq-valid-until"
++              class="block mb-1 text-xs font-medium text-n-slate-11"
++            >
++              Valid until <span class="text-n-slate-10">(optional expiry date)</span>
++            </label>
++            <input
++              id="faq-valid-until"
++              v-model="form.valid_until"
++              type="date"
++              class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black1 text-n-slate-12 focus:outline-none"
++            />
++          </div>
+           <label class="flex items-center gap-2 text-sm text-n-slate-12">
+             <input v-model="form.active" type="checkbox" />
+             Active (usable for grounding)
+diff --git a/app/javascript/dashboard/components/proton/KnowledgeUploads.vue b/app/javascript/dashboard/components/proton/KnowledgeUploads.vue
+index faa82be..234fcdd 100644
+--- a/app/javascript/dashboard/components/proton/KnowledgeUploads.vue
++++ b/app/javascript/dashboard/components/proton/KnowledgeUploads.vue
+@@ -4,11 +4,12 @@
+      polling (status: pending → indexed|failed). Deliberately self-contained like
+      KnowledgeFaqs.vue, no i18n — bare English strings throughout. -->
+ <script setup>
+-import { ref, onMounted, onBeforeUnmount } from 'vue';
++import { computed, ref, onMounted, onBeforeUnmount } from 'vue';
+ import { useAlert } from 'dashboard/composables';
+ import {
+   listKnowledge,
+   createKnowledgeText,
++  updateKnowledge,
+   deleteKnowledge,
+   uploadKnowledgeFile,
+ } from 'dashboard/api/protonKnowledge';
+@@ -20,7 +21,15 @@ const errored = ref(false);
+ // Text modal state
+ const textModalOpen = ref(false);
+ const saving = ref(false);
+-const textForm = ref({ title: '', body: '' });
++const docTypeFilter = ref('all');
++const filteredEntries = computed(() => {
++  if (docTypeFilter.value === 'all') return entries.value;
++  return entries.value.filter(
++    e => (e.doc_type || 'document') === docTypeFilter.value
++  );
++});
++
++const textForm = ref({ title: '', body: '', doc_type: 'document', valid_until: '' });
+ 
+ // File input ref
+ const fileInputRef = ref(null);
+@@ -73,7 +82,7 @@ const load = async () => {
+ };
+ 
+ const openTextModal = () => {
+-  textForm.value = { title: '', body: '' };
++  textForm.value = { title: '', body: '', doc_type: 'document', valid_until: '' };
+   textModalOpen.value = true;
+ };
+ 
+@@ -90,7 +99,14 @@ const saveText = async () => {
+   }
+   saving.value = true;
+   try {
+-    await createKnowledgeText({ title, body });
++    await createKnowledgeText({
++      title,
++      body,
++      doc_type: textForm.value.doc_type || 'document',
++      valid_until: textForm.value.valid_until
++        ? `${textForm.value.valid_until}T23:59:59Z`
++        : null,
++    });
+     useAlert('Document submitted for ingestion.');
+     closeTextModal();
+     await load();
+@@ -164,6 +180,17 @@ const remove = async entry => {
+   }
+ };
+ 
++const toggleActive = async entry => {
++  const nextActive = entry.active === false;
++  try {
++    const updated = await updateKnowledge(entry.id, { active: nextActive });
++    entry.active = updated.active !== false;
++    useAlert(entry.active ? 'Document activated.' : 'Document deactivated.');
++  } catch (err) {
++    useAlert(`Update failed: ${err.message}`);
++  }
++};
++
+ const formatDate = iso => {
+   if (!iso) return '—';
+   return new Date(iso).toLocaleString();
+@@ -211,8 +238,17 @@ onBeforeUnmount(() => {
+       >
+         Refresh
+       </button>
++      <select
++        v-model="docTypeFilter"
++        aria-label="Filter by document kind"
++        class="px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-alpha-black1 text-n-slate-12"
++      >
++        <option value="all">All kinds</option>
++        <option value="document">Documents</option>
++        <option value="sop">SOPs</option>
++      </select>
+       <span class="ml-auto text-xs text-n-slate-11">
+-        {{ entries.length }} document{{ entries.length === 1 ? '' : 's' }}
++        {{ filteredEntries.length }} document{{ filteredEntries.length === 1 ? '' : 's' }}
+       </span>
+     </div>
+ 
+@@ -227,7 +263,7 @@ onBeforeUnmount(() => {
+         Could not load uploads.
+       </div>
+       <div
+-        v-else-if="!entries.length"
++        v-else-if="!filteredEntries.length"
+         class="py-10 text-sm text-center text-n-slate-11"
+       >
+         No documents yet. Click "Add text" or "Upload file" to get started.
+@@ -240,7 +276,10 @@ onBeforeUnmount(() => {
+           <thead>
+             <tr class="text-left border-b border-n-weak bg-n-alpha-black1">
+               <th class="px-3 py-2 font-medium text-n-slate-11">Title</th>
++              <th class="px-3 py-2 font-medium text-n-slate-11">Kind</th>
+               <th class="px-3 py-2 font-medium text-n-slate-11">Type</th>
++              <th class="px-3 py-2 font-medium text-n-slate-11">Active</th>
++              <th class="px-3 py-2 font-medium text-n-slate-11">Valid until</th>
+               <th class="px-3 py-2 font-medium text-n-slate-11">Status</th>
+               <th class="px-3 py-2 font-medium text-n-slate-11">Chunks</th>
+               <th class="px-3 py-2 font-medium text-n-slate-11">Created</th>
+@@ -249,16 +288,30 @@ onBeforeUnmount(() => {
+           </thead>
+           <tbody>
+             <tr
+-              v-for="entry in entries"
++              v-for="entry in filteredEntries"
+               :key="entry.id"
+               class="border-b border-n-weak last:border-0 align-top"
+             >
+               <td class="px-3 py-2 font-medium text-n-slate-12">
+                 {{ entry.title || '—' }}
+               </td>
++              <td class="px-3 py-2 text-n-slate-11 uppercase text-xs">
++                {{ entry.doc_type === 'sop' ? 'SOP' : 'Document' }}
++              </td>
+               <td class="px-3 py-2 text-n-slate-11">
+                 {{ entry.source_type || '—' }}
+               </td>
++              <td class="px-3 py-2">
++                <input
++                  type="checkbox"
++                  :checked="entry.active !== false"
++                  aria-label="Active document"
++                  @change="toggleActive(entry)"
++                />
++              </td>
++              <td class="px-3 py-2 text-n-slate-11 whitespace-nowrap">
++                {{ entry.valid_until ? String(entry.valid_until).slice(0, 10) : '—' }}
++              </td>
+               <td class="px-3 py-2">
+                 <span
+                   v-if="entry.status === 'indexed'"
+@@ -323,6 +376,38 @@ onBeforeUnmount(() => {
+               class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black1 text-n-slate-12 focus:outline-none"
+             />
+           </div>
++          <div class="flex gap-3">
++            <div class="flex-1">
++              <label
++                for="kb-doc-type"
++                class="block mb-1 text-xs font-medium text-n-slate-11"
++              >
++                Kind
++              </label>
++              <select
++                id="kb-doc-type"
++                v-model="textForm.doc_type"
++                class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black1 text-n-slate-12"
++              >
++                <option value="document">Document</option>
++                <option value="sop">SOP</option>
++              </select>
++            </div>
++            <div class="flex-1">
++              <label
++                for="kb-valid-until"
++                class="block mb-1 text-xs font-medium text-n-slate-11"
++              >
++                Valid until <span class="text-n-slate-10">(optional)</span>
++              </label>
++              <input
++                id="kb-valid-until"
++                v-model="textForm.valid_until"
++                type="date"
++                class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black1 text-n-slate-12"
++              />
++            </div>
++          </div>
+           <div>
+             <label class="block mb-1 text-xs font-medium text-n-slate-11">Body</label>
+             <textarea

@@ -224,6 +224,15 @@ class InMemoryResolvedCaseRepository:
         """Test convenience, not part of the Protocol."""
         return len(self._rows)
 
+    async def get_summaries_by_ids(self, conversation_ids: Sequence[str]) -> dict[str, str]:
+        wanted = {str(cid) for cid in conversation_ids}
+        out: dict[str, str] = {}
+        for record, _ in self._rows.values():
+            cid = str(record.conversation_id)
+            if cid in wanted:
+                out[cid] = record.summary
+        return out
+
 
 # --- pgvector-backed implementation -------------------------------------
 #
@@ -342,6 +351,22 @@ class PgResolvedCaseRepository:
             await s.execute(delete(ResolvedCaseSummaryRow))
             await s.commit()
         return int(count)
+
+    async def get_summaries_by_ids(self, conversation_ids: Sequence[str]) -> dict[str, str]:
+        ids = [str(cid) for cid in conversation_ids if str(cid)]
+        if not ids:
+            return {}
+        async with self._sm() as s:
+            stmt = (
+                select(
+                    ResolvedCaseSummaryRow.conversation_id,
+                    ResolvedCaseSummaryRow.summary,
+                )
+                .where(ResolvedCaseSummaryRow.conversation_id.in_(ids))
+                .order_by(ResolvedCaseSummaryRow.created_at.asc())
+            )
+            rows = (await s.execute(stmt)).all()
+            return {str(cid): str(summary) for cid, summary in rows if summary}
 
 
 # --- Orchestrator --------------------------------------------------------

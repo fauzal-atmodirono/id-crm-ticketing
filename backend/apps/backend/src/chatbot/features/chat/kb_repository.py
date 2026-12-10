@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Protocol
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from chatbot.features.chat.kb_db import KbChunk, KbDocument
@@ -37,6 +37,20 @@ class DocumentRow:
     char_count: int
     chunk_count: int
     created_at: datetime
+    active: bool = True
+    valid_until: datetime | None = None
+    doc_type: str = "document"
+
+
+VALID_DOC_TYPES = frozenset({"document", "sop"})
+
+
+def _doc_is_expired(valid_until: datetime | None, *, now: datetime | None = None) -> bool:
+    if valid_until is None:
+        return False
+    ref = now or datetime.now(timezone.utc)
+    vu = valid_until if valid_until.tzinfo is not None else valid_until.replace(tzinfo=timezone.utc)
+    return vu <= ref
 
 
 class KbRepository(Protocol):
@@ -81,6 +95,7 @@ class InMemoryKbRepository:
 
     async def create_document(
         self, *, title, source_type, original_filename, mime_type, char_count,
+        active: bool = True, valid_until: datetime | None = None, doc_type: str = "document",
     ) -> str:
         doc_id = uuid.uuid4().hex
         self._docs[doc_id] = _Doc(
@@ -88,6 +103,8 @@ class InMemoryKbRepository:
                 id=doc_id, title=title, source_type=source_type, status="pending",
                 error=None, char_count=char_count, chunk_count=0,
                 created_at=datetime.now(timezone.utc),
+                active=active, valid_until=valid_until,
+                doc_type=doc_type if doc_type in VALID_DOC_TYPES else "document",
             )
         )
         return doc_id
@@ -111,10 +128,37 @@ class InMemoryKbRepository:
     async def delete_document(self, document_id) -> bool:
         return self._docs.pop(document_id, None) is not None
 
+    async def update_document(
+        self,
+        document_id: str,
+        *,
+        active: bool | None = None,
+        valid_until: datetime | None = None,
+        clear_valid_until: bool = False,
+        doc_type: str | None = None,
+    ) -> DocumentRow | None:
+        doc = self._docs.get(document_id)
+        if doc is None:
+            return None
+        data = dict(doc.row.__dict__)
+        if active is not None:
+            data["active"] = active
+        if clear_valid_until:
+            data["valid_until"] = None
+        elif valid_until is not None:
+            data["valid_until"] = valid_until
+        if doc_type is not None and doc_type in VALID_DOC_TYPES:
+            data["doc_type"] = doc_type
+        doc.row = DocumentRow(**data)
+        return doc.row
+
     async def search_chunks(self, embedding, limit) -> list[ChunkHit]:
+        now = datetime.now(timezone.utc)
         hits: list[ChunkHit] = []
         for doc in self._docs.values():
             if doc.row.status != "indexed":
+                continue
+            if not doc.row.active or _doc_is_expired(doc.row.valid_until, now=now):
                 continue
             for _idx, content, emb, _cc in doc.chunks:
                 hits.append(ChunkHit(doc.row.title, content, _cosine(embedding, emb)))
@@ -130,6 +174,7 @@ class PgKbRepository:
 
     async def create_document(
         self, *, title, source_type, original_filename, mime_type, char_count,
+        active: bool = True, valid_until: datetime | None = None, doc_type: str = "document",
     ) -> str:
         doc_id = uuid.uuid4().hex
         async with self._sm() as s:
@@ -137,6 +182,8 @@ class PgKbRepository:
                 id=doc_id, title=title, source_type=source_type,
                 original_filename=original_filename, mime_type=mime_type,
                 char_count=char_count, status="pending",
+                active=active, valid_until=valid_until,
+                doc_type=doc_type if doc_type in VALID_DOC_TYPES else "document",
             ))
             await s.commit()
         return doc_id
@@ -194,14 +241,50 @@ class PgKbRepository:
             await s.commit()
         return True
 
+    async def update_document(
+        self,
+        document_id: str,
+        *,
+        active: bool | None = None,
+        valid_until: datetime | None = None,
+        clear_valid_until: bool = False,
+        doc_type: str | None = None,
+    ) -> DocumentRow | None:
+        async with self._sm() as s:
+            doc = await s.get(KbDocument, document_id)
+            if doc is None:
+                return None
+            if active is not None:
+                doc.active = active
+            if clear_valid_until:
+                doc.valid_until = None
+            elif valid_until is not None:
+                doc.valid_until = valid_until
+            if doc_type is not None and doc_type in VALID_DOC_TYPES:
+                doc.doc_type = doc_type
+            await s.commit()
+            n = (
+                await s.execute(
+                    select(func.count())
+                    .select_from(KbChunk)
+                    .where(KbChunk.document_id == document_id)
+                )
+            ).scalar_one()
+            return _row(doc, int(n))
+
     async def search_chunks(self, embedding, limit) -> list[ChunkHit]:
+        now = datetime.now(timezone.utc)
         async with self._sm() as s:
             dist = KbChunk.embedding.cosine_distance(embedding).label("dist")
             rows = (
                 await s.execute(
                     select(KbDocument.title, KbChunk.content, dist)
                     .join(KbDocument, KbChunk.document_id == KbDocument.id)
-                    .where(KbDocument.status == "indexed")
+                    .where(
+                        KbDocument.status == "indexed",
+                        KbDocument.active.is_(True),
+                        or_(KbDocument.valid_until.is_(None), KbDocument.valid_until > now),
+                    )
                     .order_by(dist)
                     .limit(limit)
                 )
@@ -214,4 +297,7 @@ def _row(doc: "KbDocument", chunk_count: int) -> DocumentRow:
         id=doc.id, title=doc.title, source_type=doc.source_type, status=doc.status,
         error=doc.error, char_count=doc.char_count, chunk_count=chunk_count,
         created_at=doc.created_at,
+        active=bool(getattr(doc, "active", True)),
+        valid_until=getattr(doc, "valid_until", None),
+        doc_type=str(getattr(doc, "doc_type", "document") or "document"),
     )

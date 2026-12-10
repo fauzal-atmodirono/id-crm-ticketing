@@ -50,14 +50,18 @@ def test_switch_and_inbox_view_agree_on_the_default():
 
 def test_previous_conversations_open_unless_explicitly_closed():
     added = _lines(PANEL, "+")
-    assert "() => uiSettings.value.is_previous_conv_open !== false" in added
-    # The toggle writes the opposite of what is SHOWN, not of the raw value.
-    assert "updateUISettings({ is_previous_conv_open: !isPreviousConvOpen.value });" in added
-    assert ':is-open="isPreviousConvOpen"' in added
-    assert '@toggle="togglePreviousConv"' in added
-    assert ":is-open=\"isContactSidebarItemOpen('is_previous_conv_open')\"" in _lines(PANEL, "-")
+    # Saved once for an agent who has never chosen; upstream's toggle then
+    # flips a real value, so a later close is remembered.
+    assert "if (uiSettings.value.is_previous_conv_open === undefined) {" in added
+    assert "updateUISettings({ is_previous_conv_open: true });" in added
+    assert "uiSettings," in added
+
+
+def test_contact_panel_change_is_additive():
+    # 0094 owns ContactPanel.vue's earlier lines; later patches may only add.
+    assert _lines(PANEL, "-") == []
 
 
 def test_other_sections_keep_their_saved_state():
-    removed = _lines(PANEL, "-")
-    assert not any("is_conv_actions_open" in l or "is_contact_attributes_open" in l for l in removed)
+    added = _lines(PANEL, "+")
+    assert not any("is_conv_actions_open" in l or "is_contact_attributes_open" in l for l in added)

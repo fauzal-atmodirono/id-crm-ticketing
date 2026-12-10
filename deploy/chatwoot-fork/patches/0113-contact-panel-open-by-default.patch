@@ -14,10 +14,11 @@ means open, and an explicit choice still persists and wins:
 - SidepanelSwitch.vue: the toggle shows pressed when unset and its first
   click closes the panel.
 - InboxView.vue: same default as ConversationView (0004).
-- ContactPanel.vue: "Previous conversations" starts open (only an explicit
-  false keeps it shut). It gets its own toggle because the shared
-  toggleSidebarUIState flips the raw value, and !undefined would re-open it
-  on the first click.
+- ContactPanel.vue: "Previous conversations" starts open. For an agent who
+  has never chosen, is_previous_conv_open is saved as true once on mount,
+  so upstream's toggle (which flips the stored value) keeps working and a
+  later close is remembered. Additive only: 0094's ContactPanel lines stay
+  intact (test_call_recording_player_patch.py).
 ---
 diff --git a/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue b/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue
 index 779165c..45d24e6 100644
@@ -62,7 +63,7 @@ index 89b01cb..9f85452 100644
        is_contact_sidebar_open: false,
        is_copilot_panel_open: false,
 diff --git a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
-index d4c806b..358ca3d 100644
+index d4c806b..3658651 100644
 --- a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
 +++ b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
 @@ -42,12 +42,24 @@ const props = defineProps({
@@ -77,33 +78,19 @@ index d4c806b..358ca3d 100644
  } = useUISettings();
  
 +// Proton (0113, MOM 10 Dec #9): "Previous conversations" starts open, so an
-+// agent sees the customer's earlier cases without a click. Only an explicit
-+// close (false) keeps it shut; the toggle writes the opposite of what is
-+// shown, because the shared toggleSidebarUIState flips the raw value and
-+// !undefined would re-open it on the first click.
-+const isPreviousConvOpen = computed(
-+  () => uiSettings.value.is_previous_conv_open !== false
-+);
-+const togglePreviousConv = () =>
-+  updateUISettings({ is_previous_conv_open: !isPreviousConvOpen.value });
++// agent sees the customer's earlier cases without a click. Only an agent who
++// has never chosen gets it, saved once, so upstream's own toggle (which
++// flips the stored value) keeps working and a later close is remembered.
++// Additive on purpose: 0094's ContactPanel lines must stay intact.
++onMounted(() => {
++  if (uiSettings.value.is_previous_conv_open === undefined) {
++    updateUISettings({ is_previous_conv_open: true });
++  }
++});
 +
  const dragging = ref(false);
  const conversationSidebarItems = ref([]);
  
-@@ -235,11 +247,9 @@ onMounted(() => {
-               :title="
-                 $t('CONVERSATION_SIDEBAR.ACCORDION.PREVIOUS_CONVERSATION')
-               "
--              :is-open="isContactSidebarItemOpen('is_previous_conv_open')"
-+              :is-open="isPreviousConvOpen"
-               compact
--              @toggle="
--                value => toggleSidebarUIState('is_previous_conv_open', value)
--              "
-+              @toggle="togglePreviousConv"
-             >
-               <ContactConversations
-                 :contact-id="contact.id"
 diff --git a/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue b/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue
 index 3891727..2b7acba 100644
 --- a/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue

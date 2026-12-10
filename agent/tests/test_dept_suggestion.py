@@ -233,6 +233,32 @@ async def test_missing_conversation_or_inbox_id_does_nothing(monkeypatch):
 
 
 @respx.mock
+async def test_suggestion_stores_department_key(monkeypatch):
+    """The Escalate dialog's "AI suggests" badge reads `suggested_department`,
+    so it is stamped in the same write as `dept_suggested_at`."""
+    _enable(monkeypatch)
+    _mock_email_conversation()
+    respx.get(f"{PROTON}/escalation/departments").mock(
+        return_value=httpx.Response(200, json={"departments": ["aftersales", "sales"]})
+    )
+    monkeypatch.setattr(dept_suggestion.gemini, "generate", AsyncMock(return_value="aftersales"))
+    respx.post(f"{CHATWOOT}/api/v1/accounts/1/conversations/20/messages").mock(
+        return_value=httpx.Response(200, json={"id": 99})
+    )
+    attrs_route = respx.post(
+        f"{CHATWOOT}/api/v1/accounts/1/conversations/20/custom_attributes"
+    ).mock(return_value=httpx.Response(200, json={}))
+
+    await dept_suggestion.maybe_suggest_department(_payload())
+
+    assert attrs_route.call_count == 1
+    stamped = json.loads(attrs_route.calls.last.request.content)["custom_attributes"]
+    assert "dept_suggested_at" in stamped
+    assert stamped["suggested_department"] == "aftersales"
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
 async def test_classify_department_returns_none_for_empty_candidates():
     assert await dept_suggestion.classify_department("hello", []) is None
 

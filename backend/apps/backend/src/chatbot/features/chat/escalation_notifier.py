@@ -37,7 +37,7 @@ from chatbot.features.chat.audit_events import (
     record_event,
 )
 from chatbot.features.chat.case_state import CHATWOOT_CASE_STATE_ATTR, CaseState
-from chatbot.features.chat.crm_links import crm_case_link
+from chatbot.features.chat.crm_links import case_reply_to, crm_case_link
 from chatbot.features.chat.escalation_attachments import AttachmentFetcher
 from chatbot.features.chat.escalation_attachments import collect as collect_attachments
 from chatbot.features.chat.escalation_email import EscalationContent, render_internal
@@ -237,21 +237,10 @@ class EscalationNotifier:
     def _reply_to_for(self, conv_id: str) -> str | None:
         """Correlation Reply-To for this conversation, or None when the
         template is unset (the default -- mail then goes out untagged, byte-
-        identical to pre-reply-loop behavior)."""
-        template = (self._settings.escalation_reply_to_template or "").strip()
-        if not template:
-            return None
-        try:
-            return template.format(conv_id=conv_id)
-        except Exception:
-            # Any .format() failure (bad placeholder name, bad format spec,
-            # etc.) must fall back to untagged mail here, not bubble up --
-            # this runs inline while the send()'s subject= is being built,
-            # before the broad except around the send() call even starts,
-            # so a narrower catch here would drop the whole email instead
-            # of just the tag.
-            _log.warning("escalation_reply_to_template_invalid", template=template)
-            return None
+        identical to pre-reply-loop behavior). An invalid template also gives
+        None: this runs inline while the send()'s subject= is built, before the
+        broad except around the send() call, so it must never raise."""
+        return case_reply_to(self._settings, conv_id)
 
     def _case_tag(self, conv_id: str) -> str:
         """`[CASE-n] ` subject prefix, or "" when the reply loop is off.

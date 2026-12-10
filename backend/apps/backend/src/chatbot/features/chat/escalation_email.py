@@ -17,6 +17,7 @@ dealers, never to the customer.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from html import escape
 from typing import Literal
@@ -227,4 +228,127 @@ def render_internal(
         subject=_subject(content, target_label),
         text=_text(*args),
         html=_html(*args),
+    )
+
+
+# --- the dealer & team email (reply modes) -----------------------------------
+
+TEAM_REPLY_FOOTER = (
+    "Reply all so everyone keeps the same history. Your reply is added to "
+    "case #{conv_id} and is not sent to the customer."
+)
+
+
+def _team_subject(c: EscalationContent, target_label: str | None) -> str:
+    head = (
+        f"[CASE-{c.conv_id}] Re: Escalation: {target_label}"
+        if target_label
+        else f"[CASE-{c.conv_id}] Case update"
+    )
+    parts = [head, c.customer_name, c.vehicle_model]
+    return _join([" ".join(p.split()) if p else p for p in parts])
+
+
+def _history_who(h: HistoryEntry) -> str:
+    return f"{h.who} \u2192 {h.to}" if h.to else h.who
+
+
+def _team_text(c: EscalationContent, history: Sequence[HistoryEntry], message: str,
+               agent_name: str | None, target_label: str | None, crm_link: str | None) -> str:
+    lines = [f"Case #{c.conv_id} update from Proton Customer Care", ""]
+    if crm_link:
+        lines += [f"Open case #{c.conv_id} in the CRM: {crm_link}", ""]
+    lines += [f"Message from {agent_name or 'the agent'}:", message, ""]
+    lines += [f"{k}: {v}" for k, v in _facts(c, target_label or "") if k != "Sent to"]
+    if history:
+        lines += ["", "Case history (newest first):"]
+        lines += [f"[{h.at}] {_history_who(h)}: {h.text}" for h in history]
+    lines += ["", TEAM_REPLY_FOOTER.format(conv_id=c.conv_id)]
+    return "\n".join(lines) + "\n"
+
+
+def _team_html(c: EscalationContent, history: Sequence[HistoryEntry], message: str,
+               agent_name: str | None, target_label: str | None, crm_link: str | None) -> str:
+    out: list[str] = [
+        f'<h1 style="margin:0;font-size:22px;font-weight:700;color:#18181b">'
+        f"Case #{_e(c.conv_id)} update</h1>"
+    ]
+    if crm_link:
+        out.append(
+            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top:18px">'
+            f'<tr><td style="background:#c2410c;border-radius:8px">'
+            f'<a href="{_e(crm_link)}" style="display:inline-block;padding:11px 18px;color:#ffffff;'
+            f'text-decoration:none;font-weight:600;font-size:14px">Open case #{_e(c.conv_id)} in the CRM</a>'
+            "</td></tr></table>"
+        )
+    out.append(
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        'style="margin-top:18px"><tr><td style="background:#fff7ed;border:1px solid #fed7aa;'
+        'border-radius:10px;padding:14px 16px">'
+        '<div style="font-size:12px;font-weight:600;color:#9a3412;text-transform:uppercase;'
+        f'letter-spacing:0.04em">Message from {_e(agent_name or "the agent")}</div>'
+        '<p style="margin:6px 0 0;font-size:15px;color:#18181b;white-space:pre-wrap">'
+        f"{_e(message)}</p></td></tr></table>"
+    )
+    rows = "".join(
+        f'<tr><th scope="row" align="left" style="width:32%;font-weight:500;color:#71717a;'
+        f'padding:9px 0;border-bottom:1px solid #f4f4f5">{_e(k)}</th>'
+        f'<td style="padding:9px 0;border-bottom:1px solid #f4f4f5">{_e(v)}</td></tr>'
+        for k, v in _facts(c, target_label or "")
+        if k != "Sent to"
+    )
+    out.append(
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        f'style="margin-top:18px;font-size:14px;color:#18181b">{rows}</table>'
+    )
+    if history:
+        lines = "".join(
+            '<tr><td valign="top" style="width:96px;padding:5px 12px 5px 0;color:#71717a">'
+            f'{_e(h.at)}</td><td style="padding:5px 0;white-space:pre-wrap">'
+            f"<strong>{_e(_history_who(h))}:</strong> {_e(h.text)}</td></tr>"
+            for h in history
+        )
+        out.append(
+            f'<div style="margin-top:18px;{_LABEL}">Case history (newest first)</div>'
+            '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+            f'style="margin-top:6px;font-size:14px;color:#18181b">{lines}</table>'
+        )
+    out.append(
+        '<p style="margin:18px 0 0;padding-top:14px;border-top:1px solid #e4e4e7;font-size:13px;'
+        f'color:#52525b">{_e(TEAM_REPLY_FOOTER.format(conv_id=c.conv_id))}</p>'
+    )
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"></head>'
+        f'<body style="margin:0;padding:0;background:#f4f4f5;{_FONT}">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
+        'style="background:#f4f4f5"><tr><td align="center" style="padding:24px 12px">'
+        '<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" '
+        'style="width:600px;max-width:100%;background:#ffffff;border:1px solid #e4e4e7;border-radius:12px">'
+        '<tr><td style="background:#18181b;color:#ffffff;padding:12px 24px;font-size:13px;'
+        'font-weight:600;letter-spacing:0.02em;border-radius:12px 12px 0 0">'
+        "Proton Customer Care \u00b7 Dealer &amp; team</td></tr>"
+        f'<tr><td style="padding:24px;{_FONT}">{"".join(out)}</td></tr>'
+        "</table></td></tr></table></body></html>"
+    )
+
+
+def render_team_reply(
+    content: EscalationContent,
+    *,
+    history: Sequence[HistoryEntry],
+    message: str,
+    agent_name: str | None,
+    target_label: str | None,
+    crm_link: str | None,
+) -> RenderedEmail:
+    """The dealer & team email: the agent's message, the case facts and the history.
+
+    ``history`` is rendered in the order given (newest first). Internal: it goes
+    to staff and dealers, never to the customer.
+    """
+    args = (content, history, message, agent_name, target_label, crm_link)
+    return RenderedEmail(
+        subject=_team_subject(content, target_label),
+        text=_team_text(*args),
+        html=_team_html(*args),
     )

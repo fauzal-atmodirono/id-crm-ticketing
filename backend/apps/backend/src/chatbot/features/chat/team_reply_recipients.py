@@ -1,0 +1,102 @@
+"""Who a "Reply to dealer & team" may reach, and who it suggests by default.
+
+Allowed = Escalation Routing contacts (PIC, dealer, their CCs, ladder roles) plus
+CRM staff (Chatwoot agents). Everyone else is refused. Two addresses are always
+removed: the customer's (nothing internal may ever reach the customer, even when
+the same address is also a staff or dealer contact) and our own (the case
+Reply-To and the SMTP From, so a reply-all cannot loop back into the CRM inbox
+as a new case). Store failures give fewer recipients, never an exception.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from email.utils import parseaddr
+from typing import Any, Literal
+
+import structlog
+
+from chatbot.features.chat.crm_links import case_reply_to
+from chatbot.features.chat.escalation_contacts import scan_contacts, staff_contacts
+
+_log = structlog.get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class Recipient:
+    email: str
+    name: str
+    kind: Literal["pic", "dealer", "staff"]
+
+    def as_dict(self) -> dict[str, str]:
+        return {"email": self.email, "name": self.name, "kind": self.kind}
+
+
+def own_addresses(settings: Any, conv_id: str) -> set[str]:
+    out: set[str] = set()
+    reply_to = case_reply_to(settings, conv_id)
+    if reply_to:
+        out.add(parseaddr(reply_to)[1].strip().lower() or reply_to.strip().lower())
+    sender = parseaddr(str(getattr(settings, "smtp_from", "") or ""))[1].strip().lower()
+    if sender:
+        out.add(sender)
+    return out
+
+
+async def allowed_recipients(
+    *,
+    pic_store: Any,
+    dealer_store: Any,
+    agents: list[dict[str, Any]],
+    customer_email: str | None,
+    own: set[str],
+) -> dict[str, Recipient]:
+    """Lowercased email -> Recipient; first entry wins."""
+    contacts, _degraded = await scan_contacts(pic_store, dealer_store)
+    excluded = {a.strip().lower() for a in own} | {(customer_email or "").strip().lower()}
+    excluded.discard("")
+    out: dict[str, Recipient] = {}
+    for row in [*contacts, *staff_contacts(agents)]:
+        email = row["email"].strip().lower()
+        if not email or email in excluded or email in out:
+            continue
+        out[email] = Recipient(email=email, name=row["name"], kind=row["kind"])  # type: ignore[arg-type]
+    return out
+
+
+async def suggested_recipients(
+    notified: dict[str, str],
+    *,
+    pic_store: Any,
+    dealer_store: Any,
+    allowed: dict[str, Recipient],
+) -> tuple[list[Recipient], list[Recipient]]:
+    """(To, Cc) from the targets already notified, in ``notified`` key order."""
+    to: dict[str, Recipient] = {}
+    cc: dict[str, Recipient] = {}
+
+    def _put(bucket: dict[str, Recipient], address: str) -> None:
+        key = (address or "").strip().lower()
+        if key in allowed:
+            bucket.setdefault(key, allowed[key])
+
+    for key in notified:
+        kind, _, slug = key.partition(":")
+        slug = slug.strip()
+        try:
+            if kind == "dept" and pic_store is not None:
+                rec = await pic_store.get(slug)
+                if rec is not None:
+                    _put(to, rec.pic_email)
+                    for address in rec.cc_emails:
+                        _put(cc, address)
+            elif kind == "dealer" and dealer_store is not None:
+                dealer = await dealer_store.get(slug)
+                if dealer is not None:
+                    for address in dealer.emails:
+                        _put(to, address)
+                    for address in dealer.cc_emails:
+                        _put(cc, address)
+        except Exception as exc:
+            _log.warning("team_reply_suggest_failed", kind=kind, error=type(exc).__name__)
+    return list(to.values()), [r for k, r in cc.items() if k not in to]

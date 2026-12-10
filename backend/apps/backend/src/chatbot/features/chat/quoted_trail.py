@@ -55,8 +55,7 @@ def strip_quoted_trail(text: str) -> str:
             else:
                 break
         position = sum(len(lines[i]) for i in range(start)) + start
-        if position < cut:
-            cut = position
+        cut = min(cut, position)
 
     stripped = text[:cut].strip()
     return stripped or text.strip()

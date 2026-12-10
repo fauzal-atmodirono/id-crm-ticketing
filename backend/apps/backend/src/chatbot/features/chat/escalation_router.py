@@ -57,6 +57,7 @@ from pydantic import BaseModel
 
 from chatbot.features.chat.audit_events import EVENT_REPLY_LINK, record_event
 from chatbot.features.chat.escalation_ack import ack_transport
+from chatbot.features.chat.escalation_contacts import scan_contacts
 from chatbot.features.chat.escalation_content import build_content
 from chatbot.features.chat.escalation_context import derive_context
 from chatbot.features.chat.escalation_round_lock import round_lock
@@ -587,54 +588,8 @@ def build_escalation_router(
             return result
 
     async def _scan_contacts() -> tuple[dict[str, list[dict[str, str]]], bool]:
-        degraded = False
-        seen: set[str] = set()
-        out: list[dict[str, str]] = []
-
-        def _add(email: str | None, name: str, kind: str) -> None:
-            key = (email or "").strip().lower()
-            if not key or key in seen:
-                return
-            seen.add(key)
-            out.append({"email": key, "name": name, "kind": kind})
-
-        if pic_store is not None:
-            try:
-                pics = await pic_store.list_all()
-            except Exception:
-                _log.warning("escalation_contacts_pic_store_failed")
-                degraded = True
-                pics = []
-            for rec in pics:
-                _add(rec.pic_email, rec.pic_name, "pic")
-                for cc in rec.cc_emails:
-                    _add(cc, f"{rec.pic_name} (CC)", "pic")
-
-        if dealer_store is not None:
-            try:
-                dealers = await dealer_store.list_all()
-            except Exception:
-                _log.warning("escalation_contacts_dealer_store_failed")
-                degraded = True
-                dealers = []
-            for rec in dealers:
-                for member in rec.emails:
-                    _add(member, rec.dealer, "dealer")
-                # The ladder's named roles. Steps 3 and 4 mail a Dealer
-                # Principal and a Dealer Owner who may appear NOWHERE in the
-                # flat group above -- that is the whole point of the roles.
-                # Leaving them off this list means their replies are refused
-                # as unknown senders, so the ladder never learns the dealer
-                # engaged and climbs to the next person anyway: exactly the
-                # duplicate escalation it exists to prevent.
-                for role, address in (rec.contacts or {}).items():
-                    _add(address, f"{rec.dealer} ({role.replace('_', ' ')})", "dealer")
-                # A CC'd manager who hits reply-all is answering the
-                # escalation too.
-                for cc in rec.cc_emails:
-                    _add(cc, f"{rec.dealer} (CC)", "dealer")
-
-        return {"contacts": out}, degraded
+        contacts, degraded = await scan_contacts(pic_store, dealer_store)
+        return {"contacts": contacts}, degraded
 
     @router.post("/escalation/acknowledge", dependencies=[Depends(auth)])
     async def acknowledge(payload: _AcknowledgeIn) -> dict[str, str]:

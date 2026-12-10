@@ -112,3 +112,77 @@ def test_subject_is_single_line_even_with_newlines_in_names():
     r = _render(_content(customer_name="Ahmad\r\nBcc: x@evil.test", vehicle_model="Proton\nX50"))
     assert "\r" not in r.subject and "\n" not in r.subject
     assert r.subject == "[CASE-335] Escalation: Aftersales · Ahmad Bcc: x@evil.test · Proton X50"
+
+
+# --- the dealer & team email (reply modes) -----------------------------------
+
+from chatbot.features.chat.escalation_email import (  # noqa: E402
+    TEAM_REPLY_FOOTER,
+    HistoryEntry,
+    render_team_reply,
+)
+
+
+def _hist(*texts: str) -> list[HistoryEntry]:
+    return [HistoryEntry(f"10 Dec, 09:0{i}", "Ahmad", None, t, "customer")
+            for i, t in enumerate(texts)]
+
+
+def _team(c=None, **kw):
+    args = dict(history=[], message="Please confirm the ETA.", agent_name="Yuda",
+                target_label="Aftersales", crm_link=None)
+    args.update(kw)
+    return render_team_reply(c or _content(), **args)
+
+
+def test_render_team_reply_escapes_message_and_history():
+    r = _team(message="<img src=x onerror=alert(1)>", history=_hist("<script>x</script>"))
+    assert "&lt;img" in r.html and "<img src=x" not in r.html
+    assert "&lt;script&gt;" in r.html and "<script>" not in r.html
+
+
+def test_render_team_reply_footer_exact():
+    r = _team()
+    footer = TEAM_REPLY_FOOTER.format(conv_id="335")
+    assert footer in r.text and footer in r.html
+
+
+def test_history_section_absent_when_empty():
+    r = _team(history=[])
+    assert "Case history" not in r.html and "Case history" not in r.text
+    assert "Case history (newest first)" in _team(history=_hist("hi")).html
+
+
+def test_history_rows_newest_first():
+    r = _team(history=_hist("row-C", "row-B", "row-A"))
+    assert r.html.index("row-C") < r.html.index("row-B") < r.html.index("row-A")
+    assert r.text.index("row-C") < r.text.index("row-B") < r.text.index("row-A")
+
+
+def test_history_row_shows_to_and_keeps_line_breaks():
+    h = [HistoryEntry("10 Dec, 09:02", "Yuda", "Ahmad", "a\nb", "agent")]
+    r = _team(history=h)
+    assert "Yuda → Ahmad" in r.html and "Yuda → Ahmad" in r.text
+    assert "white-space:pre-wrap" in r.html
+
+
+def test_team_subject_without_targets():
+    assert _team(target_label=None).subject == "[CASE-335] Case update · Ahmad · Proton X50"
+
+
+def test_team_subject_with_target():
+    assert _team().subject == "[CASE-335] Re: Escalation: Aftersales · Ahmad · Proton X50"
+
+
+def test_team_subject_collapses_newlines():
+    r = _team(_content(customer_name="Ah\r\nmad"), target_label="After\nsales")
+    assert "\n" not in r.subject and "\r" not in r.subject
+    assert r.subject == "[CASE-335] Re: Escalation: After sales · Ah mad · Proton X50"
+
+
+def test_team_reply_banner_message_box_and_link():
+    r = _team(crm_link="https://crm.example/c/335")
+    assert "Proton Customer Care · Dealer &amp; team" in r.html
+    assert "Message from Yuda" in r.html and "Message from Yuda" in r.text
+    assert 'href="https://crm.example/c/335"' in r.html
+    assert "Message from the agent" in _team(agent_name=None).text

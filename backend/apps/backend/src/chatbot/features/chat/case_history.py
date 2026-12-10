@@ -137,5 +137,10 @@ async def build_history(
         return []
 
 
-__all__ = ["HISTORY_LIMIT", "HISTORY_MAX_FETCHES", "ENTRY_TEXT_LIMIT", "build_history",
-           "history_entry"]
+__all__ = [
+    "ENTRY_TEXT_LIMIT",
+    "HISTORY_LIMIT",
+    "HISTORY_MAX_FETCHES",
+    "build_history",
+    "history_entry",
+]

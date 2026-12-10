@@ -11,6 +11,7 @@
 #   sudo NAME=<short-name> bash /tmp/proton_deploy_backend_patch.sh --dry-run
 #   sudo NAME=<short-name> bash /tmp/proton_deploy_backend_patch.sh --apply
 #   sudo NAME=<short-name> bash /tmp/proton_deploy_backend_patch.sh --verify
+#   sudo NAME=<short-name> bash /tmp/proton_deploy_backend_patch.sh --recreate   (after a proton.env edit)
 #   sudo NAME=<short-name> bash /tmp/proton_deploy_backend_patch.sh --rollback
 # with the patch at /tmp/backend-<short-name>.patch, made WITHOUT test files
 # (the image may not carry them):
@@ -126,10 +127,21 @@ case "$MODE" in
   echo "tracebacks since start: $(docker logs proton-backend 2>&1 | grep -c Traceback || true)"
   echo "==> APPLY DONE (rollback: --rollback)";;
 --verify) verify;;
+--recreate)
+  # Re-create proton-backend on the image it runs NOW, to pick up a
+  # tenants/proton.env change. A plain `compose up backend` would start
+  # platform-backend:latest (default's image) and drop every proton layer.
+  CUR=$(docker inspect -f '{{.Image}}' proton-backend)
+  echo "re-creating on the running image $(echo "$CUR" | cut -c8-19)"
+  recreate_on "$CUR"; backend_healthy
+  [ "$(docker inspect -f '{{.Image}}' proton-backend)" = "$CUR" ] \
+    && echo "ok: proton-backend still on $(echo "$CUR" | cut -c8-19)" \
+    || { echo "FAIL: proton-backend changed image"; exit 1; }
+  echo "==> RECREATE DONE";;
 --rollback)
   docker image inspect "$PRE" >/dev/null 2>&1 || { echo "no $PRE image"; exit 1; }
   recreate_on "$PRE"
   backend_healthy || true
   rm -f "$BK/applied"; echo "==> ROLLBACK DONE (running $PRE)";;
-*) echo "usage: NAME=<short-name> $0 --dry-run|--apply|--verify|--rollback"; exit 2;;
+*) echo "usage: NAME=<short-name> $0 --dry-run|--apply|--verify|--recreate|--rollback"; exit 2;;
 esac

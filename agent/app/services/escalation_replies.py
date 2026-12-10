@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from app.clients.deps import get_chatwoot_client, get_proton_config_client
 from app.config import get_settings
 from app.services import lifecycle, lifecycle_store
+from app.services.case_notes import build_note
 
 logger = logging.getLogger(__name__)
 
@@ -264,12 +265,15 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
         is_customer = bool(contact_email) and sender_email == contact_email
 
         sender_name = sender_email
+        first_reply = not existing.get(_REPLIED_ATTR)
         if not is_customer:
             # The stamp only gates the internal-reply path: a customer
             # replying to their own ack is a normal, repeatable event, but a
             # second dealer/PIC note past the first stamp would just be
             # duplicate noise on top of whatever a human already did with it.
-            if existing.get(_REPLIED_ATTR):
+            # With TEAM_REPLY_ENABLED every reply is linked; only the first
+            # one stamps, labels, acknowledges and drafts.
+            if not first_reply and not settings.team_reply_enabled:
                 logger.info(
                     "escalation_replies: conversation %s already linked a reply, skipping",
                     case_id,
@@ -392,30 +396,45 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
             # stamp is written, so a retry of this event can still land the
             # note. Stamping first would risk permanently losing the reply
             # if the note post failed after the stamp had already landed.
-            await chatwoot.create_message(
-                case_id,
-                f"Reply from {sender_name} <{sender_email}>:\n\n{text}",
-                private=True,
-            )
-            await chatwoot.set_custom_attributes(
-                case_id, {_REPLIED_ATTR: datetime.now(timezone.utc).isoformat()}
-            )
-            await chatwoot.add_labels(case_id, [_REPLIED_LABEL])
-
-            # A PIC or dealer replying IS the acknowledgement Appendix B asks
-            # for, and until now it left no trace the SLA engine could read --
-            # the case still counted as un-answered because no *agent* had
-            # typed in Chatwoot. Recorded last and best-effort: it is a
-            # reporting signal, and losing it must never cost the note above.
-            if settings.escalation_reply_acknowledgement_enabled:
-                await proton.record_acknowledgement(
-                    case_id,
-                    actor=sender_email,
-                    remark=f"Reply from {sender_name} <{sender_email}>",
+            if settings.team_reply_enabled:
+                content, attrs = build_note(
+                    "dealer_reply",
+                    text,
+                    sender=f"{sender_name} <{sender_email}>",
+                    mode=settings.case_note_marker,
                 )
+                await chatwoot.create_message(
+                    case_id, content, private=True, content_attributes=attrs
+                )
+            else:
+                await chatwoot.create_message(
+                    case_id,
+                    f"Reply from {sender_name} <{sender_email}>:\n\n{text}",
+                    private=True,
+                )
+            # Everything below is first-reply semantics: a later reply (linked
+            # only under TEAM_REPLY_ENABLED) is just a note.
+            if first_reply:
+                await chatwoot.set_custom_attributes(
+                    case_id, {_REPLIED_ATTR: datetime.now(timezone.utc).isoformat()}
+                )
+                await chatwoot.add_labels(case_id, [_REPLIED_LABEL])
 
-            if settings.escalation_reply_draft_enabled:
-                await _post_draft(case_id, text)
+                # A PIC or dealer replying IS the acknowledgement Appendix B
+                # asks for, and until now it left no trace the SLA engine could
+                # read -- the case still counted as un-answered because no
+                # *agent* had typed in Chatwoot. Recorded last and best-effort:
+                # it is a reporting signal, and losing it must never cost the
+                # note above.
+                if settings.escalation_reply_acknowledgement_enabled:
+                    await proton.record_acknowledgement(
+                        case_id,
+                        actor=sender_email,
+                        remark=f"Reply from {sender_name} <{sender_email}>",
+                    )
+
+                if settings.escalation_reply_draft_enabled:
+                    await _post_draft(case_id, text)
 
         # Tidy away the throwaway conversation the reply landed in -- but only
         # if it really is a throwaway. Chatwoot does not always file a reply as

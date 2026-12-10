@@ -157,6 +157,12 @@ class Settings(BaseSettings):
     # it was escalated from. Requires the backend's
     # ESCALATION_REPLY_TO_TEMPLATE to be set, or no mail carries a token.
     escalation_reply_linking_enabled: bool = False
+    # Phase 2 reply modes (the backend reads the same two env vars): a dealer
+    # reply is posted as a marked note (services/case_notes.py) and EVERY
+    # internal reply is linked, not only the first. Default off = today's note.
+    team_reply_enabled: bool = False
+    # "first_line" (marker line) or "content_attributes".
+    case_note_marker: str = "first_line"
     # Post an AI-drafted customer reply as a second private note alongside a
     # linked internal reply. Never sends anything to the customer.
     escalation_reply_draft_enabled: bool = False

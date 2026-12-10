@@ -23,6 +23,9 @@ def _enable(monkeypatch, **extra):
     monkeypatch.setattr(get_settings(), "duplicate_detection_enabled", True)
     monkeypatch.setattr(get_settings(), "duplicate_detection_inbox_ids", "")
     monkeypatch.setattr(get_settings(), "duplicate_detection_ai_judge_enabled", False)
+    monkeypatch.setattr(
+        get_settings(), "duplicate_detection_keys", "contact,phone,email,plate,chassis"
+    )
     for key, value in extra.items():
         monkeypatch.setattr(get_settings(), key, value)
 
@@ -118,7 +121,7 @@ async def test_same_phone_open_case_suggests_merge(monkeypatch):
     body = _body(note)
     assert body["private"] is True
     assert "#12" in body["content"]
-    assert "mobile number" in body["content"]
+    assert "same phone number" in body["content"]
     assert "possible_duplicate" in _body(labels)["labels"]
     assert "sales" in _body(labels)["labels"]  # existing labels kept
     assert _body(attrs, 0)["custom_attributes"]["related_case_ids"] == "12"
@@ -164,7 +167,7 @@ async def test_merge_notifies_assigned_pic(monkeypatch):
     assert f"#{NEW_ID}" in body["content"]
     # The new case's note names who already owns the open one.
     assert "Aina PIC" in _body(note)["content"]
-    assert "same customer" in _body(note)["content"]
+    assert "same contact record" in _body(note)["content"]
 
 
 @respx.mock
@@ -204,7 +207,7 @@ async def test_same_plate_different_contact_matches(monkeypatch):
     content = _body(note)["content"]
     assert "#30" in content
     assert "#29" not in content
-    assert "vehicle registration" in content
+    assert "same plate BMT 5518" in content
     assert _body(attrs, 0)["custom_attributes"]["related_case_ids"] == "30"
 
 
@@ -936,3 +939,96 @@ async def test_update_with_stale_marker_and_no_note_flag_still_checks(monkeypatc
     await duplicate_detection.maybe_detect_duplicates_on_update(_chassis_update(extra_attrs=stale))
 
     assert conv_filter.call_count == 1
+
+
+# --- DUPLICATE_DETECTION_KEYS (MOM 10 Dec #11: phone and vehicle, never name) ---
+
+
+def _routes_for_new_case(respx_mock, contact_convs):
+    """New-case routes on the injected router; returns the new-case note route."""
+    respx_mock.get(f"{API}/contacts/55/conversations").mock(
+        return_value=httpx.Response(200, json={"payload": contact_convs})
+    )
+    respx_mock.get(f"{API}/conversations/{NEW_ID}").mock(
+        return_value=httpx.Response(200, json={"id": NEW_ID, "inbox_id": 3, "custom_attributes": {}})
+    )
+    return respx_mock.post(f"{API}/conversations/{NEW_ID}/messages").mock(
+        return_value=httpx.Response(200, json={"id": 1})
+    )
+
+
+@respx.mock(assert_all_called=False)
+async def test_keys_flag_limits_signals(monkeypatch, respx_mock):
+    """phone,plate: no email search, no chassis filter, and the customer's own
+    other case is linked through the phone number, not the contact record."""
+    _enable(monkeypatch, duplicate_detection_keys="phone,plate")
+    contact = {
+        "id": 55, "name": "Jane", "phone_number": "+60123456789",
+        "email": "jane@example.com", "custom_attributes": {},
+    }
+    note = _routes_for_new_case(respx_mock, [_conv(NEW_ID), _conv(12)])
+    _catch_all(respx_mock)
+
+    await duplicate_detection.maybe_detect_duplicates(
+        _created(contact=contact, conv_attrs={"vehicle_chassis": "PM2ABC123"})
+    )
+
+    content = _body(note)["content"]
+    assert "#12" in content
+    assert "same phone number" in content
+    assert "same contact record" not in content
+    urls = [str(c.request.url) for c in respx_mock.calls]
+    assert not any("jane" in u for u in urls), urls
+    filters = [
+        c.request.content.decode() for c in respx_mock.calls
+        if c.request.url.path.endswith("/conversations/filter")
+    ]
+    assert not any("vehicle_chassis" in f for f in filters)
+
+
+@respx.mock(assert_all_called=False)
+async def test_contact_record_alone_never_matches_when_contact_key_off(monkeypatch, respx_mock):
+    """A contact with no phone, email or plate has nothing an enabled key can
+    match on: no search, no note."""
+    catch_all = _catch_all(respx_mock)
+    _enable(monkeypatch, duplicate_detection_keys="phone,plate")
+    contact = {"id": 55, "name": "Jane", "phone_number": None, "custom_attributes": {}}
+
+    await duplicate_detection.maybe_detect_duplicates(_created(contact=contact))
+
+    assert not catch_all.called
+
+
+@respx.mock(assert_all_called=False)
+async def test_late_signal_paths_skip_a_switched_off_key(monkeypatch, respx_mock):
+    catch_all = _catch_all(respx_mock)
+    _enable(monkeypatch, duplicate_detection_keys="phone")
+
+    await duplicate_detection.maybe_detect_duplicates_on_update(
+        _created(conv_attrs={"vehicle_plate": "DMO1101"}, event="conversation_updated")
+    )
+    await duplicate_detection.maybe_detect_duplicates_on_contact_update(
+        {"id": 55, "custom_attributes": {"vehicle_no": "DMO 1101"}}
+    )
+
+    assert not catch_all.called
+
+
+def test_reason_names_the_key():
+    assert duplicate_detection._plate_reason("DMO1101") == "same plate DMO 1101"
+    assert duplicate_detection._plate_reason("WXY123A") == "same plate WXY 123 A"
+    assert duplicate_detection._REASON_PHONE == "same phone number"
+    assert duplicate_detection._REASON_CONTACT == "same contact record"
+    # The vehicle-only paths recognise plate reasons by prefix.
+    m = duplicate_detection._Match({"id": 1}, [duplicate_detection._plate_reason("DMO1101")])
+    assert not m.identity_only
+
+
+def test_keys_parsing(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "duplicate_detection_keys", "")
+    assert duplicate_detection._enabled_keys() == frozenset(duplicate_detection._ALL_KEYS)
+    monkeypatch.setattr(s, "duplicate_detection_keys", " Phone , plate,plat ")
+    assert duplicate_detection._enabled_keys() == frozenset({"phone", "plate"})
+    monkeypatch.setattr(s, "duplicate_detection_keys", "name")
+    assert duplicate_detection._enabled_keys() == frozenset(duplicate_detection._ALL_KEYS)

@@ -81,6 +81,13 @@ Only a `User` assignee is @mentioned (an AgentBot-held case falls back to its
 team). An assignee who is not a member of the new case's inbox is logged:
 they get the notification but cannot open the new case's link.
 
+`duplicate_detection_keys` picks which signals count (default all five:
+`contact,phone,email,plate,chassis`). Proton matches on phone and plate only
+(MOM 10 Dec, decision 4). With `contact` off, the case's own contact's other
+conversations still match through its phone or email ("same phone number"),
+never through the record alone. Each reason in the notes names the key that
+matched ("same plate DMO 1101").
+
 Flag-gated (`duplicate_detection_enabled`, default off), inbox allow-listed
 (`duplicate_detection_inbox_ids`, empty = all; a linked case in an inbox
 outside the list is ignored too), and fail-open throughout: a background task
@@ -145,12 +152,44 @@ _JUDGE_PROMPT = (
     "exactly NO if it is a different issue. No other words."
 )
 
-_REASON_CONTACT = "same customer"
-_REASON_PHONE = "same mobile number"
-_REASON_EMAIL = "same email"
-_REASON_PLATE = "same vehicle registration"
+# Each reason names the key that matched, so an agent can judge the link
+# (MOM 10 Dec #11): "same phone number", "same plate DMO 1101".
+_REASON_CONTACT = "same contact record"
+_REASON_PHONE = "same phone number"
+_REASON_EMAIL = "same email address"
+_REASON_PLATE = "same plate"
 _REASON_CHASSIS = "same chassis number"
 _VEHICLE_REASONS = (_REASON_PLATE, _REASON_CHASSIS)
+
+# Signals `duplicate_detection_keys` may switch on. Blank = all of them.
+_ALL_KEYS = ("contact", "phone", "email", "plate", "chassis")
+
+
+def _enabled_keys() -> frozenset[str]:
+    """Keys from `duplicate_detection_keys`. Blank = all (today's behaviour).
+    Unknown words are logged and ignored; a value with no known word falls
+    back to all rather than silently switching detection off."""
+    raw = get_settings().duplicate_detection_keys or ""
+    words = {w.strip().lower() for w in raw.split(",") if w.strip()}
+    if not words:
+        return frozenset(_ALL_KEYS)
+    unknown = words - set(_ALL_KEYS)
+    if unknown:
+        logger.warning(
+            "duplicate_detection: ignoring unknown DUPLICATE_DETECTION_KEYS %s",
+            ",".join(sorted(unknown)),
+        )
+    known = words & set(_ALL_KEYS)
+    return frozenset(known) if known else frozenset(_ALL_KEYS)
+
+
+def _display_plate(compact: str) -> str:
+    """DMO1101 -> DMO 1101, the way agents write a plate."""
+    return re.sub(r"(?<=[A-Z])(?=\d)|(?<=\d)(?=[A-Z])", " ", compact)
+
+
+def _plate_reason(compact: str) -> str:
+    return f"{_REASON_PLATE} {_display_plate(compact)}"
 
 
 def _key(value: Any) -> str:
@@ -202,6 +241,12 @@ class _Signals:
     email: str | None
     plate: str
     chassis: str
+    # Why the case's own contact's other conversations count, in words, or
+    # None when no enabled key covers them. "same contact record" when the
+    # `contact` key is on; otherwise the contact's own phone or email (the
+    # contact trivially matches itself on those). `contact_id` itself is kept
+    # regardless: the searches use it to skip the case's own contact.
+    own_reason: str | None = None
 
     def fingerprint(self) -> str:
         raw = "|".join(
@@ -211,7 +256,7 @@ class _Signals:
         return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
     def empty(self) -> bool:
-        return not (self.contact_id or self.phone or self.email or self.plate or self.chassis)
+        return not (self.own_reason or self.phone or self.email or self.plate or self.chassis)
 
 
 @dataclass
@@ -239,12 +284,32 @@ def _signals(payload: dict) -> _Signals:
         contact_id = int(contact_id) if contact_id is not None else None
     except (TypeError, ValueError):
         contact_id = None
+    keys = _enabled_keys()
+    phone = ((sender.get("phone_number") or "").strip() or None) if "phone" in keys else None
+    email = ((sender.get("email") or "").strip() or None) if "email" in keys else None
+    own_reason: str | None = None
+    if contact_id is not None:
+        # Own-contact siblings count as identity matches (never vehicle), so
+        # the late-signal paths keep ignoring them as they always have.
+        if "contact" in keys:
+            own_reason = _REASON_CONTACT
+        elif phone:
+            own_reason = _REASON_PHONE
+        elif email:
+            own_reason = _REASON_EMAIL
     return _Signals(
         contact_id=contact_id,
-        phone=(sender.get("phone_number") or "").strip() or None,
-        email=(sender.get("email") or "").strip() or None,
-        plate=_key(conv_attrs.get("vehicle_plate") or contact_attrs.get("vehicle_no")),
-        chassis=_key(conv_attrs.get("vehicle_chassis") or contact_attrs.get("vehicle_chassis")),
+        phone=phone,
+        email=email,
+        plate=(
+            _key(conv_attrs.get("vehicle_plate") or contact_attrs.get("vehicle_no"))
+            if "plate" in keys else ""
+        ),
+        chassis=(
+            _key(conv_attrs.get("vehicle_chassis") or contact_attrs.get("vehicle_chassis"))
+            if "chassis" in keys else ""
+        ),
+        own_reason=own_reason,
     )
 
 
@@ -290,8 +355,8 @@ async def _find_matches(
         if reason not in reasons:
             reasons.append(reason)
 
-    if signals.contact_id is not None:
-        add_contact(signals.contact_id, _REASON_CONTACT)
+    if signals.contact_id is not None and signals.own_reason:
+        add_contact(signals.contact_id, signals.own_reason)
 
     if signals.phone:
         found = await _safe(
@@ -339,7 +404,7 @@ async def _find_matches(
             and _key((c.get("custom_attributes") or {}).get("vehicle_no")) == signals.plate
         ]
         for c in hits[:_MAX_CONTACTS_PER_SIGNAL]:
-            add_contact(c.get("id"), f"{_REASON_PLATE} {signals.plate}")
+            add_contact(c.get("id"), _plate_reason(signals.plate))
 
     for contact_id, reasons in contacts.items():
         convs = await _safe(
@@ -353,7 +418,7 @@ async def _find_matches(
                 consider(conv, reason)
 
     for attr, value, reason in (
-        ("vehicle_plate", signals.plate, f"{_REASON_PLATE} {signals.plate}"),
+        ("vehicle_plate", signals.plate, _plate_reason(signals.plate)),
         ("vehicle_chassis", signals.chassis, f"{_REASON_CHASSIS} {signals.chassis}"),
     ):
         if not value:
@@ -760,6 +825,10 @@ async def maybe_detect_duplicates_on_update(payload: dict) -> None:
         if payload.get("status") not in _OPEN_STATUSES:
             return
         signals = _signals(payload)
+        # The plate/chassis present may be a key DUPLICATE_DETECTION_KEYS
+        # switched off: then there is nothing for this path to search.
+        if not (signals.plate or signals.chassis):
+            return
         update_key = f"{_CLAIM_SOURCE}:update:{payload['id']}:{signals.plate}:{signals.chassis}"
         if not await claim_delivery(update_key, _CLAIM_SOURCE):
             return
@@ -789,7 +858,9 @@ async def maybe_detect_duplicates_on_contact_update(payload: dict) -> None:
             return
         contact_id = payload.get("id")
         attrs = payload.get("custom_attributes") or {}
-        plate, chassis = _key(attrs.get("vehicle_no")), _key(attrs.get("vehicle_chassis"))
+        keys = _enabled_keys()
+        plate = _key(attrs.get("vehicle_no")) if "plate" in keys else ""
+        chassis = _key(attrs.get("vehicle_chassis")) if "chassis" in keys else ""
         if contact_id is None or not (plate or chassis):
             return
         contact_key = f"{_CLAIM_SOURCE}:contact:{contact_id}:{plate}:{chassis}"

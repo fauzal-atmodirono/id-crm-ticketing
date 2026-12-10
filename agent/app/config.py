@@ -231,6 +231,11 @@ class Settings(BaseSettings):
     # customer's identity (contact/phone/email). Vehicle matches are always
     # kept. An AI error keeps the match. Default off.
     duplicate_detection_ai_judge_enabled: bool = False
+    # Which signals count, comma-separated from contact,phone,email,plate,chassis.
+    # Blank = all five (today's behaviour). Unknown words are ignored with a
+    # warning. Proton: "phone,plate" (MOM 10 Dec decision 4: phone and vehicle
+    # number, never name).
+    duplicate_detection_keys: str = "contact,phone,email,plate,chassis"
 
     # SOP completion (B: categorization taxonomy; C1: email auto-ack).
     # Comma-separated category slugs the bot may assign on resolution (must

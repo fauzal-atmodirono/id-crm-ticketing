@@ -170,3 +170,58 @@ def test_no_in_reply_to_sets_neither_header() -> None:
 
     assert sent[0]["In-Reply-To"] is None
     assert sent[0]["References"] is None
+
+
+def test_html_part_is_added_as_alternative() -> None:
+    sent, factory = _capture_smtp()
+    sender = SmtpEmailSender(_settings(), smtp_factory=factory)
+    sender.send(
+        to=["alice@proton.my"],
+        cc=[],
+        subject="s",
+        body="plain body",
+        attachments=[("a.jpg", b"xx", "image/jpeg")],
+        html="<p>html body</p>",
+    )
+    msg = sent[0]
+    assert msg.get_content_type() == "multipart/mixed"
+    types = [p.get_content_type() for p in msg.walk()]
+    assert "text/plain" in types and "text/html" in types and "image/jpeg" in types
+    assert "plain body" in msg.get_body(preferencelist=("plain",)).get_content()
+    assert "html body" in msg.get_body(preferencelist=("html",)).get_content()
+
+
+def test_send_returns_true_when_accepted() -> None:
+    _, factory = _capture_smtp()
+    sender = SmtpEmailSender(_settings(), smtp_factory=factory)
+    assert sender.send(["a@proton.my"], [], "s", "b", []) is True
+
+
+def test_send_returns_false_on_smtp_error() -> None:
+    class _Boom:
+        def __init__(self, host: str, port: int) -> None:
+            pass
+
+        def __enter__(self) -> _Boom:
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            pass
+
+        def starttls(self) -> None:
+            pass
+
+        def login(self, user: str, pw: str) -> None:
+            pass
+
+        def send_message(self, msg: EmailMessage) -> None:
+            raise OSError("smtp down")
+
+    sender = SmtpEmailSender(_settings(), smtp_factory=_Boom)  # type: ignore[arg-type]
+    assert sender.send(["a@proton.my"], [], "s", "b", []) is False
+
+
+def test_send_returns_false_when_no_recipients() -> None:
+    _, factory = _capture_smtp()
+    sender = SmtpEmailSender(_settings(), smtp_factory=factory)
+    assert sender.send([], [], "s", "b", []) is False

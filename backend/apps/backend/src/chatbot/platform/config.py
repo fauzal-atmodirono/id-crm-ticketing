@@ -1232,6 +1232,11 @@ class Settings(BaseSettings):
     # -- never a half-parsed ladder with a rung silently missing.
     escalation_policy_steps_json: str = ""
 
+    # Send escalation mail as a designed HTML email (case number, CRM link, the
+    # agent's message, the customer's photo) alongside the plain-text part.
+    # Off (default) = the plain-text mail, byte-identical to today.
+    escalation_html_email_enabled: bool = False
+
     # Reply-To template for escalation mail, e.g.
     # "support+case{conv_id}@proton.example". Empty (default) means no
     # Reply-To and no [CASE-n] subject tag -- mail is byte-identical to

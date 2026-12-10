@@ -66,8 +66,17 @@ class SmtpEmailSender:
         *,
         reply_to: str | None = None,
         in_reply_to: str | None = None,
-    ) -> None:
-        """Send an email synchronously. Swallows and logs all errors.
+        html: str | None = None,
+    ) -> bool:
+        """Send an email synchronously. Never raises; logs errors.
+
+        Returns True only when the SMTP server accepted the message, False when
+        there was nothing to send (no recipients, no host, all blocked) or the
+        send raised. Callers that need an honest per-leg result read it; the
+        older callers ignore it and behave as before.
+
+        ``html`` adds a text/html alternative next to the plain ``body``, so a
+        client that cannot render HTML still gets the same facts.
 
         ``reply_to`` carries the escalation correlation token (see
         escalation_notifier); omitted by default so existing callers produce
@@ -82,7 +91,7 @@ class SmtpEmailSender:
         unbracketed header is not a valid msg-id.
         """
         if not to or not self._s.smtp_host:
-            return
+            return False
 
         blocked = _blocked(self._s)
         if blocked:
@@ -92,7 +101,7 @@ class SmtpEmailSender:
                 # Every recipient was blocked: there is no mail to send, and
                 # promoting a CC into the To line would defeat the block.
                 _log.warning("email_send_blocked", subject=subject)
-                return
+                return False
 
         msg = EmailMessage()
         msg["From"] = self._s.smtp_from
@@ -111,6 +120,8 @@ class SmtpEmailSender:
             msg["References"] = token
         msg["Subject"] = subject
         msg.set_content(body)
+        if html is not None:
+            msg.add_alternative(html, subtype="html")
         for filename, content, mimetype in attachments:
             maintype, _, subtype = mimetype.partition("/")
             msg.add_attachment(
@@ -126,5 +137,7 @@ class SmtpEmailSender:
                     smtp.login(self._s.smtp_user, self._s.smtp_password)
                 smtp.send_message(msg)
             _log.info("email_sent", to_count=len(to), cc_count=len(cc), subject=subject)
+            return True
         except Exception as exc:
             _log.warning("email_send_failed", subject=subject, error=str(exc))
+            return False

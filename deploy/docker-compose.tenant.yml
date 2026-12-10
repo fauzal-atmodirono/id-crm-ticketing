@@ -93,6 +93,11 @@ x-chatwoot-env: &chatwoot-env
   # operator who sets PHONE_AGENT_SOFTPHONE_ENABLED gets a backend that dials
   # <Client> and a CRM panel that never renders (the two-switch trap again).
   PHONE_AGENT_SOFTPHONE_ENABLED: ${PHONE_AGENT_SOFTPHONE_ENABLED:-false}
+  # Email thread clean-up (fork patch 0122): Rails/SPA only. Forces the
+  # composer's quoted reply off and collapses quoted trails in plain-text
+  # incoming email. The SPA feature `email_thread_cleanup` follows this flag
+  # via 0058's unified mechanism, so this one line is the whole switch.
+  EMAIL_THREAD_CLEANUP_ENABLED: ${EMAIL_THREAD_CLEANUP_ENABLED:-false}
   # MFA / two-factor login (FIX-25, RFP 2026_028 7.3). Upstream Chatwoot turns the
   # profile-page "Two-factor authentication" card on ONLY when all three
   # ActiveRecord encryption keys are present (Chatwoot.mfa_enabled?). Empty =

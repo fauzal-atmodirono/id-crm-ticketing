@@ -1,0 +1,195 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] email threads: quoted reply off and quoted trails collapsed (patch 0122)
+
+Behind EMAIL_THREAD_CLEANUP_ENABLED (Rails x-chatwoot-env; the SPA feature
+`email_thread_cleanup` follows it through vueapp's 0058 mapping, so there is
+no second switch to forget).
+
+1. ReplyBox.vue: quotedReplyPreference and shouldShowQuotedReplyToggle return
+   false first, so the composer never appends the quoted previous email and
+   the per-user "quoted reply" toggle is hidden. Upstream already defaults
+   that setting to off per user; the flag makes it off for everyone.
+2. Email/Index.vue: for an incoming plain-text email (no htmlContent.full) the
+   bubble shows the text the sender typed and keeps the trail behind the
+   existing "Show quoted text" button. helper/protonQuotedTrail.js is a port
+   of the agent's strip_quoted_trail (markers: "On ... wrote:", "-----Original
+   Message-----", an underscores line, "From:" with Sent:/To:/Subject: within
+   four lines, a trailing ">" block; returns the original when nothing would
+   be left); contracts/quoted_trail.json pins both. HTML emails keep
+   upstream's EmailQuoteExtractor, as does a translated view.
+
+The ordering fix for threads waits for a live reproduction and is a separate
+change.
+---
+diff --git a/app/javascript/dashboard/components-next/message/bubbles/Email/Index.vue b/app/javascript/dashboard/components-next/message/bubbles/Email/Index.vue
+index 3d29f32..df2b28c 100644
+--- a/app/javascript/dashboard/components-next/message/bubbles/Email/Index.vue
++++ b/app/javascript/dashboard/components-next/message/bubbles/Email/Index.vue
+@@ -15,6 +15,8 @@ import TranslationToggle from 'dashboard/components-next/message/TranslationTogg
+ import { useMessageContext } from '../../provider.js';
+ import { MESSAGE_TYPES } from 'next/message/constants.js';
+ import { useTranslations } from 'dashboard/composables/useTranslations';
++import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
++import { stripQuotedTrail } from 'dashboard/helper/protonQuotedTrail';
+ 
+ const { content, contentAttributes, attachments, messageType } =
+   useMessageContext();
+@@ -81,12 +83,36 @@ const fullHTML = computed(() => {
+   return originalEmailHtml.value;
+ });
+ 
++// 0122 (EMAIL_THREAD_CLEANUP_ENABLED): a plain-text email (no HTML part) has
++// no quote container for EmailQuoteExtractor to find, so its trail ("On ...
++// wrote:", "-----Original Message-----", ">" lines) is cut here and the
++// existing "Show quoted text" toggle reveals the full text. HTML emails and
++// translated views keep upstream's behaviour unchanged.
++const { hasFeature } = useProtonConfig();
++const trailCleanup = computed(() => {
++  if (!hasFeature('email_thread_cleanup')) return null;
++  const email = contentAttributes?.value?.email;
++  if (email?.htmlContent?.full) return null;
++  if (hasTranslations.value && !renderOriginal.value) return null;
++  const raw = email?.textContent?.full ?? content.value;
++  if (typeof raw !== 'string') return null;
++  const stripped = stripQuotedTrail(raw);
++  return {
++    html: sanitizeTextForRender(stripped),
++    hasQuote: stripped !== raw.trim(),
++  };
++});
++
+ const unquotedHTML = computed(() =>
+-  EmailQuoteExtractor.extractQuotes(fullHTML.value)
++  trailCleanup.value
++    ? trailCleanup.value.html
++    : EmailQuoteExtractor.extractQuotes(fullHTML.value)
+ );
+ 
+ const hasQuotedMessage = computed(() =>
+-  EmailQuoteExtractor.hasQuotes(fullHTML.value)
++  trailCleanup.value
++    ? trailCleanup.value.hasQuote
++    : EmailQuoteExtractor.hasQuotes(fullHTML.value)
+ );
+ 
+ // Ensure unique keys for <Letter> when toggling between original and translated views.
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue b/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
+index 7f6a6f8..c432300 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
+@@ -58,6 +58,7 @@ import { LocalStorage } from 'shared/helpers/localStorage';
+ import { emitter } from 'shared/helpers/mitt';
+ import ProtonTeamReplyPanel from 'dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue';
+ import { useProtonTeamReply } from 'dashboard/composables/useProtonTeamReply';
++import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
+ const EmojiIconPicker = defineAsyncComponent(
+   () =>
+     import('dashboard/components-next/emoji-icon-picker/EmojiIconPicker.vue')
+@@ -99,9 +100,12 @@ export default {
+     const copilot = useCopilotReply();
+     const shortcutKey = useKbd(['$mod', '+', 'enter']);
+     const protonTeamReply = useProtonTeamReply();
++    // 0122: the email_thread_cleanup feature follows EMAIL_THREAD_CLEANUP_ENABLED.
++    const { hasFeature } = useProtonConfig();
+ 
+     return {
+       protonTeamReply,
++      hasFeature,
+       uiSettings,
+       isEditorHotKeyEnabled,
+       fetchSignatureFlagFromUISettings,
+@@ -421,6 +425,8 @@ export default {
+       return slug;
+     },
+     quotedReplyPreference() {
++      // 0122: the thread clean-up forces quoted reply off for everyone.
++      if (this.hasFeature('email_thread_cleanup')) return false;
+       if (!this.isAnEmailChannel) {
+         return false;
+       }
+@@ -446,6 +452,7 @@ export default {
+       return truncatePreviewText(this.quotedEmailText, 80);
+     },
+     shouldShowQuotedReplyToggle() {
++      if (this.hasFeature('email_thread_cleanup')) return false;
+       return this.isAnEmailChannel && !this.isOnPrivateNote;
+     },
+     shouldShowQuotedPreview() {
+diff --git a/app/javascript/dashboard/helper/protonQuotedTrail.js b/app/javascript/dashboard/helper/protonQuotedTrail.js
+new file mode 100644
+index 0000000..582971a
+--- /dev/null
++++ b/app/javascript/dashboard/helper/protonQuotedTrail.js
+@@ -0,0 +1,60 @@
++// protonQuotedTrail.js — OUR file (patch 0122). A port of the agent's
++// strip_quoted_trail (agent/app/services/escalation_replies.py); the shared
++// golden file contracts/quoted_trail.json pins both, so change them together.
++//
++// Drops everything from the first quote marker onward, so the email bubble
++// shows what the sender typed and keeps the rest behind "Show quoted text".
++// If stripping would leave nothing (a top-quoted reply with no new text) the
++// original is returned: hiding the whole reply is worse than a noisy bubble.
++//
++// Markers: "On ... wrote:", "-----Original Message-----", a line of five or
++// more underscores, "From:" followed within four lines by Sent:/To:/Subject:
++// (a "From:" in prose is NOT a marker), and a trailing block of ">" lines.
++//
++// [^\n] stands in for Python's `.` (which, unlike JS's, matches "\r").
++const SIMPLE_TRAIL_MARKERS = [
++  /^On [^\n]{0,200}\bwrote:\s*$/m,
++  /^-{2,}\s*Original Message\s*-{2,}\s*$/im,
++  /^_{5,}\s*$/m,
++];
++const FROM_LINE = /^From: [^\n]+$/gm;
++const HEADER_PREFIXES = ['Sent:', 'To:', 'Subject:'];
++
++export function stripQuotedTrail(text) {
++  const source = String(text ?? '');
++  let cut = source.length;
++
++  SIMPLE_TRAIL_MARKERS.forEach(marker => {
++    const match = marker.exec(source);
++    if (match && match.index < cut) cut = match.index;
++  });
++
++  // "From:" only counts when an email header follows within four lines.
++  Array.from(source.matchAll(FROM_LINE)).forEach(match => {
++    const rest = source.slice(match.index + match[0].length).split('\n');
++    const hasHeader = rest
++      .slice(1, 5)
++      .some(line => HEADER_PREFIXES.some(p => line.trimStart().startsWith(p)));
++    if (hasHeader && match.index < cut) cut = match.index;
++  });
++
++  // A trailing run of ">" lines (blank lines allowed inside it) that reaches
++  // the end of the text. Isolated quotes earlier in the body are kept.
++  const lines = source.split('\n');
++  let last = lines.length - 1;
++  while (last >= 0 && !lines[last].trim()) last -= 1;
++  if (last >= 0 && lines[last].trimStart().startsWith('>')) {
++    let start = last;
++    while (start > 0) {
++      const previous = lines[start - 1];
++      if (!previous.trim() || previous.trimStart().startsWith('>')) start -= 1;
++      else break;
++    }
++    let position = start;
++    for (let i = 0; i < start; i += 1) position += lines[i].length;
++    if (position < cut) cut = position;
++  }
++
++  const stripped = source.slice(0, cut).trim();
++  return stripped || source.trim();
++}
+diff --git a/app/views/layouts/vueapp.html.erb b/app/views/layouts/vueapp.html.erb
+index 2305091..934b046 100644
+--- a/app/views/layouts/vueapp.html.erb
++++ b/app/views/layouts/vueapp.html.erb
+@@ -85,6 +85,7 @@
+         'INBOUND_ALERTS_ENABLED' => 'inbound_alerts',
+         'FAQ_SUGGESTION_POPUP_ENABLED' => 'faq_suggestion_popup',
+         'PHONE_AGENT_SOFTPHONE_ENABLED' => 'agent_softphone',
++        'EMAIL_THREAD_CLEANUP_ENABLED' => 'email_thread_cleanup',
+       }
+       proton_features = ENV.fetch('PROTON_FEATURES', '').split(',').map { |f| f.strip }.reject { |f| f.empty? }
+       proton_flag_features.each do |flag_name, feature_name|

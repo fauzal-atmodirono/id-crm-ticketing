@@ -843,10 +843,69 @@ class EscalationNotifier:
                 conv_id, leg=leg, recipients=to, transport="email", ok=ok, error=error, **ctx
             )
             results[key] = ok
+            if (
+                ok
+                and leg == "pic"
+                and getattr(self._settings, "escalation_whatsapp_enabled", False)
+            ):
+                await self._pic_whatsapp_leg(key.partition(":")[2], content, dealers, ctx)
             if ok and sent_to is not None:
                 routed = dict.fromkeys(a.strip().lower() for a in [*to, *cc])
                 sent_to[key] = [a for a in routed if a and a not in blocked]
         return results
+
+    async def _pic_whatsapp_leg(
+        self,
+        slug: str,
+        content: EscalationContent,
+        dealers: list[str],
+        ctx: dict[str, Any],
+    ) -> None:
+        """WhatsApp the PIC's numbers once their email went (pic_alert template).
+
+        Fail-open and result-neutral: never touches ``results``/``sent_to`` and
+        never records ``ok=False`` (that would stamp a send failure and post a
+        failure note about the email). The caller records an ok leg as notified
+        and never re-sends it, so this goes at most once per PIC per case.
+        Dry run reads the env ``ESCALATION_POLICY_DRY_RUN`` directly: this leg
+        has no ladder config.
+        """
+        conv_id = content.conv_id
+        try:
+            pic = await self._resolve_pic(slug)
+            numbers = list(pic.pic_whatsapp) if pic is not None else []
+            if not numbers:
+                return
+            template = whatsapp_templates.pic_alert(
+                self._settings,
+                conv_id=conv_id,
+                category=slug,
+                dealer=", ".join(dealers) or None,
+            )
+            result = await self.send_whatsapp(
+                conv_id=conv_id,
+                leg="pic_whatsapp",
+                numbers=numbers,
+                template=template,
+                customer_phone=content.customer_phone,
+                dry_run=bool(getattr(self._settings, "escalation_policy_dry_run", False)),
+            )
+            if result.status == "sent" and result.numbers:
+                await self._record_delivery(
+                    conv_id,
+                    leg="pic_whatsapp",
+                    recipients=result.numbers,
+                    transport="whatsapp",
+                    ok=True,
+                    **ctx,
+                )
+        except Exception as exc:
+            _log.warning(
+                "escalation_pic_whatsapp_failed",
+                conv_id=conv_id,
+                target=slug,
+                error=type(exc).__name__,
+            )
 
     def _now_label(self) -> str:
         """Now as the email shows it, "10 Dec 2026, 09:12", tenant-local."""

@@ -572,3 +572,169 @@ async def test_notify_targets_reports_sent_to_for_ok_legs_only() -> None:
 
     assert results == {"dept:aftersales": True, "dealer:petaling_jaya": False}
     assert sent_to == {"dept:aftersales": ["pic@p.example", "picc@p.example"]}
+
+
+# --- the PIC's WhatsApp (E1) -------------------------------------------------
+
+_AFTERSALES_WA = PicEntry(
+    pic_name="Alice Tan",
+    pic_email="alice@proton.my",
+    pic_whatsapp=["+60111111111", "+60122222222"],
+    cc_emails=["aftersales-mgr@proton.my"],
+)
+
+
+class _Twilio:
+    def __init__(self, explode: bool = False) -> None:
+        self.templates: list[tuple[str, Any]] = []
+        self.messages: list[Any] = []
+        self._explode = explode
+
+    async def send_template(self, to: str, template: Any) -> None:
+        if self._explode:
+            raise RuntimeError("twilio down")
+        self.templates.append((to, template))
+
+    async def send_message(self, *a: Any, **k: Any) -> None:
+        self.messages.append((a, k))
+
+
+def _wa_settings(**kw: Any) -> Settings:
+    base: dict[str, Any] = {
+        "escalation_whatsapp_enabled": True,
+        "escalation_policy_dry_run": False,
+        "whatsapp_template_sids_json": '{"pic_alert": "HX9"}',
+    }
+    base.update(kw)
+    return _settings(**base)
+
+
+def _wa_notifier(
+    sender: _Sender, twilio: Any, *, settings: Settings | None = None, audit: Any = None
+) -> EscalationNotifier:
+    return EscalationNotifier(
+        settings or _wa_settings(),
+        PicRegistry({"aftersales": _AFTERSALES_WA, "cs": _CS}),
+        sender,  # type: ignore[arg-type]
+        twilio,
+        _noop_merge,
+        dealer_store=_DealerStore(),  # type: ignore[arg-type]
+        audit=audit,
+    )
+
+
+async def test_pic_with_numbers_gets_pic_alert_template() -> None:
+    twilio, audit = _Twilio(), InMemoryAuditLog()
+
+    await _notify(
+        _wa_notifier(_Sender(), twilio, audit=audit),
+        content=_content(customer_phone=None),
+        dealers=["petaling_jaya"],
+    )
+
+    assert [t[0] for t in twilio.templates] == ["whatsapp:+60111111111", "whatsapp:+60122222222"]
+    tpl = twilio.templates[0][1]
+    assert tpl.content_sid == "HX9"
+    assert tpl.variables["1"] == "335"
+    assert tpl.variables["2"] == "aftersales"
+    assert tpl.variables["3"] == "petaling_jaya"
+    rows = [e for e in await audit.list_for_ticket("335") if e.to_state == "ESCALATION_PIC_WHATSAPP"]
+    assert len(rows) == 1
+    assert rows[0].transport == "whatsapp"
+    assert twilio.messages == []
+
+
+async def test_flag_off_makes_no_twilio_call() -> None:
+    off_twilio = _Twilio()
+    audit_off, audit_none = InMemoryAuditLog(), InMemoryAuditLog()
+
+    off = await _notify(
+        _wa_notifier(
+            _Sender(), off_twilio, settings=_wa_settings(escalation_whatsapp_enabled=False),
+            audit=audit_off,
+        )
+    )
+    base = await _notify(
+        _wa_notifier(
+            _Sender(), None, settings=_wa_settings(escalation_whatsapp_enabled=False),
+            audit=audit_none,
+        )
+    )
+
+    assert off == base
+    assert off_twilio.templates == [] and off_twilio.messages == []
+    assert len(await audit_off.list_for_ticket("335")) == len(await audit_none.list_for_ticket("335"))
+
+
+async def test_failed_email_leg_gets_no_whatsapp() -> None:
+    twilio = _Twilio()
+
+    results = await _notify(
+        _wa_notifier(_Sender(refuse={"alice@proton.my"}), twilio), dealers=[]
+    )
+
+    assert results == {"dept:aftersales": False}
+    assert twilio.templates == []
+
+
+async def test_dealer_leg_gets_no_whatsapp() -> None:
+    twilio = _Twilio()
+
+    await _notify(_wa_notifier(_Sender(), twilio), departments=[], dealers=["petaling_jaya"])
+
+    assert twilio.templates == []
+
+
+async def test_no_pic_alert_sid_never_sends_free_text() -> None:
+    twilio = _Twilio()
+
+    await _notify(
+        _wa_notifier(_Sender(), twilio, settings=_wa_settings(whatsapp_template_sids_json="")),
+    )
+
+    assert twilio.templates == [] and twilio.messages == []
+
+
+async def test_dry_run_env_sends_nothing() -> None:
+    twilio = _Twilio()
+
+    await _notify(
+        _wa_notifier(_Sender(), twilio, settings=_wa_settings(escalation_policy_dry_run=True)),
+    )
+
+    assert twilio.templates == [] and twilio.messages == []
+
+
+async def test_result_map_unchanged_by_whatsapp() -> None:
+    expected = {"dept:aftersales": True, "dealer:petaling_jaya": True}
+
+    off = await _notify(
+        _wa_notifier(_Sender(), None, settings=_wa_settings(escalation_whatsapp_enabled=False))
+    )
+    on = await _notify(_wa_notifier(_Sender(), _Twilio()))
+    boom = await _notify(_wa_notifier(_Sender(), _Twilio(explode=True)))
+
+    assert off == on == boom == expected
+
+
+async def test_pic_number_equal_to_customer_is_not_messaged() -> None:
+    twilio = _Twilio()
+
+    await _notify(
+        _wa_notifier(_Sender(), twilio),
+        content=_content(customer_phone="+60 11-111 1111"),
+    )
+
+    assert [t[0] for t in twilio.templates] == ["whatsapp:+60122222222"]
+
+
+async def test_template_variables_carry_no_customer_data() -> None:
+    twilio = _Twilio()
+    content = _content(customer_phone="+60199999999")
+
+    await _notify(_wa_notifier(_Sender(), twilio), content=content)
+
+    values = " ".join(v for _, t in twilio.templates for v in t.variables.values())
+    assert twilio.templates
+    for secret in ("Ahmad", "+60199999999", CUSTOMER, "dashboard light is on", "Sorry to hear"):
+        assert secret not in values

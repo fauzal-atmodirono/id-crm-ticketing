@@ -531,6 +531,11 @@ class Settings(BaseSettings):
     # 0 = no cap (today's behaviour). Over the cap the tool answers with no
     # results and the AI answers without the KB instead of staying silent.
     phone_kb_search_timeout_seconds: float = 0.0
+    # Point the phone's kb_search tool at the merged CRM FAQ + pgvector port
+    # (assist_knowledge_port) so phone answers match chat answers (roadmap P4).
+    # Default False = keeps orchestrator._knowledge_port unchanged. Measure
+    # added latency on a rehearsal call before enabling.
+    phone_kb_merged_enabled: bool = False
     # The phone AI says a short "let me check" before a kb_search lookup
     # instead of going silent. False = today's system instruction, unchanged.
     phone_kb_filler_enabled: bool = False

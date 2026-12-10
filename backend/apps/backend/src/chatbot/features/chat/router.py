@@ -592,8 +592,10 @@ class ChatRouter:
         hold_transfer: HoldTransferHook | None = None,
         caller_context_service: CallerContextService | None = None,
         call_queue: CallQueueStore | None = None,
+        phone_knowledge_port: Any | None = None,
     ) -> None:
         self.orchestrator = orchestrator
+        self._phone_knowledge_port_override = phone_knowledge_port
         # 2026-11-09: None-defaulted like the collaborators below; main.py
         # passes one only when phone_caller_context_enabled is on. Both
         # conditions are checked at use, so a service with the flag off (or
@@ -2092,6 +2094,22 @@ class ChatRouter:
             _log.error("voice_tts_synthesis_failed", error=str(e))
             raise HTTPException(status_code=500, detail="Voice synthesis failed") from e
 
+    def _phone_knowledge_port(self, settings: Settings, app: Any = None) -> Any:
+        """Select the phone bridge's knowledge port (roadmap P4).
+
+        Default off (`phone_kb_merged_enabled=False`): keeps the orchestrator's
+        port byte-identical to today. When enabled, uses the merged CRM FAQ +
+        pgvector port (injected or attached to `app.state.phone_knowledge_port`
+        in `main.py`), falling back to the orchestrator's port if absent.
+        """
+        if getattr(settings, "phone_kb_merged_enabled", False):
+            merged = self._phone_knowledge_port_override or getattr(
+                getattr(app, "state", None), "phone_knowledge_port", None
+            )
+            if merged is not None:
+                return merged
+        return self.orchestrator._knowledge_port
+
     async def phone_stream(self, websocket: WebSocket) -> None:  # noqa: PLR0912, PLR0915 -- call setup is one sequenced flow
         """WebSocket endpoint that Twilio Media Streams connects to.
 
@@ -2276,7 +2294,7 @@ class ChatRouter:
                 }
                 bridge = PhoneBridge(
                     live,
-                    self.orchestrator._knowledge_port,
+                    self._phone_knowledge_port(settings, getattr(websocket, "app", None)),
                     self.orchestrator._conversation_log_port,
                     websocket.send_json,
                     settings,
@@ -3673,6 +3691,7 @@ def build_chat_router(
     hold_transfer: HoldTransferHook | None = None,
     caller_context_service: CallerContextService | None = None,
     call_queue: CallQueueStore | None = None,
+    phone_knowledge_port: Any | None = None,
 ) -> APIRouter:
     """Builds and returns the configured FastAPI router instance."""
     return ChatRouter(
@@ -3691,4 +3710,5 @@ def build_chat_router(
         hold_transfer=hold_transfer,
         caller_context_service=caller_context_service,
         call_queue=call_queue,
+        phone_knowledge_port=phone_knowledge_port,
     ).router

@@ -1093,6 +1093,10 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         assist_knowledge_port = MergedKnowledgeAdapter(
             knowledge_port, _assist_live_store, _assist_embedder, pg_port=kb_pg_adapter
         )
+    # Roadmap P4: expose the finalized merged port (FAQ + pgvector) for the
+    # phone bridge when PHONE_KB_MERGED_ENABLED=true; default off keeps the
+    # orchestrator's base knowledge_port.
+    app.state.phone_knowledge_port = assist_knowledge_port
 
     @app.on_event("startup")
     async def _init_kb_db() -> None:

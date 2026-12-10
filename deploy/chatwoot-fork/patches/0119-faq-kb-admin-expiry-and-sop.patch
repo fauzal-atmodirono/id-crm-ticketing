@@ -11,6 +11,10 @@ SOP document kind in the Knowledge admin pages:
 - KnowledgeUploads.vue: adds an All / Documents / SOPs kind filter in the
   toolbar, Kind / Active (live toggle via PATCH) / Valid until columns in
   the table, and Kind + Valid until inputs in the Add text modal.
+- A failed Active toggle puts the checkbox back; the empty state says "No
+  documents match this filter." when the SOP/Documents filter hides every
+  row. (File uploads still cannot set kind or expiry: POST /kb/knowledge/file
+  accepts only file and title.)
 ---
 diff --git a/app/javascript/dashboard/api/protonKnowledge.js b/app/javascript/dashboard/api/protonKnowledge.js
 index 8fdec08..914cfd7 100644
@@ -119,7 +123,7 @@ index 4688e30..1b83114 100644
              <input v-model="form.active" type="checkbox" />
              Active (usable for grounding)
 diff --git a/app/javascript/dashboard/components/proton/KnowledgeUploads.vue b/app/javascript/dashboard/components/proton/KnowledgeUploads.vue
-index faa82be..234fcdd 100644
+index faa82be..fb259be 100644
 --- a/app/javascript/dashboard/components/proton/KnowledgeUploads.vue
 +++ b/app/javascript/dashboard/components/proton/KnowledgeUploads.vue
 @@ -4,11 +4,12 @@
@@ -178,17 +182,20 @@ index faa82be..234fcdd 100644
      useAlert('Document submitted for ingestion.');
      closeTextModal();
      await load();
-@@ -164,6 +180,17 @@ const remove = async entry => {
+@@ -164,6 +180,20 @@ const remove = async entry => {
    }
  };
  
-+const toggleActive = async entry => {
++const toggleActive = async (entry, event) => {
 +  const nextActive = entry.active === false;
 +  try {
 +    const updated = await updateKnowledge(entry.id, { active: nextActive });
 +    entry.active = updated.active !== false;
 +    useAlert(entry.active ? 'Document activated.' : 'Document deactivated.');
 +  } catch (err) {
++    // The data did not change, so Vue will not repaint the checkbox the agent
++    // just flipped: put it back by hand.
++    if (event && event.target) event.target.checked = entry.active !== false;
 +    useAlert(`Update failed: ${err.message}`);
 +  }
 +};
@@ -196,7 +203,7 @@ index faa82be..234fcdd 100644
  const formatDate = iso => {
    if (!iso) return '—';
    return new Date(iso).toLocaleString();
-@@ -211,8 +238,17 @@ onBeforeUnmount(() => {
+@@ -211,8 +241,17 @@ onBeforeUnmount(() => {
        >
          Refresh
        </button>
@@ -215,7 +222,7 @@ index faa82be..234fcdd 100644
        </span>
      </div>
  
-@@ -227,7 +263,7 @@ onBeforeUnmount(() => {
+@@ -227,10 +266,14 @@ onBeforeUnmount(() => {
          Could not load uploads.
        </div>
        <div
@@ -223,8 +230,16 @@ index faa82be..234fcdd 100644
 +        v-else-if="!filteredEntries.length"
          class="py-10 text-sm text-center text-n-slate-11"
        >
-         No documents yet. Click "Add text" or "Upload file" to get started.
-@@ -240,7 +276,10 @@ onBeforeUnmount(() => {
+-        No documents yet. Click "Add text" or "Upload file" to get started.
++        {{
++          entries.length
++            ? 'No documents match this filter.'
++            : 'No documents yet. Click "Add text" or "Upload file" to get started.'
++        }}
+       </div>
+       <div
+         v-else
+@@ -240,7 +283,10 @@ onBeforeUnmount(() => {
            <thead>
              <tr class="text-left border-b border-n-weak bg-n-alpha-black1">
                <th class="px-3 py-2 font-medium text-n-slate-11">Title</th>
@@ -235,7 +250,7 @@ index faa82be..234fcdd 100644
                <th class="px-3 py-2 font-medium text-n-slate-11">Status</th>
                <th class="px-3 py-2 font-medium text-n-slate-11">Chunks</th>
                <th class="px-3 py-2 font-medium text-n-slate-11">Created</th>
-@@ -249,16 +288,30 @@ onBeforeUnmount(() => {
+@@ -249,16 +295,30 @@ onBeforeUnmount(() => {
            </thead>
            <tbody>
              <tr
@@ -258,7 +273,7 @@ index faa82be..234fcdd 100644
 +                  type="checkbox"
 +                  :checked="entry.active !== false"
 +                  aria-label="Active document"
-+                  @change="toggleActive(entry)"
++                  @change="toggleActive(entry, $event)"
 +                />
 +              </td>
 +              <td class="px-3 py-2 text-n-slate-11 whitespace-nowrap">
@@ -267,7 +282,7 @@ index faa82be..234fcdd 100644
                <td class="px-3 py-2">
                  <span
                    v-if="entry.status === 'indexed'"
-@@ -323,6 +376,38 @@ onBeforeUnmount(() => {
+@@ -323,6 +383,38 @@ onBeforeUnmount(() => {
                class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black1 text-n-slate-12 focus:outline-none"
              />
            </div>

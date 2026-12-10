@@ -58,7 +58,7 @@ def test_uploads_page_has_active_toggle_valid_until_and_sop_filter(tmp_path):
     uploads = _rebuild(tmp_path, UPLOADS)
     assert 'v-model="docTypeFilter"' in uploads
     assert '<option value="sop">SOPs</option>' in uploads
-    assert "toggleActive(entry)" in uploads
+    assert "toggleActive(entry, $event)" in uploads
     assert "updateKnowledge(entry.id, { active: nextActive })" in uploads
     assert 'v-model="textForm.doc_type"' in uploads
     assert 'v-model="textForm.valid_until"' in uploads

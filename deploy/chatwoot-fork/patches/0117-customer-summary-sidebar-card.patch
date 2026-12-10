@@ -7,19 +7,44 @@ of their latest 5 cases.
 
 - ProtonCustomerSummaryCard.vue (new): fetches /assist/contact-summary only
   after render (nextTick) and only while expanded; hides silently on 404/403
-  so CONTACT_SUMMARY_ENABLED on the backend is the single switch. Plain text
-  only (no v-html).
+  so CONTACT_SUMMARY_ENABLED on the backend is the single switch (5xx or
+  network shows "Summary unavailable" and retries on the next open). A
+  response only lands if it is still the current request for the conversation
+  on screen (the previous request is aborted on switch/unmount). Shows an
+  "AI summary" caption when ai_generated. Plain text only (no v-html).
+- ProtonCustomer360Page.vue + protonAdmin.js (fix-up of the 0041 page): a
+  name search that matches several people shows a pick list (name, masked
+  phone, vehicle); a click looks the person up by contact_id. "Refine your
+  search" when choices_truncated.
 - ContactPanel.vue: purely additive (0 removed lines, keeping 0094 intact
   and avoiding 0113's onMounted hunk).
 ---
+diff --git a/app/javascript/dashboard/api/protonAdmin.js b/app/javascript/dashboard/api/protonAdmin.js
+index 931b9ed..083dfa3 100644
+--- a/app/javascript/dashboard/api/protonAdmin.js
++++ b/app/javascript/dashboard/api/protonAdmin.js
+@@ -240,6 +240,13 @@ export function searchCustomer360(query) {
+   return adminRequest(`/admin/customer360/search?${params.toString()}`);
+ }
+ 
++// 0117: one customer by Chatwoot contact id -- what a pick-list row calls
++// after a name search matched several people.
++export function getCustomer360ByContact(contactId) {
++  const params = new URLSearchParams({ contact_id: String(contactId) });
++  return adminRequest(`/admin/customer360/search?${params.toString()}`);
++}
++
+ // ── DMS/TSP integration shell ───────────────────────────────────────────
+ // Backs dms_admin_router.py. GET/PUT exchange the 8 non-secret config
+ // fields; the 9th, `credential`, is write-only end to end — GET never
 diff --git a/app/javascript/dashboard/components/proton/ProtonCustomerSummaryCard.vue b/app/javascript/dashboard/components/proton/ProtonCustomerSummaryCard.vue
 new file mode 100644
-index 0000000..7777ad1
+index 0000000..dfab295
 --- /dev/null
 +++ b/app/javascript/dashboard/components/proton/ProtonCustomerSummaryCard.vue
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,161 @@
 +<script setup>
-+import { nextTick, ref, watch } from 'vue';
++import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
 +import { adminRequest } from 'dashboard/api/protonAdmin';
 +
 +const props = defineProps({
@@ -29,40 +54,87 @@ index 0000000..7777ad1
 +  },
 +});
 +
++// What the backend returns when the model call fails (not cached there).
++const UNAVAILABLE = 'Summary unavailable';
++
 +const expanded = ref(true);
 +const hidden = ref(false);
 +const loading = ref(false);
++const unavailable = ref(false);
 +const summary = ref('');
++const aiGenerated = ref(false);
 +const latestCases = ref([]);
 +let loadedForId = null;
++// The in-flight request, so a slow answer for conversation A can never land
++// on conversation B (the card is reused when the agent switches).
++let controller = null;
++
++function resetState() {
++  if (controller) {
++    controller.abort();
++    controller = null;
++  }
++  loadedForId = null;
++  loading.value = false;
++  unavailable.value = false;
++  summary.value = '';
++  aiGenerated.value = false;
++  latestCases.value = [];
++}
 +
 +async function loadSummary() {
 +  if (!expanded.value || hidden.value || !props.conversationId) return;
-+  if (loadedForId === String(props.conversationId)) return;
++  const requested = String(props.conversationId);
++  if (loadedForId === requested) return;
++  if (controller) controller.abort();
++  const mine = new AbortController();
++  controller = mine;
 +  loading.value = true;
++  unavailable.value = false;
 +  try {
 +    const data = await adminRequest(
-+      `/assist/contact-summary?conversation_id=${encodeURIComponent(props.conversationId)}`
++      `/assist/contact-summary?conversation_id=${encodeURIComponent(requested)}`,
++      { signal: mine.signal }
 +    );
++    // Drop the answer unless it is still the current request for the
++    // conversation on screen.
++    if (controller !== mine || requested !== String(props.conversationId)) {
++      return;
++    }
 +    summary.value = (data && data.summary) || 'No earlier cases';
++    aiGenerated.value = Boolean(data && data.ai_generated);
 +    latestCases.value = Array.isArray(data && data.latest_cases)
 +      ? data.latest_cases
 +      : [];
-+    loadedForId = String(props.conversationId);
-+  } catch (_err) {
-+    // 404 (flag off) or 403 -> hide silently so the backend flag is the one switch.
-+    hidden.value = true;
++    // The text and the latest cases still show, but a model failure is not
++    // remembered: closing and reopening the card asks again.
++    if (summary.value !== UNAVAILABLE || aiGenerated.value) {
++      loadedForId = requested;
++    }
++  } catch (err) {
++    if (controller !== mine || requested !== String(props.conversationId)) {
++      return;
++    }
++    if (err && (err.status === 403 || err.status === 404)) {
++      // Flag off (404) or no permission (403) -> hide silently so the
++      // backend flag is the one switch.
++      hidden.value = true;
++    } else {
++      // 5xx or network: say so, and retry on the next open.
++      unavailable.value = true;
++    }
 +  } finally {
-+    loading.value = false;
++    if (controller === mine) {
++      controller = null;
++      loading.value = false;
++    }
 +  }
 +}
 +
 +watch(
 +  () => props.conversationId,
 +  () => {
-+    loadedForId = null;
-+    summary.value = '';
-+    latestCases.value = [];
++    resetState();
 +    if (expanded.value && !hidden.value) {
 +      nextTick(() => loadSummary());
 +    }
@@ -74,6 +146,11 @@ index 0000000..7777ad1
 +  if (isOpen && !hidden.value) {
 +    loadSummary();
 +  }
++});
++
++onBeforeUnmount(() => {
++  if (controller) controller.abort();
++  controller = null;
 +});
 +</script>
 +
@@ -93,10 +170,12 @@ index 0000000..7777ad1
 +    </button>
 +    <div v-if="expanded" class="px-3 pb-3 text-xs text-n-slate-11">
 +      <p v-if="loading" class="m-0">Loading summary…</p>
++      <p v-else-if="unavailable" class="m-0">Summary unavailable</p>
 +      <template v-else>
 +        <p class="m-0 whitespace-pre-line text-n-slate-12">
 +          {{ summary || 'No earlier cases' }}
 +        </p>
++        <p v-if="aiGenerated" class="m-0 mt-1 text-n-slate-10">AI summary</p>
 +        <div v-if="latestCases.length" class="pt-2 mt-2 border-t border-n-weak">
 +          <p class="m-0 mb-1 font-medium text-n-slate-12">Latest cases</p>
 +          <ul class="p-0 m-0 space-y-1 list-none">
@@ -147,3 +226,105 @@ index 3658651..d01c00c 100644
      <!-- 0094: renders nothing unless this call has a playable recording -->
      <ProtonCallRecordingPanel :conversation-id="conversationId" />
      <!-- 0099: shown only with the customer360 feature + customer360.view -->
+diff --git a/app/javascript/dashboard/views/ProtonCustomer360Page.vue b/app/javascript/dashboard/views/ProtonCustomer360Page.vue
+index 2eb02f6..26202d5 100644
+--- a/app/javascript/dashboard/views/ProtonCustomer360Page.vue
++++ b/app/javascript/dashboard/views/ProtonCustomer360Page.vue
+@@ -24,7 +24,10 @@
+ <script>
+ import { useAlert } from 'dashboard/composables';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+-import { searchCustomer360 } from 'dashboard/api/protonAdmin';
++import {
++  searchCustomer360,
++  getCustomer360ByContact,
++} from 'dashboard/api/protonAdmin';
+ import { frontendURL, conversationUrl } from 'dashboard/helper/URLHelper.js';
+ 
+ export default {
+@@ -36,6 +39,9 @@ export default {
+   data() {
+     return {
+       query: '',
++      // 0117: several people matched a name -> pick one (masked phone, vehicle).
++      choices: [],
++      choicesTruncated: false,
+       contact: null,
+       conversations: [],
+       rsaIncidents: [],
+@@ -61,10 +67,20 @@ export default {
+         useAlert('Enter at least 2 characters to search.');
+         return;
+       }
++      await this.run(() => searchCustomer360(q));
++    },
++    // 0117: the pick list's row click -- look the person up by contact id.
++    async pick(choice) {
++      if (this.loading || !choice || choice.contact_id == null) return;
++      await this.run(() => getCustomer360ByContact(choice.contact_id));
++    },
++    async run(request) {
+       this.loading = true;
+       this.errored = false;
+       try {
+-        const data = await searchCustomer360(q);
++        const data = await request();
++        this.choices = Array.isArray(data.choices) ? data.choices : [];
++        this.choicesTruncated = Boolean(data.choices_truncated);
+         this.contact = data.contact || null;
+         this.conversations = Array.isArray(data.conversations)
+           ? data.conversations
+@@ -103,8 +119,8 @@ export default {
+   <div class="w-full h-full p-6 overflow-y-auto">
+     <h1 class="mb-1 text-lg font-medium text-n-slate-12">Customer 360</h1>
+     <p class="mb-6 text-sm text-n-slate-11">
+-      Look up a customer by phone number or {{ t('asset_id', 'lower') }} to
+-      see their contact record, cross-channel conversations, and
++      Look up a customer by phone number, {{ t('asset_id', 'lower') }} or name
++      to see their contact record, cross-channel conversations, and
+       {{ t('field_incident', 'lower') }} history in one place.
+     </p>
+ 
+@@ -112,7 +128,7 @@ export default {
+       <input
+         v-model="query"
+         type="text"
+-        :placeholder="`Phone number or ${t('asset_id', 'lower')}`"
++        :placeholder="`Phone, ${t('asset_id', 'lower')} or name`"
+         class="flex-1 px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+       />
+       <button
+@@ -131,6 +147,33 @@ export default {
+       Could not complete the search.
+     </div>
+ 
++    <!-- Several people matched a name: pick one (0117). -->
++    <template v-else-if="choices.length">
++      <h2 class="mb-3 text-base font-medium text-n-slate-12">
++        Several customers match
++      </h2>
++      <p v-if="choicesTruncated" class="mb-3 text-sm text-n-slate-11">
++        Refine your search
++      </p>
++      <ul class="max-w-xl p-0 m-0 mb-10 list-none space-y-2">
++        <li v-for="choice in choices" :key="choice.contact_id">
++          <button
++            type="button"
++            class="w-full px-4 py-3 text-sm text-left border rounded-lg border-n-weak text-n-slate-11 hover:bg-n-alpha-2"
++            @click="pick(choice)"
++          >
++            <span class="block text-n-slate-12">{{ choice.name }}</span>
++            <span v-if="choice.phone_number" class="block">
++              Phone: {{ choice.phone_number }}
++            </span>
++            <span v-if="choice.vehicle_no" class="block">
++              {{ t('asset_id') }}: {{ choice.vehicle_no }}
++            </span>
++          </button>
++        </li>
++      </ul>
++    </template>
++
+     <template v-else-if="searched">
+       <!-- Contact -->
+       <h2 class="mb-3 text-base font-medium text-n-slate-12">Contact</h2>

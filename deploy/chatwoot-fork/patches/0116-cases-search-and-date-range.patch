@@ -9,12 +9,54 @@ consumers inherit it without touching ProtonCasesPage.vue / 0115):
   agent, dealer, division, purchasedFrom and escalatedTo.
 - From and To date inputs filter on row.createdAt (inclusive local-day bounds).
 - Reset filters clears searchQuery, dateFrom and dateTo as well.
+- Search also matches the contact name and phone (digits only), read from
+  meta.sender by protonCases.js's row mapper (search only, no new columns).
+  The date range is client-side over the loaded cases ("Searches loaded
+  cases" note under the inputs).
+- Prop hideSearchAndDates hides Search and From/To; the Weekly Report passes
+  it because it already narrows to one week (so the two ranges cannot clash).
 ---
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index 32dbc10..88be440 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -160,6 +160,18 @@ export function mapConversationToCaseRow(conversation) {
+         conversation.meta.assignee &&
+         conversation.meta.assignee.name
+     ),
++    // 0116: the contact's name and phone (meta.sender, embedded like the
++    // custom attributes above). Read by the Cases search box only; no column.
++    contactName: blankToNull(
++      conversation.meta &&
++        conversation.meta.sender &&
++        conversation.meta.sender.name
++    ),
++    contactPhone: blankToNull(
++      conversation.meta &&
++        conversation.meta.sender &&
++        conversation.meta.sender.phone_number
++    ),
+   };
+ }
+ 
 diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
-index a70edf2..04534b2 100644
+index a70edf2..23940af 100644
 --- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
 +++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
-@@ -49,6 +49,10 @@ export default {
+@@ -37,6 +37,12 @@ export default {
+       type: Array,
+       default: () => [],
+     },
++    // 0116: the Weekly Report already narrows to one week, so it hides the
++    // Search and From/To controls (they would fight its own date range).
++    hideSearchAndDates: {
++      type: Boolean,
++      default: false,
++    },
+   },
+   setup() {
+     const { t } = useCustomFeatures();
+@@ -49,6 +55,10 @@ export default {
        statusFilter: ALL,
        channelFilter: ALL,
        dealerFilter: ALL,
@@ -25,7 +67,7 @@ index a70edf2..04534b2 100644
      };
    },
    computed: {
-@@ -90,6 +94,45 @@ export default {
+@@ -90,6 +100,54 @@ export default {
          if (this.dealerFilter !== ALL && row.dealer !== this.dealerFilter) {
            return false;
          }
@@ -41,6 +83,8 @@ index a70edf2..04534b2 100644
 +            row.division,
 +            row.purchasedFrom,
 +            row.escalatedTo,
++            row.contactName,
++            row.contactPhone,
 +          ]
 +            .filter(Boolean)
 +            .join(' ')
@@ -48,9 +92,16 @@ index a70edf2..04534b2 100644
 +          const plateCompact = String(row.carPlate || '')
 +            .toLowerCase()
 +            .replace(/[^a-z0-9]/g, '');
++          // Phone numbers match on digits only (spaces, +, hyphens ignored).
++          const phoneCompact = String(row.contactPhone || '').replace(
++            /\D/g,
++            ''
++          );
++          const digitsQ = q.replace(/\D/g, '');
 +          if (
 +            !hay.includes(q) &&
-+            !(compactQ && plateCompact && plateCompact.includes(compactQ))
++            !(compactQ && plateCompact && plateCompact.includes(compactQ)) &&
++            !(digitsQ.length >= 3 && phoneCompact.includes(digitsQ))
 +          ) {
 +            return false;
 +          }
@@ -71,7 +122,7 @@ index a70edf2..04534b2 100644
          return true;
        });
      },
-@@ -112,6 +155,9 @@ export default {
+@@ -112,6 +170,9 @@ export default {
        this.statusFilter = ALL;
        this.channelFilter = ALL;
        this.dealerFilter = ALL;
@@ -81,56 +132,80 @@ index a70edf2..04534b2 100644
      },
      conversationLink(row) {
        return frontendURL(
-@@ -129,6 +175,52 @@ export default {
+@@ -129,6 +190,59 @@ export default {
    <div>
      <!-- Filters -->
      <div class="flex flex-wrap items-end gap-3 mb-4">
-+      <div class="min-w-[220px]">
-+        <label
-+          for="proton-cases-search"
-+          class="block mb-1 text-xs text-n-slate-11"
-+        >
-+          Search
-+        </label>
-+        <input
-+          id="proton-cases-search"
-+          v-model="searchQuery"
-+          type="search"
-+          placeholder="Case #, plate, concern, agent…"
-+          aria-label="Search cases"
-+          class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
-+        />
-+      </div>
-+      <div>
-+        <label
-+          for="proton-cases-from"
-+          class="block mb-1 text-xs text-n-slate-11"
-+        >
-+          From
-+        </label>
-+        <input
-+          id="proton-cases-from"
-+          v-model="dateFrom"
-+          type="date"
-+          aria-label="Created from"
-+          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
-+        />
-+      </div>
-+      <div>
-+        <label
-+          for="proton-cases-to"
-+          class="block mb-1 text-xs text-n-slate-11"
-+        >
-+          To
-+        </label>
-+        <input
-+          id="proton-cases-to"
-+          v-model="dateTo"
-+          type="date"
-+          aria-label="Created to"
-+          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
-+        />
-+      </div>
++      <template v-if="!hideSearchAndDates">
++        <div class="min-w-[220px]">
++          <label
++            for="proton-cases-search"
++            class="block mb-1 text-xs text-n-slate-11"
++          >
++            Search
++          </label>
++          <input
++            id="proton-cases-search"
++            v-model="searchQuery"
++            type="search"
++            placeholder="Case #, plate, concern, agent…"
++            aria-label="Search cases"
++            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++          />
++        </div>
++        <div>
++          <div class="flex items-end gap-3">
++            <div>
++              <label
++                for="proton-cases-from"
++                class="block mb-1 text-xs text-n-slate-11"
++              >
++                From
++              </label>
++              <input
++                id="proton-cases-from"
++                v-model="dateFrom"
++                type="date"
++                aria-label="Created from"
++                class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++              />
++            </div>
++            <div>
++              <label
++                for="proton-cases-to"
++                class="block mb-1 text-xs text-n-slate-11"
++              >
++                To
++              </label>
++              <input
++                id="proton-cases-to"
++                v-model="dateTo"
++                type="date"
++                aria-label="Created to"
++                class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++              />
++            </div>
++          </div>
++          <p class="m-0 mt-1 text-xs text-n-slate-10">Searches loaded cases</p>
++        </div>
++      </template>
        <div>
          <label class="block mb-1 text-xs text-n-slate-11">Division</label>
          <select
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index f2299f9..844e652 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -1420,7 +1420,11 @@ onMounted(() => {
+       >
+         {{ scopeEmptyMessage(SCOPE_STATUS.OK) }}
+       </div>
+-      <ProtonCasesTable v-else :cases="weekCases" />
++      <ProtonCasesTable
++        v-else
++        :cases="weekCases"
++        hide-search-and-dates
++      />
+     </template>
+   </div>
+ </template>

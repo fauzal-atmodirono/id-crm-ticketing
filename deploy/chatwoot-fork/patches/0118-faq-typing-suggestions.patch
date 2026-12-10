@@ -2,15 +2,35 @@ From: Proton CRM <noreply@proton.local>
 Subject: [PATCH] composer: debounced FAQ suggestions while typing (patch 0118, MOM #38)
 
 MOM 10 Dec #38: surface FAQ/KB suggestions while an agent is typing a
-customer reply. Watches ReplyTopPanel's existing editorContent and mode
-props: debounces 600 ms, requires at least 12 characters, skips private-note
-mode, queries /kb/suggest?q=&limit=3, and displays any suggestion scoring
->= 0.65 in the existing 0056 suggestion strip (clicking Apply inserts it).
+customer reply. Watches ReplyTopPanel's draft and mode: debounces 600 ms,
+requires at least 12 characters, skips private-note mode, queries
+/kb/suggest?q=&limit=3, and displays any suggestion scoring >= 0.65 in the
+existing 0056 suggestion strip (clicking Apply inserts it).
+
+- Gated on its own switchboard feature, hasFeature('faq_typing_suggestions')
+  (backend FAQ_TYPING_SUGGESTIONS_ENABLED + the Custom features toggle), on
+  top of faq_suggestion_popup. With it off the panel behaves as after
+  0056/0090. The feature reaches the SPA through /admin/custom-features (the
+  0072/0074 switchboard), so no Rails or compose mapping is involved.
+- The 12-character gate and the query use the draft WITHOUT the message
+  signature: ReplyBox passes it as the suggestionDraft prop.
+- A normalised draft equal to the last queried text is not fetched again.
+- Dismissing a suggestion remembers its FAQ id per conversation; typing
+  suggestions skip dismissed FAQs. Cleared on conversation switch.
+- Conversation switch and unmount clear the timer and orphan in-flight
+  requests.
 ---
 diff --git a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
-index 4cd6700..0d0ee49 100644
+index 4cd6700..06ef0f0 100644
 --- a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
 +++ b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
+@@ -1,5 +1,5 @@
+ <script>
+-import { ref, computed, watch } from 'vue';
++import { ref, computed, watch, onBeforeUnmount } from 'vue';
+ import { useKeyboardEvents } from 'dashboard/composables/useKeyboardEvents';
+ import { useCaptain } from 'dashboard/composables/useCaptain';
+ import { useTrack, useAlert } from 'dashboard/composables';
 @@ -65,6 +65,9 @@ const PROTON_ACTION_MODE = {
  // items never do), so an undefined score always fails this check --
  // Vertex-only results are never shown as a popup, by construction.
@@ -21,66 +41,188 @@ index 4cd6700..0d0ee49 100644
  
  export default {
    name: 'ReplyTopPanel',
-@@ -323,6 +326,62 @@ export default {
+@@ -113,6 +116,12 @@ export default {
+       type: Boolean,
+       default: false,
+     },
++    // 0118: the draft WITHOUT the auto-appended message signature (ReplyBox
++    // strips it, as it does for hasContent). Falls back to editorContent.
++    suggestionDraft: {
++      type: String,
++      default: undefined,
++    },
+   },
+   emits: ['setReplyMode', 'toggleEditorSize', 'executeCopilotAction', 'protonAssistResult'],
+   setup(props, { emit }) {
+@@ -165,6 +174,46 @@ export default {
+         faqSuggestion.value.messageId !== dismissedFaqMessageId.value
+     );
+ 
++    // --- 0118 typing suggestions: state (declared before the conversation
++    // watcher below, which resets it on an immediate first run) ---
++    // Gated on its own switchboard feature on top of the 0056 popup flag, so
++    // with `faq_typing_suggestions` off this panel behaves as after 0056/0090.
++    const faqTypingSuggestionsEnabled = computed(
++      () =>
++        faqSuggestionPopupEnabled.value &&
++        hasFeature('faq_typing_suggestions')
++    );
++    let typingSuggestTimer = null;
++    let typingSuggestSeq = 0;
++    let lastQueriedDraft = null;
++    // FAQ ids the agent dismissed, per conversation: typing suggestions skip
++    // them, so a dismissed answer does not pop back as the draft grows.
++    const dismissedFaqIdsByChat = new Map();
++    const currentChatId = () => store.getters.getSelectedChat?.id;
++    const rememberDismissedFaq = faqId => {
++      const chatId = currentChatId();
++      if (faqId === undefined || faqId === null || chatId === undefined) return;
++      if (!dismissedFaqIdsByChat.has(chatId)) {
++        dismissedFaqIdsByChat.set(chatId, new Set());
++      }
++      dismissedFaqIdsByChat.get(chatId).add(String(faqId));
++    };
++    const isFaqDismissed = faqId =>
++      !!dismissedFaqIdsByChat.get(currentChatId())?.has(String(faqId));
++    // Conversation switch or unmount: drop the pending timer, orphan any
++    // in-flight request (its seq no longer matches) and forget per-draft
++    // state.
++    const resetTypingSuggestions = () => {
++      if (typingSuggestTimer) {
++        clearTimeout(typingSuggestTimer);
++        typingSuggestTimer = null;
++      }
++      typingSuggestSeq += 1;
++      lastQueriedDraft = null;
++      dismissedFaqIdsByChat.clear();
++    };
++    // --- end 0118 typing suggestions: state ---
++
+     // Task 7 (P7): GET /kb/suggest for the latest customer message and
+     // keep only the top hit, and only when its confidence clears the
+     // threshold. This is the same endpoint the agent-assist side panel
+@@ -284,6 +333,7 @@ export default {
+     const dismissFaqSuggestion = () => {
+       if (faqSuggestion.value) {
+         dismissedFaqMessageId.value = faqSuggestion.value.messageId;
++        rememberDismissedFaq(faqSuggestion.value.id);
+       }
+     };
+ 
+@@ -317,12 +367,83 @@ export default {
+         if (!oldValue || newId !== oldValue[0]) {
+           faqSuggestion.value = null;
+           dismissedFaqMessageId.value = null;
++          resetTypingSuggestions();
+         }
+         refreshFaqSuggestion();
+       },
        { immediate: true }
      );
  
-+    // M3 (MOM 10 Dec #38): debounce draft typing (600 ms, >= 12 chars, never
-+    // in private-note mode) and query /kb/suggest?q=&limit=3 for suggestions
-+    // scoring >= 0.65, displayed in the existing 0056 strip.
-+    let typingSuggestTimer = null;
-+    let typingSuggestSeq = 0;
-+
++    // --- 0118 typing suggestions (MOM 10 Dec #38) ---
++    // Debounce draft typing (600 ms, >= 12 characters of the draft WITHOUT the
++    // signature, never in private-note mode) and query /kb/suggest?q=&limit=3
++    // for suggestions scoring >= 0.65, shown in the existing 0056 strip.
++    // Whitespace-normalised text equal to the last query is not asked again.
 +    const fetchDraftFaqSuggestion = async draftText => {
 +      if (
-+        !faqSuggestionPopupEnabled.value ||
++        !faqTypingSuggestionsEnabled.value ||
 +        props.mode === REPLY_EDITOR_MODES.NOTE
 +      ) {
 +        return;
 +      }
-+      const seq = ++typingSuggestSeq;
++      typingSuggestSeq += 1;
++      const seq = typingSuggestSeq;
 +      try {
 +        const url = `${backendUrl}/kb/suggest?q=${encodeURIComponent(
 +          draftText
 +        )}&limit=3`;
 +        const res = await fetch(url);
-+        if (!res.ok || seq !== typingSuggestSeq) return;
++        if (seq !== typingSuggestSeq) return;
++        if (!res.ok) {
++          lastQueriedDraft = null;
++          return;
++        }
 +        const data = await res.json();
++        if (seq !== typingSuggestSeq) return;
 +        const top = (data.suggestions || []).find(
 +          item =>
 +            typeof item?.score === 'number' &&
-+            item.score >= FAQ_SUGGESTION_CONFIDENCE_THRESHOLD
++            item.score >= FAQ_SUGGESTION_CONFIDENCE_THRESHOLD &&
++            !isFaqDismissed(item.id)
 +        );
 +        if (top) {
 +          faqSuggestion.value = { ...top, messageId: `draft:${seq}` };
 +        }
 +      } catch (_err) {
-+        // fail-open: never disturb typing
++        // fail-open: never disturb typing; a retry is allowed
++        if (seq === typingSuggestSeq) lastQueriedDraft = null;
 +      }
 +    };
 +
 +    watch(
-+      () => [props.editorContent, props.mode],
++      () => [props.suggestionDraft ?? props.editorContent, props.mode],
 +      ([content, mode]) => {
 +        if (typingSuggestTimer) {
 +          clearTimeout(typingSuggestTimer);
 +          typingSuggestTimer = null;
 +        }
 +        if (
-+          !faqSuggestionPopupEnabled.value ||
++          !faqTypingSuggestionsEnabled.value ||
 +          mode === REPLY_EDITOR_MODES.NOTE
 +        ) {
 +          return;
 +        }
-+        const draft = String(content || '').trim();
++        const draft = String(content || '')
++          .replace(/\s+/g, ' ')
++          .trim();
 +        if (draft.length < FAQ_TYPING_MIN_CHARS) return;
++        if (draft === lastQueriedDraft) return;
 +        typingSuggestTimer = setTimeout(() => {
 +          typingSuggestTimer = null;
++          lastQueriedDraft = draft;
 +          fetchDraftFaqSuggestion(draft);
 +        }, FAQ_TYPING_DEBOUNCE_MS);
 +      }
 +    );
 +
++    onBeforeUnmount(resetTypingSuggestions);
++    // --- end 0118 typing suggestions ---
++
      const showCopilotMenu = ref(false);
      const copilotToggleRef = ref(null);
  
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue b/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
+index 657589c..dc1c0b8 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
+@@ -196,6 +196,20 @@ export default {
+       );
+       return !!stripped.trim();
+     },
++    // 0118: the draft without the auto-appended signature, for the composer's
++    // typing suggestions (so a signature never counts toward the length gate
++    // or ends up in the query).
++    suggestionDraft() {
++      const body = this.message || '';
++      const shouldStripSignature =
++        !this.isPrivate && this.sendWithSignature && !!this.messageSignature;
++      if (!shouldStripSignature) return body;
++      return removeSignature(
++        body,
++        this.messageSignature,
++        getEffectiveChannelType(this.channelType, this.inbox?.medium || '')
++      );
++    },
+     isReplyRestricted() {
+       return (
+         !this.currentChat?.can_reply &&
+@@ -1278,6 +1292,7 @@ export default {
+       :is-message-length-reaching-threshold="isMessageLengthReachingThreshold"
+       :characters-remaining="charactersRemaining"
+       :editor-content="message"
++      :suggestion-draft="suggestionDraft"
+       :has-content="hasMeaningfulEditorContent"
+       @set-reply-mode="setReplyMode"
+       @toggle-editor-size="toggleEditorSize"

@@ -19,13 +19,16 @@ def _added() -> str:
     )
 
 
-def test_touches_only_reply_top_panel():
+def test_touches_reply_top_panel_and_reply_box():
     files = [
         l.split(" b/", 1)[1]
         for l in P0118.read_text().splitlines()
         if l.startswith("diff --git ")
     ]
-    assert files == [PANEL]
+    assert files == [
+        PANEL,
+        "app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue",
+    ]
 
 
 def test_debounces_600ms_requires_12_chars_and_skips_private_notes():

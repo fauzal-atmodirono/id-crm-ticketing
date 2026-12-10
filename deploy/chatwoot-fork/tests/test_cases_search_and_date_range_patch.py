@@ -32,8 +32,14 @@ def _rebuild(tmp_path: Path, rel: str) -> str:
     return (tmp_path / rel).read_text()
 
 
-def test_touches_only_cases_table():
-    assert _files_in(P0116) == [TABLE]
+def test_touches_table_row_mapper_and_weekly_report():
+    assert sorted(_files_in(P0116)) == sorted(
+        [
+            TABLE,
+            "app/javascript/dashboard/api/protonCases.js",
+            "app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue",
+        ]
+    )
 
 
 def test_table_has_search_and_date_range_inputs(tmp_path):

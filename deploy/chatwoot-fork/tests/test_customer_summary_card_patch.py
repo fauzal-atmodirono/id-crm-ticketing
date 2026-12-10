@@ -22,12 +22,19 @@ def _lines(path: str, sign: str) -> list[str]:
     return out
 
 
-def test_touches_only_card_and_contact_panel():
+def test_touches_card_contact_panel_and_customer360():
     files = sorted(
         l.split(" b/", 1)[1] for l in P0117.read_text().splitlines()
         if l.startswith("diff --git ")
     )
-    assert files == sorted([CARD, PANEL])
+    assert files == sorted(
+        [
+            CARD,
+            PANEL,
+            "app/javascript/dashboard/api/protonAdmin.js",
+            "app/javascript/dashboard/views/ProtonCustomer360Page.vue",
+        ]
+    )
 
 
 def test_contact_panel_is_purely_additive():

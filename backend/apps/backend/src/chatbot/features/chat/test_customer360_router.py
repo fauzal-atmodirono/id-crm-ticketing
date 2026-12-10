@@ -1383,3 +1383,120 @@ def test_customer360_redaction_masks_phone_and_plate_and_leaves_other_paths():
         "/admin/customer360/dms?conversation_id=9"
     )
     assert redact("/kb/search?q=hello") == "/kb/search?q=hello"
+
+
+# --- M1: name search branch (MOM 10 Dec #4) ----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_name_query_uses_contact_search(tmp_path, respx_mock):
+    settings, authz_repo, validator = await _authorized(tmp_path, "name1", 50)
+    settings = settings.model_copy(update={"customer360_name_search_enabled": True})
+    respx_mock.get(f"{settings.chatwoot_api_url}/api/v1/profile").mock(
+        return_value=httpx.Response(200, json={"id": 50})
+    )
+    ahmad = {
+        "id": 91,
+        "name": "Ahmad bin Ali",
+        "phone_number": "+60123450091",
+        "custom_attributes": {"vehicle_no": "DMO1101"},
+    }
+    conv = {"id": 901, "status": "open", "inbox_id": 1}
+    chatwoot = _fake_chatwoot(contacts=[ahmad], contact_conversations=[conv])
+    router = build_customer360_router(
+        chatwoot, InMemoryRsaRepository(), authz_repo, validator, settings
+    )
+    client = _app_with_router(router)
+
+    res = client.get("/admin/customer360/search?q=Ahmad", headers=HEADERS)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["contact"]["id"] == 91
+    assert body["conversations"] == [conv]
+    assert "choices" not in body
+    chatwoot.search_contacts.assert_awaited_once_with("Ahmad")
+    chatwoot.list_contact_conversations.assert_awaited_once_with(91)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_name_returns_choices(tmp_path, respx_mock):
+    settings = get_settings().model_copy(
+        update={
+            "rbac_enabled": True,
+            "customer360_name_search_enabled": True,
+            "pii_masking_enabled": True,
+        }
+    )
+    authz_repo = await _build_authz_repo(tmp_path, "name2")
+    await seed_defaults(authz_repo)
+    await authz_repo.create_role("masked_viewer", "Masked Viewer", "No PII")
+    await authz_repo.grant_permission("masked_viewer", "customer360.view")
+    await authz_repo.assign_role(chatwoot_user_id=51, role_id="masked_viewer")
+    validator = TokenValidator(settings)
+    respx_mock.get(f"{settings.chatwoot_api_url}/api/v1/profile").mock(
+        return_value=httpx.Response(200, json={"id": 51})
+    )
+    c1 = {
+        "id": 91,
+        "name": "Ahmad bin Ali",
+        "phone_number": "+60123450091",
+        "custom_attributes": {"vehicle_no": "DMO1101"},
+    }
+    c2 = {
+        "id": 92,
+        "name": "Ahmad Faris",
+        "phone_number": "+60123450092",
+        "custom_attributes": {"vehicle_no": "WXY2202"},
+    }
+    chatwoot = _fake_chatwoot(contacts=[c1, c2])
+    router = build_customer360_router(
+        chatwoot, InMemoryRsaRepository(), authz_repo, validator, settings
+    )
+    client = _app_with_router(router)
+
+    res = client.get("/admin/customer360/search?q=Ahmad", headers=HEADERS)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["contact"] is None
+    assert body["conversations"] == []
+    assert len(body["choices"]) == 2
+    assert [c["name"] for c in body["choices"]] == ["Ahmad bin Ali", "Ahmad Faris"]
+    # Caller without pii.view gets masked phone numbers in choices.
+    assert all("+60123450091" not in str(c["phone_number"]) for c in body["choices"])
+    chatwoot.list_contact_conversations.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_agent_scope_applied_on_name_search(tmp_path, respx_mock):
+    from chatbot.features.authz.data_scope import Scope
+
+    settings = get_settings().model_copy(
+        update={
+            "rbac_enabled": True,
+            "customer360_name_search_enabled": True,
+            "data_scoped_rbac_enabled": True,
+        }
+    )
+    authz_repo = await _build_authz_repo(tmp_path, "name3")
+    await seed_defaults(authz_repo)
+    await authz_repo.create_role("scoped_agent", "Scoped Agent", "Inbox 1 only")
+    await authz_repo.grant_permission("scoped_agent", "customer360.view")
+    await authz_repo.set_role_scope("scoped_agent", Scope(inbox_ids=frozenset({1})))
+    await authz_repo.assign_role(chatwoot_user_id=52, role_id="scoped_agent")
+    validator = TokenValidator(settings)
+    respx_mock.get(f"{settings.chatwoot_api_url}/api/v1/profile").mock(
+        return_value=httpx.Response(200, json={"id": 52})
+    )
+    ahmad = {"id": 91, "name": "Ahmad bin Ali", "phone_number": "+60123450091"}
+    in_scope = {"id": 901, "status": "open", "inbox_id": 1}
+    out_of_scope = {"id": 902, "status": "open", "inbox_id": 99}
+    chatwoot = _fake_chatwoot(contacts=[ahmad], contact_conversations=[in_scope, out_of_scope])
+    router = build_customer360_router(
+        chatwoot, InMemoryRsaRepository(), authz_repo, validator, settings
+    )
+    client = _app_with_router(router)
+
+    res = client.get("/admin/customer360/search?q=Ahmad", headers=HEADERS)
+    assert res.status_code == 200
+    body = res.json()
+    assert [c["id"] for c in body["conversations"]] == [901]

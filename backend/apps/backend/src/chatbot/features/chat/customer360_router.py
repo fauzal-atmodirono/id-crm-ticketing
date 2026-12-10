@@ -598,11 +598,17 @@ def build_customer360_router(
         contact: dict[str, Any] | None = None
         conversations: list[dict[str, Any]] = []
         rsa_incidents: list[dict[str, Any]] = []
+        choices: list[dict[str, Any]] | None = None
 
         q_stripped = q.strip()
         is_phone = bool(_PHONE_RE.match(q_stripped))
+        is_name_candidate = (
+            getattr(settings, "customer360_name_search_enabled", False)
+            and not is_phone
+            and not _plate_shaped(q_stripped)
+        )
         phone = q_stripped if is_phone else None
-        vehicle_no = q_stripped if not is_phone else None
+        vehicle_no = q_stripped if (not is_phone and not is_name_candidate) else None
 
         # Kicked off now, awaited at the end: the DMS side-trip runs
         # concurrently with the CRM lookups below rather than after them, so
@@ -630,6 +636,56 @@ def build_customer360_router(
                 for row in incidents
                 if _phones_match(q_stripped, getattr(row, "customer_phone", None))
             ]
+        elif is_name_candidate:
+            # Name search path (roadmap M1, MOM #4): neither phone nor
+            # plate-shaped. Search Chatwoot contacts by name; return a pick
+            # list when >1 match instead of guessing. Zero matches fall back
+            # to the legacy model scan below so queries like "X50" still work.
+            name_contacts = await _dicts_or_empty(
+                chatwoot.search_contacts(q_stripped), "name contact search"
+            )
+            lowered_q = q_stripped.lower()
+            matched_contacts = [
+                c for c in name_contacts if lowered_q in str(c.get("name") or "").lower()
+            ]
+            if len(matched_contacts) == 1:
+                contact = matched_contacts[0]
+                if contact.get("id") is not None:
+                    conversations = await chatwoot.list_contact_conversations(int(contact["id"]))
+                c_phone = contact.get("phone_number")
+                c_plate = _plate_key((contact.get("custom_attributes") or {}).get("vehicle_no"))
+                incidents = await rsa_repo.list_incidents()
+                rsa_incidents = [
+                    _rsa_incident_dict(row)
+                    for row in incidents
+                    if (c_phone and _phones_match(c_phone, getattr(row, "customer_phone", None)))
+                    or (c_plate and c_plate in _plate_key(row.vehicle_no))
+                ]
+            elif len(matched_contacts) > 1:
+                choices = [
+                    {
+                        "id": c.get("id"),
+                        "name": c.get("name"),
+                        "phone_number": c.get("phone_number"),
+                        "vehicle_no": (c.get("custom_attributes") or {}).get("vehicle_no"),
+                    }
+                    for c in matched_contacts
+                ]
+            else:
+                # No contact name matched: preserve legacy vehicle_model scan.
+                try:
+                    all_conversations = await asyncio.wait_for(
+                        chatwoot.list_conversations(), timeout=_MODEL_SCAN_BUDGET_SECONDS
+                    )
+                except Exception as exc:
+                    _log.warning("customer360_model_scan_failed", error_type=type(exc).__name__)
+                    all_conversations = []
+                conversations = [
+                    conv
+                    for conv in all_conversations
+                    if lowered_q
+                    in ((conv.get("custom_attributes") or {}).get("vehicle_model") or "").lower()
+                ]
         else:
             # Vehicle-number search path. RSA incidents match on the
             # normalised plate (spaces/case/punctuation ignored, substring so
@@ -705,6 +761,8 @@ def build_customer360_router(
             "conversations": conversations,
             "rsa_incidents": rsa_incidents,
         }
+        if choices is not None:
+            result["choices"] = choices
         dms_block = _scope_dms_block(await dms_task, scope)
         if dms_block is not None:
             result["dms"] = dms_block

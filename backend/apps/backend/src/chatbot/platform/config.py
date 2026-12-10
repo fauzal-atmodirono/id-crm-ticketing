@@ -225,6 +225,11 @@ class Settings(BaseSettings):
     # enabled/base_url/credential config is operator-edited in the CRM admin
     # UI and stored in Firestore, NOT here.
     dms_mock_client_enabled: bool = False
+    # Customer 360 name-search branch (roadmap M1, MOM 10 Dec #4): queries that
+    # are neither phone nor plate-shaped search Chatwoot /contacts/search and
+    # return a pick list (`choices`) when multiple contacts match instead of
+    # guessing. Default False = byte-identical to today.
+    customer360_name_search_enabled: bool = False
     # Which environment this deployment is. Its ONLY consumer is the mock-DMS
     # sandbox guard: `main.py` passes it to `MockDmsClient(environment=...)`,
     # which refuses to construct unless it is one of "sandbox", "test" or

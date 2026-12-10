@@ -1,0 +1,136 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] cases table: one search box and From-To created_at date range (patch 0116, MOM #4, #5)
+
+MOM 10 Dec #4 and #5: one search box and a From-To date range on the Cases
+page. Added directly to ProtonCasesTable.vue (so Weekly Report and other
+consumers inherit it without touching ProtonCasesPage.vue / 0115):
+
+- Search input filters case #, plate (normalising spaces/hyphens), concern,
+  agent, dealer, division, purchasedFrom and escalatedTo.
+- From and To date inputs filter on row.createdAt (inclusive local-day bounds).
+- Reset filters clears searchQuery, dateFrom and dateTo as well.
+---
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index a70edf2..04534b2 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -49,6 +49,10 @@ export default {
+       statusFilter: ALL,
+       channelFilter: ALL,
+       dealerFilter: ALL,
++      // 0116 (MOM #4, #5): one search box and a From-To created_at date range.
++      searchQuery: '',
++      dateFrom: '',
++      dateTo: '',
+     };
+   },
+   computed: {
+@@ -90,6 +94,45 @@ export default {
+         if (this.dealerFilter !== ALL && row.dealer !== this.dealerFilter) {
+           return false;
+         }
++        if (this.searchQuery.trim()) {
++          const q = this.searchQuery.trim().toLowerCase();
++          const compactQ = q.replace(/[^a-z0-9]/g, '');
++          const hay = [
++            row.id != null ? `#${row.id}` : '',
++            row.carPlate,
++            row.concern,
++            row.assigneeName,
++            row.dealer,
++            row.division,
++            row.purchasedFrom,
++            row.escalatedTo,
++          ]
++            .filter(Boolean)
++            .join(' ')
++            .toLowerCase();
++          const plateCompact = String(row.carPlate || '')
++            .toLowerCase()
++            .replace(/[^a-z0-9]/g, '');
++          if (
++            !hay.includes(q) &&
++            !(compactQ && plateCompact && plateCompact.includes(compactQ))
++          ) {
++            return false;
++          }
++        }
++        if (this.dateFrom || this.dateTo) {
++          const createdSec = Number(row.createdAt);
++          if (!createdSec || Number.isNaN(createdSec)) return false;
++          const createdMs = createdSec * 1000;
++          if (this.dateFrom) {
++            const fromMs = new Date(`${this.dateFrom}T00:00:00`).getTime();
++            if (!Number.isNaN(fromMs) && createdMs < fromMs) return false;
++          }
++          if (this.dateTo) {
++            const toMs = new Date(`${this.dateTo}T23:59:59.999`).getTime();
++            if (!Number.isNaN(toMs) && createdMs > toMs) return false;
++          }
++        }
+         return true;
+       });
+     },
+@@ -112,6 +155,9 @@ export default {
+       this.statusFilter = ALL;
+       this.channelFilter = ALL;
+       this.dealerFilter = ALL;
++      this.searchQuery = '';
++      this.dateFrom = '';
++      this.dateTo = '';
+     },
+     conversationLink(row) {
+       return frontendURL(
+@@ -129,6 +175,52 @@ export default {
+   <div>
+     <!-- Filters -->
+     <div class="flex flex-wrap items-end gap-3 mb-4">
++      <div class="min-w-[220px]">
++        <label
++          for="proton-cases-search"
++          class="block mb-1 text-xs text-n-slate-11"
++        >
++          Search
++        </label>
++        <input
++          id="proton-cases-search"
++          v-model="searchQuery"
++          type="search"
++          placeholder="Case #, plate, concern, agent…"
++          aria-label="Search cases"
++          class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        />
++      </div>
++      <div>
++        <label
++          for="proton-cases-from"
++          class="block mb-1 text-xs text-n-slate-11"
++        >
++          From
++        </label>
++        <input
++          id="proton-cases-from"
++          v-model="dateFrom"
++          type="date"
++          aria-label="Created from"
++          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        />
++      </div>
++      <div>
++        <label
++          for="proton-cases-to"
++          class="block mb-1 text-xs text-n-slate-11"
++        >
++          To
++        </label>
++        <input
++          id="proton-cases-to"
++          v-model="dateTo"
++          type="date"
++          aria-label="Created to"
++          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        />
++      </div>
+       <div>
+         <label class="block mb-1 text-xs text-n-slate-11">Division</label>
+         <select

@@ -52,7 +52,7 @@ def _fake(
     async def request(method: str, path: str, _body: Any = None) -> Any:
         if calls is not None:
             calls.append((method, path))
-        if path.startswith("/conversations/") and path.endswith("/messages"):
+        if path.startswith("/conversations/") and "/messages" in path:
             if messages is None:
                 return None
             return {"payload": messages}
@@ -207,7 +207,7 @@ def _twilio_request(inbox: Any, calls: list):
 
     async def request(_method: str, path: str, _body: Any = None) -> Any:
         calls.append(path)
-        if path.endswith("/messages"):
+        if "/messages" in path:
             return {"payload": []}
         if path.startswith("/inboxes/"):
             if isinstance(inbox, Exception):
@@ -241,3 +241,80 @@ async def test_non_twilio_makes_no_inbox_call():
     calls: list = []
     await _build(conv=_conv(inbox_id=4), calls=calls)
     assert not any(p.startswith("/inboxes/") for _, p in calls)
+
+
+def _paged(pages: list, calls: list, fail_from: int | None = None):
+    """Messages endpoint serving ``pages`` newest-first via ?before=<id>."""
+
+    async def request(_method: str, path: str, _body: Any = None) -> Any:
+        calls.append(path)
+        if "/messages" in path:
+            idx = len([c for c in calls if "/messages" in c]) - 1
+            if fail_from is not None and idx >= fail_from:
+                raise RuntimeError("down")
+            return {"payload": pages[idx]} if idx < len(pages) else {"payload": []}
+        if path.startswith("/contacts/"):
+            return None
+        return _conv(custom_attributes={"vehicle_model": "X50"})
+
+    return request
+
+
+def _page(start: int, count: int, mtype: int = 0, **kw: Any) -> list:
+    return [_msg(i, mtype, f"m{i}", **kw) for i in range(start, start + count)][::-1]
+
+
+async def test_pages_back_to_first_incoming_message():
+    calls: list = []
+    p1 = _page(41, 20, 1)  # newest, all outgoing
+    p2 = _page(21, 20, 1)
+    p3 = [_msg(1, 0, "Original problem", source_id="<first@x>"), *_page(2, 10, 1)[::-1]]
+    c = await build_content(
+        _paged([p1, p2, p3], calls), "335", settings=SETTINGS, agent_name=None, agent_message=None
+    )
+    assert c.title == "Original problem"
+    assert c.customer_in_reply_to == "<first@x>"
+    assert "/conversations/335/messages?before=41" in calls
+    assert "/conversations/335/messages?before=21" in calls
+    assert len([p for p in calls if "/messages" in p]) == 3
+
+
+async def test_pages_until_ten_public_lines():
+    calls: list = []
+    p1 = _page(30, 15, 2) + _page(25, 5, 0)  # 15 activity + 5 public, full page
+    p1 = sorted(p1, key=lambda m: -m["id"])[:20]
+    p2 = _page(1, 12, 0)
+    c = await build_content(
+        _paged([p1, p2], calls), "335", settings=SETTINGS, agent_name=None, agent_message=None
+    )
+    assert len(c.transcript) == 10
+    assert len([p for p in calls if "/messages" in p]) == 2
+
+
+async def test_message_fetch_cap_is_five():
+    calls: list = []
+    pages = [_page(100 - 20 * i, 20, 1) for i in range(8)]
+    c = await build_content(
+        _paged(pages, calls), "335", settings=SETTINGS, agent_name=None, agent_message=None
+    )
+    assert len([p for p in calls if "/messages" in p]) == 5
+    assert len(c.transcript) == 10
+
+
+async def test_failing_later_page_keeps_first_page():
+    calls: list = []
+    c = await build_content(
+        _paged([_page(21, 20, 0)], calls, fail_from=1),
+        "335",
+        settings=SETTINGS,
+        agent_name=None,
+        agent_message=None,
+    )
+    assert len(c.transcript) == 10
+    assert c.title == "m21"
+
+
+async def test_demo_prefix_stripped_from_incoming_sender():
+    msgs = [_msg(1, 0, "hi", sender={"type": "contact", "name": "[DEMO] Ahmad"})]
+    c = await _build(messages=msgs)
+    assert c.transcript[0].sender == "Ahmad"

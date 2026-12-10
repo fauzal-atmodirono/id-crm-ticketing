@@ -12,7 +12,18 @@ less content -- at worst ``Escalated conversation #<id>`` with an empty
 transcript -- and never raises. Logs carry ids only, never message bodies
 or contact details.
 
-Chatwoot calls per build: messages (always, 1), the conversation (only when
+Message paging: GET .../messages returns only the newest page (20 rows,
+private notes and activity included), so one page can hold fewer than 10
+public lines and, in a long conversation, misses the first incoming message
+(the title and the email threading id come from it). The builder therefore
+pages backwards with ``?before=<oldest message id>`` until the start of the
+conversation is reached (an empty or short page), de-duplicating by message
+id, and stops after ``_MAX_MESSAGE_FETCHES`` (5) fetches in total: that cap
+bounds the cost of one Escalate click. At the cap the earliest incoming
+message seen is used, which in a very long conversation is not the true
+first one. A failure on a later page keeps what was already collected.
+
+Chatwoot calls per build: messages (1 to 5), the conversation (only when
 not passed in, 1), the inbox (only for a Twilio channel whose medium the
 payload lacks, 1), the contact (only when the conversation carries no
 vehicle attributes and names a contact id, 1). No state is kept, so
@@ -42,6 +53,8 @@ _log = structlog.get_logger(__name__)
 _CWRequest = Callable[..., Coroutine[Any, Any, dict[str, Any] | None]]
 
 _TRANSCRIPT_LIMIT = 10
+_PAGE_SIZE = 20  # Chatwoot's messages page size
+_MAX_MESSAGE_FETCHES = 5
 _TITLE_LIMIT = 100
 _WS = re.compile(r"\s+")
 _PLATE = re.compile(r"^([A-Za-z]+)\s*(\d+)$")
@@ -110,10 +123,15 @@ async def _channel(request: _CWRequest, conv_id: str, conv: dict[str, Any]) -> s
     return _CHANNELS.get(ctype)
 
 
+def _strip_demo(name: str) -> str:
+    name = name.strip()
+    return name[len(_DEMO_PREFIX) :].strip() if name.startswith(_DEMO_PREFIX) else name
+
+
 def _sender_name(msg: dict[str, Any], contact_name: str | None) -> str:
     sender = _as_dict(msg.get("sender"))
     if msg.get("message_type") == 0:
-        return str(sender.get("name") or contact_name or "Customer")
+        return _strip_demo(str(sender.get("name") or "")) or contact_name or "Customer"
     if sender.get("type") == "agent_bot":
         return "Proton"
     return str(sender.get("name") or "Proton")
@@ -166,6 +184,29 @@ def _messages_of(data: Any) -> list[dict[str, Any]]:
     return [m for m in rows if isinstance(m, dict)] if isinstance(rows, list) else []
 
 
+def _msg_id(msg: dict[str, Any]) -> int | None:
+    value = msg.get("id")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+async def _collect_messages(request: _CWRequest, conv_id: str) -> list[dict[str, Any]]:
+    """Newest page, then older pages until the conversation start (or the cap)."""
+    base = f"/conversations/{conv_id}/messages"
+    collected: dict[Any, dict[str, Any]] = {}
+    path = base
+    for _ in range(_MAX_MESSAGE_FETCHES):
+        page = _messages_of(await _get(request, path, conv_id))
+        fresh = [m for m in page if _msg_id(m) is None or _msg_id(m) not in collected]
+        for m in fresh:
+            collected[_msg_id(m) if _msg_id(m) is not None else id(m)] = m
+        ids = [i for i in (_msg_id(m) for m in page) if i is not None]
+        # Empty or short page = start reached; no new rows or ids = no progress.
+        if len(page) < _PAGE_SIZE or not fresh or not ids:
+            break
+        path = f"{base}?before={min(ids)}"
+    return list(collected.values())
+
+
 async def build_content(
     chatwoot_request: _CWRequest,
     conv_id: str,
@@ -179,14 +220,14 @@ async def build_content(
     conv = conversation if isinstance(conversation, dict) else None
     if conv is None:
         conv = _as_dict(await _get(chatwoot_request, f"/conversations/{conv_id}", conv_id))
-    raw_messages = await _get(chatwoot_request, f"/conversations/{conv_id}/messages", conv_id)
+    messages = await _collect_messages(chatwoot_request, conv_id)
 
     try:
         return await _assemble(
             chatwoot_request,
             conv_id,
             conv,
-            _messages_of(raw_messages),
+            messages,
             settings,
             agent_name,
             agent_message,
@@ -213,10 +254,7 @@ async def _assemble(
 ) -> EscalationContent:
     tz = _zone(getattr(settings, "reporting_timezone", "UTC") or "UTC")
     sender = _as_dict(_as_dict(conv.get("meta")).get("sender"))
-    name = str(sender.get("name") or "").strip()
-    if name.startswith(_DEMO_PREFIX):
-        name = name[len(_DEMO_PREFIX) :].strip()
-    customer_name = name or None
+    customer_name = _strip_demo(str(sender.get("name") or "")) or None
 
     public = sorted(
         (m for m in messages if not m.get("private") and m.get("message_type") in (0, 1)),

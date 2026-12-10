@@ -494,6 +494,13 @@ class Settings(BaseSettings):
     # gemini-3.8-live; gemini-4-live was AI-Studio-only at the time, so not
     # usable here until Vertex lists it.
     gemini_live_model: str = "gemini-3.8-live"
+    # Vertex location for the phone's Live session only. Empty = use
+    # vertex_location (the behaviour before this setting existed). Exists
+    # because no single location serves both model families (2026-12-10 probe
+    # from proton): gemini-4-hydrogen is only on `global`, while Live models
+    # 1008 on `global` and only open in a region such as us-central1. So a
+    # tenant on Hydrogen sets VERTEX_LOCATION=global and this to us-central1.
+    gemini_live_location: str = ""
     # Barge-in sensitivity for the phone Live session. Gemini's DEFAULT VAD is
     # tuned for clean microphone audio; this bridge only ever carries mu-law
     # 8 kHz telephony, where line noise, a cough or a door closing were enough

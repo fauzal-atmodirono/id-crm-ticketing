@@ -90,3 +90,28 @@ def test_unknown_sensitivity_falls_back_to_low_rather_than_raising():
     cfg = _build_live_config(_s(gemini_live_vad_start_sensitivity="banana"), "sys", [])
     vad = cfg.realtime_input_config.automatic_activity_detection
     assert vad.start_of_speech_sensitivity == types.StartSensitivity.START_SENSITIVITY_LOW
+
+
+async def test_connect_live_uses_the_live_location_when_set(monkeypatch) -> None:
+    """The phone's Live client is the only one built for GEMINI_LIVE_LOCATION:
+    Live models 1008 on Vertex's `global` endpoint (2026-12-10 probe), which
+    is where gemini-4-hydrogen and the other text calls must go."""
+    import pytest
+
+    from chatbot.features.chat.phone import gemini_live
+
+    seen: list[object] = []
+
+    def _capture(_settings, **kw):
+        seen.append(kw.get("location"))
+        return None  # connect_live raises on a missing client: stop there
+
+    monkeypatch.setattr(gemini_live, "build_metered_genai_client", _capture)
+    for location in ("us-central1", ""):
+        with pytest.raises(RuntimeError):
+            async with gemini_live.connect_live(
+                _s(gemini_live_location=location), "sys instruction", []
+            ):
+                pass
+    # "" is passed as None so the builder falls back to VERTEX_LOCATION.
+    assert seen == ["us-central1", None]

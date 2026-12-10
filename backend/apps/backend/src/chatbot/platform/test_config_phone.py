@@ -54,3 +54,9 @@ def test_fanout_max_agents_zero_or_negative_refuses_to_boot() -> None:
 def test_fanout_max_agents_at_the_boundary_is_accepted() -> None:
     assert Settings(phone_fanout_max_agents=1).phone_fanout_max_agents == 1
     assert Settings(phone_fanout_max_agents=10).phone_fanout_max_agents == 10
+
+
+def test_live_location_defaults_to_empty_meaning_vertex_location() -> None:
+    """Unset = the Live session uses VERTEX_LOCATION, exactly as before the
+    GEMINI_LIVE_LOCATION split existed."""
+    assert Settings().gemini_live_location == ""

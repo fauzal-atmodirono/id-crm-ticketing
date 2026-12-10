@@ -649,3 +649,57 @@ async def test_fail_open_false_is_ignored_when_a_client_is_injected() -> None:
     assert isinstance(client, MeteredGenaiClient)
     assert client.raw is raw
     assert client.surface == SURFACE_CHAT_TRANSCRIBE
+
+
+def _capture_client_kwargs() -> tuple[list[dict[str, Any]], Any]:
+    seen: list[dict[str, Any]] = []
+
+    class _Recording:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            seen.append(kw)
+
+    return seen, _Recording
+
+
+def _vertex_settings() -> Settings:
+    return cast(
+        Settings,
+        SimpleNamespace(
+            token_metering_enabled=False,
+            metrics_provider="noop",
+            google_genai_use_vertexai=True,
+            vertex_project_id="p",
+            vertex_location="global",
+        ),
+    )
+
+
+async def test_a_location_override_reaches_the_vertex_client() -> None:
+    """2026-12-10: gemini-4-hydrogen is only served from Vertex's `global`
+    endpoint while the Live API only opens in a region (us-central1), so the
+    phone's Live client must be able to use a different location from every
+    other call site."""
+    seen, recording = _capture_client_kwargs()
+    original = google.genai.Client
+    try:
+        google.genai.Client = recording  # type: ignore[misc, assignment]
+        build_metered_genai_client(
+            _vertex_settings(), surface=SURFACE_CHAT_TRANSCRIBE, location="us-central1"
+        )
+        build_metered_genai_client(_vertex_settings(), surface=SURFACE_CHAT_TRANSCRIBE)
+    finally:
+        google.genai.Client = original  # type: ignore[misc]
+    assert [kw["location"] for kw in seen] == ["us-central1", "global"]
+
+
+async def test_an_empty_location_override_falls_back_to_vertex_location() -> None:
+    """An unset GEMINI_LIVE_LOCATION arrives as "": it must mean "the tenant's
+    VERTEX_LOCATION", never an empty location string sent to Vertex."""
+    seen, recording = _capture_client_kwargs()
+    original = google.genai.Client
+    try:
+        google.genai.Client = recording  # type: ignore[misc, assignment]
+        build_metered_genai_client(_vertex_settings(), surface=SURFACE_CHAT_TRANSCRIBE, location="")
+    finally:
+        google.genai.Client = original  # type: ignore[misc]
+    assert seen[0]["location"] == "global"

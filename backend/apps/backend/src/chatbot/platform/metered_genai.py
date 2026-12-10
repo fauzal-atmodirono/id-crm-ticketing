@@ -365,7 +365,9 @@ def with_surface(client: Any, surface: str) -> Any:
     return client
 
 
-def _construct_raw_client(settings: Settings, *, fail_open: bool = True) -> Any | None:
+def _construct_raw_client(
+    settings: Settings, *, fail_open: bool = True, location: str | None = None
+) -> Any | None:
     """Build the raw SDK client (ADC / Vertex). Fail-open by default: returns
     `None` when the SDK or credentials are unavailable, so wiring degrades
     rather than breaking boot.
@@ -382,6 +384,10 @@ def _construct_raw_client(settings: Settings, *, fail_open: bool = True) -> Any 
     a deploy-time configuration error. Metering must not change when a call
     site discovers it is misconfigured.
 
+    `location` overrides `vertex_location` for this one client; empty or
+    `None` keeps `vertex_location`. Only the phone's Live session uses it
+    (see `Settings.gemini_live_location`).
+
     **This is the only `google.genai.Client(...)` construction in the
     backend**, and the architectural guard test exists to keep it that way.
     """
@@ -392,7 +398,7 @@ def _construct_raw_client(settings: Settings, *, fail_open: bool = True) -> Any 
             return Client(
                 vertexai=True,
                 project=settings.vertex_project_id,
-                location=settings.vertex_location,
+                location=location or settings.vertex_location,
             )
         return Client()
     except Exception as e:
@@ -411,6 +417,7 @@ def build_metered_genai_client(
     service: str = SERVICE,
     embed_surface: str = SURFACE_EMBED,
     fail_open: bool = True,
+    location: str | None = None,
 ) -> Any | None:
     """Build the Gemini client for one call site, metered if the flag is on.
 
@@ -432,6 +439,9 @@ def build_metered_genai_client(
             unavailable. `False` re-raises the SDK's own construction error, for
             a call site that raised before P8 -- see `_construct_raw_client`.
             Ignored when `client` is injected: there is nothing to construct.
+        location: a Vertex location for this client only, overriding
+            `vertex_location`; empty/`None` keeps it. Ignored when `client` is
+            injected or on the AI-Studio path.
 
     Returns:
         With the flag off: the raw client object itself, unwrapped, so the
@@ -440,7 +450,11 @@ def build_metered_genai_client(
         constructed and `fail_open` (matching the previous per-site behaviour
         at each of the sites that fails open).
     """
-    raw = client if client is not None else _construct_raw_client(settings, fail_open=fail_open)
+    raw = (
+        client
+        if client is not None
+        else _construct_raw_client(settings, fail_open=fail_open, location=location)
+    )
     if raw is None:
         return None
     if not settings.token_metering_enabled:

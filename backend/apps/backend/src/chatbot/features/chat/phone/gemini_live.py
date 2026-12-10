@@ -162,7 +162,14 @@ async def connect_live(
     off (the default) the wrapper hands back the raw SDK client unwrapped, so
     the live audio path is byte-identical to pre-P8.
     """
-    client = build_metered_genai_client(settings, surface=SURFACE_PHONE_LIVE)
+    # Live models are not served on Vertex's `global` endpoint, so a tenant
+    # whose VERTEX_LOCATION is `global` (for gemini-4-hydrogen) keeps the phone
+    # on a region via GEMINI_LIVE_LOCATION. Empty -> None -> vertex_location.
+    client = build_metered_genai_client(
+        settings,
+        surface=SURFACE_PHONE_LIVE,
+        location=settings.gemini_live_location or None,
+    )
     if client is None:
         # Previously a construction failure raised out of connect_live; keep
         # that contract rather than degrading to a None-typed client that

@@ -186,3 +186,31 @@ def test_team_reply_banner_message_box_and_link():
     assert "Message from Yuda" in r.html and "Message from Yuda" in r.text
     assert 'href="https://crm.example/c/335"' in r.html
     assert "Message from the agent" in _team(agent_name=None).text
+
+
+def test_render_forward_subject_banner_and_escaping() -> None:
+    from chatbot.features.chat.escalation_email import FORWARD_BANNER, render_forward
+
+    assert (
+        FORWARD_BANNER
+        == "Forwarded by Proton CRM because the reply did not include you. Please reply all."
+    )
+    mail = render_forward(
+        conv_id="335",
+        reply_subject="Re: [CASE-335]   Re: Escalation: Aftersales",
+        sender="pj@d.example",
+        to=["support+case335@proton.example"],
+        cc=["x@d.example"],
+        text="<b>x</b>\nline two",
+    )
+    assert mail.subject == "[CASE-335] Fwd: Re: Re: Escalation: Aftersales"
+    assert mail.text.startswith(FORWARD_BANNER)
+    assert "From: pj@d.example" in mail.text
+    assert "Cc: x@d.example" in mail.text
+    assert mail.html.index(FORWARD_BANNER) < mail.html.index("&lt;b&gt;x&lt;/b&gt;")
+    assert "<b>x</b>" not in mail.html
+    assert "white-space:pre-wrap" in mail.html
+    empty = render_forward(
+        conv_id="9", reply_subject="", sender="s@x.test", to=[], cc=[], text="hi"
+    )
+    assert empty.subject == "[CASE-9] Fwd:"

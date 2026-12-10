@@ -57,7 +57,7 @@ from pydantic import BaseModel
 
 from chatbot.features.chat.audit_events import EVENT_REPLY_LINK, record_event
 from chatbot.features.chat.escalation_ack import ack_transport
-from chatbot.features.chat.escalation_contacts import scan_contacts
+from chatbot.features.chat.escalation_contacts import read_agents, scan_contacts, staff_contacts
 from chatbot.features.chat.escalation_content import build_content
 from chatbot.features.chat.escalation_context import derive_context
 from chatbot.features.chat.escalation_round_lock import round_lock
@@ -589,6 +589,14 @@ def build_escalation_router(
 
     async def _scan_contacts() -> tuple[dict[str, list[dict[str, str]]], bool]:
         contacts, degraded = await scan_contacts(pic_store, dealer_store)
+        if settings.team_reply_enabled:
+            # A staff recipient who replies all is linked like a dealer.
+            seen = {c["email"] for c in contacts}
+            contacts += [
+                row
+                for row in staff_contacts(await read_agents(chatwoot_request))
+                if row["email"] not in seen and not seen.add(row["email"])
+            ]
         return {"contacts": contacts}, degraded
 
     @router.post("/escalation/acknowledge", dependencies=[Depends(auth)])

@@ -170,3 +170,45 @@ def test_the_role_name_travels_with_the_address() -> None:
 
     by_email = {c["email"]: c for c in res.json()["contacts"]}
     assert "principal" in by_email["dp@pj.my"]["name"].lower()
+
+
+def test_contacts_include_staff_only_with_team_reply() -> None:
+    async def _cw(method: str, path: str, payload: Any = None, **_: Any) -> Any:
+        return [
+            {"id": 1, "name": "Yuda", "email": "Yuda@Proton.example"},
+            {"id": 2, "name": "Dup", "email": "pic@test"},
+        ]
+
+    def _contacts(**kw: Any) -> list[dict[str, str]]:
+        app = FastAPI()
+        app.include_router(
+            build_escalation_router(
+                notifier=None,  # type: ignore[arg-type]
+                chatwoot_request=_cw,
+                settings=_settings(**kw),
+                pic_store=_PicStore(),  # type: ignore[arg-type]
+                dealer_store=_DealerStore(),  # type: ignore[arg-type]
+            )
+        )
+        res = TestClient(app).get("/escalation/contacts", headers={"x-api-key": "secret"})
+        return res.json()["contacts"]
+
+    off = _contacts()
+    assert all(c["kind"] != "staff" for c in off)
+    on = _contacts(team_reply_enabled=True)
+    staff = [c for c in on if c["kind"] == "staff"]
+    assert staff == [{"email": "yuda@proton.example", "name": "Yuda", "kind": "staff"}]
+    # An address that is already a PIC keeps its first kind.
+    assert [c["kind"] for c in on if c["email"] == "pic@test"] == ["pic"]
+    assert [c for c in on if c["kind"] != "staff"] == off
+
+
+def test_team_reply_forward_setting_default_off_and_documented() -> None:
+    from pathlib import Path
+
+    assert _settings().team_reply_forward_enabled is False
+    here = Path(__file__).resolve()
+    root = next(p for p in here.parents if (p / "deploy" / "tenants" / "example.env").exists())
+    assert "TEAM_REPLY_FORWARD_ENABLED=false" in (
+        root / "deploy" / "tenants" / "example.env"
+    ).read_text()

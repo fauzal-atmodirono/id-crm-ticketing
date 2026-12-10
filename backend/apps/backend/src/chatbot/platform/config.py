@@ -1805,6 +1805,10 @@ class Settings(BaseSettings):
     # CASE_NOTE_MARKER: "first_line" (marker line in the note) or
     # "content_attributes" (kind carried in content_attributes).
     case_note_marker: str = "first_line"
+    # TEAM_REPLY_FORWARD_ENABLED: a dealer reply that left people out is
+    # forwarded to them by the backend. Read by the backend AND the agent;
+    # inert without TEAM_REPLY_ENABLED.
+    team_reply_forward_enabled: bool = False
 
     # Settings configurations
     model_config = SettingsConfigDict(

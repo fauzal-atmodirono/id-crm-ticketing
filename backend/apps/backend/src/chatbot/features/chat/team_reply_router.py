@@ -42,6 +42,19 @@ answers every ``/messages`` path with an empty page, so opening a conversation
 costs no message reads. The subject's customer name goes through the caller's
 ``PiiPolicy`` like the Escalate dialog's customer block.
 
+POST /escalation/forward-reply/{id} -- who calls it and why it lives here.
+The agent service calls it (service-to-service, ``x-api-key``; deliberately NOT
+on the public Caddy vhost) when a dealer, PIC or staff reply arrives. The
+backend, not the agent, decides who was left out: the agent only sees the reply
+and cannot know who the original email went to, and a reply's own To/Cc is
+sender-controlled, so only the marked notes (``reply_group``) and the allowed
+set decide. Under the round lock, in a shielded task: read the conversation ->
+the case Reply-To -> the marked notes (up to 5 message reads) -> the sender's
+group -> the allowed set -> ``missing_recipients`` -> ``render_forward`` and
+send -> one UNMARKED private note. The note is unmarked on purpose: the case
+history and later ``reply_group`` lookups must ignore it. It 404s unless both
+TEAM_REPLY_ENABLED and TEAM_REPLY_FORWARD_ENABLED are on.
+
 Chatwoot calls: GET = conversation 1, agents 1, plus the inbox (Twilio only)
 and the contact (no vehicle on the conversation) from ``build_content``.
 POST = conversation 1, agents 1, messages 1-10 (``build_content`` and
@@ -65,18 +78,27 @@ from chatbot.features.authz.data_scope import (
 )
 from chatbot.features.authz.deps import require_permission_with_identity
 from chatbot.features.chat.case_history import build_history
-from chatbot.features.chat.case_notes import build_note, marker_mode, post_note
+from chatbot.features.chat.case_notes import (
+    MarkedNote,
+    build_note,
+    marker_mode,
+    post_note,
+    read_note,
+)
 from chatbot.features.chat.crm_links import case_reply_to, crm_case_link
 from chatbot.features.chat.escalate_dialog_router import _attrs, _one_page_reader
 from chatbot.features.chat.escalation_contacts import agent_display_name, read_agents
-from chatbot.features.chat.escalation_content import build_content
-from chatbot.features.chat.escalation_email import render_team_reply
+from chatbot.features.chat.escalation_content import build_content, collect_messages
+from chatbot.features.chat.escalation_email import render_forward, render_team_reply
+from chatbot.features.chat.escalation_router import _require_api_key
 from chatbot.features.chat.escalation_round_lock import round_lock
 from chatbot.features.chat.escalation_targets import join_names, notified_targets, target_name
 from chatbot.features.chat.team_reply_recipients import (
     Recipient,
     allowed_recipients,
+    missing_recipients,
     own_addresses,
+    reply_group,
     suggested_recipients,
 )
 from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
@@ -99,6 +121,26 @@ class TeamReplyIn(BaseModel):
     cc: list[str] = Field(default_factory=list, max_length=20)
     message: str = Field(min_length=1, max_length=5000)
     include_history: bool = True
+
+
+class ForwardReplyIn(BaseModel):
+    message_id: int
+    sender: str
+    to: list[str] = Field(default_factory=list, max_length=50)
+    cc: list[str] = Field(default_factory=list, max_length=50)
+    subject: str = Field(default="", max_length=500)
+    text: str = Field(min_length=1, max_length=20000)
+
+
+def _marked_notes(messages: list[dict[str, Any]]) -> list[MarkedNote]:
+    """The marked private notes, newest first."""
+
+    def _order(msg: dict[str, Any]) -> tuple[int, int]:
+        mid = msg.get("id")
+        return (int(msg.get("created_at") or 0), mid if isinstance(mid, int) else 0)
+
+    ordered = sorted(messages, key=_order, reverse=True)
+    return [n for n in (read_note(m) for m in ordered) if n is not None]
 
 
 def _empty_messages(request: _CWRequest) -> _CWRequest:
@@ -342,5 +384,86 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
             )
             _log.info("team_reply_sent", conv_id=conv_id, recipients=len(to) + len(cc))
             return {"sent": True, "to": to, "cc": cc}
+
+    async def _check_forward_enabled() -> None:
+        if not (settings.team_reply_enabled and settings.team_reply_forward_enabled):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Reply forwarding is disabled (TEAM_REPLY_FORWARD_ENABLED=false)",
+            )
+
+    @router.post(
+        "/escalation/forward-reply/{conversation_id}",
+        dependencies=[Depends(_check_forward_enabled), Depends(_require_api_key(settings))],
+    )
+    async def forward_reply(
+        body: ForwardReplyIn, conversation_id: int = Path(gt=0)
+    ) -> dict[str, Any]:
+        task = asyncio.ensure_future(_locked_forward(str(conversation_id), body))
+        return await asyncio.shield(task)
+
+    async def _locked_forward(conv_id: str, body: ForwardReplyIn) -> dict[str, Any]:
+        async with round_lock(conv_id):
+            conv = await _read_conversation(conv_id)
+            if conv is None:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="The conversation could not be read from Chatwoot",
+                )
+            reply_to = case_reply_to(settings, conv_id)
+            if not reply_to:
+                return {"forwarded": [], "reason": "no reply address"}
+            sender = body.sender.strip().lower()
+            notes = _marked_notes(await collect_messages(chatwoot_request, conv_id))
+            group = reply_group(notes, sender)
+            if group is None:
+                return {"forwarded": [], "reason": "sender is in no recipient group"}
+            customer = _customer_email(conv)
+            agents = await read_agents(chatwoot_request)
+            allowed = await _allowed(conv_id, conv, agents)
+            missing = missing_recipients(
+                group,
+                to=body.to,
+                cc=body.cc,
+                sender=sender,
+                excluded={a for a in (customer, *own_addresses(settings, conv_id)) if a},
+                allowed=allowed,
+            )
+            if not missing:
+                return {"forwarded": [], "reason": "everyone was included"}
+            email = render_forward(
+                conv_id=conv_id,
+                reply_subject=body.subject,
+                sender=sender,
+                to=body.to,
+                cc=body.cc,
+                text=body.text,
+            )
+            accepted = await asyncio.to_thread(
+                email_sender.send,
+                to=missing,
+                cc=[],
+                subject=email.subject,
+                body=email.text,
+                attachments=[],
+                reply_to=reply_to,
+                html=email.html,
+            )
+            names = ", ".join(missing)
+            note = (
+                f"Forwarded the reply from {sender} to {names} because it did not include them."
+                if accepted is True
+                else f"Could not forward the reply from {sender} to {names}; "
+                "please forward it by hand."
+            )
+            await post_note(
+                chatwoot_request,
+                conv_id,
+                {"content": note, "message_type": "outgoing", "private": True},
+            )
+            _log.info(
+                "team_reply_forwarded", conv_id=conv_id, count=len(missing), sent=accepted is True
+            )
+            return {"forwarded": missing, "sent": accepted is True}
 
     return router

@@ -10,12 +10,14 @@ as a new case). Store failures give fewer recipients, never an exception.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parseaddr
 from typing import Any, Literal
 
 import structlog
 
+from chatbot.features.chat.case_notes import MarkedNote
 from chatbot.features.chat.crm_links import case_reply_to
 from chatbot.features.chat.escalation_contacts import scan_contacts, staff_contacts
 
@@ -100,3 +102,40 @@ async def suggested_recipients(
         except Exception as exc:
             _log.warning("team_reply_suggest_failed", kind=kind, error=type(exc).__name__)
     return list(to.values()), [r for k, r in cc.items() if k not in to]
+
+
+def reply_group(notes: Sequence[MarkedNote], sender: str) -> tuple[str, ...] | None:
+    """The group a reply's sender was part of: ``notes`` newest first, the first
+    group of a ``team_message``/``escalation_sent`` note that contains ``sender``.
+
+    Only marked notes count: they record who an email REALLY went to. The
+    reply's own To/Cc is never trusted (the sender controls it)."""
+    who = (sender or "").strip().lower()
+    for note in notes:
+        if note.kind not in ("team_message", "escalation_sent"):
+            continue
+        for group in note.groups:
+            if who in group:
+                return group
+    return None
+
+
+def missing_recipients(
+    group: Sequence[str],
+    *,
+    to: Sequence[str],
+    cc: Sequence[str],
+    sender: str,
+    excluded: set[str],
+    allowed: Mapping[str, Recipient],
+) -> list[str]:
+    """``group`` minus the reply's own To/Cc, the sender and ``excluded`` (the
+    customer and our own addresses), kept only when still an allowed contact,
+    in group order, lowercased."""
+    skip = {a.strip().lower() for a in [*to, *cc, sender]} | {a.strip().lower() for a in excluded}
+    out: dict[str, None] = {}
+    for raw in group:
+        address = raw.strip().lower()
+        if address and address not in skip and address in allowed:
+            out.setdefault(address, None)
+    return list(out)

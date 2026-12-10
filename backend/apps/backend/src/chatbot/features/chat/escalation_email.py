@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import re
 from html import escape
 from typing import Literal
 
@@ -352,3 +353,43 @@ def render_team_reply(
         text=_team_text(*args),
         html=_team_html(*args),
     )
+
+
+# --- forwarding a reply to the people it left out ---------------------------
+
+FORWARD_BANNER = "Forwarded by Proton CRM because the reply did not include you. Please reply all."
+_CASE_TAG = re.compile(r"\[CASE-[^\]]*\]")
+
+
+def render_forward(
+    *,
+    conv_id: str,
+    reply_subject: str,
+    sender: str,
+    to: Sequence[str],
+    cc: Sequence[str],
+    text: str,
+) -> RenderedEmail:
+    """A dealer's reply, re-sent to the people it left out. Internal only.
+
+    The banner leads both parts so a forward that comes back (a reply-all to
+    it, an auto-responder) is recognised and never forwarded again."""
+    bare = " ".join(_CASE_TAG.sub(" ", reply_subject or "").split())
+    subject = " ".join(f"[CASE-{conv_id}] Fwd: {bare}".split())
+    head = [f"From: {' '.join(sender.split())}"]
+    head.append(f"To: {', '.join(to)}")
+    if cc:
+        head.append(f"Cc: {', '.join(cc)}")
+    plain = "\n".join([FORWARD_BANNER, "", *head, "", text]) + "\n"
+    lines = "".join(f'<div style="color:#52525b;font-size:13px">{_e(h)}</div>' for h in head)
+    body = (
+        f'<p style="margin:0;font-size:14px;font-weight:600;color:#9a3412">{_e(FORWARD_BANNER)}</p>'
+        f'<div style="margin-top:12px">{lines}</div>'
+        '<p style="margin:14px 0 0;font-size:15px;color:#18181b;white-space:pre-wrap">'
+        f"{_e(text)}</p>"
+    )
+    html = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"></head>'
+        f'<body style="margin:0;padding:24px;background:#ffffff;{_FONT}">{body}</body></html>'
+    )
+    return RenderedEmail(subject=subject, text=plain, html=html)

@@ -194,3 +194,40 @@ async def test_read_agents_and_helpers() -> None:
     ]
     assert agent_display_name(AGENTS, 2) == "Ahmad Agent"
     assert agent_display_name(AGENTS, 99) is None
+
+
+# --- reply_group / missing_recipients (forward a reply to the people it left out) ---
+
+
+def _note(kind: str, *groups: tuple[str, ...]) -> Any:
+    from chatbot.features.chat.case_notes import MarkedNote
+
+    return MarkedNote(kind=kind, sender="Yuda", groups=groups, body="x")  # type: ignore[arg-type]
+
+
+def test_reply_group_is_the_newest_group_holding_the_sender() -> None:
+    from chatbot.features.chat.team_reply_recipients import reply_group
+
+    newest = _note("team_message", ("a@x.test", "b@x.test"))
+    older = _note("escalation_sent", ("b@x.test", "c@x.test"))
+    assert reply_group([newest, older], "b@x.test") == ("a@x.test", "b@x.test")
+    assert reply_group([newest, older], "c@x.test") == ("b@x.test", "c@x.test")
+    assert reply_group([newest, older], "nobody@x.test") is None
+    assert reply_group([_note("dealer_reply", ("a@x.test",))], "a@x.test") is None
+
+
+def test_missing_recipients_subtracts_the_reply_the_sender_and_the_excluded() -> None:
+    from chatbot.features.chat.team_reply_recipients import Recipient, missing_recipients
+
+    allowed = {
+        a: Recipient(a, a, "staff") for a in ("b@x.test", "c@x.test", "d@x.test", "e@x.test")
+    }
+    out = missing_recipients(
+        ("a@x.test", "B@x.test", "c@x.test", "d@x.test", "e@x.test", "z@x.test"),
+        to=["b@x.test"],
+        cc=[],
+        sender="A@x.test",
+        excluded={"d@x.test"},
+        allowed=allowed,
+    )
+    assert out == ["c@x.test", "e@x.test"]

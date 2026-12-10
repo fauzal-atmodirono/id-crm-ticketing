@@ -713,8 +713,10 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
                 dealer_store=dealer_store,
                 audit=audit_log,
                 contacts_cache=escalation_contacts_cache,
-                # Used only with handoff_note_enabled (one-click dealer
-                # escalation from caller_dealer); merge-safe writers.
+                # Merge-safe writers. Used with handoff_note_enabled (one-click
+                # dealer escalation from caller_dealer); merge_attributes also
+                # records the label path's notified targets with
+                # escalate_dialog_enabled.
                 merge_attributes=chatwoot_client._merge_custom_attributes,
                 add_label=chatwoot_client.add_ticket_tag,
             )

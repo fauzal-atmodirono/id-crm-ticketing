@@ -598,6 +598,8 @@ class ProtonConfigClient:
         actor_name: str | None = None,
         actor_user_id: int | None = None,
         sla_status: str | None = None,
+        departments: list[str] | None = None,
+        dealers: list[str] | None = None,
     ) -> bool:
         """Ask the backend to send the EM-7 two-thread email escalation for a
         natively-escalated Email-channel conversation (POST
@@ -615,13 +617,22 @@ class ProtonConfigClient:
         optional and omitted from the request when unknown, so an older backend
         (or a caller that does not know) is unaffected; the backend derives
         them itself when absent.
+
+        ``departments`` / ``dealers`` (Task 8) are EVERY department and
+        dealer label on the conversation (``department`` / ``dealer`` carry
+        only the first of each). With ESCALATE_DIALOG_ENABLED the backend
+        emails only the ones its ``escalation_notified_targets`` record does
+        not hold yet; with it off the backend ignores them. Omitted from the
+        request when None, so a caller that passes none sends today's body.
         """
-        audit_fields = {
+        optional_fields = {
             k: v
             for k, v in (
                 ("actor_name", actor_name),
                 ("actor_user_id", actor_user_id),
                 ("sla_status", sla_status),
+                ("departments", departments),
+                ("dealers", dealers),
             )
             if v is not None
         }
@@ -629,7 +640,7 @@ class ProtonConfigClient:
             response = await self._client.post(
                 "/escalation/notify",
                 json={
-                    **audit_fields,
+                    **optional_fields,
                     "conversation_id": str(conversation_id),
                     "title": title,
                     "body": body,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -7,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from chatbot.features.chat.escalation_router import build_escalation_router
+from chatbot.features.chat.escalation_targets import keys_for
 from chatbot.platform.config import Settings
 
 
@@ -327,3 +329,269 @@ def test_concurrent_contacts_misses_share_one_scan() -> None:
 
     assert asyncio.run(_run()) == [1] * 5
     assert calls == 1
+
+
+# --- Task 8: a dept_/dealer_ label added later emails only that person ---------
+#
+# The agent service sends every current department and dealer label as lists.
+# With ESCALATE_DIALOG_ENABLED on, /escalation/notify then runs a round like
+# the Escalate dialog: only targets missing from escalation_notified_targets
+# are emailed, and only the ones that really went are recorded. Flag off, or
+# no lists: today's single-department/dealer path, unchanged.
+
+_AT = "2026-12-10T01:12:00+00:00"
+_TARGETS = "escalation_notified_targets"
+_STAMP = "escalation_notified_at"
+_ACK = "escalation_customer_ack_at"
+
+
+class _ListCw:
+    """Stateful Chatwoot: a merge really changes the conversation, so a
+    second round sees what the first recorded."""
+
+    def __init__(self, attrs: dict[str, Any] | None = None, *, readable: bool = True) -> None:
+        self.conv: dict[str, Any] = {
+            "id": 9,
+            "meta": {"sender": {"name": "Ahmad", "email": "ahmad@customer.example"}},
+            "custom_attributes": dict(attrs or {}),
+            "labels": ["escalate", "dept_aftersales", "dealer_petaling_jaya"],
+        }
+        self.readable = readable
+        self.merges: list[dict[str, Any]] = []
+        self.labels: list[str] = []
+
+    async def request(self, method: str, path: str, payload: Any = None, **_: Any) -> Any:
+        if method != "GET":
+            return {}
+        if path == "/conversations/9":
+            return copy.deepcopy(self.conv) if self.readable else None
+        if path.startswith("/conversations/9/messages"):
+            return {"payload": []}
+        return None
+
+    async def merge(self, conv_id: str, attrs: dict[str, Any]) -> None:
+        self.merges.append(copy.deepcopy(attrs))
+        self.conv["custom_attributes"].update(copy.deepcopy(attrs))
+
+    async def add_label(self, conv_id: str, label: str) -> None:
+        self.labels.append(label)
+
+
+class _ListNotifier:
+    def __init__(self, fail: set[str] | None = None) -> None:
+        self.fail = fail or set()
+        self.target_calls: list[dict[str, Any]] = []
+        self.legacy_calls: list[dict[str, Any]] = []
+
+    async def notify_targets(self, **kwargs: Any) -> dict[str, bool]:
+        self.target_calls.append(kwargs)
+        keys = keys_for(kwargs["departments"], kwargs["dealers"])
+        return {k: k not in self.fail for k in keys}
+
+    async def notify_escalation(self, **kwargs: Any) -> None:
+        self.legacy_calls.append(kwargs)
+
+
+def _list_client(cw: _ListCw, notifier: _ListNotifier, *, on: bool = True) -> TestClient:
+    app = FastAPI()
+    app.include_router(
+        build_escalation_router(
+            notifier,  # type: ignore[arg-type]
+            cw.request,
+            _settings(escalate_dialog_enabled=on),
+            merge_attributes=cw.merge,
+            add_label=cw.add_label,
+        )
+    )
+    return TestClient(app)
+
+
+def _notify_lists(client: TestClient, **over: Any):
+    body: dict[str, Any] = {
+        "conversation_id": "9",
+        "title": "My dashboard light is on",
+        "body": "Ahmad: My dashboard light is on",
+        "department": "aftersales",
+        "dealer": "petaling_jaya",
+        "channel_type": "Channel::Email",
+        "customer_subject": "Update on your case (#9)",
+        "departments": ["aftersales"],
+        "dealers": ["petaling_jaya"],
+    }
+    body.update(over)
+    return client.post("/escalation/notify", headers=_H, json=body)
+
+
+def test_notify_with_lists_sends_only_new_targets() -> None:
+    cw = _ListCw({_TARGETS: {"dept:aftersales": _AT}, _STAMP: _AT})
+    notifier = _ListNotifier()
+
+    resp = _notify_lists(_list_client(cw, notifier))
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+    assert notifier.legacy_calls == []
+    [call] = notifier.target_calls
+    assert call["departments"] == []
+    assert call["dealers"] == ["petaling_jaya"]
+    # Not a first escalation: the customer was told the first time.
+    assert call["ack_transport"] is None
+    assert call["content"].conv_id == "9"
+    [write] = cw.merges
+    assert set(write) == {_TARGETS}
+    assert write[_TARGETS]["dept:aftersales"] == _AT
+    assert set(write[_TARGETS]) == {"dept:aftersales", "dealer:petaling_jaya"}
+    # The labels triggered this call; the label path never adds any.
+    assert cw.labels == []
+
+
+def test_notify_with_lists_ignored_when_flag_off() -> None:
+    cw = _ListCw({_TARGETS: {"dept:aftersales": _AT}, _STAMP: _AT})
+    notifier = _ListNotifier()
+
+    resp = _notify_lists(_list_client(cw, notifier, on=False))
+
+    assert resp.status_code == 200
+    assert notifier.target_calls == []
+    [call] = notifier.legacy_calls
+    assert call["department"] == "aftersales"
+    assert call["dealer"] == "petaling_jaya"
+    assert cw.merges == []
+
+
+def test_notify_without_lists_unchanged() -> None:
+    cw = _ListCw()
+    notifier = _ListNotifier()
+    client = _list_client(cw, notifier)
+
+    body = {"conversation_id": "9", "title": "t", "body": "b", "department": "aftersales"}
+    resp = client.post("/escalation/notify", headers=_H, json=body)
+
+    assert resp.status_code == 200
+    assert notifier.target_calls == []
+    [call] = notifier.legacy_calls
+    assert call["department"] == "aftersales"
+    assert call["ack_transport"] == "email"
+    assert cw.merges == []
+
+
+def test_notify_with_empty_lists_takes_todays_path() -> None:
+    """`escalate` alone: no department or dealer label. Today's path still
+    acknowledges the customer (and, with HANDOFF_NOTE_ENABLED, fills the
+    dealer the customer confirmed), so empty lists must not become an empty
+    round that tells nobody."""
+    cw = _ListCw()
+    notifier = _ListNotifier()
+
+    resp = _notify_lists(
+        _list_client(cw, notifier), department=None, dealer=None, departments=[], dealers=[]
+    )
+
+    assert resp.status_code == 200
+    assert notifier.target_calls == []
+    assert len(notifier.legacy_calls) == 1
+
+
+def test_notify_with_lists_first_escalation_acks_and_records_in_one_write() -> None:
+    cw = _ListCw()
+    notifier = _ListNotifier()
+
+    _notify_lists(_list_client(cw, notifier))
+
+    [call] = notifier.target_calls
+    assert call["departments"] == ["aftersales"]
+    assert call["dealers"] == ["petaling_jaya"]
+    assert call["ack_transport"] == "email"
+    assert call["customer_subject"] == "Update on your case (#9)"
+    [write] = cw.merges
+    assert set(write) == {_TARGETS, _STAMP, _ACK}
+    assert set(write[_TARGETS]) == {"dept:aftersales", "dealer:petaling_jaya"}
+
+
+def test_notify_with_lists_does_not_acknowledge_the_customer_twice() -> None:
+    """R20: a round that acknowledged the customer but reached nobody (every
+    leg failed) leaves only the ack stamp. The retry is still a first
+    escalation for the targets, never for the customer."""
+    cw = _ListCw({_ACK: _AT})
+    notifier = _ListNotifier()
+
+    _notify_lists(_list_client(cw, notifier))
+
+    [call] = notifier.target_calls
+    assert call["ack_transport"] is None
+    [write] = cw.merges
+    assert set(write) == {_TARGETS, _STAMP}
+
+
+def test_notify_with_lists_does_not_record_a_failed_leg() -> None:
+    cw = _ListCw({_TARGETS: {"dept:aftersales": _AT}, _STAMP: _AT})
+    notifier = _ListNotifier(fail={"dealer:shah_alam"})
+
+    _notify_lists(_list_client(cw, notifier), dealers=["petaling_jaya", "shah_alam"])
+
+    [write] = cw.merges
+    assert set(write[_TARGETS]) == {"dept:aftersales", "dealer:petaling_jaya"}
+
+
+def test_notify_with_lists_every_leg_failed_records_only_the_ack() -> None:
+    cw = _ListCw()
+    notifier = _ListNotifier(fail={"dept:aftersales", "dealer:petaling_jaya"})
+
+    _notify_lists(_list_client(cw, notifier))
+
+    [write] = cw.merges
+    assert set(write) == {_ACK}
+
+
+def test_notify_with_lists_nothing_new_sends_and_writes_nothing() -> None:
+    cw = _ListCw({_TARGETS: {"dept:aftersales": _AT, "dealer:petaling_jaya": _AT}, _STAMP: _AT})
+    notifier = _ListNotifier()
+
+    resp = _notify_lists(_list_client(cw, notifier))
+
+    assert resp.status_code == 200
+    assert notifier.target_calls == []
+    assert notifier.legacy_calls == []
+    assert cw.merges == []
+
+
+def test_notify_with_lists_unreadable_conversation_sends_nothing() -> None:
+    """Without the conversation nobody knows who was already told. A 502 (not
+    a 200) keeps the agent from stamping, so the next event retries."""
+    cw = _ListCw(readable=False)
+    notifier = _ListNotifier()
+
+    resp = _notify_lists(_list_client(cw, notifier))
+
+    assert resp.status_code == 502
+    assert notifier.target_calls == []
+    assert notifier.legacy_calls == []
+    assert cw.merges == []
+
+
+def test_notify_with_lists_phone_call_is_not_acknowledged_in_writing() -> None:
+    cw = _ListCw({"external_id": "phone-CA1"})
+    notifier = _ListNotifier()
+
+    _notify_lists(_list_client(cw, notifier), channel_type="Channel::Api")
+
+    [call] = notifier.target_calls
+    assert call["ack_transport"] == "none"
+    [write] = cw.merges
+    assert _ACK not in write
+
+
+def test_notify_idempotency_key_includes_the_lists() -> None:
+    """Same title and body, a dealer label added: a different request, so it
+    must not be suppressed as a timeout retry of the first one."""
+    cw = _ListCw()
+    notifier = _ListNotifier()
+    client = _list_client(cw, notifier)
+
+    _notify_lists(client, dealers=[])
+    _notify_lists(client, dealers=[])  # identical retry: suppressed
+    _notify_lists(client)  # dealer label added
+
+    assert len(notifier.target_calls) == 2
+    assert notifier.target_calls[1]["departments"] == []
+    assert notifier.target_calls[1]["dealers"] == ["petaling_jaya"]

@@ -615,3 +615,267 @@ async def test_a_message_without_a_source_id_simply_is_not_threaded(monkeypatch)
     sent = json.loads(notify_route.calls[0].request.content)
     assert sent["customer_in_reply_to"] is None
     get_proton_config_client.cache_clear()
+
+
+# --- Task 8: a dept_/dealer_ label added later emails only that person ------
+#
+# The Escalate dialog (and the backend's label path) record who was emailed in
+# `escalation_notified_targets`. With that record present the guard asks only
+# "is some department or dealer label missing from it?", and the call carries
+# every label so the backend can email just the missing ones.
+
+_TARGETS = "escalation_notified_targets"
+_STAMP = "escalation_notified_at"
+_ACK = "escalation_customer_ack_at"
+_AT = "2026-12-10T01:12:00+00:00"
+
+
+def _attr_writes():
+    return [
+        json.loads(c.request.content)["custom_attributes"]
+        for c in respx.calls
+        if c.request.method == "POST"
+        and c.request.url.path.endswith("/conversations/9/custom_attributes")
+    ]
+
+
+def _labels_change(previous, current):
+    """Chatwoot's `changed_attributes` entry for a label edit (webhook_listener
+    maps `previous_changes[:label_list]` to previous/current values)."""
+    return [{"label_list": {"previous_value": previous, "current_value": current}}]
+
+
+@respx.mock
+async def test_new_dealer_label_after_escalation_calls_backend_with_lists(monkeypatch):
+    attrs = {_TARGETS: {"dept:apps": _AT}, _STAMP: _AT}
+    state = _stateful_email_conversation(monkeypatch, attrs=attrs)
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["escalate", "dept_apps", "dealer_kl_pj"],
+            "custom_attributes": dict(attrs),
+        }
+    )
+
+    assert notify_route.call_count == 1
+    sent = json.loads(notify_route.calls[0].request.content)
+    assert sent["departments"] == ["apps"]
+    assert sent["dealers"] == ["kl_pj"]
+    # The single fields stay as today, for a backend with the flag off.
+    assert sent["department"] == "apps"
+    assert sent["dealer"] == "kl_pj"
+    # The escalation's original stamp is kept, and nothing else is written:
+    # the backend recorded the new target itself.
+    assert _attr_writes() == []
+    assert state["custom_attributes"][_STAMP] == _AT
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_label_echo_after_dialog_sends_nothing(monkeypatch):
+    """The dialog writes the record, then adds the labels. Each label's
+    `conversation_updated` finds every label already in the record."""
+    attrs = {_TARGETS: {"dept:apps": _AT, "dealer:kl_pj": _AT}, _STAMP: _AT}
+    _stateful_email_conversation(monkeypatch, attrs=attrs)
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["escalate", "dept_apps", "dealer_kl_pj"],
+            "custom_attributes": dict(attrs),
+        }
+    )
+
+    assert not notify_route.called
+    assert _attr_writes() == []
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_legacy_stamp_without_targets_still_skips(monkeypatch):
+    """An escalation from before the record existed: the stamp alone says
+    "already escalated", so a new label sends nothing, exactly as today."""
+    _stateful_email_conversation(monkeypatch, attrs={_STAMP: _AT})
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+
+    await sync.maybe_escalate(
+        {"id": 9, "labels": ["escalate", "dept_apps", "dealer_kl_pj"]}
+    )
+
+    assert not notify_route.called
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_first_escalation_sends_every_label_as_lists(monkeypatch):
+    state = _stateful_email_conversation(monkeypatch)
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["escalate", "dept_apps", "dealer_kl_pj", "dealer_shah_alam"],
+        }
+    )
+
+    sent = json.loads(notify_route.calls[0].request.content)
+    assert sent["departments"] == ["apps"]
+    assert sent["dealers"] == ["kl_pj", "shah_alam"]
+    assert sent["department"] == "apps"
+    assert sent["dealer"] == "kl_pj"
+    assert state["custom_attributes"].get(_STAMP)
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_bare_escalate_on_a_recorded_case_sends_nothing(monkeypatch):
+    """`escalate` re-added with no department or dealer label: nobody is
+    missing from the record, so nobody is emailed (and the customer is not
+    acknowledged again)."""
+    _stateful_email_conversation(monkeypatch, attrs={_TARGETS: {"dept:apps": _AT}})
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+
+    await sync.maybe_escalate({"id": 9, "labels": ["escalate"]})
+
+    assert not notify_route.called
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_recorded_case_without_a_stamp_is_stamped_after_a_new_label(monkeypatch):
+    state = _stateful_email_conversation(monkeypatch, attrs={_TARGETS: {"dept:apps": _AT}})
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+
+    await sync.maybe_escalate({"id": 9, "labels": ["escalate", "dept_apps", "dealer_kl_pj"]})
+
+    assert notify_route.call_count == 1
+    assert state["custom_attributes"].get(_STAMP)
+    assert state["custom_attributes"][_TARGETS] == {"dept:apps": _AT}
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_rearm_clears_targets_and_ack_with_the_stamp(monkeypatch):
+    """R24: removing `escalate` makes the next escalation a fresh one, so the
+    record and the acknowledgement go with the stamp, in one write."""
+    attrs = {_TARGETS: {"dept:apps": _AT}, _STAMP: _AT, _ACK: _AT, "case_category": "Sales"}
+    state = _stateful_email_conversation(monkeypatch, attrs=attrs)
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["dept_apps"],
+            "custom_attributes": dict(attrs),
+            "changed_attributes": _labels_change(["escalate", "dept_apps"], ["dept_apps"]),
+        }
+    )
+
+    [write] = _attr_writes()
+    assert write[_STAMP] is None and write[_TARGETS] is None and write[_ACK] is None
+    assert state["custom_attributes"]["case_category"] == "Sales"
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_rearm_without_a_record_keeps_todays_rule(monkeypatch):
+    """No per-target record (every case with ESCALATE_DIALOG_ENABLED off):
+    any event without `escalate` clears the stamp, as today, and the write is
+    today's one key -- so a clear that failed earlier is retried here."""
+    _stateful_email_conversation(monkeypatch, attrs={_STAMP: _AT})
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["billing"],
+            "custom_attributes": {_STAMP: _AT},
+            "changed_attributes": [
+                {"status": {"previous_value": "open", "current_value": "pending"}}
+            ],
+        }
+    )
+
+    assert _attr_writes() == [{_STAMP: None}]
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_record_written_before_the_escalate_label_is_not_a_removal(monkeypatch):
+    """The dialog writes the record BEFORE it adds `escalate`, so that write's
+    own `conversation_updated` arrives with the stamp and no `escalate`. That
+    is not a de-escalation: clearing here would wipe the round just recorded
+    and let the `escalate` label's echo email everyone again."""
+    attrs = {_TARGETS: {"dept:apps": _AT}, _STAMP: _AT, _ACK: _AT}
+    _stateful_email_conversation(monkeypatch, attrs=attrs)
+
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": [],
+            "custom_attributes": dict(attrs),
+            "changed_attributes": [
+                {"custom_attributes": {"previous_value": {}, "current_value": dict(attrs)}}
+            ],
+        }
+    )
+    await sync.maybe_escalate(
+        {
+            "id": 9,
+            "labels": ["dept_apps"],
+            "custom_attributes": dict(attrs),
+            "changed_attributes": _labels_change([], ["dept_apps"]),
+        }
+    )
+
+    assert _attr_writes() == []
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_dialog_first_round_echoes_email_nobody(monkeypatch):
+    """End to end over the dialog's writes on a fresh case: record, then
+    dept_ and dealer_ labels, then `escalate`. Four echoes, no email, and the
+    record survives."""
+    attrs = {_TARGETS: {"dept:apps": _AT, "dealer:kl_pj": _AT}, _STAMP: _AT, _ACK: _AT}
+    state = _stateful_email_conversation(monkeypatch, attrs=attrs)
+    notify_route = respx.post(f"{PROTON}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+
+    record_written = [{"custom_attributes": {"previous_value": {}, "current_value": attrs}}]
+    dept = ["dept_apps"]
+    both = ["dept_apps", "dealer_kl_pj"]
+    final = [*both, "escalate"]
+    for labels, changed in (
+        ([], record_written),
+        (dept, _labels_change([], dept)),
+        (both, _labels_change(dept, both)),
+        (final, _labels_change(both, final)),
+    ):
+        await sync.maybe_escalate(
+            {
+                "id": 9,
+                "labels": labels,
+                "custom_attributes": dict(state["custom_attributes"]),
+                "changed_attributes": changed,
+            }
+        )
+
+    assert not notify_route.called
+    assert _attr_writes() == []
+    assert state["custom_attributes"] == attrs
+    get_proton_config_client.cache_clear()

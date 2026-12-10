@@ -11,9 +11,12 @@ from __future__ import annotations
 import asyncio
 
 import httpx
+from fastapi import FastAPI
 
 from chatbot.features.chat import escalation_round_lock as mod
 from chatbot.features.chat.escalation_round_lock import round_lock, rounds_in_flight
+from chatbot.features.chat.escalation_router import build_escalation_router
+from chatbot.features.chat.escalation_targets import keys_for
 from chatbot.features.chat.test_escalate_dialog_router import (
     _AUTH,
     _URL,
@@ -21,6 +24,7 @@ from chatbot.features.chat.test_escalate_dialog_router import (
     FakeNotifier,
     _app,
     _conv,
+    _settings,
 )
 
 
@@ -93,3 +97,80 @@ async def test_dialog_round_waits_for_a_round_held_elsewhere() -> None:
     assert response.status_code == 200
     assert len(notifier.calls) == 1
     assert rounds_in_flight() == 0
+
+
+# --- the label path (/escalation/notify with lists) takes the same lock -------
+
+_KEY = {"x-api-key": "test-key-123"}
+_LABEL_BODY = {
+    "conversation_id": "335",
+    "title": "My dashboard light is on",
+    "body": "Ahmad: My dashboard light is on",
+    "channel_type": "Channel::Whatsapp",
+    "departments": ["aftersales"],
+    "dealers": ["petaling_jaya"],
+}
+
+
+def _label_app(cw: FakeChatwoot, notifier: FakeNotifier) -> FastAPI:
+    app = FastAPI()
+    app.include_router(
+        build_escalation_router(
+            notifier,  # type: ignore[arg-type]
+            cw.request,
+            _settings(proton_backend_key="test-key-123"),
+            merge_attributes=cw.merge,
+            add_label=cw.add_label,
+        )
+    )
+    return app
+
+
+async def test_label_round_waits_for_a_round_held_elsewhere() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    transport = httpx.ASGITransport(app=_label_app(cw, notifier))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with round_lock("335"):
+            post = asyncio.ensure_future(
+                client.post("/escalation/notify", json=_LABEL_BODY, headers=_KEY)
+            )
+            await asyncio.sleep(0.2)
+            assert notifier.calls == []
+            assert not post.done()
+        response = await post
+
+    assert response.status_code == 200
+    assert len(notifier.calls) == 1
+    assert rounds_in_flight() == 0
+
+
+async def test_dialog_and_label_path_email_each_person_once() -> None:
+    """A dialog round and a hand-added label land together. The first round
+    to take the lock emails both targets and records them; the second reads
+    that record under the lock and emails nobody. The customer is
+    acknowledged once."""
+    cw = FakeChatwoot(_conv())
+    # The pause dwarfs the other request's path to its read, so without a
+    # shared lock it always reads "nobody notified" while the first sends.
+    notifier = FakeNotifier(pause=0.2)
+    dialog = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_app(cw, notifier)), base_url="http://test"
+    )
+    label = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_label_app(cw, notifier)), base_url="http://test"
+    )
+    async with dialog, label:
+        first, second = await asyncio.gather(
+            dialog.post(
+                _URL,
+                json={"departments": ["aftersales"], "dealers": ["petaling_jaya"]},
+                headers=_AUTH,
+            ),
+            label.post("/escalation/notify", json=_LABEL_BODY, headers=_KEY),
+        )
+
+    assert first.status_code == second.status_code == 200
+    sent = [k for call in notifier.calls for k in keys_for(call["departments"], call["dealers"])]
+    assert sorted(sent) == ["dealer:petaling_jaya", "dept:aftersales"]
+    assert len([c for c in notifier.calls if c["ack_transport"] is not None]) == 1

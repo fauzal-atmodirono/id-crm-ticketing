@@ -44,6 +44,16 @@ _WHITESPACE_RUN = re.compile(r"\s+")
 
 # Once-per-escalation guard for the EM-7 fan-out. See `maybe_escalate`.
 _NOTIFIED_ATTR = "escalation_notified_at"
+# Who has been sent the escalation email, per target: {"dept:aftersales":
+# "<when>", "dealer:petaling_jaya": "<when>"}. Written by the backend (the
+# Escalate dialog and the label path of /escalation/notify), read here so a
+# label added later calls the backend only for someone not yet told. Shape and
+# key rules: backend features/chat/escalation_targets.py.
+_TARGETS_ATTR = "escalation_notified_targets"
+# When the customer was acknowledged; also backend-written. Cleared with the
+# two above when `escalate` is removed (see `_rearm_escalation_guard`).
+_ACK_ATTR = "escalation_customer_ack_at"
+_ESCALATE_LABEL = "escalate"
 
 # Once-per-conversation intake stamp. See `maybe_stamp_business_hours`.
 _BUSINESS_HOURS_ATTR = "received_in_business_hours"
@@ -207,6 +217,33 @@ def _assignee_id(conversation: dict | None) -> int | None:
     return value if isinstance(value, int) else None
 
 
+def _label_target_keys(labels: list[str]) -> list[str]:
+    """`dept_aftersales` / `dealer_petaling_jaya` labels as the backend's
+    target keys (`dept:aftersales`, `dealer:petaling_jaya`), in label order,
+    each once. Same normalisation as escalation_targets.keys_for, so a key
+    read from the record compares equal to the one built from its label."""
+    keys: list[str] = []
+    for label in labels:
+        text = str(label).strip().lower()
+        for kind, pattern in (("dept", _DEPT_LABEL), ("dealer", _DEALER_LABEL)):
+            match = pattern.match(text)
+            slug = match.group(1).strip() if match else ""
+            if slug and f"{kind}:{slug}" not in keys:
+                keys.append(f"{kind}:{slug}")
+    return keys
+
+
+def _notified_target_keys(attrs: dict) -> set[str] | None:
+    """The keys in the conversation's `escalation_notified_targets` record,
+    or None when there is no record (absent, cleared to null, empty, or not
+    a mapping -- an operator can edit custom attributes by hand)."""
+    record = attrs.get(_TARGETS_ATTR)
+    if not isinstance(record, dict):
+        return None
+    keys = {str(k).strip().lower() for k in record if str(k).strip()}
+    return keys or None
+
+
 async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> None:
     """EM-7: ask the backend to send the escalation (customer ack + PIC/dealer
     forward) for a conversation an agent has labelled `escalate`.
@@ -253,14 +290,37 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
     if not settings.escalation_all_channels_enabled and channel_type != "Channel::Email":
         return
 
-    # Once-per-escalation guard. The stamp is read off the conversation we
-    # just fetched for the channel check -- no extra call and, importantly,
-    # no new failure mode: if that GET had failed we would already have
-    # returned above, so a "stamp read failure" can never be what suppresses
-    # a genuine first escalation. The guard is checked after the channel
-    # check so a conversation we are not escalating is never stamped.
+    # Once-per-escalation guard. The stamp and the per-target record are read
+    # off the conversation we just fetched for the channel check -- no extra
+    # call and, importantly, no new failure mode: if that GET had failed we
+    # would already have returned above, so a "stamp read failure" can never
+    # be what suppresses a genuine first escalation. The guard is checked
+    # after the channel check so a conversation we are not escalating is
+    # never stamped.
+    #
+    #   record present            -> call only if some dept_/dealer_ label
+    #                                is missing from it (the backend emails
+    #                                just those); the dialog's own label echo
+    #                                and a bare `escalate` therefore send
+    #                                nothing
+    #   no record, stamp present  -> skip: an escalation from before the
+    #                                record existed, exactly as today
+    #   neither                   -> today's first-escalation call
+    #
+    # The record is written only by the backend with ESCALATE_DIALOG_ENABLED
+    # on, so with that flag off this is today's stamp-only guard.
     existing = (conversation or {}).get("custom_attributes") or {}
-    if existing.get(_NOTIFIED_ATTR):
+    label_keys = _label_target_keys(labels)
+    notified = _notified_target_keys(existing)
+    if notified is not None:
+        if all(key in notified for key in label_keys):
+            logger.info(
+                "maybe_escalate: every department/dealer label on conversation %s "
+                "was already notified, skipping",
+                conversation_id,
+            )
+            return
+    elif existing.get(_NOTIFIED_ATTR):
         logger.info(
             "maybe_escalate: conversation %s already notified for this escalation, "
             "skipping",
@@ -340,6 +400,11 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
         # str(): the attribute is operator-editable and may hold a number;
         # the backend field is a string. Empty/absent -> None (not sent).
         sla_status=(str(existing["sla_status"]) if existing.get("sla_status") else None),
+        # Every department/dealer label, not just the first of each. With
+        # ESCALATE_DIALOG_ENABLED the backend emails only those missing from
+        # the record and records them; with it off it ignores these.
+        departments=[k.split(":", 1)[1] for k in label_keys if k.startswith("dept:")],
+        dealers=[k.split(":", 1)[1] for k in label_keys if k.startswith("dealer:")],
     )
     if not sent:
         # Deliberately notify-then-stamp, and only on a confirmed send.
@@ -360,6 +425,13 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
         # few hundred milliseconds.
         return
 
+    if existing.get(_NOTIFIED_ATTR):
+        # A later label on an already-escalated case: the stamp says when the
+        # escalation began and stays; the backend recorded the new target
+        # itself. Writing nothing also avoids a read-modify-write of the
+        # attributes racing an Escalate dialog round on the same case.
+        return
+
     try:
         await get_chatwoot_client().set_custom_attributes(
             conversation_id, {_NOTIFIED_ATTR: datetime.now(timezone.utc).isoformat()}
@@ -374,35 +446,99 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
         )
 
 
-async def _rearm_escalation_guard(conversation_id: int, payload: dict) -> None:
-    """Clear the once-per-escalation stamp once `escalate` is gone, so a
-    genuine later re-escalation of the same case notifies again.
+def _escalate_removed(payload: dict) -> bool:
+    """Whether THIS event took the `escalate` label off the conversation.
 
-    Reads the stamp straight off the webhook payload (Chatwoot's conversation
-    event data carries `custom_attributes`), so the overwhelmingly common
-    case -- an ordinary `conversation_updated` on a conversation that was
-    never escalated -- costs zero API calls. A payload that happens not to
-    carry `custom_attributes` simply doesn't re-arm: the guard then behaves
-    as a plain once-per-conversation one, which is the safe degradation.
+    Chatwoot reports what changed under `changed_attributes`: its webhook
+    listener maps the model's `previous_changes` to a list of single-key
+    dicts, and a label edit is the `label_list` entry with the label arrays
+    before and after. Every `conversation_updated` carries the list (the
+    model dispatches that event only for a non-empty change set), so "removed"
+    means `escalate` was in the previous labels. The caller has already seen
+    that it is not in the current ones.
+
+    A payload with no `changed_attributes` at all (never sent by Chatwoot for
+    this event; a hand-built or replayed one can lack it) keeps the old rule:
+    `escalate` absent counts as removed.
+    """
+    changes = payload.get("changed_attributes")
+    if not isinstance(changes, list):
+        return True
+    for change in changes:
+        labels = change.get("label_list") if isinstance(change, dict) else None
+        if not isinstance(labels, dict):
+            continue
+        previous = labels.get("previous_value")
+        if isinstance(previous, str):
+            previous = [part.strip() for part in previous.split(",")]
+        return isinstance(previous, list) and _ESCALATE_LABEL in previous
+    return False
+
+
+async def _rearm_escalation_guard(conversation_id: int, payload: dict) -> None:
+    """Clear the escalation record once `escalate` is gone, so a genuine
+    later re-escalation of the same case notifies again.
+
+    Two cases, told apart by the per-target record (`_TARGETS_ATTR`), which
+    only the backend writes and only with ESCALATE_DIALOG_ENABLED on:
+
+    * No record -- every case with that flag off, and every case escalated
+      before it: today's rule, unchanged. The stamp is cleared on any event
+      that arrives without `escalate`. Level-triggered on purpose: a clear
+      that failed, or a removal event that never arrived, is retried by the
+      next event instead of leaving a stale stamp that silently suppresses
+      the next escalation.
+    * A record -- the Escalate dialog or the label path escalated this case.
+      Cleared only when this event REMOVED `escalate` (`_escalate_removed`),
+      never merely because it is absent. The dialog writes its record
+      (targets, stamp, acknowledgement) BEFORE it adds `escalate`, so that
+      write's own `conversation_updated`, and each `dept_`/`dealer_` label it
+      adds before `escalate`, arrive with the record and without the label.
+      Clearing on those wiped the round the dialog had just recorded, and the
+      `escalate` label's echo then found an unrecorded case and emailed
+      everyone a second time. The cost: a removal whose clear fails is not
+      retried, so the next escalation emails only people not yet told (never
+      a dropped escalation for anyone new).
+
+    Whatever is present of the stamp, the record and the acknowledgement
+    stamp is cleared in ONE write (ruling R24): leaving the record would make
+    the re-escalation email nobody already told, and leaving the
+    acknowledgement would skip the customer -- "remove `escalate` to re-arm"
+    keeps meaning a fresh escalation. Only keys actually present are cleared,
+    so a case without a record sees today's one-key write.
+
+    Reads everything straight off the webhook payload (Chatwoot's conversation
+    event data carries `custom_attributes` and `changed_attributes`), so the
+    overwhelmingly common case -- an ordinary `conversation_updated` on a
+    conversation that was never escalated -- costs zero API calls. A payload
+    that happens not to carry `custom_attributes` simply doesn't re-arm: the
+    guard then behaves as a plain once-per-conversation one, which is the safe
+    degradation.
 
     Writing None rather than deleting the key is deliberate: Chatwoot's
     custom-attributes endpoint assigns the whole object and our client merges,
     so a null is how you clear one key without a read-modify-delete race. Every
     reader here tests truthiness, and the resulting `conversation_updated`
-    echo re-enters this function with a falsy stamp, so it converges in one
-    step rather than looping.
+    echo re-enters this function with nothing left to clear, so it converges
+    in one step rather than looping.
     """
     attrs = payload.get("custom_attributes")
-    if not isinstance(attrs, dict) or not attrs.get(_NOTIFIED_ATTR):
+    if not isinstance(attrs, dict):
         return
+    if _notified_target_keys(attrs) is not None:
+        if not _escalate_removed(payload):
+            return
+    elif not attrs.get(_NOTIFIED_ATTR):
+        return
+    clear = {
+        key: None for key in (_NOTIFIED_ATTR, _TARGETS_ATTR, _ACK_ATTR) if attrs.get(key)
+    }
     try:
-        await get_chatwoot_client().set_custom_attributes(
-            conversation_id, {_NOTIFIED_ATTR: None}
-        )
+        await get_chatwoot_client().set_custom_attributes(conversation_id, clear)
     except Exception:
         logger.exception(
             "maybe_escalate: failed to clear %s on conversation %s",
-            _NOTIFIED_ATTR,
+            ", ".join(clear),
             conversation_id,
         )
 
@@ -421,12 +557,17 @@ async def maybe_escalate(payload: dict) -> None:
     customer branch) would re-run the whole fan-out and send the end customer
     a second `Update on your case:` email, plus a duplicate PIC and dealer
     forward, on every single reply.
+
+    Once the backend keeps a per-target record (`escalation_notified_targets`,
+    ESCALATE_DIALOG_ENABLED), a `dept_`/`dealer_` label added to an escalated
+    case calls the backend again, for that new person only -- see the guard
+    table in `_maybe_notify_escalation`.
     """
     conversation_id = payload.get("id")
     labels = payload.get("labels") or []
     if conversation_id is None:
         return
-    if "escalate" not in labels:
+    if _ESCALATE_LABEL not in labels:
         await _rearm_escalation_guard(conversation_id, payload)
         return
 

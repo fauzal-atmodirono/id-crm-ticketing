@@ -743,6 +743,25 @@ async def test_notify_email_escalation_sends_actor_and_sla_status_when_known():
     assert body["sla_status"] == "SLA_BREACH_NO_RESPONSE"
 
 
+@respx.mock
+async def test_notify_email_escalation_sends_label_lists_when_given():
+    """Task 8: every department and dealer label, so the backend can email
+    only the ones not notified yet. Absent (see the exact-body test above)
+    when the caller passes none, so that request is unchanged."""
+    route = respx.post(f"{PROTON_BASE}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+    client = ProtonConfigClient(base_url=PROTON_BASE, api_key="k")
+    await client.notify_email_escalation(
+        conversation_id=9, title="t", body="b", department="apps", dealer="kl_pj",
+        departments=["apps"], dealers=["kl_pj", "shah_alam"],
+    )
+    import json as _json
+    body = _json.loads(route.calls[0].request.content)
+    assert body["departments"] == ["apps"]
+    assert body["dealers"] == ["kl_pj", "shah_alam"]
+
+
 # ---------------------------------------------------------------------------
 # Timeouts come from settings (Task 32 / FIX-57): 10.5 s /assist/suggest under
 # load was dropped by the old hardcoded 10 s, and /escalation/contacts too.

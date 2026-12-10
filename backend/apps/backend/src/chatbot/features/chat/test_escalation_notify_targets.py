@@ -10,6 +10,7 @@ result map and the audit row of every leg.
 from __future__ import annotations
 
 import re
+import threading
 from typing import Any
 
 from chatbot.features.chat.adapters.audit_log import InMemoryAuditLog
@@ -225,6 +226,26 @@ async def test_recipients_and_cc_follow_todays_leg_rules() -> None:
     (dealer,) = sender.to("pj@dealer.example")
     assert dealer["cc"] == ["pj-mgr@dealer.example"]
     assert all(c["in_reply_to"] is None for c in sender.calls)
+
+
+async def test_sends_run_off_the_event_loop_thread() -> None:
+    """SMTP blocks, and notify_targets runs inside a request handler on the
+    backend's single event loop, which the phone bridge's live audio shares.
+    Every send of the round (each leg and the mail ack) runs in a worker
+    thread, so the loop keeps serving while the mail goes out."""
+    loop_thread = threading.current_thread()
+    seen: list[threading.Thread] = []
+
+    class _ThreadSender(_Sender):
+        def send(self, *args: Any, **kwargs: Any) -> bool:
+            seen.append(threading.current_thread())
+            return bool(super().send(*args, **kwargs))
+
+    results = await _notify(_notifier(_ThreadSender()), ack_transport="email")
+
+    assert results == {"dept:aftersales": True, "dealer:petaling_jaya": True}
+    assert len(seen) == 3  # the PIC leg, the dealer leg, the customer ack
+    assert all(thread is not loop_thread for thread in seen)
 
 
 async def test_duplicate_requests_send_one_mail_per_target() -> None:

@@ -19,6 +19,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from chatbot.features.authz.data_scope import Scope
 from chatbot.features.chat.escalate_dialog_router import build_escalate_dialog_router
 from chatbot.features.chat.escalation_targets import TARGETS_ATTR, keys_for
 from chatbot.features.chat.pic_store import DealerRecord, PicRecord
@@ -31,6 +32,7 @@ _AUTH = {
 }
 _URL = "/escalation/dialog/335"
 _AT = "2026-12-10T01:12:00+00:00"
+_ACK_ATTR = "escalation_customer_ack_at"
 
 
 def _settings(**kw: Any) -> Settings:
@@ -191,11 +193,14 @@ def _app(
     perms: frozenset[str] = frozenset({"cases.manage"}),
     pic_store: Any = "default",
     dealer_store: Any = "default",
+    scope: Scope | None = None,
 ) -> FastAPI:
     validator = AsyncMock()
     validator.resolve_identity.return_value = (17, False)
     repo = AsyncMock()
     repo.permissions_for_user.return_value = set(perms)
+    # Read only with DATA_SCOPED_RBAC_ENABLED on.
+    repo.effective_scope.return_value = scope or Scope()
     app = FastAPI()
     app.include_router(
         build_escalate_dialog_router(
@@ -438,12 +443,52 @@ def test_failed_leg_is_not_recorded_as_notified() -> None:
 
 
 def test_nothing_recorded_when_every_leg_fails() -> None:
+    """Nobody was told, so no target and no stamp -- only the fact that the
+    customer was acknowledged (see the ack tests below)."""
     cw = FakeChatwoot(_conv())
     notifier = FakeNotifier(fail={"dept:aftersales"})
     _post(_client(cw, notifier), departments=["aftersales"])
-    assert [c[0] for c in cw.writes()] == ["note"]
+    assert [c[0] for c in cw.writes()] == ["merge", "note"]
+    assert set(cw.calls[-2][2]) == {_ACK_ATTR}
     assert TARGETS_ATTR not in cw.conv["custom_attributes"]
     assert "escalation_notified_at" not in cw.conv["custom_attributes"]
+    assert cw.labels_added() == []
+
+
+def test_ack_is_not_repeated_when_every_leg_failed() -> None:
+    """Round 1 acknowledged the customer but reached nobody; the retry is
+    still a first escalation for the targets, never for the customer."""
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier(fail={"dept:aftersales"})
+    client = _client(cw, notifier)
+    _post(client, departments=["aftersales"])
+    notifier.fail = set()
+    _post(client, departments=["aftersales"])
+
+    assert notifier.calls[0]["ack_transport"] == "conversation"
+    assert notifier.calls[1]["ack_transport"] is None
+    assert cw.conv["custom_attributes"][_ACK_ATTR]
+
+
+def test_ack_stamp_written_with_the_targets_before_labels() -> None:
+    cw = FakeChatwoot(_conv())
+    _post(_client(cw, FakeNotifier()), departments=["aftersales"])
+    merge = next(c for c in cw.calls if c[0] == "merge")
+    assert set(merge[2]) == {TARGETS_ATTR, "escalation_notified_at", _ACK_ATTR}
+    assert merge[2][_ACK_ATTR] == merge[2]["escalation_notified_at"]
+
+
+@pytest.mark.parametrize(
+    ("conv", "body"),
+    [
+        (_conv(), {"notify_customer": False}),
+        (_conv(channel="Channel::Api", attrs={"external_id": "phone-CA123"}), {}),
+    ],
+)
+def test_no_ack_stamp_when_no_ack_was_requested(conv: dict[str, Any], body: dict[str, Any]) -> None:
+    cw = FakeChatwoot(conv)
+    _post(_client(cw, FakeNotifier()), departments=["aftersales"], **body)
+    assert _ACK_ATTR not in cw.conv["custom_attributes"]
 
 
 @pytest.mark.parametrize(
@@ -591,6 +636,78 @@ def test_requires_cases_manage() -> None:
     assert client.get(_URL, headers={"x-api-key": "shared"}).status_code == 401
     assert notifier.calls == []
     assert cw.calls == []
+
+
+def test_conversation_outside_data_scope_is_404() -> None:
+    """Same rule as case_fields_router: an inbox-scoped agent cannot read or
+    escalate a case in another inbox, and 404 (not 403) so case ids cannot
+    be probed. The conversation sits in inbox 4."""
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    client = _client(
+        cw,
+        notifier,
+        settings=_settings(data_scoped_rbac_enabled=True),
+        scope=Scope.build(inbox_ids=[9]),
+    )
+    get = client.get(_URL, headers=_AUTH)
+    post = _post(client, departments=["aftersales"])
+
+    assert (get.status_code, get.json()["detail"]) == (404, "Case not found")
+    assert (post.status_code, post.json()["detail"]) == (404, "Case not found")
+    assert notifier.calls == []
+    assert cw.writes() == []
+
+
+def test_conversation_inside_data_scope_is_served() -> None:
+    cw = FakeChatwoot(_conv())
+    notifier = FakeNotifier()
+    client = _client(
+        cw,
+        notifier,
+        settings=_settings(data_scoped_rbac_enabled=True),
+        scope=Scope.build(inbox_ids=[4]),
+    )
+    assert client.get(_URL, headers=_AUTH).status_code == 200
+    assert _post(client, departments=["aftersales"]).json()["sent"][0]["ok"] is True
+    assert len(notifier.calls) == 1
+
+
+def _phone_named_conv() -> dict[str, Any]:
+    """A WhatsApp contact nobody renamed: Chatwoot names it by its number."""
+    conv = _conv()
+    conv["meta"]["sender"]["name"] = "+60123456789"
+    return conv
+
+
+def test_customer_name_masked_for_a_caller_without_pii_view() -> None:
+    cw = FakeChatwoot(_phone_named_conv())
+    client = _client(cw, FakeNotifier(), settings=_settings(pii_masking_enabled=True))
+    name = client.get(_URL, headers=_AUTH).json()["customer"]["name"]
+    assert name != "+60123456789"
+    assert "•" in name
+    assert name.endswith("6789")
+
+
+def test_customer_name_real_for_a_caller_with_pii_view() -> None:
+    cw = FakeChatwoot(_phone_named_conv())
+    client = _client(
+        cw,
+        FakeNotifier(),
+        settings=_settings(pii_masking_enabled=True),
+        perms=frozenset({"cases.manage", "pii.view"}),
+    )
+    assert client.get(_URL, headers=_AUTH).json()["customer"]["name"] == "+60123456789"
+
+
+def test_masking_follows_the_tenant_pii_rules_for_names() -> None:
+    """Parity, not a new rule: privacy/pii.py deliberately leaves a real
+    person's name and the vehicle readable for masked callers (an agent needs
+    both to work the case); only identifier-shaped values are masked."""
+    cw = FakeChatwoot(_conv())
+    client = _client(cw, FakeNotifier(), settings=_settings(pii_masking_enabled=True))
+    customer = client.get(_URL, headers=_AUTH).json()["customer"]
+    assert customer == {"name": "Ahmad", "vehicle": "Proton X50 · DMO 1101", "channel": "WhatsApp"}
 
 
 def test_404_when_flag_off() -> None:

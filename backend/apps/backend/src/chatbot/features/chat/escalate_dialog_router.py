@@ -31,10 +31,12 @@ POST order, and why it is the order:
    the record is read back and the labels are skipped when it did not land
    (the same rule as ``escalation_router._label_dealer``): losing a label is
    the lesser failure, the email went. Failed legs are never recorded, so the
-   next round retries exactly them. When every leg failed nothing at all is
-   written: the case still reads as a first escalation, so the retry also
-   repeats the customer acknowledgement (better than a stamp with nobody
-   actually told).
+   next round retries exactly them. A round that acknowledged the customer
+   also writes ``escalation_customer_ack_at`` in the same attribute write, and
+   the acknowledgement is only sent while it is absent. That matters when
+   every leg failed: no target and no stamp are written (nobody was told, so
+   the retry is still a first escalation for the targets), but the customer
+   is not acknowledged a second time.
 6. One private note summarises the round, failures included.
 
 The locked section runs as a shielded task: a caller that disconnects
@@ -56,7 +58,11 @@ notifier's own calls, merge 2 (the adapter's read + write), read-back 1,
 Auth: ``cases.manage`` with the caller's own Chatwoot session
 (``require_permission_with_identity``): the audit trail and the email name a
 person, so the shared secret is never enough, and with RBAC off every call
-401s. ``ESCALATE_DIALOG_ENABLED`` off = every route 404s before auth.
+401s. ``ESCALATE_DIALOG_ENABLED`` off = every route 404s before auth. Data
+scope and PII masking follow ``case_fields_router``: a conversation outside
+the caller's scope is a 404 on both routes (checked on the conversation the
+route reads, before anything is sent), and GET's customer block goes through
+the caller's ``PiiPolicy``.
 """
 
 from __future__ import annotations
@@ -71,6 +77,11 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Path, status
 from pydantic import BaseModel, Field
 
+from chatbot.features.authz.data_scope import (
+    Scope,
+    build_scope_dependency,
+    conversation_dimensions,
+)
 from chatbot.features.authz.deps import require_permission_with_identity
 from chatbot.features.chat.escalation_ack import ack_transport
 from chatbot.features.chat.escalation_attachments import (
@@ -91,6 +102,7 @@ from chatbot.features.chat.escalation_targets import (
     target_name,
 )
 from chatbot.features.chat.handoff_note import is_phone_conversation
+from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
 
 if TYPE_CHECKING:
     from chatbot.features.authz.identity import TokenValidator
@@ -105,6 +117,10 @@ _log = structlog.get_logger(__name__)
 # The agent service's once-per-escalation stamp (agent/app/services/sync.py
 # _NOTIFIED_ATTR); its label echo skips a conversation that carries it.
 _NOTIFIED_ATTR = "escalation_notified_at"
+# When the customer was acknowledged. Separate from the stamp above because a
+# round can acknowledge the customer yet reach nobody (every leg failed); the
+# retry must still email the targets but must not acknowledge twice.
+_ACK_ATTR = "escalation_customer_ack_at"
 _ESCALATE_LABEL = "escalate"
 _LABEL_PREFIX = {"dept": "dept_", "dealer": "dealer_"}
 _KIND_WORD = {"dept": "department", "dealer": "dealer"}
@@ -255,6 +271,12 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
     identity_dep = require_permission_with_identity(
         "cases.manage", repo=repo, validator=validator, settings=settings
     )
+    # Same pair as case_fields_router: which conversations the caller may act
+    # on (DATA_SCOPED_RBAC_ENABLED) and whether their view of the customer is
+    # masked (PII_MASKING_ENABLED). Both flags off: unrestricted, unmasked,
+    # no extra lookup.
+    data_scope = build_scope_dependency(settings, repo=repo, validator=validator)
+    pii_policy = build_pii_dependency(settings, repo=repo, validator=validator)
 
     # conv_id -> (lock, holders + waiters). Dropped when the last user leaves,
     # so the dict holds only conversations with a round in flight.
@@ -284,8 +306,17 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             return None
         return data if isinstance(data, dict) else None
 
-    async def _conversation_or_502(conv_id: str) -> dict[str, Any]:
+    async def _read_in_scope(conv_id: str, scope: Scope) -> dict[str, Any]:
+        """The conversation, or 404 when it is outside the caller's data
+        scope -- 404 rather than 403 so an out-of-scope caller cannot probe
+        which case ids exist (case_fields_router's rule, including: a scoped
+        caller whose read fails gets 404, since an unreadable conversation
+        cannot be shown to be theirs). Otherwise 502 when Chatwoot could not
+        be read: without the conversation nobody knows who was already told,
+        so nothing is sent blind."""
         conv = await _read_conversation(conv_id)
+        if not scope.unrestricted and not (conv and scope.permits(conversation_dimensions(conv))):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
         if conv is None:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -345,9 +376,11 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
     async def dialog_state(
         conversation_id: int = Path(gt=0),
         _user_id: int = Depends(identity_dep),
+        scope: Scope = Depends(data_scope),  # noqa: B008 - FastAPI dependency
+        pii: PiiPolicy = Depends(pii_policy),  # noqa: B008 - FastAPI dependency
     ) -> dict[str, Any]:
         conv_id = str(conversation_id)
-        conv = await _conversation_or_502(conv_id)
+        conv = await _read_in_scope(conv_id, scope)
         attrs = _attrs(conv)
         request = _one_page_reader(chatwoot_request, newest_page_only=True)
         options, content = await asyncio.gather(
@@ -368,11 +401,17 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
         notified = parse_targets(attrs.get(TARGETS_ATTR))
         return {
             "case_no": conv_id,
-            "customer": {
-                "name": content.customer_name,
-                "vehicle": content.vehicle,
-                "channel": content.channel,
-            },
+            # The tenant's display masking, as case_fields applies it: a
+            # caller without pii.view sees identifier-shaped values masked (a
+            # contact named by its phone number); a person's name and the
+            # vehicle stay readable by privacy/pii.py's own rules.
+            "customer": pii.apply(
+                {
+                    "name": content.customer_name,
+                    "vehicle": content.vehicle,
+                    "channel": content.channel,
+                }
+            ),
             "departments": _listed(options["dept"]),
             "dealers": _listed(options["dealer"], first=customer_dealer_or_none),
             "suggested_department": suggested if suggested in options["dept"] else None,
@@ -394,6 +433,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
         body: EscalateIn,
         conversation_id: int = Path(gt=0),
         user_id: int = Depends(identity_dep),
+        scope: Scope = Depends(data_scope),  # noqa: B008 - FastAPI dependency
     ) -> dict[str, Any]:
         requested = keys_for(body.departments, body.dealers)
         options = await _options()
@@ -409,14 +449,18 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             )
         # shield: a caller that gives up must not cancel the round between
         # "sent" and "recorded" (see the module docstring).
-        task = asyncio.ensure_future(_locked_round(str(conversation_id), body, requested, user_id))
+        task = asyncio.ensure_future(
+            _locked_round(str(conversation_id), body, requested, user_id, scope)
+        )
         return await asyncio.shield(task)
 
     async def _locked_round(
-        conv_id: str, body: EscalateIn, requested: list[str], user_id: int
+        conv_id: str, body: EscalateIn, requested: list[str], user_id: int, scope: Scope
     ) -> dict[str, Any]:
         async with _conversation_lock(conv_id):
-            conv = await _conversation_or_502(conv_id)
+            # Scope is checked on the conversation the round acts on, read
+            # under the lock: nothing is sent for a case the caller may not see.
+            conv = await _read_in_scope(conv_id, scope)
             attrs = _attrs(conv)
             notified = parse_targets(attrs.get(TARGETS_ATTR))
             new, already = split_new(requested, notified)
@@ -439,8 +483,9 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             )
             first_escalation = not notified and not attrs.get(_NOTIFIED_ATTR)
             ack: str | None = None
-            if body.notify_customer and first_escalation:
+            if body.notify_customer and first_escalation and not attrs.get(_ACK_ATTR):
                 ack = "none" if is_phone_conversation(conv) else ack_transport(_channel_type(conv))
+            acked = ack is not None and ack != "none"
 
             def _slugs(kind: str) -> list[str]:
                 return [k.partition(":")[2] for k in new if k.startswith(f"{kind}:")]
@@ -465,8 +510,8 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             ok = [key for key in new if results.get(key) is True]
             failed = [key for key in new if key not in ok]
 
-            if ok:
-                await _record_and_label(conv_id, conv, notified, ok)
+            if ok or acked:
+                await _record_and_label(conv_id, conv, notified, ok, acked=acked)
 
             preview: list[tuple[str, int | None, str]] = []
             if body.attach_files:
@@ -486,18 +531,31 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             }
 
     async def _record_and_label(
-        conv_id: str, conv: dict[str, Any], notified: dict[str, str], ok: list[str]
+        conv_id: str,
+        conv: dict[str, Any],
+        notified: dict[str, str],
+        ok: list[str],
+        *,
+        acked: bool,
     ) -> None:
-        """Record the sent targets, confirm the record landed, THEN label --
-        the order the label echo depends on (module docstring, step 5)."""
+        """Record the sent targets (and the acknowledgement) in ONE attribute
+        write, confirm the targets landed, THEN label -- the order the label
+        echo depends on (module docstring, step 5). With no target sent only
+        the acknowledgement is recorded, and nothing is labelled."""
         now = _now()
-        update: dict[str, Any] = {TARGETS_ATTR: {**notified, **dict.fromkeys(ok, now)}}
-        if not _attrs(conv).get(_NOTIFIED_ATTR):
-            update[_NOTIFIED_ATTR] = now
+        update: dict[str, Any] = {}
+        if ok:
+            update[TARGETS_ATTR] = {**notified, **dict.fromkeys(ok, now)}
+            if not _attrs(conv).get(_NOTIFIED_ATTR):
+                update[_NOTIFIED_ATTR] = now
+        if acked:
+            update[_ACK_ATTR] = now
         try:
             await merge_attributes(conv_id, update)
         except Exception as exc:
             _log.warning("escalate_dialog_record_failed", conv_id=conv_id, error=str(exc))
+        if not ok:
+            return
         after = await _read_conversation(conv_id)
         stored = parse_targets(_attrs(after or {}).get(TARGETS_ATTR))
         if (

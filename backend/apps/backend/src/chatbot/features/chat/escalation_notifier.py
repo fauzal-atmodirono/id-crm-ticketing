@@ -19,6 +19,7 @@ the caller can record who has been told.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import textwrap
 from collections.abc import Callable, Coroutine
@@ -784,7 +785,7 @@ class EscalationNotifier:
                 to, cc, error = await self._target_route(key, content)
                 ok = False
                 if to:
-                    ok, error = self._send_strict(
+                    ok, error = await self._send_strict(
                         "escalation_target_send_failed",
                         conv_id,
                         to=to,
@@ -832,7 +833,7 @@ class EscalationNotifier:
             return
         if ack_transport != "email" or not content.customer_email:
             return
-        ok, error = self._send_strict(
+        ok, error = await self._send_strict(
             "escalation_customer_ack_failed",
             conv_id,
             to=[content.customer_email],
@@ -910,15 +911,22 @@ class EscalationNotifier:
             "body": build(conv_id=conv_id, title=content.title, body=summary, skipped=skipped),
         }
 
-    def _send_strict(self, event: str, conv_id: str, **mail: Any) -> tuple[bool, str]:
+    async def _send_strict(self, event: str, conv_id: str, **mail: Any) -> tuple[bool, str]:
         """One notify_targets send: ok only when send() returned True.
 
         The legacy helpers count "did not raise" as delivered, but send()
         returns False without raising when there is no SMTP host, every
         recipient is blocked or the server refuses. Here that is a failure.
+
+        The send runs in a worker thread: SMTP is blocking I/O (connect,
+        STARTTLS, login, upload of the attachments) and notify_targets is
+        called from a request handler on the backend's single event loop,
+        which the phone bridge's live audio shares. Thread-safe because
+        SmtpEmailSender keeps no per-send state: settings are only read and
+        each send builds its own message and opens its own connection.
         """
         try:
-            accepted = self._email_sender.send(**mail)
+            accepted = await asyncio.to_thread(self._email_sender.send, **mail)
         except Exception as exc:
             _log.warning(event, conv_id=conv_id, error=str(exc))
             return False, str(exc)

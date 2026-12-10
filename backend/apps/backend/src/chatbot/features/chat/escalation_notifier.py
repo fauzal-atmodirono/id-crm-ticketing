@@ -47,6 +47,7 @@ from chatbot.features.chat.escalation_targets import (
     keys_for,
     target_name,
 )
+from chatbot.features.chat.escalation_whatsapp import WhatsAppResult, send_escalation_whatsapp
 from chatbot.features.chat.settings_facade import get_effective_value
 from chatbot.features.metrics.email_sender import blocked_recipients
 
@@ -532,6 +533,28 @@ class EscalationNotifier:
             )
             return False, _NOT_ACCEPTED
         return True, ""
+
+    async def send_whatsapp(
+        self,
+        *,
+        conv_id: str,
+        leg: str,
+        numbers: list[str],
+        template: whatsapp_templates.TemplateMessage | None,
+        customer_phone: str | None,
+        dry_run: bool,
+    ) -> WhatsAppResult:
+        """Template-only WhatsApp to *numbers* via the one guarded sender."""
+        return await send_escalation_whatsapp(
+            self._settings,
+            self._twilio,
+            conv_id=conv_id,
+            leg=leg,
+            numbers=numbers,
+            template=template,
+            customer_phone=customer_phone,
+            dry_run=dry_run,
+        )
 
     async def raise_phone_task(
         self,

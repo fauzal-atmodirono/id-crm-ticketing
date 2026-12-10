@@ -4,13 +4,16 @@ anything that means the dealer has engaged."""
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+from chatbot.features.chat.adapters.audit_log import InMemoryAuditLog
 from chatbot.features.chat.escalation_ladder import (
     LADDER_STEP_ATTR,
     step_sent_attr,
     sweep_ladder,
 )
+from chatbot.features.chat.escalation_whatsapp import WhatsAppResult
 from chatbot.features.chat.pic_store import DealerRecord, ProtonNetRecord
 from chatbot.platform.config import Settings
 
@@ -75,6 +78,12 @@ class _Notifier:
     async def raise_phone_task(self, *, conv_id, step, contacts, deadline):
         self.calls.append(("phone", {"step_no": step.step_no, "contacts": contacts}))
         return True
+
+    async def send_whatsapp(self, **kw):
+        self.calls.append(("whatsapp", kw))
+        return WhatsAppResult(self.wa_status, kw["numbers"] if self.wa_status == "sent" else [], 0)
+
+    wa_status = "sent"
 
 
 class _Store:
@@ -477,3 +486,162 @@ async def test_step6_works_with_stored_overrides_for_steps_2_to_5_only() -> None
     steps = apply_delay_overrides(DEFAULT_STEPS, {2: 1.0, 3: 2.0, 4: 3.0, 5: 4.0})
     assert steps[-1].step_no == 6
     assert steps[-1].delay_working_hours == 48.0
+
+
+# --- WhatsApp channel (E1) ---------------------------------------------------
+
+_CONTRACT = Path(__file__).resolve().parents[7] / "contracts" / "ladder_steps_whatsapp.json"
+_WA_DEALER = DealerRecord(
+    dealer="kl",
+    contacts=_DEALER.contacts,
+    region="central",
+    whatsapp={"principal": ["+60111111111"], "owner": ["+60122222222"]},
+)
+
+
+def _wa_settings(**kw: Any) -> Settings:
+    base: dict[str, Any] = {
+        "escalation_whatsapp_enabled": True,
+        "escalation_policy_steps_json": _CONTRACT.read_text(),
+        "whatsapp_template_sids_json": '{"ladder_reminder": "HX1"}',
+    }
+    base.update(kw)
+    return _settings(**base)
+
+
+def _wa_deps(notifier: _Notifier, dealer: Any = _WA_DEALER, **extra: Any) -> dict[str, Any]:
+    deps = _deps(notifier)
+    deps["dealer_store"] = _Store(dealer)
+    deps.update(extra)
+    return deps
+
+
+def _kinds(notifier: _Notifier) -> list[str]:
+    return [c[0] for c in notifier.calls]
+
+
+async def test_whatsapp_rung_sends_after_email() -> None:
+    notifier = _Notifier()
+
+    acted = await sweep_ladder([_conv(step=2)], settings=_wa_settings(), **_wa_deps(notifier))
+
+    assert _kinds(notifier) == ["stamp", "send", "whatsapp"]
+    wa = notifier.calls[2][1]
+    assert wa["numbers"] == ["+60111111111"]
+    assert wa["leg"] == "ladder_step3"
+    assert wa["dry_run"] is False
+    assert wa["template"].content_sid == "HX1"
+    assert wa["template"].variables["1"] == "1ST REMINDER"
+    assert wa["template"].variables["2"] == "42"
+    assert acted[0]["whatsapp_status"] == "sent"
+    assert acted[0]["action"] == "sent"
+
+
+async def test_flag_off_ignores_whatsapp_channel() -> None:
+    off, base = _Notifier(), _Notifier()
+
+    acted_off = await sweep_ladder(
+        [_conv(step=2)],
+        settings=_wa_settings(escalation_whatsapp_enabled=False),
+        **_wa_deps(off),
+    )
+    acted_base = await sweep_ladder(
+        [_conv(step=2)],
+        settings=_wa_settings(escalation_whatsapp_enabled=False),
+        **_wa_deps(base, dealer=_DEALER),
+    )
+
+    assert "whatsapp" not in _kinds(off)
+    assert acted_off == acted_base
+
+
+async def test_default_table_never_calls_whatsapp() -> None:
+    notifier = _Notifier()
+
+    await sweep_ladder(
+        [_conv(step=2)],
+        settings=_settings(escalation_whatsapp_enabled=True),
+        **_wa_deps(notifier),
+    )
+
+    assert "whatsapp" not in _kinds(notifier)
+
+
+async def test_dry_run_lists_masked_numbers_and_sends_nothing() -> None:
+    notifier = _Notifier()
+
+    acted = await sweep_ladder(
+        [_conv(step=2)],
+        settings=_wa_settings(escalation_policy_dry_run=True),
+        **_wa_deps(notifier),
+    )
+
+    assert acted[0]["action"] == "dry_run"
+    assert acted[0]["whatsapp_to"]
+    assert all(n != "+60111111111" for n in acted[0]["whatsapp_to"])
+    assert notifier.calls == []
+
+
+async def test_rerun_after_stamp_sends_no_second_whatsapp() -> None:
+    notifier = _Notifier()
+    conv = _conv(step=2, **{step_sent_attr(3): _NOW.isoformat()})
+
+    acted = await sweep_ladder([conv], settings=_wa_settings(), **_wa_deps(notifier))
+
+    assert acted == []
+    assert notifier.calls == []
+
+
+async def test_role_with_whatsapp_but_no_email_gets_whatsapp_only() -> None:
+    notifier = _Notifier()
+    dealer = DealerRecord(
+        dealer="kl",
+        contacts={**_DEALER.contacts, "principal": ""},
+        region="central",
+        whatsapp={"principal": ["+60111111111"]},
+    )
+    marks: list[str] = []
+
+    async def _mark(conv_id: str) -> None:
+        marks.append(conv_id)
+
+    notifier.mark_send_failed = _mark  # type: ignore[attr-defined]
+
+    acted = await sweep_ladder(
+        [_conv(step=2)], settings=_wa_settings(), **_wa_deps(notifier, dealer)
+    )
+
+    assert _kinds(notifier) == ["stamp", "whatsapp"]
+    assert marks == []
+    assert acted[0]["action"] == "whatsapp"
+
+
+async def test_customer_phone_reaches_the_sender() -> None:
+    notifier = _Notifier()
+    conv = _conv(step=2)
+    conv["meta"] = {"sender": {"phone_number": "+60199999999"}}
+
+    await sweep_ladder([conv], settings=_wa_settings(), **_wa_deps(notifier))
+
+    assert notifier.calls[-1][1]["customer_phone"] == "+60199999999"
+
+
+async def test_whatsapp_audit_row() -> None:
+    notifier = _Notifier()
+    audit = InMemoryAuditLog()
+
+    await sweep_ladder(
+        [_conv(step=2)], settings=_wa_settings(), **_wa_deps(notifier, audit=audit)
+    )
+    rows = [e for e in await audit.list_for_ticket("42") if e.transport == "whatsapp"]
+
+    assert len(rows) == 1
+    assert rows[0].recipients and "+60111111111" not in rows[0].recipients
+
+    notifier2, audit2 = _Notifier(), InMemoryAuditLog()
+    notifier2.wa_status = "no_template"
+    await sweep_ladder(
+        [_conv(step=2)], settings=_wa_settings(), **_wa_deps(notifier2, audit=audit2)
+    )
+    rows2 = [e for e in await audit2.list_for_ticket("42") if e.transport == "whatsapp"]
+    assert rows2 == []

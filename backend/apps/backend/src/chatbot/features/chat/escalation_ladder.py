@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from chatbot.features.chat import whatsapp_templates
 from chatbot.features.chat.audit_events import EVENT_LADDER_STEP, mask_recipient, record_event
 from chatbot.features.chat.escalation_policy import (
     PHONE,
@@ -47,6 +48,7 @@ from chatbot.features.chat.escalation_policy import (
     due_step,
     load_steps,
     resolve_recipients,
+    resolve_whatsapp_recipients,
 )
 from chatbot.features.chat.ladder_policy_repository import resolve_ladder_config
 from chatbot.features.chat.sla_clock import InboxCache, elapsed_minutes
@@ -181,6 +183,7 @@ async def sweep_ladder(
     dry_run = config.dry_run
     working_hours = bool(getattr(settings, "sla_working_hours_enabled", False))
     cache = inbox_cache if inbox_cache is not None else InboxCache(None)
+    whatsapp_enabled = bool(getattr(settings, "escalation_whatsapp_enabled", False))
 
     acted: list[dict[str, Any]] = []
     for conv in conversations:
@@ -191,6 +194,8 @@ async def sweep_ladder(
             dry_run=dry_run,
             working_hours=working_hours,
             cache=cache,
+            settings=settings,
+            whatsapp_enabled=whatsapp_enabled,
             notifier=notifier,
             dealer_store=dealer_store,
             pronet_store=pronet_store,
@@ -317,7 +322,7 @@ async def describe_in_flight(  # noqa: PLR0912, PLR0915 -- one branch per row st
     return rows
 
 
-async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is not advanced
+async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a case is not advanced
     conv: dict[str, Any],
     *,
     steps: tuple[EscalationStep, ...],
@@ -330,6 +335,8 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is 
     pronet_store: ProtonNetStore | None,
     set_attributes: Any,
     audit: Any = None,
+    settings: Any = None,
+    whatsapp_enabled: bool = False,
 ) -> dict[str, Any] | None:
     """One conversation, at most one rung. None when nothing was due."""
     conv_id = conv.get("id")
@@ -377,8 +384,10 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is 
         return None
 
     to, cc = resolve_recipients(step, dealer, pronet)
+    wa_on = whatsapp_enabled and step.sends_whatsapp
+    wa = resolve_whatsapp_recipients(step, dealer) if wa_on else []
     plan = {
-        **describe(step, to, cc),
+        **describe(step, to, cc, whatsapp=wa if wa_on else None),
         "conv_id": ticket_id,
         "elapsed_working_hours": round(elapsed_hours, 2),
     }
@@ -386,7 +395,7 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is 
     # Step 2 is the dealer's own acknowledgement window, not something we
     # send. Reaching it means the window closed unanswered; record the rung so
     # step 3 becomes due next sweep, and send nothing.
-    if not to and step.channel != PHONE:
+    if not to and not wa and step.channel != PHONE:
         _log.info("escalation_ladder_step_skipped", **plan)
         if not dry_run:
             await _stamp(set_attributes, ticket_id, step, clock)
@@ -413,29 +422,92 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is 
         )
         return {**plan, "action": "phone_task"}
 
-    ok, error = notifier.send_ladder_step(
-        conv_id=ticket_id,
-        step=step,
-        to=to,
-        cc=cc,
-        title=_title(conv, ticket_id),
-        body=_body(ticket_id),
-        elapsed_working_hours=elapsed_hours,
-    )
-    await _audit_step(
-        audit, ticket_id, step, dealer, to, cc, elapsed_hours,
-        transport="email",
-        delivery_status="delivered" if ok else "failed",
-        error=error,
-    )
-    if not ok:
-        # Email leg only (the phone branch returned above): a dead mailbox can
-        # pass the first send and fail every reminder, so the CRM must flag it.
-        try:
-            await notifier.mark_send_failed(ticket_id)
-        except Exception as exc:  # fail-open: never break the sweep
-            _log.warning("escalation_ladder_flag_failed", conv_id=ticket_id, error=str(exc))
-    return {**plan, "action": "sent" if ok else "failed", "error": error}
+    action = "whatsapp"
+    ok, error = True, ""
+    if to:
+        ok, error = notifier.send_ladder_step(
+            conv_id=ticket_id,
+            step=step,
+            to=to,
+            cc=cc,
+            title=_title(conv, ticket_id),
+            body=_body(ticket_id),
+            elapsed_working_hours=elapsed_hours,
+        )
+        await _audit_step(
+            audit, ticket_id, step, dealer, to, cc, elapsed_hours,
+            transport="email",
+            delivery_status="delivered" if ok else "failed",
+            error=error,
+        )
+        if not ok:
+            # Email leg only (the phone branch returned above): a dead mailbox can
+            # pass the first send and fail every reminder, so the CRM must flag it.
+            try:
+                await notifier.mark_send_failed(ticket_id)
+            except Exception as exc:  # fail-open: never break the sweep
+                _log.warning("escalation_ladder_flag_failed", conv_id=ticket_id, error=str(exc))
+        action = "sent" if ok else "failed"
+    result: dict[str, Any] = {**plan, "action": action}
+    if to:
+        result["error"] = error
+
+    if wa:
+        status = await _send_whatsapp_leg(
+            notifier, settings, conv, ticket_id, step, dealer, wa, elapsed_hours, audit
+        )
+        result["whatsapp_status"] = status
+    return result
+
+
+async def _send_whatsapp_leg(
+    notifier: Any,
+    settings: Any,
+    conv: dict[str, Any],
+    ticket_id: str,
+    step: EscalationStep,
+    dealer: Any,
+    numbers: list[str],
+    elapsed_hours: float,
+    audit: Any,
+) -> str:
+    """The rung's WhatsApp. Fail-open; never marks the email address as failed.
+
+    Rides the rung's stamp (written before this runs), so a re-tick or a
+    retried sweep cannot send it a second time.
+    """
+    try:
+        template = whatsapp_templates.ladder_reminder(
+            settings,
+            conv_id=ticket_id,
+            label=step.label,
+            dealer=getattr(dealer, "dealer", None),
+            elapsed_working_hours=elapsed_hours,
+        )
+        wa_result = await notifier.send_whatsapp(
+            conv_id=ticket_id,
+            leg=f"ladder_step{step.step_no}",
+            numbers=numbers,
+            template=template,
+            customer_phone=_customer_phone(conv),
+            dry_run=False,
+        )
+        if wa_result.status == "sent":
+            await _audit_step(
+                audit, ticket_id, step, dealer, wa_result.numbers, [], elapsed_hours,
+                transport="whatsapp", delivery_status="delivered",
+            )
+        return str(wa_result.status)
+    except Exception as exc:  # WhatsApp must never break the ladder
+        _log.warning("escalation_ladder_whatsapp_failed", conv_id=ticket_id, error=type(exc).__name__)
+        return "error"
+
+
+def _customer_phone(conv: dict[str, Any]) -> str | None:
+    meta = conv.get("meta")
+    sender = meta.get("sender") if isinstance(meta, dict) else None
+    phone = sender.get("phone_number") if isinstance(sender, dict) else None
+    return str(phone) if phone else None
 
 
 async def _audit_step(

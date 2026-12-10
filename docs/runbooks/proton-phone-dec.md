@@ -13,6 +13,27 @@ patch, no agent change. Every item is behind a setting whose default is today's 
 | P5 Caller denies the caller-ID identity mid-call | review | `PHONE_CALLER_ID_DENIAL_ENABLED` | false |
 | P4 Phone kb_search on the merged FAQ + pgvector port | roadmap P4 | `PHONE_KB_MERGED_ENABLED` | false, **do not enable yet** |
 
+## 0. Code: the caller-ID denial patch (P5)
+
+P5 (`deny_caller_identity`, `PHONE_CALLER_ID_DENIAL_ENABLED`) ships as its own small
+backend patch, `scripts/ops/patches/backend-phone-callerid.patch` (hunks only, no tests,
+from `787b6a80` to `d80ae216`). Apply it with the generic backend patch script, the same
+pattern as the other backend deploys. Copy `proton_deploy_backend_patch.sh` and the patch
+to the VM `/tmp`, then:
+
+```bash
+sudo NAME=phone-callerid bash /tmp/proton_deploy_backend_patch.sh --dry-run   # patch --check, changes nothing
+sudo NAME=phone-callerid bash /tmp/proton_deploy_backend_patch.sh --apply     # flag still off
+sudo NAME=phone-callerid bash /tmp/proton_deploy_backend_patch.sh --verify
+sudo NAME=phone-callerid bash /tmp/proton_deploy_backend_patch.sh --recreate  # after the env edit in section 1
+sudo NAME=phone-callerid bash /tmp/proton_deploy_backend_patch.sh --rollback  # back to pre-phone-callerid
+```
+
+The patch must be named `backend-phone-callerid.patch` in `/tmp`. Backup:
+`/backups/predeploy-backend-phone-callerid`. If `--check` fails because proton lacks the
+earlier phone work this patch builds on, regenerate it from proton's actual base as the
+reply-modes runbook describes. Never `compose up backend` (default's image).
+
 ## 1. Env lines (`tenants/proton.env`, handed to Yuda)
 
 ```

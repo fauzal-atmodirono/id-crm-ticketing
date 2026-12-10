@@ -1,0 +1,1048 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_ladder.py b/backend/apps/backend/src/chatbot/features/chat/escalation_ladder.py
+index d1b1d3a7..cf9f76b7 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_ladder.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_ladder.py
+@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any
+ import structlog
+ from apscheduler.schedulers.background import BackgroundScheduler
+ 
++from chatbot.features.chat import whatsapp_templates
+ from chatbot.features.chat.audit_events import EVENT_LADDER_STEP, mask_recipient, record_event
+ from chatbot.features.chat.escalation_policy import (
+     PHONE,
+@@ -47,6 +48,7 @@ from chatbot.features.chat.escalation_policy import (
+     due_step,
+     load_steps,
+     resolve_recipients,
++    resolve_whatsapp_recipients,
+ )
+ from chatbot.features.chat.ladder_policy_repository import resolve_ladder_config
+ from chatbot.features.chat.sla_clock import InboxCache, elapsed_minutes
+@@ -181,6 +183,7 @@ async def sweep_ladder(
+     dry_run = config.dry_run
+     working_hours = bool(getattr(settings, "sla_working_hours_enabled", False))
+     cache = inbox_cache if inbox_cache is not None else InboxCache(None)
++    whatsapp_enabled = bool(getattr(settings, "escalation_whatsapp_enabled", False))
+ 
+     acted: list[dict[str, Any]] = []
+     for conv in conversations:
+@@ -191,6 +194,8 @@ async def sweep_ladder(
+             dry_run=dry_run,
+             working_hours=working_hours,
+             cache=cache,
++            settings=settings,
++            whatsapp_enabled=whatsapp_enabled,
+             notifier=notifier,
+             dealer_store=dealer_store,
+             pronet_store=pronet_store,
+@@ -317,7 +322,7 @@ async def describe_in_flight(  # noqa: PLR0912, PLR0915 -- one branch per row st
+     return rows
+ 
+ 
+-async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is not advanced
++async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a case is not advanced
+     conv: dict[str, Any],
+     *,
+     steps: tuple[EscalationStep, ...],
+@@ -330,6 +335,8 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is
+     pronet_store: ProtonNetStore | None,
+     set_attributes: Any,
+     audit: Any = None,
++    settings: Any = None,
++    whatsapp_enabled: bool = False,
+ ) -> dict[str, Any] | None:
+     """One conversation, at most one rung. None when nothing was due."""
+     conv_id = conv.get("id")
+@@ -377,8 +384,10 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is
+         return None
+ 
+     to, cc = resolve_recipients(step, dealer, pronet)
++    wa_on = whatsapp_enabled and step.sends_whatsapp
++    wa = resolve_whatsapp_recipients(step, dealer) if wa_on else []
+     plan = {
+-        **describe(step, to, cc),
++        **describe(step, to, cc, whatsapp=wa if wa_on else None),
+         "conv_id": ticket_id,
+         "elapsed_working_hours": round(elapsed_hours, 2),
+     }
+@@ -386,7 +395,7 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is
+     # Step 2 is the dealer's own acknowledgement window, not something we
+     # send. Reaching it means the window closed unanswered; record the rung so
+     # step 3 becomes due next sweep, and send nothing.
+-    if not to and step.channel != PHONE:
++    if not to and not wa and step.channel != PHONE:
+         _log.info("escalation_ladder_step_skipped", **plan)
+         if not dry_run:
+             await _stamp(set_attributes, ticket_id, step, clock)
+@@ -400,6 +409,8 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is
+     # twice.
+     await _stamp(set_attributes, ticket_id, step, clock)
+ 
++    action = "whatsapp"
++    ok, error = True, ""
+     if step.channel == PHONE:
+         await notifier.raise_phone_task(
+             conv_id=ticket_id,
+@@ -411,31 +422,95 @@ async def _advance_one(  # noqa: PLR0911 -- each return is one reason a case is
+             audit, ticket_id, step, dealer, to, cc, elapsed_hours,
+             transport="phone_task", delivery_status="task_raised",
+         )
+-        return {**plan, "action": "phone_task"}
+-
+-    ok, error = notifier.send_ladder_step(
+-        conv_id=ticket_id,
+-        step=step,
+-        to=to,
+-        cc=cc,
+-        title=_title(conv, ticket_id),
+-        body=_body(ticket_id),
+-        elapsed_working_hours=elapsed_hours,
+-    )
+-    await _audit_step(
+-        audit, ticket_id, step, dealer, to, cc, elapsed_hours,
+-        transport="email",
+-        delivery_status="delivered" if ok else "failed",
+-        error=error,
+-    )
+-    if not ok:
+-        # Email leg only (the phone branch returned above): a dead mailbox can
+-        # pass the first send and fail every reminder, so the CRM must flag it.
+-        try:
+-            await notifier.mark_send_failed(ticket_id)
+-        except Exception as exc:  # fail-open: never break the sweep
+-            _log.warning("escalation_ladder_flag_failed", conv_id=ticket_id, error=str(exc))
+-    return {**plan, "action": "sent" if ok else "failed", "error": error}
++        action = "phone_task"
++    elif to:
++        ok, error = notifier.send_ladder_step(
++            conv_id=ticket_id,
++            step=step,
++            to=to,
++            cc=cc,
++            title=_title(conv, ticket_id),
++            body=_body(ticket_id),
++            elapsed_working_hours=elapsed_hours,
++        )
++        await _audit_step(
++            audit, ticket_id, step, dealer, to, cc, elapsed_hours,
++            transport="email",
++            delivery_status="delivered" if ok else "failed",
++            error=error,
++        )
++        if not ok:
++            # Email leg only: a dead mailbox can pass the first send and fail
++            # every reminder, so the CRM must flag it.
++            try:
++                await notifier.mark_send_failed(ticket_id)
++            except Exception as exc:  # fail-open: never break the sweep
++                _log.warning("escalation_ladder_flag_failed", conv_id=ticket_id, error=str(exc))
++        action = "sent" if ok else "failed"
++    result: dict[str, Any] = {**plan, "action": action}
++    if to and step.channel != PHONE:
++        result["error"] = error
++
++    if wa:
++        status = await _send_whatsapp_leg(
++            notifier, settings, conv, ticket_id,
++            step=step, dealer=dealer, numbers=wa, elapsed_hours=elapsed_hours, audit=audit,
++        )
++        result["whatsapp_status"] = status
++    return result
++
++
++async def _send_whatsapp_leg(
++    notifier: Any,
++    settings: Any,
++    conv: dict[str, Any],
++    ticket_id: str,
++    *,
++    step: EscalationStep,
++    dealer: Any,
++    numbers: list[str],
++    elapsed_hours: float,
++    audit: Any,
++) -> str:
++    """The rung's WhatsApp. Fail-open; never marks the email address as failed.
++
++    Rides the rung's stamp (written before this runs), so a re-tick or a
++    retried sweep cannot send it a second time.
++    """
++    try:
++        template = whatsapp_templates.ladder_reminder(
++            settings,
++            conv_id=ticket_id,
++            label=step.label,
++            dealer=getattr(dealer, "dealer", None),
++            elapsed_working_hours=elapsed_hours,
++        )
++        wa_result = await notifier.send_whatsapp(
++            conv_id=ticket_id,
++            leg=f"ladder_step{step.step_no}",
++            numbers=numbers,
++            template=template,
++            customer_phone=_customer_phone(conv),
++            dry_run=False,
++        )
++        if wa_result.status == "sent":
++            if not wa_result.numbers:
++                return "failed"  # every send raised: nothing was delivered, nothing to audit
++            await _audit_step(
++                audit, ticket_id, step, dealer, wa_result.numbers, [], elapsed_hours,
++                transport="whatsapp", delivery_status="delivered",
++            )
++        return str(wa_result.status)
++    except Exception as exc:  # WhatsApp must never break the ladder
++        _log.warning("escalation_ladder_whatsapp_failed", conv_id=ticket_id, error=type(exc).__name__)
++        return "error"
++
++
++def _customer_phone(conv: dict[str, Any]) -> str | None:
++    meta = conv.get("meta")
++    sender = meta.get("sender") if isinstance(meta, dict) else None
++    phone = sender.get("phone_number") if isinstance(sender, dict) else None
++    return str(phone) if phone else None
+ 
+ 
+ async def _audit_step(
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py b/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
+index b4fd5c67..e54d354c 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
+@@ -47,6 +47,7 @@ from chatbot.features.chat.escalation_targets import (
+     keys_for,
+     target_name,
+ )
++from chatbot.features.chat.escalation_whatsapp import WhatsAppResult, send_escalation_whatsapp
+ from chatbot.features.chat.settings_facade import get_effective_value
+ from chatbot.features.metrics.email_sender import blocked_recipients
+ 
+@@ -533,6 +534,28 @@ class EscalationNotifier:
+             return False, _NOT_ACCEPTED
+         return True, ""
+ 
++    async def send_whatsapp(
++        self,
++        *,
++        conv_id: str,
++        leg: str,
++        numbers: list[str],
++        template: whatsapp_templates.TemplateMessage | None,
++        customer_phone: str | None,
++        dry_run: bool,
++    ) -> WhatsAppResult:
++        """Template-only WhatsApp to *numbers* via the one guarded sender."""
++        return await send_escalation_whatsapp(
++            self._settings,
++            self._twilio,
++            conv_id=conv_id,
++            leg=leg,
++            numbers=numbers,
++            template=template,
++            customer_phone=customer_phone,
++            dry_run=dry_run,
++        )
++
+     async def raise_phone_task(
+         self,
+         *,
+@@ -597,7 +620,7 @@ class EscalationNotifier:
+     ) -> None:
+         if self._twilio is None:
+             return
+-        to = "whatsapp:" + pic.pic_whatsapp.removeprefix("whatsapp:")
++        to = "whatsapp:" + pic.primary_whatsapp.removeprefix("whatsapp:")
+         text = f"🔔 New escalation (case {conv_id}): {title}. Please review and action."
+         try:
+             tmpl = whatsapp_templates.pic_alert(
+@@ -820,11 +843,70 @@ class EscalationNotifier:
+                 conv_id, leg=leg, recipients=to, transport="email", ok=ok, error=error, **ctx
+             )
+             results[key] = ok
++            if (
++                ok
++                and leg == "pic"
++                and getattr(self._settings, "escalation_whatsapp_enabled", False)
++            ):
++                await self._pic_whatsapp_leg(key.partition(":")[2], content, dealers, ctx)
+             if ok and sent_to is not None:
+                 routed = dict.fromkeys(a.strip().lower() for a in [*to, *cc])
+                 sent_to[key] = [a for a in routed if a and a not in blocked]
+         return results
+ 
++    async def _pic_whatsapp_leg(
++        self,
++        slug: str,
++        content: EscalationContent,
++        dealers: list[str],
++        ctx: dict[str, Any],
++    ) -> None:
++        """WhatsApp the PIC's numbers once their email went (pic_alert template).
++
++        Fail-open and result-neutral: never touches ``results``/``sent_to`` and
++        never records ``ok=False`` (that would stamp a send failure and post a
++        failure note about the email). The caller records an ok leg as notified
++        and never re-sends it, so this goes at most once per PIC per case.
++        Dry run reads the env ``ESCALATION_POLICY_DRY_RUN`` directly: this leg
++        has no ladder config.
++        """
++        conv_id = content.conv_id
++        try:
++            pic = await self._resolve_pic(slug)
++            numbers = list(pic.pic_whatsapp) if pic is not None else []
++            if not numbers:
++                return
++            template = whatsapp_templates.pic_alert(
++                self._settings,
++                conv_id=conv_id,
++                category=slug,
++                dealer=", ".join(dealers) or None,
++            )
++            result = await self.send_whatsapp(
++                conv_id=conv_id,
++                leg="pic_whatsapp",
++                numbers=numbers,
++                template=template,
++                customer_phone=content.customer_phone,
++                dry_run=bool(getattr(self._settings, "escalation_policy_dry_run", False)),
++            )
++            if result.status == "sent" and result.numbers:
++                await self._record_delivery(
++                    conv_id,
++                    leg="pic_whatsapp",
++                    recipients=result.numbers,
++                    transport="whatsapp",
++                    ok=True,
++                    **ctx,
++                )
++        except Exception as exc:
++            _log.warning(
++                "escalation_pic_whatsapp_failed",
++                conv_id=conv_id,
++                target=slug,
++                error=type(exc).__name__,
++            )
++
+     def _now_label(self) -> str:
+         """Now as the email shows it, "10 Dec 2026, 09:12", tenant-local."""
+         name = getattr(self._settings, "reporting_timezone", "UTC") or "UTC"
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_policy.py b/backend/apps/backend/src/chatbot/features/chat/escalation_policy.py
+index 700663e2..ea3d421f 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_policy.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_policy.py
+@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING, Any
+ import structlog
+ 
+ from chatbot.features.chat.pic_store import DEALER_ROLES, PRONET_ROLES
++from chatbot.features.chat.whatsapp_numbers import valid_numbers
++from chatbot.features.privacy.pii import mask_recipient
+ 
+ if TYPE_CHECKING:
+     from chatbot.features.chat.pic_store import DealerRecord, ProtonNetRecord
+@@ -39,6 +41,7 @@ _log = structlog.get_logger(__name__)
+ 
+ EMAIL = "email"
+ PHONE = "phone"
++WHATSAPP = "whatsapp"
+ 
+ 
+ @dataclass(frozen=True)
+@@ -57,6 +60,18 @@ class EscalationStep:
+     # a dealer who has gone quiet, so a reply ends them; the 48-hour rung
+     # reports a case that is STILL unresolved, replied-to or not.
+     fires_after_reply: bool = False
++    # E1: every transport the rung uses. Empty means ``(channel,)``, so every
++    # existing constructor, DEFAULT_STEPS and ``dataclasses.replace`` keep
++    # today's meaning. WhatsApp is only ever an addition to email or phone.
++    channels: tuple[str, ...] = ()
++
++    def __post_init__(self) -> None:
++        if not self.channels:
++            object.__setattr__(self, "channels", (self.channel,))
++
++    @property
++    def sends_whatsapp(self) -> bool:
++        return WHATSAPP in self.channels
+ 
+ 
+ # The SOP's matrix verbatim. Step 2 is the dealer's own acknowledgement
+@@ -141,9 +156,22 @@ def load_steps(raw_json: str) -> tuple[EscalationStep, ...]:
+             unknown = (set(to_roles) | set(cc_roles)) - _ALL_ROLES
+             if unknown:
+                 raise ValueError(f"unknown role(s): {sorted(unknown)}")
+-            channel = str(row.get("channel", EMAIL))
+-            if channel not in (EMAIL, PHONE):
+-                raise ValueError(f"unknown channel: {channel}")
++            channels: tuple[str, ...] = ()
++            if "channels" in row:
++                raw_channels = row["channels"]
++                if not isinstance(raw_channels, list):
++                    raise ValueError("channels must be a list")
++                channels = tuple(str(c) for c in raw_channels)
++                if not channels or set(channels) - {EMAIL, PHONE, WHATSAPP}:
++                    raise ValueError(f"bad channels: {list(channels)}")
++                # Exactly one transport; WhatsApp is only an addition to it.
++                if (EMAIL in channels) == (PHONE in channels):
++                    raise ValueError("channels needs exactly one of email/phone")
++                channel = PHONE if PHONE in channels else EMAIL
++            else:
++                channel = str(row.get("channel", EMAIL))
++                if channel not in (EMAIL, PHONE):
++                    raise ValueError(f"unknown channel: {channel}")
+             steps.append(
+                 EscalationStep(
+                     step_no=int(row["step_no"]),
+@@ -152,6 +180,7 @@ def load_steps(raw_json: str) -> tuple[EscalationStep, ...]:
+                     cc_roles=cc_roles,
+                     label=str(row.get("label", "")),
+                     channel=channel,
++                    channels=channels,
+                     fires_after_reply=bool(row.get("fires_after_reply", False)),
+                 )
+             )
+@@ -199,6 +228,22 @@ def resolve_recipients(
+     return to, cc
+ 
+ 
++def resolve_whatsapp_recipients(step: EscalationStep, dealer: DealerRecord | None) -> list[str]:
++    """E.164 numbers a rung's WhatsApp goes to: the To roles only.
++
++    CC roles and PRO-NET roles are never included (the rung chases the To
++    person; PRO-NET roles hold no numbers). [] unless the step asks for
++    WhatsApp and a dealer record exists.
++    """
++    if not step.sends_whatsapp or dealer is None:
++        return []
++    raw: list[str] = []
++    for role in DEALER_ROLES:
++        if role in step.to_roles:
++            raw.extend(dealer.whatsapp_for(role))
++    return valid_numbers(raw)
++
++
+ def due_step(
+     steps: tuple[EscalationStep, ...],
+     elapsed_working_hours: float,
+@@ -248,12 +293,18 @@ def step_by_no(steps: tuple[EscalationStep, ...], step_no: int) -> EscalationSte
+     return None
+ 
+ 
+-def describe(step: EscalationStep, to: list[str], cc: list[str]) -> dict[str, Any]:
++def describe(
++    step: EscalationStep, to: list[str], cc: list[str], whatsapp: list[str] | None = None
++) -> dict[str, Any]:
+     """A log/dry-run friendly summary of what a step would do."""
+-    return {
++    out: dict[str, Any] = {
+         "step_no": step.step_no,
+         "label": step.label,
+         "channel": step.channel,
+         "to": to,
+         "cc": cc,
+     }
++    if whatsapp is not None:
++        out["channels"] = list(step.channels)
++        out["whatsapp_to"] = [mask_recipient(n) for n in whatsapp]
++    return out
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_whatsapp.py b/backend/apps/backend/src/chatbot/features/chat/escalation_whatsapp.py
+new file mode 100644
+index 00000000..e9df9832
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_whatsapp.py
+@@ -0,0 +1,96 @@
++"""One guarded sender for escalation WhatsApp templates (E1).
++
++Every safety rule lives here so the ladder sweep and ``notify_targets`` cannot
++drift apart: flag, dry run, template-only (never free text, Twilio 63016
++outside the 24-hour window), never the customer's own number, and fail-open
++(a WhatsApp problem never raises into the email leg).
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Any
++
++import structlog
++
++from chatbot.features.chat.whatsapp_numbers import (
++    invalid_numbers,
++    normalize_e164,
++    split_numbers,
++    valid_numbers,
++)
++from chatbot.features.chat.whatsapp_templates import TemplateMessage
++from chatbot.features.privacy.pii import mask_recipient
++
++_log = structlog.get_logger(__name__)
++
++
++@dataclass(frozen=True)
++class WhatsAppResult:
++    # "disabled" | "no_recipients" | "dry_run" | "no_template" | "no_twilio" | "sent"
++    status: str
++    numbers: list[str]  # E.164 numbers sent to, or that would be in a dry run
++    dropped: int  # invalid entries + the customer's own number
++
++
++async def send_escalation_whatsapp(
++    settings: Any,
++    twilio: Any,
++    *,
++    conv_id: str,
++    leg: str,
++    numbers: list[str],
++    template: TemplateMessage | None,
++    customer_phone: str | None,
++    dry_run: bool,
++) -> WhatsAppResult:
++    """Send *template* to each usable number. Never raises, never sends free text."""
++    if not getattr(settings, "escalation_whatsapp_enabled", False):
++        return WhatsAppResult("disabled", [], 0)
++
++    try:
++        raw = split_numbers(list(numbers))
++        valid = valid_numbers(raw)
++        customer = normalize_e164(customer_phone) if customer_phone else None
++        targets = [n for n in valid if n != customer]
++        dropped = len(invalid_numbers(raw)) + (len(valid) - len(targets))
++    except Exception:  # noqa: BLE001 - malformed input must not reach the email leg
++        _log.warning("escalation_whatsapp_bad_input", conv_id=conv_id, leg=leg)
++        return WhatsAppResult("no_recipients", [], 0)
++
++    if not targets:
++        _log.info("escalation_whatsapp_no_recipients", conv_id=conv_id, leg=leg, dropped=dropped)
++        return WhatsAppResult("no_recipients", [], dropped)
++
++    if dry_run:
++        _log.info(
++            "escalation_whatsapp_dry_run",
++            conv_id=conv_id,
++            leg=leg,
++            to=[mask_recipient(n) for n in targets],
++            has_template=template is not None,
++        )
++        return WhatsAppResult("dry_run", targets, dropped)
++
++    if template is None:
++        _log.info("escalation_whatsapp_no_template", conv_id=conv_id, leg=leg)
++        return WhatsAppResult("no_template", [], dropped)
++
++    if twilio is None:
++        _log.info("escalation_whatsapp_no_twilio", conv_id=conv_id, leg=leg)
++        return WhatsAppResult("no_twilio", [], dropped)
++
++    sent: list[str] = []
++    for number in targets:
++        try:
++            await twilio.send_template("whatsapp:" + number, template)
++            sent.append(number)
++        except Exception as exc:  # noqa: BLE001 - one number must not cost the rest
++            _log.warning(
++                "escalation_whatsapp_send_failed",
++                conv_id=conv_id,
++                leg=leg,
++                to=mask_recipient(number),
++                error=type(exc).__name__,
++            )
++    return WhatsAppResult("sent", sent, dropped)
+diff --git a/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py b/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py
+index e1a664a8..d749d2c5 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py
+@@ -20,6 +20,12 @@ from chatbot.features.chat.audit_events import (
+     changed_fields,
+     record_event,
+ )
++from chatbot.features.chat.pic_store import DEALER_ROLES
++from chatbot.features.chat.whatsapp_numbers import (
++    invalid_numbers,
++    normalize_e164,
++    split_numbers,
++)
+ from chatbot.features.metrics.email_sender import blocked_recipients
+ 
+ if TYPE_CHECKING:
+@@ -70,6 +76,19 @@ def _reject_bad_addresses(addresses: list[str], settings: Settings) -> None:
+         raise HTTPException(status_code=422, detail=problem)
+ 
+ 
++def _reject_bad_numbers(values: list[str]) -> None:
++    """422 naming the first entry that is not an international WhatsApp number."""
++    bad = invalid_numbers(values)
++    if bad:
++        raise HTTPException(
++            status_code=422,
++            detail=(
++                f"{bad[0]}: not a WhatsApp number in international format, "
++                "e.g. +60123456789"
++            ),
++        )
++
++
+ def _as_dict(rec: Any) -> dict[str, Any] | None:
+     if rec is None:
+         return None
+@@ -92,13 +111,18 @@ async def _current(store: Any, key: str) -> dict[str, Any] | None:
+ class PicUpsertBody(BaseModel):
+     pic_name: str = Field(min_length=1)
+     pic_email: str = Field(min_length=1)
+-    pic_whatsapp: str = ""
++    # A list, or one comma-separated string: the pre-0129 drawer posts the
++    # list it received back as a single string and must keep working.
++    pic_whatsapp: list[str] | str = ""
+     cc_emails: list[str] = Field(default_factory=list)
+     # P2 task 7: who tier-2 wakes up when the first alert went unanswered.
+     # Optional -- an unset manager falls back to the PIC themselves.
+     escalation_manager_email: str = ""
+     escalation_manager_whatsapp: str = ""
+ 
++    def numbers(self) -> list[str]:
++        return split_numbers(self.pic_whatsapp)
++
+ 
+ class DealerUpsertBody(BaseModel):
+     """`emails` is the group's member list. `email` is accepted for
+@@ -120,6 +144,9 @@ class DealerUpsertBody(BaseModel):
+     # somebody" rule below is satisfied by either the group or the roles.
+     contacts: dict[str, str] | None = None
+     region: str = ""
++    # Role -> WhatsApp numbers. None = "not sent": the stored numbers are kept
++    # (an older client that does not know this field must not wipe them).
++    whatsapp: dict[str, list[str] | str] | None = None
+ 
+     def members(self) -> list[str]:
+         merged = [e for e in self.emails if e]
+@@ -222,12 +249,16 @@ def build_pic_admin_router(
+         _reject_bad_addresses(
+             [body.pic_email, *body.cc_emails, body.escalation_manager_email], settings
+         )
++        numbers = body.numbers()
++        _reject_bad_numbers(numbers)
+         before = await _current(pic_store, department)
+         await pic_store.set(
+             department,
+             pic_name=body.pic_name,
+             pic_email=body.pic_email,
+-            pic_whatsapp=body.pic_whatsapp,
++            pic_whatsapp=list(
++                dict.fromkeys(n for n in (normalize_e164(x) for x in numbers) if n)
++            ),
+             cc_emails=body.cc_emails,
+             escalation_manager_email=body.escalation_manager_email,
+             escalation_manager_whatsapp=body.escalation_manager_whatsapp,
+@@ -272,13 +303,32 @@ def build_pic_admin_router(
+             ],
+             settings,
+         )
++        whatsapp: dict[str, list[str]] | None = None
++        if body.whatsapp is not None:
++            whatsapp = {}
++            for role, value in body.whatsapp.items():
++                if role not in DEALER_ROLES:
++                    raise HTTPException(status_code=422, detail=f"unknown role: {role}")
++                raw = split_numbers(value)
++                _reject_bad_numbers(raw)
++                normalised = [n for n in (normalize_e164(x) for x in raw) if n]
++                if normalised:
++                    whatsapp[role] = list(dict.fromkeys(normalised))
+         before = await _current(dealer_store, dealer)
++        if whatsapp is None:
++            kept = (before or {}).get("whatsapp")
++            whatsapp = (
++                {role: list(nums) for role, nums in kept.items()}
++                if isinstance(kept, dict)
++                else None
++            )
+         await dealer_store.set(
+             dealer,
+             emails=body.members(),
+             cc_emails=body.cc_emails,
+             contacts=body.named_contacts() if body.contacts is not None else None,
+             region=body.region,
++            whatsapp=whatsapp,
+         )
+         _changed()
+         await _audit(
+diff --git a/backend/apps/backend/src/chatbot/features/chat/pic_registry.py b/backend/apps/backend/src/chatbot/features/chat/pic_registry.py
+index 21c065ae..b2a9e5ca 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/pic_registry.py
++++ b/backend/apps/backend/src/chatbot/features/chat/pic_registry.py
+@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
+ 
+ import structlog
+ 
++from chatbot.features.chat.whatsapp_numbers import split_numbers
++
+ if TYPE_CHECKING:
+     from chatbot.features.chat.pic_store import PicStore
+     from chatbot.platform.config import Settings
+@@ -24,7 +26,8 @@ _log = structlog.get_logger(__name__)
+ class PicEntry:
+     pic_name: str
+     pic_email: str
+-    pic_whatsapp: str
++    # Raw numbers; a legacy single string is coerced to a list in __post_init__.
++    pic_whatsapp: list[str]
+     chatwoot_team_id: int | None = None
+     # Extra "relevant personnel" CC'd on the escalation email (e.g. a manager or a
+     # team distribution list). Empty = To-the-PIC only. Gated by escalation_cc_pic.
+@@ -33,6 +36,14 @@ class PicEntry:
+     escalation_manager_email: str = ""
+     escalation_manager_whatsapp: str = ""
+ 
++    def __post_init__(self) -> None:
++        object.__setattr__(self, "pic_whatsapp", split_numbers(self.pic_whatsapp))
++
++    @property
++    def primary_whatsapp(self) -> str:
++        """The first number, or "" -- what single-number legacy paths use."""
++        return self.pic_whatsapp[0] if self.pic_whatsapp else ""
++
+ 
+ @dataclass(frozen=True)
+ class PicResolution:
+@@ -192,7 +203,7 @@ def build_pic_registry(settings: Settings, store: PicStore | None = None) -> Pic
+             table[key.lower()] = PicEntry(
+                 pic_name=str(val["pic_name"]),
+                 pic_email=str(val["pic_email"]),
+-                pic_whatsapp=str(val["pic_whatsapp"]),
++                pic_whatsapp=split_numbers(val["pic_whatsapp"]),
+                 chatwoot_team_id=int(val["chatwoot_team_id"])
+                 if val.get("chatwoot_team_id") is not None
+                 else None,
+diff --git a/backend/apps/backend/src/chatbot/features/chat/pic_store.py b/backend/apps/backend/src/chatbot/features/chat/pic_store.py
+index d237d899..4ffa7a26 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/pic_store.py
++++ b/backend/apps/backend/src/chatbot/features/chat/pic_store.py
+@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
+ import structlog
+ from google.cloud import firestore
+ 
++from chatbot.features.chat.whatsapp_numbers import split_numbers
++
+ if TYPE_CHECKING:
+     from chatbot.platform.config import Settings
+ 
+@@ -39,7 +41,9 @@ class PicRecord:
+     department: str
+     pic_name: str
+     pic_email: str
+-    pic_whatsapp: str
++    # Raw operator-typed numbers. A legacy single string is coerced to a list
++    # in __post_init__ so every older construction site keeps working.
++    pic_whatsapp: list[str]
+     cc_emails: list[str] = field(default_factory=list)
+     # P2 task 7: who tier-2 wakes up when the first alert went unanswered.
+     # Empty (every record written before P2) falls back to the PIC themselves
+@@ -47,6 +51,14 @@ class PicRecord:
+     escalation_manager_email: str = ""
+     escalation_manager_whatsapp: str = ""
+ 
++    def __post_init__(self) -> None:
++        object.__setattr__(self, "pic_whatsapp", split_numbers(self.pic_whatsapp))
++
++    @property
++    def primary_whatsapp(self) -> str:
++        """The first number, or "" -- what single-number legacy paths use."""
++        return self.pic_whatsapp[0] if self.pic_whatsapp else ""
++
+     def __eq__(self, other: object) -> bool:
+         if not isinstance(other, PicRecord):
+             return NotImplemented
+@@ -54,13 +66,19 @@ class PicRecord:
+             self.department == other.department
+             and self.pic_name == other.pic_name
+             and self.pic_email == other.pic_email
+-            and self.pic_whatsapp == other.pic_whatsapp
++            and list(self.pic_whatsapp) == list(other.pic_whatsapp)
+             and list(self.cc_emails) == list(other.cc_emails)
+         )
+ 
+     def __hash__(self) -> int:
+         return hash(
+-            (self.department, self.pic_name, self.pic_email, self.pic_whatsapp, tuple(self.cc_emails))
++            (
++                self.department,
++                self.pic_name,
++                self.pic_email,
++                tuple(self.pic_whatsapp),
++                tuple(self.cc_emails),
++            )
+         )
+ 
+ 
+@@ -80,6 +98,17 @@ class DealerRecord:
+     # Which PRO-NET region CCs this dealer's escalations. Empty = no regional
+     # CC, never a lookup failure.
+     region: str = ""
++    # Role (DEALER_ROLES) -> raw WhatsApp numbers, for the ladder's WhatsApp
++    # rungs. Partial like ``contacts``.
++    whatsapp: dict[str, list[str]] = field(default_factory=dict)
++
++    def whatsapp_for(self, role: str) -> list[str]:
++        """The numbers for *role*, or [].
++
++        No fallback, unlike ``contact("cre")``: there is no group WhatsApp
++        number a legacy record could stand in with.
++        """
++        return list((self.whatsapp or {}).get(role, []))
+ 
+     def contact(self, role: str) -> str:
+         """The address for *role*, or "" when it is not configured.
+@@ -108,6 +137,8 @@ class DealerRecord:
+             and list(self.cc_emails) == list(other.cc_emails)
+             and dict(self.contacts) == dict(other.contacts)
+             and self.region == other.region
++            and {k: list(v) for k, v in self.whatsapp.items()}
++            == {k: list(v) for k, v in other.whatsapp.items()}
+         )
+ 
+     def __hash__(self) -> int:
+@@ -118,6 +149,7 @@ class DealerRecord:
+                 tuple(self.cc_emails),
+                 tuple(sorted((self.contacts or {}).items())),
+                 self.region,
++                tuple(sorted((role, tuple(nums)) for role, nums in (self.whatsapp or {}).items())),
+             )
+         )
+ 
+@@ -160,15 +192,38 @@ def _dealer_record_from_dict(data: dict[str, Any], fallback_key: str) -> DealerR
+         if isinstance(raw_contacts, dict)
+         else {}
+     )
++    raw_whatsapp = data.get("whatsapp")
++    whatsapp = (
++        {
++            role: nums
++            for role, value in raw_whatsapp.items()
++            if role in DEALER_ROLES and (nums := split_numbers(value))
++        }
++        if isinstance(raw_whatsapp, dict)
++        else {}
++    )
+     return DealerRecord(
+         dealer=str(data.get("dealer", fallback_key)),
+         emails=members,
+         cc_emails=cc,
+         contacts=contacts,
+         region=str(data.get("region", "") or ""),
++        whatsapp=whatsapp,
+     )
+ 
+ 
++def _pic_numbers(data: dict[str, Any]) -> list[str]:
++    """A PIC document's numbers, whichever shape it was written in.
++
++    ``pic_whatsapp_numbers`` (list) is authoritative when present; older
++    documents only carry ``pic_whatsapp`` (a string, possibly comma-joined).
++    """
++    listed = data.get("pic_whatsapp_numbers")
++    if isinstance(listed, list):
++        return split_numbers(listed)
++    return split_numbers(data.get("pic_whatsapp"))
++
++
+ class PicStore:
+     def __init__(self, settings: Settings) -> None:
+         self._settings = settings
+@@ -202,7 +257,7 @@ class PicStore:
+                 department=str(data.get("department", department)),
+                 pic_name=str(data.get("pic_name", "")),
+                 pic_email=str(data.get("pic_email", "")),
+-                pic_whatsapp=str(data.get("pic_whatsapp", "")),
++                pic_whatsapp=_pic_numbers(data),
+                 cc_emails=list(data.get("cc_emails") or []),
+                 escalation_manager_email=str(data.get("escalation_manager_email", "")),
+                 escalation_manager_whatsapp=str(data.get("escalation_manager_whatsapp", "")),
+@@ -216,11 +271,12 @@ class PicStore:
+         department: str,
+         pic_name: str,
+         pic_email: str,
+-        pic_whatsapp: str,
++        pic_whatsapp: str | list[str],
+         cc_emails: list[str] | None = None,
+         escalation_manager_email: str = "",
+         escalation_manager_whatsapp: str = "",
+     ) -> None:
++        numbers = split_numbers(pic_whatsapp)
+         try:
+             await asyncio.to_thread(
+                 self._doc_ref(department).set,
+@@ -228,7 +284,10 @@ class PicStore:
+                     "department": department,
+                     "pic_name": pic_name,
+                     "pic_email": pic_email,
+-                    "pic_whatsapp": pic_whatsapp,
++                    # First number under the old key: a rolled-back backend
++                    # still reads a plain string here.
++                    "pic_whatsapp": numbers[0] if numbers else "",
++                    "pic_whatsapp_numbers": numbers,
+                     "cc_emails": cc_emails or [],
+                     "escalation_manager_email": escalation_manager_email,
+                     "escalation_manager_whatsapp": escalation_manager_whatsapp,
+@@ -260,7 +319,7 @@ class PicStore:
+                         department=str(department),
+                         pic_name=str(data.get("pic_name", "")),
+                         pic_email=str(data.get("pic_email", "")),
+-                        pic_whatsapp=str(data.get("pic_whatsapp", "")),
++                        pic_whatsapp=_pic_numbers(data),
+                         cc_emails=list(data.get("cc_emails") or []),
+                         escalation_manager_email=str(
+                             data.get("escalation_manager_email", "")
+@@ -317,6 +376,7 @@ class DealerStore:
+         cc_emails: list[str] | None = None,
+         contacts: dict[str, str] | None = None,
+         region: str = "",
++        whatsapp: dict[str, list[str]] | None = None,
+     ) -> None:
+         """Write a dealer record.
+ 
+@@ -336,6 +396,12 @@ class DealerStore:
+                 for role, email in contacts.items()
+                 if role in DEALER_ROLES and email
+             }
++        if whatsapp is not None:
++            body["whatsapp"] = {
++                role: nums
++                for role, value in whatsapp.items()
++                if role in DEALER_ROLES and (nums := split_numbers(value))
++            }
+         if region:
+             body["region"] = region
+         try:
+diff --git a/backend/apps/backend/src/chatbot/features/chat/whatsapp_numbers.py b/backend/apps/backend/src/chatbot/features/chat/whatsapp_numbers.py
+new file mode 100644
+index 00000000..7a46b37d
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/whatsapp_numbers.py
+@@ -0,0 +1,64 @@
++"""WhatsApp number helpers for Escalation Routing.
++
++One place that knows what a usable number looks like, so the admin API
++(which refuses bad input), the stores (which keep raw text) and the senders
++(which skip anything unusable) cannot drift apart. Golden cases live in
++contracts/whatsapp_numbers.json and are read by both the backend and the
++Chatwoot fork's tests.
++
++``split_numbers`` deliberately does NOT normalise: the store keeps what the
++operator typed so the admin page shows it back unchanged, and validation is a
++separate, explicit step at the API boundary.
++"""
++
++from __future__ import annotations
++
++import re
++
++E164_RE = re.compile(r"^\+[1-9][0-9]{7,14}$")  # ASCII digits only: \d also matches Arabic-Indic etc.
++
++_SPLIT_RE = re.compile(r"[,;\n]")
++_DECORATION_RE = re.compile(r"[\s\-.()]")
++
++
++def split_numbers(value: object) -> list[str]:
++    """Raw entries from a string (split on , ; newline), list or tuple.
++
++    Stripped, empties and exact duplicates dropped, order kept.
++    """
++    if value is None:
++        return []
++    if isinstance(value, (list, tuple)):
++        items = [str(v) for v in value if v is not None]
++    else:
++        items = _SPLIT_RE.split(str(value))
++    out: list[str] = []
++    for item in items:
++        cleaned = item.strip()
++        if cleaned and cleaned not in out:
++            out.append(cleaned)
++    return out
++
++
++def normalize_e164(raw: str) -> str | None:
++    """The E.164 form of *raw*, or None when it is not an international number."""
++    text = str(raw).strip()
++    if text.lower().startswith("whatsapp:"):
++        text = text[len("whatsapp:") :]
++    text = _DECORATION_RE.sub("", text)
++    return text if E164_RE.match(text) else None
++
++
++def invalid_numbers(values: list[str]) -> list[str]:
++    """The raw entries that ``normalize_e164`` refuses."""
++    return [v for v in values if normalize_e164(v) is None]
++
++
++def valid_numbers(values: list[str]) -> list[str]:
++    """Normalised, de-duplicated, order kept; invalid entries dropped."""
++    out: list[str] = []
++    for v in values:
++        n = normalize_e164(v)
++        if n is not None and n not in out:
++            out.append(n)
++    return out
+diff --git a/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py b/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
+index 6eb6987d..275d0ea3 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
++++ b/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
+@@ -34,7 +34,9 @@ _log = structlog.get_logger(__name__)
+ 
+ # dealer_alert is RESERVED: it has a builder but no send site yet (the planned
+ # dealer WhatsApp reminders will use it). Do not register it with Meta until then.
+-TEMPLATE_KEYS = frozenset({"pic_alert", "dealer_alert", "sla_alert", "agent_unavailable_alert"})
++TEMPLATE_KEYS = frozenset(
++    {"pic_alert", "dealer_alert", "sla_alert", "agent_unavailable_alert", "ladder_reminder"}
++)
+ 
+ # WhatsApp rejects a template variable over 1,024 characters or containing a
+ # line break (or tab / 4+ consecutive spaces).
+@@ -139,3 +141,24 @@ def sla_alert(settings: Any, *, conv_id: str, state: str, remark: str) -> Templa
+ def agent_unavailable_alert(settings: Any, *, text: str) -> TemplateMessage | None:
+     """{{1}} the one-line unavailability summary."""
+     return build(settings, "agent_unavailable_alert", [text])
++
++
++def ladder_reminder(
++    settings: Any, *, conv_id: str, label: str, dealer: str | None, elapsed_working_hours: float
++) -> TemplateMessage | None:
++    """{{1}} stage, {{2}} case, {{3}} dealer, {{4}} working hours, {{5}} CRM link.
++
++    No customer data. Without a ``ladder_reminder`` SID this is None and the
++    caller skips: a ladder reminder is never sent as free text.
++    """
++    return build(
++        settings,
++        "ladder_reminder",
++        [
++            label or "ESCALATION",
++            conv_id,
++            dealer or "-",
++            f"{elapsed_working_hours:.1f}",
++            crm_case_link(settings, conv_id),
++        ],
++    )
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index 0ad771f3..5733fba0 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -938,7 +938,7 @@ class Settings(BaseSettings):
+     # Phase 2 — dept→PIC mapping. JSON object keyed by department slug
+     # (matches the dept_<x> label key, e.g. "apps", "sales"). Each value:
+     # {pic_name, pic_email, pic_whatsapp, chatwoot_team_id?,
+-    # cc_emails?}. cc_emails is a list of extra addresses CC'd on the escalation
++    # cc_emails?}. pic_whatsapp may be a string or a list of E.164 numbers. cc_emails is a list of extra addresses CC'd on the escalation
+     # email (the "relevant personnel"), used when escalation_cc_pic is true.
+     # Empty string disables PIC routing (no lookup attempted).
+     pic_map_json: str = ""
+@@ -1278,6 +1278,12 @@ class Settings(BaseSettings):
+     # -- never a half-parsed ladder with a rung silently missing.
+     escalation_policy_steps_json: str = ""
+ 
++    # E1: WhatsApp reminders to PIC / dealer-role numbers (approved templates
++    # only, never free text; ladder rungs also need "whatsapp" in the step's
++    # channels). Off = no new Twilio calls. Dry run follows
++    # ESCALATION_POLICY_DRY_RUN.
++    escalation_whatsapp_enabled: bool = False
++
+     # Send escalation mail as a designed HTML email (case number, CRM link, the
+     # agent's message, the customer's photo) alongside the plain-text part.
+     # Off (default) = the plain-text mail, byte-identical to today.

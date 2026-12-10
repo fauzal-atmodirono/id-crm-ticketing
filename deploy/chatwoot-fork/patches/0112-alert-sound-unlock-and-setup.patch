@@ -1,0 +1,477 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] inbound alerts: sound that plays before the first click, and a one-time "Turn on sound and desktop alerts" banner (MOM #10)
+
+Proton's agents heard no sound and saw no desktop notification at the
+10 Dec showcase (MOM #10). Two gaps in 0057's primitives, both browser rules
+rather than rule-store configuration:
+
+1. Sound. beep() built a new AudioContext per alert. Chrome starts a context
+   created before the page has had a click or key press as "suspended", and
+   a suspended context is silent, so an agent who opened the CRM and waited
+   heard nothing. beep() now uses one shared context; installAudioUnlock()
+   resumes it on the first pointerdown/keydown anywhere and then removes its
+   listeners. A beep that finds the context suspended asks it to resume and
+   plays only if that happens within AUDIO_RESUME_GRACE_MS (1.5 s), so a
+   message from minutes ago does not beep when the agent finally clicks.
+   No more undisposed context per alert.
+
+2. Desktop. The browser only asks for notification permission in response
+   to a click, and raiseAlert() only surfaced the 'denied' case. An agent
+   who was never asked ('default') got nothing and saw nothing. After the
+   rules load, a banner offers "Turn on sound and desktop alerts" when some
+   enabled rule wants desktop and permission is still 'default'; its click
+   resumes audio and asks for permission. "Not now" is remembered in
+   localStorage (proton-alert-setup-dismissed). It is its own element, not
+   0057's status strip, because paintIndicator() hides that strip whenever
+   alerting is not degraded.
+
+The composable installs the unlock and offers the banner inside install(),
+and its dispose hook removes both. Nothing changes while the inbound_alerts
+feature is off. Spec: helper/specs/protonAlertsSetup.spec.js.
+---
+diff --git a/app/javascript/dashboard/composables/useProtonInboundAlerts.js b/app/javascript/dashboard/composables/useProtonInboundAlerts.js
+index 8c6fac4..96490fb 100644
+--- a/app/javascript/dashboard/composables/useProtonInboundAlerts.js
++++ b/app/javascript/dashboard/composables/useProtonInboundAlerts.js
+@@ -38,11 +38,14 @@ import {
+   conversationSignature,
+   degradedReason,
+   hideAlertStatus,
++  hideAlertSetup,
++  installAudioUnlock,
+   isAlertableCustomerMessage,
+   isConversationInScope,
+   mergeAlertRules,
+   messageCreatedAtMs,
+   messagesOf,
++  maybeOfferAlertSetup,
+   nextAlertMode,
+   raiseAlert,
+   readConversations,
+@@ -92,6 +95,8 @@ export function useProtonInboundAlerts() {
+   const startedAtMs = Date.now();
+   const seen = new Set();
+   let watchdogTimer = null;
++  // Patch 0112: remover for the first-click audio unlock listeners.
++  let removeAudioUnlock = null;
+   // Only the instance whose install() actually claimed the module-level
+   // `installed` flag may ever clear it again -- a non-owner instance's
+   // disposal (or an install() call that found the flag already taken by
+@@ -313,7 +318,8 @@ export function useProtonInboundAlerts() {
+     enabled.value = true;
+     mode.value = 'stream';
+ 
+-    loadRules();
++    loadRules().then(() => maybeOfferAlertSetup(rules.value));
++    removeAudioUnlock = installAudioUnlock();
+     scanStream();
+     watchdogTimer = setInterval(runWatchdog, STREAM_WATCHDOG_MS);
+   };
+@@ -340,6 +346,9 @@ export function useProtonInboundAlerts() {
+     if (!isOwner) return;
+     if (watchdogTimer) clearInterval(watchdogTimer);
+     watchdogTimer = null;
++    if (removeAudioUnlock) removeAudioUnlock();
++    removeAudioUnlock = null;
++    hideAlertSetup();
+     installed = false;
+   });
+ 
+diff --git a/app/javascript/dashboard/helper/protonAlerts.js b/app/javascript/dashboard/helper/protonAlerts.js
+index 20053fb..b11233c 100644
+--- a/app/javascript/dashboard/helper/protonAlerts.js
++++ b/app/javascript/dashboard/helper/protonAlerts.js
+@@ -323,25 +323,96 @@ export function messageCreatedAtMs(message, nowMs) {
+ const TOAST_CONTAINER_ID = 'proton-alert-toasts';
+ const STATUS_STRIP_ID = 'proton-alert-status';
+ 
+-// Web Audio API — no external file needed. Verbatim from the my-tasks app.
++// Web Audio API — no external file needed. Started from the my-tasks app's
++// primitive; patch 0112 changed it to use ONE shared AudioContext.
++//
++// WHY (MOM 10 Dec #10, "no sound"). Chrome's autoplay policy starts an
++// AudioContext created before the page has had a click or key press in the
++// "suspended" state, and a suspended context plays nothing. The my-tasks
++// version made a new context per beep, so an agent who opened the CRM and
++// waited for customers heard nothing until they happened to click; it also
++// left one undisposed context behind per alert. Now: one context, resumed
++// by the first click/key press anywhere (installAudioUnlock), and a beep that
++// finds it suspended asks it to resume and plays only if that happens within
++// AUDIO_RESUME_GRACE_MS -- a beep for a message that arrived minutes ago must
++// not fire when the agent finally clicks something.
++export const AUDIO_RESUME_GRACE_MS = 1500;
++let sharedAudioContext = null;
++
++export function audioContext() {
++  if (sharedAudioContext) return sharedAudioContext;
++  if (typeof window === 'undefined') return null;
++  const Ctor = window.AudioContext || window.webkitAudioContext;
++  if (!Ctor) return null;
++  sharedAudioContext = new Ctor();
++  return sharedAudioContext;
++}
++
++function playTone(ctx, freq, durationMs) {
++  const osc = ctx.createOscillator();
++  const gain = ctx.createGain();
++  osc.connect(gain);
++  gain.connect(ctx.destination);
++  osc.frequency.value = freq;
++  osc.type = 'sine';
++  gain.gain.setValueAtTime(0.3, ctx.currentTime);
++  gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + durationMs / 1000);
++  osc.start(ctx.currentTime);
++  osc.stop(ctx.currentTime + durationMs / 1000);
++}
++
+ export function beep(freq, durationMs) {
+   try {
+-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+-    const osc = ctx.createOscillator();
+-    const gain = ctx.createGain();
+-    osc.connect(gain);
+-    gain.connect(ctx.destination);
+-    osc.frequency.value = freq;
+-    osc.type = 'sine';
+-    gain.gain.setValueAtTime(0.3, ctx.currentTime);
+-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + durationMs / 1000);
+-    osc.start(ctx.currentTime);
+-    osc.stop(ctx.currentTime + durationMs / 1000);
++    const ctx = audioContext();
++    if (!ctx) return;
++    if (ctx.state === 'running') {
++      playTone(ctx, freq, durationMs);
++      return;
++    }
++    const askedAt = Date.now();
++    Promise.resolve(ctx.resume())
++      .then(() => {
++        if (ctx.state === 'running' && Date.now() - askedAt <= AUDIO_RESUME_GRACE_MS) {
++          playTone(ctx, freq, durationMs);
++        }
++      })
++      .catch(() => {});
+   } catch (_e) {
+     /* audio not available */
+   }
+ }
+ 
++// Resume the shared context on the first click or key press -- the user
++// gesture the browser requires -- so later beeps play. Listeners are removed
++// once the context is running. Returns a remover for the composable's
++// dispose hook.
++export function installAudioUnlock() {
++  if (typeof window === 'undefined') return () => {};
++  const opts = { capture: true, passive: true };
++  const remove = () => {
++    window.removeEventListener('pointerdown', unlock, opts);
++    window.removeEventListener('keydown', unlock, opts);
++  };
++  function unlock() {
++    try {
++      const ctx = audioContext();
++      if (!ctx) return remove();
++      if (ctx.state === 'running') return remove();
++      Promise.resolve(ctx.resume())
++        .then(() => {
++          if (ctx.state === 'running') remove();
++        })
++        .catch(() => {});
++    } catch (_e) {
++      remove();
++    }
++    return undefined;
++  }
++  window.addEventListener('pointerdown', unlock, opts);
++  window.addEventListener('keydown', unlock, opts);
++  return remove;
++}
++
+ export function notificationPermission() {
+   if (typeof Notification === 'undefined') return 'unsupported';
+   return Notification.permission;
+@@ -460,6 +531,91 @@ export function hideAlertStatus() {
+   return null;
+ }
+ 
++// ---------------------------------------------------------------------------
++// One-time "Turn on sound and desktop alerts" banner (patch 0112, MOM #10)
++// ---------------------------------------------------------------------------
++// Desktop alerts need the browser's permission, and the browser only asks
++// in response to a click. Before this, an agent whose rules include desktop
++// but who had never been asked ('default') got nothing and saw nothing:
++// raiseAlert only surfaced the 'denied' case. This banner is that click. Its
++// own element, not the status strip: the composable hides the strip whenever
++// alerting is not degraded, which would take the banner with it.
++
++const SETUP_BANNER_ID = 'proton-alert-setup';
++export const SETUP_DISMISSED_KEY = 'proton-alert-setup-dismissed';
++
++// Pure: offer the banner when some enabled rule wants desktop, the browser
++// has not been asked yet, and the agent has not said "Not now".
++export function shouldOfferAlertSetup(rules, permission, dismissed) {
++  if (dismissed || permission !== 'default') return false;
++  return ALERT_EVENTS.some(event => resolveModalities(rules, event).includes('desktop'));
++}
++
++function setupDismissed() {
++  try {
++    return window.localStorage.getItem(SETUP_DISMISSED_KEY) === '1';
++  } catch (_e) {
++    return false;
++  }
++}
++
++export function hideAlertSetup() {
++  const banner = document.getElementById(SETUP_BANNER_ID);
++  if (banner) banner.remove();
++  return null;
++}
++
++export function showAlertSetup() {
++  ensureStyles();
++  if (document.getElementById(SETUP_BANNER_ID)) return null;
++  const banner = document.createElement('div');
++  banner.id = SETUP_BANNER_ID;
++  banner.setAttribute('role', 'status');
++  banner.style.cssText = [
++    'position:fixed;bottom:12px;right:12px;z-index:9999;display:flex;',
++    'align-items:center;gap:8px;padding:8px 12px;border-radius:4px;font-size:12px;',
++    'background:#e8f0fe;border:1px solid #1a73e8;color:#174ea6;',
++  ].join('');
++  const label = document.createElement('span');
++  label.textContent = 'Get a sound and a desktop notification when a customer writes.';
++  const enable = document.createElement('button');
++  enable.type = 'button';
++  enable.textContent = 'Turn on sound and desktop alerts';
++  enable.addEventListener('click', () => {
++    // This click is the user gesture both the audio context and the
++    // permission prompt need.
++    try {
++      const ctx = audioContext();
++      if (ctx && ctx.state !== 'running') ctx.resume();
++    } catch (_e) {
++      /* audio not available */
++    }
++    hideAlertSetup();
++    requestNotificationPermission();
++  });
++  const later = document.createElement('button');
++  later.type = 'button';
++  later.textContent = 'Not now';
++  later.addEventListener('click', () => {
++    try {
++      window.localStorage.setItem(SETUP_DISMISSED_KEY, '1');
++    } catch (_e) {
++      /* private mode: the banner simply returns next load */
++    }
++    hideAlertSetup();
++  });
++  banner.append(label, enable, later);
++  document.body.appendChild(banner);
++  return banner;
++}
++
++export function maybeOfferAlertSetup(rules) {
++  if (shouldOfferAlertSetup(rules, notificationPermission(), setupDismissed())) {
++    return showAlertSetup();
++  }
++  return null;
++}
++
+ // The single entry point every event goes through. Returns the modalities that
+ // actually fired, so the caller can log what happened rather than what it
+ // asked for.
+diff --git a/app/javascript/dashboard/helper/specs/protonAlertsSetup.spec.js b/app/javascript/dashboard/helper/specs/protonAlertsSetup.spec.js
+new file mode 100644
+index 0000000..2de44fb
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/protonAlertsSetup.spec.js
+@@ -0,0 +1,187 @@
++import {
++  AUDIO_RESUME_GRACE_MS,
++  DEFAULT_ALERT_RULES,
++  shouldOfferAlertSetup,
++} from '../protonAlerts';
++
++// Each test gets a fresh module so the shared AudioContext starts empty.
++async function freshHelper() {
++  vi.resetModules();
++  return import('../protonAlerts');
++}
++
++function fakeAudio(initialState) {
++  const tones = [];
++  class FakeContext {
++    constructor() {
++      this.state = initialState;
++      this.currentTime = 0;
++      this.destination = {};
++      FakeContext.instances += 1;
++    }
++
++    resume() {
++      return Promise.resolve(FakeContext.onResume(this));
++    }
++
++    createOscillator() {
++      return {
++        frequency: {},
++        connect() {},
++        start: () => tones.push('start'),
++        stop() {},
++      };
++    }
++
++    createGain() {
++      return {
++        gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
++        connect() {},
++      };
++    }
++  }
++  FakeContext.instances = 0;
++  FakeContext.onResume = ctx => {
++    ctx.state = 'running';
++  };
++  window.AudioContext = FakeContext;
++  return { FakeContext, tones };
++}
++
++describe('shouldOfferAlertSetup', () => {
++  it('offers when a rule wants desktop and the browser has not been asked', () => {
++    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'default', false)).toBe(true);
++  });
++
++  it('does not offer once granted, denied, dismissed or unsupported', () => {
++    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'granted', false)).toBe(false);
++    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'denied', false)).toBe(false);
++    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'unsupported', false)).toBe(false);
++    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'default', true)).toBe(false);
++  });
++
++  it('does not offer when no enabled rule uses desktop', () => {
++    const quiet = Object.fromEntries(
++      Object.keys(DEFAULT_ALERT_RULES).map(event => [
++        event,
++        { ...DEFAULT_ALERT_RULES[event], modalities: ['toast'] },
++      ])
++    );
++    expect(shouldOfferAlertSetup(quiet, 'default', false)).toBe(false);
++    const disabled = {
++      ...quiet,
++      sla_breach: { scope: 'mine', modalities: ['desktop'], enabled: false },
++    };
++    expect(shouldOfferAlertSetup(disabled, 'default', false)).toBe(false);
++  });
++});
++
++describe('beep', () => {
++  afterEach(() => {
++    vi.useRealTimers();
++    delete window.AudioContext;
++  });
++
++  it('reuses one AudioContext across beeps', async () => {
++    const { FakeContext, tones } = fakeAudio('running');
++    const { beep } = await freshHelper();
++    beep(440, 300);
++    beep(440, 300);
++    expect(FakeContext.instances).toBe(1);
++    expect(tones).toHaveLength(2);
++  });
++
++  it('resumes a suspended context and plays when it resumes promptly', async () => {
++    const { tones } = fakeAudio('suspended');
++    const { beep } = await freshHelper();
++    beep(440, 300);
++    expect(tones).toHaveLength(0);
++    await Promise.resolve();
++    await Promise.resolve();
++    expect(tones).toHaveLength(1);
++  });
++
++  it('drops a beep whose context only resumed after the grace window', async () => {
++    vi.useFakeTimers();
++    const { FakeContext, tones } = fakeAudio('suspended');
++    let release;
++    FakeContext.onResume = ctx =>
++      new Promise(resolve => {
++        release = () => {
++          ctx.state = 'running';
++          resolve();
++        };
++      });
++    const { beep } = await freshHelper();
++    beep(440, 300);
++    vi.advanceTimersByTime(AUDIO_RESUME_GRACE_MS + 1);
++    release();
++    await Promise.resolve();
++    await Promise.resolve();
++    expect(tones).toHaveLength(0);
++  });
++});
++
++describe('installAudioUnlock', () => {
++  afterEach(() => {
++    delete window.AudioContext;
++  });
++
++  it('resumes on the first key press and then stops listening', async () => {
++    const { FakeContext } = fakeAudio('suspended');
++    const resumes = vi.fn(ctx => {
++      ctx.state = 'running';
++    });
++    FakeContext.onResume = resumes;
++    const { installAudioUnlock } = await freshHelper();
++    installAudioUnlock();
++    window.dispatchEvent(new KeyboardEvent('keydown'));
++    await Promise.resolve();
++    await Promise.resolve();
++    window.dispatchEvent(new KeyboardEvent('keydown'));
++    expect(resumes).toHaveBeenCalledTimes(1);
++  });
++});
++
++describe('alert setup banner', () => {
++  // A stub rather than jsdom's storage: Node 25+ ships its own Web Storage
++  // global, which hides jsdom's and is undefined without a backing file.
++  let stored;
++  beforeEach(() => {
++    stored = new Map();
++    vi.stubGlobal('localStorage', {
++      getItem: key => (stored.has(key) ? stored.get(key) : null),
++      setItem: (key, value) => stored.set(key, String(value)),
++    });
++  });
++
++  afterEach(() => {
++    document.body.innerHTML = '';
++    vi.unstubAllGlobals();
++  });
++
++  it('"Not now" hides the banner and remembers the choice', async () => {
++    const { SETUP_DISMISSED_KEY, showAlertSetup } = await freshHelper();
++    const banner = showAlertSetup();
++    const later = [...banner.querySelectorAll('button')].find(b => b.textContent === 'Not now');
++    later.click();
++    expect(document.getElementById('proton-alert-setup')).toBeNull();
++    expect(stored.get(SETUP_DISMISSED_KEY)).toBe('1');
++  });
++
++  it('is not offered again after "Not now"', async () => {
++    const { SETUP_DISMISSED_KEY, maybeOfferAlertSetup } = await freshHelper();
++    vi.stubGlobal('Notification', { permission: 'default' });
++    expect(maybeOfferAlertSetup(DEFAULT_ALERT_RULES)).not.toBeNull();
++    document.body.innerHTML = '';
++    stored.set(SETUP_DISMISSED_KEY, '1');
++    expect(maybeOfferAlertSetup(DEFAULT_ALERT_RULES)).toBeNull();
++  });
++
++  it('shows only one banner', async () => {
++    const { showAlertSetup } = await freshHelper();
++    showAlertSetup();
++    showAlertSetup();
++    expect(document.querySelectorAll('#proton-alert-setup')).toHaveLength(1);
++  });
++});

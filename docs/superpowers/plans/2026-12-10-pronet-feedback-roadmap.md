@@ -56,6 +56,27 @@
 | 5 Phone | A14 / #30, #31, #32 | week of 21 Dec | ~2.5 days | backend `phone-dec` |
 | 6 Needs Proton or Meta | A6, A16 (Facebook), A17, A18, A19 to A24 / #2, #6, #12, #13, #15, #20, #29, #33, #34, #40 | as inputs arrive | varies | per item |
 
+### Build status (10 Dec 2026, 23:30 MYT)
+
+Four branches off `dev-yuda` at `d2c668e2`; none merged, pushed or deployed yet.
+
+| Phase | Branch | Status |
+|---|---|---|
+| 1 Escalation rework | `worktree-escalate-dialog` (head `e30674e8`) | Tasks 1-10 and 11a built; final whole-branch review clean; 11b (proton deploy + rehearsal) waits for Yuda. Runbook `docs/runbooks/proton-escalate-dialog-deploy.md`. |
+| 2 Reply modes | none | R1-R8 not started. |
+| 3 Quick wins | `quick-wins` (head `db87775c`) | Built: Q1 (patch 0115; role grant is an ops step in `docs/runbooks/proton-quick-wins-dec.md`), Q2 (0113), Q3, Q4 (env + 0112), Q5, Q10 (0114). Q6 is a runbook automation rule (keywords still to confirm with Proton). Q9 waits for A23. |
+| 4 Search, sidebar AI, knowledge | `workspace-ai` (head `0e6e849f`, last commit 23:09, may still be in progress) | Built: M1 (Customer 360 name search + 0116), M2 (`/assist/contact-summary` + 0117), M3 (expiry/active/SOP + 0118, 0119; needs `scripts/ops/kb_alter_2026-12.sql` on proton's pgvector). |
+| 5 Phone | `phone-dec` (head `f1bb285e`) | Built: P1, P2, P3, P4. |
+| 6 Needs Proton or Meta | none | Blocked on A19-A24 as listed below. |
+
+Integration check (10 Dec night, read-only):
+- Every pair of the four branches merges without a conflict (`git merge-tree`).
+- Fork patch numbers do not collide: 0110-0111 (phase 1), 0112-0115 (phase 3), 0116-0119 (phase 4).
+- Two Chatwoot files are patched by two branches: `ConversationHeader.vue` (0110, 0115) and `ContactPanel.vue` (0113, 0117). Rebuilt from pristine v4.15.1 plus 0094/0099, the combined order applies cleanly.
+- Q5 calls `whatsapp_templates.crm_case_link`, which phase 1 keeps as a wrapper over the shared `crm_links.crm_case_link`, so the two agree.
+- Phase 4's new endpoints sit under `/assist`, `/admin` and `/kb`, which Caddy already routes to the backend.
+- Phases 3-5 were built without an SDD ledger in their worktrees, so there is no per-task review record for them; give each a whole-branch review before its deploy.
+
 Order: Phase 1 now; then Phases 2 and 3 in parallel (Phase 3 items are independent and suit one subagent each); then Phase 5 (small, phone rehearsal needed); then Phase 4; Phase 6 items start the day their input arrives.
 
 ## Coverage: every feedback row

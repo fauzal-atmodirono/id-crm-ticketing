@@ -171,6 +171,10 @@ def recognised_paragraph(
     if cars:
         use.append("refer to their car by its model")
     text += (", e.g. " + " and ".join(use) + ". ") if use else ". "
+    if len(cars) == 1:
+        only_model = str(cars[0].get("model") or "").strip()
+        if only_model:
+            text += f"When the {who} says 'my car', they mean their {only_model}. "
     if not cars:
         text += "Ask for their car registration number and model only if it matters. "
     known = (["first name"] if first else []) + (["car model(s)"] if cars else [])

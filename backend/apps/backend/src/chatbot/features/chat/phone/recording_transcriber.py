@@ -63,8 +63,9 @@ _TRANSCRIBE_PROMPT = (
     "the call and a human agent for the rest). Transcribe the entire call "
     "verbatim in the language actually spoken -- the callers code-switch between "
     "English, Bahasa Melayu and Chinese, so do NOT translate. Label every turn "
-    "as CUSTOMER: or AGENT:. If a passage is genuinely unintelligible write "
-    "[inaudible] rather than guessing at words."
+    "as CUSTOMER: or AGENT:. Transcribe only the main speaker on each channel; "
+    "mark other voices as [background]. If a passage is genuinely unintelligible "
+    "write [inaudible] rather than guessing at words."
 )
 
 

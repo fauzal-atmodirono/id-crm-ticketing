@@ -77,9 +77,19 @@ def test_the_prompt_carries_the_glossary_and_the_language_rules() -> None:
         assert language in prompt
     assert "code-switching is normal" in prompt
     assert "never output other scripts for noise" in prompt
+    assert "Transcribe only the main speaker on each channel; mark other voices as [background]." in prompt
     assert "[inaudible]" in prompt
     # The labels the CRM note readers already rely on.
     assert "CUSTOMER:" in prompt and "AGENT:" in prompt
+
+
+def test_default_transcribe_prompt_also_marks_background_voices() -> None:
+    from chatbot.features.chat.phone.recording_transcriber import _TRANSCRIBE_PROMPT
+
+    assert (
+        "Transcribe only the main speaker on each channel; mark other voices as [background]."
+        in _TRANSCRIBE_PROMPT
+    )
 
 
 def test_dealer_slugs_become_spoken_names() -> None:

@@ -517,7 +517,8 @@ class Settings(BaseSettings):
     # prefix_padding_ms): the higher, the less a short noise counts as the
     # caller talking. 2026-11-09: raised 300 -> 600 after a 27 Oct call where
     # background noise (transcribed as Hindi) barged in and cut the answer.
-    gemini_live_vad_prefix_padding_ms: int = 600
+    # 2026-12-10 (MOM #30): raised 600 -> 900 to suppress office chatter.
+    gemini_live_vad_prefix_padding_ms: int = 900
     # Silence required before the caller's turn is considered over. Twilio's
     # default is far shorter; on a phone call that produced the model talking
     # over a caller who simply paused to think.

@@ -1,0 +1,32 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] SLA Policies: drop the unused PIC WhatsApp number field
+
+The PIC WhatsApp number is configured on the Escalation Routing page; Proton
+said at the 10 Dec showcase that having it in two places is confusing. The SLA
+Policies field was never read by the backend (sla.py), so it only invited
+people to type a number that did nothing.
+
+Remove the label + input block from ProtonSlaPoliciesPage.vue. The form default
+(`pic_whatsapp: null`) and the save payload are left alone on purpose, so rows
+that already carry a value still load and save unchanged.
+
+---
+diff --git a/app/javascript/dashboard/views/ProtonSlaPoliciesPage.vue b/app/javascript/dashboard/views/ProtonSlaPoliciesPage.vue
+index 3c41a1e..b970c82 100644
+--- a/app/javascript/dashboard/views/ProtonSlaPoliciesPage.vue
++++ b/app/javascript/dashboard/views/ProtonSlaPoliciesPage.vue
+@@ -157,14 +157,6 @@ export default {
+           class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+         />
+       </div>
+-      <div>
+-        <label class="block mb-1 text-sm text-n-slate-11">PIC WhatsApp number</label>
+-        <input
+-          v-model="form.pic_whatsapp"
+-          type="text"
+-          class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-        />
+-      </div>
+       <div class="flex items-center gap-2">
+         <input v-model="form.engine_enabled" type="checkbox" />
+         <label class="text-sm text-n-slate-11">Engine enabled override</label>

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import escape
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,20 @@ class TranscriptLine:
     at: str  # "10 Dec, 09:02", tenant local time
     sender: str  # "Ahmad", "Proton", "Yuda"
     text: str
+
+
+HistoryKind = Literal["customer", "agent", "dealer_reply", "team_message", "escalation_sent"]
+
+
+@dataclass(frozen=True)
+class HistoryEntry:
+    """One row of the case history carried by the dealer & team email."""
+
+    at: str  # "10 Dec, 09:02", tenant local time
+    who: str  # "Ahmad", "Yuda", "Proton", "Komang"
+    to: str | None  # agent reply: the customer; team_message/escalation_sent: recipients
+    text: str  # quoted trail removed, at most 2000 characters
+    kind: HistoryKind
 
 
 @dataclass(frozen=True)

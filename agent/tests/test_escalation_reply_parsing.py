@@ -112,3 +112,21 @@ def test_strips_trailing_quote_block_ignoring_isolated_early_quotes():
     # Early quote is preserved, trailing block is stripped
     expected = "See below:\n> early quote alone\nMore reply text after early quote."
     assert strip_quoted_trail(body) == expected
+
+
+import json
+from pathlib import Path
+
+import pytest
+
+_GOLDEN = json.loads(
+    (Path(__file__).resolve().parents[2] / "contracts" / "quoted_trail.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
+@pytest.mark.parametrize("case", _GOLDEN["cases"], ids=lambda c: c["name"])
+def test_strip_quoted_trail_matches_golden(case):
+    """contracts/quoted_trail.json is shared with the backend port and the fork."""
+    assert strip_quoted_trail(case["input"]) == case["expected"]

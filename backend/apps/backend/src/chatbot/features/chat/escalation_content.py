@@ -189,12 +189,23 @@ def _msg_id(msg: dict[str, Any]) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-async def _collect_messages(request: _CWRequest, conv_id: str) -> list[dict[str, Any]]:
-    """Newest page, then older pages until the conversation start (or the cap)."""
+async def collect_messages(
+    request: _CWRequest,
+    conv_id: str,
+    *,
+    max_fetches: int = _MAX_MESSAGE_FETCHES,
+    enough: Callable[[list[dict[str, Any]]], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Newest page, then older pages until the conversation start (or the cap).
+
+    ``enough`` (the case history's early stop) is asked after each page with
+    everything collected so far; True ends the paging. The defaults keep the
+    Phase 1 escalation email's behaviour unchanged.
+    """
     base = f"/conversations/{conv_id}/messages"
     collected: dict[Any, dict[str, Any]] = {}
     path = base
-    for _ in range(_MAX_MESSAGE_FETCHES):
+    for _ in range(max_fetches):
         page = _messages_of(await _get(request, path, conv_id))
         fresh = [m for m in page if _msg_id(m) is None or _msg_id(m) not in collected]
         for m in fresh:
@@ -202,6 +213,8 @@ async def _collect_messages(request: _CWRequest, conv_id: str) -> list[dict[str,
         ids = [i for i in (_msg_id(m) for m in page) if i is not None]
         # Empty or short page = start reached; no new rows or ids = no progress.
         if len(page) < _PAGE_SIZE or not fresh or not ids:
+            break
+        if enough is not None and enough(list(collected.values())):
             break
         path = f"{base}?before={min(ids)}"
     return list(collected.values())
@@ -220,7 +233,7 @@ async def build_content(
     conv = conversation if isinstance(conversation, dict) else None
     if conv is None:
         conv = _as_dict(await _get(chatwoot_request, f"/conversations/{conv_id}", conv_id))
-    messages = await _collect_messages(chatwoot_request, conv_id)
+    messages = await collect_messages(chatwoot_request, conv_id)
 
     try:
         return await _assemble(

@@ -1,0 +1,95 @@
+{
+  "_comment": "Shared by backend, agent and fork tests; change all three together. Expected values pin agent/app/services/escalation_replies.strip_quoted_trail.",
+  "cases": [
+    {
+      "name": "gmail_style_trail",
+      "input": "We fixed it.\n\nOn Thu, 6 Aug 2026 at 10:00, Support <s@t> wrote:\n> original\n> more",
+      "expected": "We fixed it."
+    },
+    {
+      "name": "outlook_style_trail",
+      "input": "Parts ordered.\r\n\r\n-----Original Message-----\r\nFrom: Support\r\nsomething",
+      "expected": "Parts ordered."
+    },
+    {
+      "name": "leading_quote_block",
+      "input": "Done.\n\n> quoted line\n> another",
+      "expected": "Done."
+    },
+    {
+      "name": "clean_body",
+      "input": "Just a reply.",
+      "expected": "Just a reply."
+    },
+    {
+      "name": "only_a_trail_returned_unchanged",
+      "input": "On Thu, 6 Aug 2026 at 10:00, Support <s@t> wrote:\n> original",
+      "expected": "On Thu, 6 Aug 2026 at 10:00, Support <s@t> wrote:\n> original"
+    },
+    {
+      "name": "from_in_prose_not_cut",
+      "input": "The delay was due to a backorder.\n\nFrom: the parts team's perspective, this could have been avoided if we had stocked the part.\n\nWe will follow up tomorrow with an ETA.",
+      "expected": "The delay was due to a backorder.\n\nFrom: the parts team's perspective, this could have been avoided if we had stocked the part.\n\nWe will follow up tomorrow with an ETA."
+    },
+    {
+      "name": "quote_mid_reply_kept",
+      "input": "See below:\n> Customer said the car makes a rattling noise.\nWe checked and diagnosed it as a loose heat shield, now fixed.\n\nRegards,\nDealer",
+      "expected": "See below:\n> Customer said the car makes a rattling noise.\nWe checked and diagnosed it as a loose heat shield, now fixed.\n\nRegards,\nDealer"
+    },
+    {
+      "name": "outlook_header_block",
+      "input": "We have a solution.\n\n-----Original Message-----\nFrom: support@example.com\nSent: Thursday, August 6, 2026\nTo: dealer@example.com\nSubject: Your car is ready\n\nOriginal message text here",
+      "expected": "We have a solution."
+    },
+    {
+      "name": "trailing_quote_block",
+      "input": "Here is the analysis:\n\n> This was the original message\n> from the support team",
+      "expected": "Here is the analysis:"
+    },
+    {
+      "name": "quote_with_content_after_kept",
+      "input": "See the original:\n> Original message here\n\nThat's what we're replying to.\nOur response continues...",
+      "expected": "See the original:\n> Original message here\n\nThat's what we're replying to.\nOur response continues..."
+    },
+    {
+      "name": "early_quote_kept_trailing_cut",
+      "input": "See below:\n> early quote alone\nMore reply text after early quote.\n\n> trailing quote run\n> continues to end",
+      "expected": "See below:\n> early quote alone\nMore reply text after early quote."
+    },
+    {
+      "name": "outlook_from_sent_to_subject_block",
+      "input": "Thanks, will do.\n\nFrom: Support <s@t>\nSent: Thursday, 6 August 2026 10:00\nTo: Dealer <d@t>\nSubject: Re: Case 42\n\nold text",
+      "expected": "Thanks, will do."
+    },
+    {
+      "name": "from_line_in_prose_not_cut",
+      "input": "Noted.\nFrom: my side the part is ready.\nPlease collect it.",
+      "expected": "Noted.\nFrom: my side the part is ready.\nPlease collect it."
+    },
+    {
+      "name": "underscores_separator",
+      "input": "Approved.\n\n________________________________\nFrom: Support\nSent: x\nolder text",
+      "expected": "Approved."
+    },
+    {
+      "name": "original_message_dashes",
+      "input": "All good.\n\n-----Original Message-----\nolder text",
+      "expected": "All good."
+    },
+    {
+      "name": "trailing_gt_block_with_blank_lines",
+      "input": "Yes.\n\n> a\n\n> b\n",
+      "expected": "Yes."
+    },
+    {
+      "name": "top_quote_no_new_text",
+      "input": "> only a quote\n> and more\n",
+      "expected": "> only a quote\n> and more"
+    },
+    {
+      "name": "empty_string",
+      "input": "",
+      "expected": ""
+    }
+  ]
+}

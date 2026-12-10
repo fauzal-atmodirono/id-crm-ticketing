@@ -599,16 +599,16 @@ index 914e738c..d58fe400 100644
      try:
          return await _assemble(
 diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_email.py b/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
-index 7f75dca7..131d5f45 100644
+index 7f75dca7..20533d54 100644
 --- a/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
 +++ b/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
 @@ -17,8 +17,11 @@ dealers, never to the customer.
  """
  from __future__ import annotations
  
++import re
 +from collections.abc import Sequence
  from dataclasses import dataclass
-+import re
  from html import escape
 +from typing import Literal
  
@@ -1033,10 +1033,10 @@ index 00000000..4b37eb25
 +    return stripped or text.strip()
 diff --git a/backend/apps/backend/src/chatbot/features/chat/team_reply_recipients.py b/backend/apps/backend/src/chatbot/features/chat/team_reply_recipients.py
 new file mode 100644
-index 00000000..e905b9fe
+index 00000000..8899e1df
 --- /dev/null
 +++ b/backend/apps/backend/src/chatbot/features/chat/team_reply_recipients.py
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,151 @@
 +"""Who a "Reply to dealer & team" may reach, and who it suggests by default.
 +
 +Allowed = Escalation Routing contacts (PIC, dealer, their CCs, ladder roles) plus
@@ -1049,6 +1049,7 @@ index 00000000..e905b9fe
 +
 +from __future__ import annotations
 +
++import re
 +from collections.abc import Mapping, Sequence
 +from dataclasses import dataclass
 +from email.utils import parseaddr
@@ -1077,7 +1078,12 @@ index 00000000..e905b9fe
 +    out: set[str] = set()
 +    reply_to = case_reply_to(settings, conv_id)
 +    if reply_to:
-+        out.add(parseaddr(reply_to)[1].strip().lower() or reply_to.strip().lower())
++        address = parseaddr(reply_to)[1].strip().lower() or reply_to.strip().lower()
++        out.add(address)
++        # The bare inbox address too (and so every other case's plus-tag
++        # resolves to the same one): an agent account on it would land the
++        # mail back in the CRM inbox as a new conversation.
++        out.add(re.sub(r"\+[^@]*@", "@", address))
 +    sender = parseaddr(str(getattr(settings, "smtp_from", "") or ""))[1].strip().lower()
 +    if sender:
 +        out.add(sender)
@@ -1091,10 +1097,14 @@ index 00000000..e905b9fe
 +    agents: list[dict[str, Any]],
 +    customer_email: str | None,
 +    own: set[str],
++    blocked: set[str] | None = None,
 +) -> dict[str, Recipient]:
-+    """Lowercased email -> Recipient; first entry wins."""
++    """Lowercased email -> Recipient; first entry wins. ``blocked`` is the
++    operator's EMAIL_BLOCKED_RECIPIENTS: the transport drops those silently, so
++    the picker must not offer them (and a POST naming one must 422)."""
 +    contacts, _degraded = await scan_contacts(pic_store, dealer_store)
 +    excluded = {a.strip().lower() for a in own} | {(customer_email or "").strip().lower()}
++    excluded |= {a.strip().lower() for a in (blocked or set())}
 +    excluded.discard("")
 +    out: dict[str, Recipient] = {}
 +    for row in [*contacts, *staff_contacts(agents)]:
@@ -1180,10 +1190,10 @@ index 00000000..e905b9fe
 +    return list(out)
 diff --git a/backend/apps/backend/src/chatbot/features/chat/team_reply_router.py b/backend/apps/backend/src/chatbot/features/chat/team_reply_router.py
 new file mode 100644
-index 00000000..7b0e108b
+index 00000000..aa92ba91
 --- /dev/null
 +++ b/backend/apps/backend/src/chatbot/features/chat/team_reply_router.py
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,471 @@
 +"""GET/POST /escalation/team-reply/{id} -- the CRM's "Reply to dealer & team".
 +
 +Why a second composer next to the customer reply: a case often needs a word
@@ -1276,8 +1286,8 @@ index 00000000..7b0e108b
 +from chatbot.features.chat.escalation_contacts import agent_display_name, read_agents
 +from chatbot.features.chat.escalation_content import build_content, collect_messages
 +from chatbot.features.chat.escalation_email import render_forward, render_team_reply
-+from chatbot.features.chat.escalation_router import _require_api_key
 +from chatbot.features.chat.escalation_round_lock import round_lock
++from chatbot.features.chat.escalation_router import _require_api_key
 +from chatbot.features.chat.escalation_targets import join_names, notified_targets, target_name
 +from chatbot.features.chat.team_reply_recipients import (
 +    Recipient,
@@ -1287,6 +1297,7 @@ index 00000000..7b0e108b
 +    reply_group,
 +    suggested_recipients,
 +)
++from chatbot.features.metrics.email_sender import blocked_recipients
 +from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
 +
 +if TYPE_CHECKING:
@@ -1411,6 +1422,7 @@ index 00000000..7b0e108b
 +            agents=agents,
 +            customer_email=_customer_email(conv),
 +            own=own_addresses(settings, conv_id),
++            blocked=blocked_recipients(settings),
 +        )
 +
 +    def _target_label(conv: dict[str, Any]) -> str | None:

@@ -538,6 +538,11 @@ class HoldTransferController:
         self._on_agent_leave = on_agent_leave
         self._on_call_ended = on_call_ended
         self._clock = clock
+        # FIX-78: caller SIDs whose call this process just ended (a teardown),
+        # waiting for the webhook that caused it to write "[Call ended]".
+        # Only the request that tore the session down finds its SID here, so
+        # the note is written exactly once, whichever signal came first.
+        self._ended: set[str] = set()
 
     # --- helpers --------------------------------------------------------
 
@@ -579,6 +584,15 @@ class HoldTransferController:
         except Exception as e:
             _log.error("hold_transfer_agent_leave_hook_failed", agent_id=agent_id, error=str(e))
 
+    def take_call_ended(self, caller_sid: str) -> bool:
+        """True once if this process just ended `caller_sid`'s call (FIX-78).
+        The webhook route that caused the teardown asks right after it; a
+        redelivery, or a later signal for the same call, gets False."""
+        if caller_sid in self._ended:
+            self._ended.discard(caller_sid)
+            return True
+        return False
+
     async def notify_call_ended(self, caller_sid: str) -> None:
         """FIX-78: the caller's call really ended (its status callback, set
         at conversion, said so -- however it ended). "[Call ended]" hook;
@@ -603,6 +617,9 @@ class HoldTransferController:
         if end_caller:
             await self._cc.end_call(s.caller_sid)
         await self._store.delete(s)
+        # Every teardown is a call that is over: the caller hung up (confirmed),
+        # the hold cap ran out, or the caller leg's own status said so.
+        self._ended.add(s.caller_sid)
         return sorted(set(s.legs.values()))
 
     async def _authorise(self, agent_id: int, call_sid: str) -> tuple[CallSession, bool]:
@@ -1496,6 +1513,7 @@ class HoldTransferController:
         else:
             await self._cc.end_call(s.caller_sid)
             await self._store.delete(s, extra_legs=(leaver_sid,))
+            self._ended.add(s.caller_sid)  # last agent out ends the call
         return [agent]
 
     async def _caller_left(self, s: CallSession, event_timestamp: str) -> list[int]:
@@ -1549,6 +1567,14 @@ def build_hold_transfer_webhooks_router(
         for a in agents:
             background_tasks.add_task(controller.notify_agent_left, a)
 
+    def _call_ended(background_tasks: BackgroundTasks, caller_sid: str) -> None:
+        # FIX-78: "[Call ended]" from whichever signal ended the call. Twilio
+        # does not reliably post the caller leg's status callback after a
+        # hold/transfer (proton, 10 Dec), so the conference leave and hold/next
+        # paths write it too; take_call_ended keeps it to one note per call.
+        if caller_sid and controller.take_call_ended(caller_sid):
+            background_tasks.add_task(controller.notify_call_ended, caller_sid)
+
     @router.post("/webhooks/phone/conference-status")
     async def conference_status(request: Request, background_tasks: BackgroundTasks) -> dict:
         params, caller_sid = await _verified(request)
@@ -1559,6 +1585,7 @@ def build_hold_transfer_webhooks_router(
                     caller_sid, params.get("CallSid", ""), params.get("Timestamp", "")
                 ),
             )
+            _call_ended(background_tasks, caller_sid)
         return {"status": "ok"}
 
     @router.post("/webhooks/phone/caller-status")
@@ -1567,10 +1594,9 @@ def build_hold_transfer_webhooks_router(
         if caller_sid:
             status = params.get("CallStatus", "")
             _acw(background_tasks, await controller.on_caller_status(caller_sid, status))
-            if status in _ENDED:
-                # FIX-78: the one signal that the caller's call is really over,
-                # whether they hung up or our teardown ended it.
-                background_tasks.add_task(controller.notify_call_ended, caller_sid)
+            # FIX-78: only if THIS callback ended the session (a hang-up while
+            # held); a call another signal already ended was noted there.
+            _call_ended(background_tasks, caller_sid)
         return {"status": "ok"}
 
     @router.post("/webhooks/phone/hold/next")
@@ -1578,6 +1604,7 @@ def build_hold_transfer_webhooks_router(
         _params, caller_sid = await _verified(request)
         twiml, released, job = await controller.on_hold_next(caller_sid)
         _acw(background_tasks, released)
+        _call_ended(background_tasks, caller_sid)  # the hold cap ended it
         if job is not None:
             background_tasks.add_task(controller.run_job, job)
         return Response(content=twiml, media_type="application/xml")

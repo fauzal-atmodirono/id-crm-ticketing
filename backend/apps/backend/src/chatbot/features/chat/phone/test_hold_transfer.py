@@ -834,11 +834,67 @@ def test_a_transferred_call_is_marked_ended_only_after_the_second_agent_hangs_up
     assert _call_ended_notes(w) == []
     _leave(w, TARGET)  # L2 hangs up: last agent out ends the caller's call
     assert w.twilio.statuses_for(CALLER) == ["completed"]
-    assert _call_ended_notes(w) == []
+    # Our own teardown ended it, so the note is written now -- it does not
+    # wait for a caller-status callback Twilio may never send (proton 10 Dec).
+    assert _call_ended_notes(w) == [("42", "[Call ended]", None)]
     w.twilio_post(
         f"/webhooks/phone/caller-status?caller_sid={CALLER}",
         {"CallSid": CALLER, "CallStatus": "completed"},
     )
+    assert _call_ended_notes(w) == [("42", "[Call ended]", None)]  # once
+
+
+def test_caller_hangup_in_the_room_writes_call_ended_without_caller_status() -> None:
+    """Proton, 10 Dec (conversation 359): hold, cold transfer, L2 answers, the
+    CALLER hangs up. Twilio posted the conference leave but never the caller
+    leg's status callback, so "[Call ended]" was never written. The leave,
+    confirmed against Twilio, is enough."""
+    w = _World()
+    w.agent("hold", {"call_sid": AGENT})
+    w.dial_status()
+    w.now += 5
+    w.agent("transfer", {"call_sid": AGENT, "target_agent_id": 23})
+    w.twilio_post(f"/webhooks/phone/transfer/answer?caller_sid={CALLER}", {"CallSid": TARGET})
+    _leave(w, AGENT)
+    assert _call_ended_notes(w) == []
+    w.now += 5
+    w.twilio.legs[CALLER]["status"] = "completed"
+    _leave(w, CALLER, _rfc2822(w.now))
+    assert _call_ended_notes(w) == [("42", "[Call ended]", None)]
+    _leave(w, TARGET)  # L2's leg ended by our teardown: nothing more
+    assert _call_ended_notes(w) == [("42", "[Call ended]", None)]
+
+
+def test_caller_leave_still_live_writes_nothing() -> None:
+    w = _World()
+    _in_room_then_hold_then_resume(w)
+    _leave(w, CALLER)  # Twilio says the caller leg is still in-progress
+    assert _call_ended_notes(w) == []
+
+
+def test_hold_cap_writes_call_ended_once() -> None:
+    w = _World()
+    w.agent("hold", {"call_sid": AGENT})
+    w.dial_status()
+    w.now += 10_000
+    assert _hold_next(w).text.endswith("<Hangup/></Response>")
+    assert _call_ended_notes(w) == [("42", "[Call ended]", None)]
+    w.twilio_post(
+        f"/webhooks/phone/caller-status?caller_sid={CALLER}",
+        {"CallSid": CALLER, "CallStatus": "completed"},
+    )
+    assert _call_ended_notes(w) == [("42", "[Call ended]", None)]
+
+
+def test_caller_status_redelivery_writes_call_ended_once() -> None:
+    w = _World()
+    w.agent("hold", {"call_sid": AGENT})
+    w.dial_status()
+    for _ in range(2):
+        w.twilio_post(
+            f"/webhooks/phone/caller-status?caller_sid={CALLER}",
+            {"CallSid": CALLER, "CallStatus": "completed"},
+        )
     assert _call_ended_notes(w) == [("42", "[Call ended]", None)]
 
 

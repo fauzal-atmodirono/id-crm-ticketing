@@ -69,7 +69,7 @@ case "$1" in
         else sha256sum "$D/caddy/tenants/proton.caddy"; fi ;;
       stat*) echo "2026-12-10 00:00:00" ;;
       "caddy validate --config /etc/caddy/Caddyfile"*) exit "${FAKE_VALIDATE_RC:-0}" ;;
-      "caddy reload"*) exit 0 ;;
+      "caddy reload"*) exit "${FAKE_RELOAD_RC:-0}" ;;
       mktemp*) echo /tmp/scratch.x ;;
       "caddy validate --config /tmp/scratch.x/Caddyfile"*) exit "${FAKE_SCRATCH_RC:-0}" ;;
       printenv*) case "$2" in SMTP_HOST) echo smtp.hidden-host.example ;; ESCALATE_DIALOG_ENABLED) echo "${FAKE_FLAG:-}" ;; esac ;;
@@ -176,6 +176,24 @@ grep -q 'caddy reload' "$T/docker.log" || fail "rollback did not reload"
 caddy_rollback >/dev/null 2>&1 || fail "second rollback not a no-op"
 pass "caddy_rollback restores the backup in place and reloads; a second one is a no-op"
 
+# --- a rollback whose reload failed: the re-run must still validate + reload
+# (the vhost on disk already equals the backup, but the LIVE config may still
+# route the dialog), and the backup and marker stay until that succeeds.
+BKC="$T/bk/predeploy-caddy-escalate-dialog"
+caddy_apply >/dev/null 2>&1 || fail "re-apply for the failed-rollback test"
+FAKE_RELOAD_RC=1 caddy_rollback >/dev/null 2>&1 && fail "rollback passed a failing reload"
+cmp -s "$V" "$T/vhost.orig" || fail "failed rollback did not write the backup back"
+[ -e "$BKC/applied" ] && [ -e "$BKC/proton.caddy" ] || fail "failed rollback retired the backup or the marker"
+FAKE_DETACHED=1 caddy_rollback >/dev/null 2>&1 && fail "re-run rollback passed while the container sees other bytes"
+[ -e "$BKC/applied" ] || fail "re-run rollback on a detached mount retired the marker"
+: > "$T/docker.log"
+out=$(caddy_rollback 2>&1) || { echo "$out"; fail "re-run caddy_rollback"; }
+grep -n 'sha256sum /etc/caddy/tenants/proton.caddy\|caddy validate\|caddy reload' "$T/docker.log" | awk -F: '{print $2}' | tr '\n' ' ' > "$T/order"
+grep -q 'sha256sum.*caddy validate.*caddy reload' "$T/order" || fail "re-run rollback did not compare -> validate -> reload: $(cat "$T/order")"
+[ ! -e "$BKC/applied" ] && [ ! -e "$BKC/proton.caddy" ] || fail "re-run rollback did not retire the backup and marker"
+cmp -s "$V" "$T/vhost.orig" || fail "re-run rollback changed the vhost"
+pass "a rollback whose reload failed is re-run with compare -> validate -> reload before the backup retires"
+
 # ============================================================================
 # 2. env report, crm url, public check
 # ============================================================================
@@ -212,8 +230,12 @@ for f in backend agent; do
   cat > "$T/src/stub-$f.sh" <<SH
 #!/usr/bin/env bash
 echo "$f \$1" >> "$T/layers.log"
+# Like the real scripts: --apply writes its marker BEFORE re-creating, so a
+# failure after that (healthz, verify) leaves the marker behind.
 case "\$1" in --apply) mkdir -p "$T/bk/predeploy-$f-escalate-dialog"; touch "$T/bk/predeploy-$f-escalate-dialog/applied";;
   --rollback) rm -f "$T/bk/predeploy-$f-escalate-dialog/applied";; esac
+[ "\${FAKE_FAIL:-}" = "$f \$1" ] && { echo "$f: simulated failure"; exit 1; }
+exit 0
 SH
 done
 export BACKEND_SCRIPT="$T/src/stub-backend.sh" AGENT_SCRIPT="$T/src/stub-agent.sh"
@@ -228,9 +250,54 @@ echo "$out" | grep -q '^FAIL' && fail "dry run printed a FAIL on a healthy tree"
 echo "$out" | grep -qF 'sup3r-secret-pw' && fail "dry run printed a secret"
 pass "wrapper --dry-run: both layers dry-run, vhost and proton.env untouched"
 
+# --- --apply pre-flight: an agent hunk failure or a Caddy refusal stops
+# BEFORE the backend goes live (the backend must never run without the agent)
+RERUN='run --rollback now (backend must not run without the agent), or fix and re-run --apply'
+: > "$T/layers.log"
+rc=0; out=$(FAKE_FAIL="agent --dry-run" FAKE_CURL=disabled bash "$W" --apply 2>&1) || rc=$?
+[ "$rc" != 0 ] || fail "--apply passed with a failing agent dry run"
+[ "$(tr '\n' ' ' < "$T/layers.log")" = "agent --dry-run " ] || fail "agent pre-flight failure still ran: $(cat "$T/layers.log")"
+cmp -s "$V" "$T/vhost.orig" || fail "agent pre-flight failure changed the vhost"
+echo "$out" | grep -q 'APPLY FAILED' || fail "no failure report on exit: $out"
+echo "$out" | grep -qF "$RERUN" || fail "failure report does not say what to do next"
+echo "$out" | grep -q 'marked applied: none' || fail "failure report does not list the (absent) markers"
+pass "--apply pre-flight: a failing agent dry run stops before the backend, and the exit report says what to do"
+
+cp "$V" "$T/vhost.keep"
+printf 'x {\n\t@proton_backend {\n\t\tpath /kb/*\n\t}\n}\n' > "$T/block.vhost"; cat "$T/block.vhost" > "$V"
+: > "$T/layers.log"
+rc=0; out=$(FAKE_CURL=disabled bash "$W" --apply 2>&1) || rc=$?
+[ "$rc" != 0 ] || fail "--apply passed with a block-form matcher"
+grep -q 'backend --apply' "$T/layers.log" && fail "a Caddy refusal still applied the backend: $(cat "$T/layers.log")"
+cmp -s "$V" "$T/block.vhost" || fail "a refused vhost was changed"
+echo "$out" | grep -qF "$RERUN" || fail "Caddy refusal: no exit report"
+cat "$T/vhost.keep" > "$V"
+: > "$T/layers.log"
+rc=0; out=$(FAKE_DETACHED=1 FAKE_CURL=disabled bash "$W" --apply 2>&1) || rc=$?
+[ "$rc" != 0 ] || fail "--apply passed with a detached Caddy mount"
+grep -q 'backend --apply' "$T/layers.log" && fail "a detached mount still applied the backend"
+cmp -s "$V" "$T/vhost.orig" || fail "detached mount: vhost changed"
+pass "--apply pre-flight: a Caddy refusal or a detached mount stops before the backend"
+
+# --- a layer failing AFTER its marker (healthz/verify): the report lists the
+# markers present, and --rollback recovers by them
+: > "$T/layers.log"
+rc=0; out=$(FAKE_FAIL="agent --apply" FAKE_CURL=disabled bash "$W" --apply 2>&1) || rc=$?
+[ "$rc" != 0 ] || fail "--apply passed with a failing agent apply"
+[ "$(tr '\n' ' ' < "$T/layers.log")" = "agent --dry-run backend --apply agent --apply " ] || fail "half-apply calls: $(cat "$T/layers.log")"
+cmp -s "$V" "$T/vhost.orig" || fail "Caddy edited after an agent failure"
+echo "$out" | grep -q "backend: $T/bk/predeploy-backend-escalate-dialog/applied" || fail "report does not list the backend marker: $out"
+echo "$out" | grep -q "agent: $T/bk/predeploy-agent-escalate-dialog/applied" || fail "report does not list the agent marker"
+echo "$out" | grep -qF "$RERUN" || fail "half-apply: no instruction"
+: > "$T/layers.log"
+bash "$W" --rollback >/dev/null 2>&1 || fail "--rollback after a half apply"
+[ "$(tr '\n' ' ' < "$T/layers.log")" = "agent --rollback backend --rollback " ] || fail "half-apply rollback: $(cat "$T/layers.log")"
+pass "a layer failing after its marker: the exit report lists the markers, --rollback recovers by them"
+
 : > "$T/layers.log"
 out=$(FAKE_CURL=disabled bash "$W" --apply 2>&1) || { echo "$out"; fail "wrapper --apply"; }
-[ "$(tr '\n' ' ' < "$T/layers.log")" = "backend --apply agent --apply " ] || fail "apply order: $(cat "$T/layers.log")"
+[ "$(tr '\n' ' ' < "$T/layers.log")" = "agent --dry-run backend --apply agent --apply " ] || fail "apply order: $(cat "$T/layers.log")"
+echo "$out" | grep -q 'APPLY FAILED' && fail "a clean apply printed the failure report"
 cmp -s "$V" "$T/new1" || fail "wrapper apply did not edit the vhost"
 cmp -s "$D/tenants/proton.env" "$T/env.before" || fail "wrapper apply wrote proton.env"
 echo "$out" | grep -q 'ok: the backend answers and the dialog is off' || fail "apply did not check the public route"

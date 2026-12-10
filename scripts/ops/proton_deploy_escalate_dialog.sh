@@ -23,7 +23,8 @@
 #   agent-escalate-dialog.patch
 # then (runbook: docs/runbooks/proton-escalate-dialog-deploy.md):
 #   sudo bash /tmp/proton_deploy_escalate_dialog.sh --dry-run    # read-only: env report, patch --check x2, Caddy diff
-#   sudo bash /tmp/proton_deploy_escalate_dialog.sh --apply      # backend -> agent -> Caddy, flags still off
+#   sudo bash /tmp/proton_deploy_escalate_dialog.sh --apply      # pre-flight, then backend -> agent -> Caddy, flags still off
+#     (stopped part-way? it prints the layers marked applied: --rollback now, or fix and re-run --apply)
 #   sudo bash /tmp/proton_deploy_escalate_dialog.sh --verify     # files, imports, route, Caddy, public JSON
 #   (you) add the env lines --apply prints to tenants/proton.env (edit in place)
 #   sudo bash /tmp/proton_deploy_escalate_dialog.sh --recreate   # backend re-reads proton.env on ITS image
@@ -206,6 +207,29 @@ caddy_dry_run() {
   return $rc
 }
 
+# --apply's pre-flight for the Caddy step, run BEFORE any layer changes: the
+# container sees the host's vhost, the edit is one this script makes (exit
+# 3/4/5 otherwise) and, when there is an edit, a scratch copy validates. A
+# refusal here must not happen after the backend is already live.
+caddy_preflight() {
+  local ct cp new rc=0
+  [ -f "$D/$VHOST" ] || { say "FAIL: $D/$VHOST not found"; return 1; }
+  ct=$(caddy_container); cp=$(caddy_path "$ct")
+  if ! caddy_same "$ct" "$cp"; then
+    say "FAIL: $ct does not see $D/$VHOST as it is on the host (bind mount detached?)"
+    caddy_mtimes "$ct" "$cp"
+    say "  fix: docker restart $ct (re-resolves the mount), then re-run --apply"
+    return 1
+  fi
+  new=$(mktemp)
+  if ! caddy_add_route "$D/$VHOST" > "$new"; then rm -f "$new"; return 1; fi
+  if cmp -s "$new" "$D/$VHOST"; then say "ok: Caddy already routes $ROUTE"
+  else caddy_scratch_validate "$ct" "$new" || rc=1; fi
+  rm -f "$new"
+  [ "$rc" = 0 ] && say "ok: the Caddy edit can be made (vhost unchanged so far)"
+  return $rc
+}
+
 caddy_apply() {
   local ct cp new ino
   say "-- 3/3 Caddy ($VHOST)"
@@ -251,13 +275,34 @@ caddy_apply() {
   say "ok: caddy reloaded with $ROUTE routed to proton-backend"
 }
 
+# Make the LIVE config the one on disk: the container must see the host's
+# bytes, then validate, then reload (idempotent). $3 names what is loaded.
+caddy_load_disk() {
+  caddy_same "$1" "$2" || { say "FAIL: $1 does not see the restored vhost"; caddy_mtimes "$1" "$2"; return 1; }
+  caddy_validate "$1" || { say "FAIL: caddy validate rejected the restored vhost"; return 1; }
+  caddy_reload "$1" || { say "FAIL: caddy reload"; return 1; }
+  say "ok: $3"
+}
+
 caddy_rollback() {
   local ct cp expected
   say "-- Caddy rollback"
   [ -f "$BK_C/proton.caddy" ] || { say "ok: no Caddy backup in $BK_C (never edited, or already rolled back)"; return 0; }
   ct=$(caddy_container); cp=$(caddy_path "$ct")
   if cmp -s "$BK_C/proton.caddy" "$D/$VHOST"; then
-    say "ok: the vhost already equals the backup"
+    if [ -e "$BK_C/applied" ]; then
+      # The edit was live (marker) and the file is already back: an earlier
+      # rollback wrote the backup and then failed at compare, validate or
+      # reload, so the LIVE config may still route $ROUTE. Load it again;
+      # never retire the backup or the marker until that succeeds.
+      say "  the vhost already equals the backup, but the edit was applied: loading it again"
+      caddy_load_disk "$ct" "$cp" "vhost validated and reloaded ($ROUTE no longer routed)" \
+        || { say "  the backup and the marker are kept: fix the cause, then re-run --rollback"; return 1; }
+    else
+      # No marker: --apply restored the file itself before any successful
+      # reload, so the live config never carried the edit.
+      say "ok: the vhost already equals the backup (the edit never went live)"
+    fi
   else
     expected=$(mktemp)
     caddy_add_route "$BK_C/proton.caddy" > "$expected" || true
@@ -270,10 +315,8 @@ caddy_rollback() {
     fi
     rm -f "$expected"
     write_in_place "$BK_C/proton.caddy" "$D/$VHOST"
-    caddy_same "$ct" "$cp" || { say "FAIL: $ct does not see the restored vhost"; caddy_mtimes "$ct" "$cp"; return 1; }
-    caddy_validate "$ct" || { say "FAIL: caddy validate rejected the restored vhost"; return 1; }
-    caddy_reload "$ct" || { say "FAIL: caddy reload"; return 1; }
-    say "ok: vhost restored in place, validated and reloaded ($ROUTE no longer routed)"
+    caddy_load_disk "$ct" "$cp" "vhost restored in place, validated and reloaded ($ROUTE no longer routed)" \
+      || { say "  the backup and the marker are kept: fix the cause, then re-run --rollback (it loads the restored vhost again)"; return 1; }
   fi
   mv "$BK_C/proton.caddy" "$BK_C/proton.caddy.rolled-back-$(date -u +%Y%m%d-%H%M%S)"
   rm -f "$BK_C/applied"
@@ -479,6 +522,32 @@ need_files() {
 backend() { NAME=$NAME bash "$BACKEND_SCRIPT" "$@"; }
 agent() { NAME=$NAME bash "$AGENT_SCRIPT" "$@"; }
 
+# EXIT trap of --apply. A layer script writes its `applied` marker BEFORE it
+# re-creates the container and does not undo a failed health check or verify
+# (it only puts the shared `latest` tag back), so a run that stops part-way
+# can leave a container on its new image -- worst, the backend without the
+# agent. Say which layers are marked and what to do next.
+apply_exit_report() {
+  local rc=$1 any=0 m name dir img
+  [ "$rc" = 0 ] && return 0
+  say ""
+  say "==> APPLY FAILED (exit $rc)"
+  for m in "backend:$BK_B:proton-backend" "agent:$BK_A:proton-agent" "caddy:$BK_C:"; do
+    name=${m%%:*}; dir=${m#*:}; dir=${dir%:*}
+    [ -e "$dir/applied" ] || continue
+    if [ "$name" = caddy ]; then
+      say "  caddy: $dir/applied ($ROUTE is routed)"
+    else
+      img=$(docker inspect -f '{{.Config.Image}}' "${m##*:}" 2>/dev/null || true)
+      say "  $name: $dir/applied (${m##*:} runs ${img:-?})"
+    fi
+    any=1
+  done
+  [ "$any" = 1 ] || say "  marked applied: none (no layer went live in this state)"
+  say "  next: run --rollback now (backend must not run without the agent), or fix and re-run --apply"
+  say "        sudo bash $0 --rollback    # follows the markers: Caddy -> agent -> backend"
+}
+
 main() {
   local mode="${1:---dry-run}" fails=0
   cd "$D"
@@ -497,10 +566,19 @@ main() {
     [ "$fails" = 0 ] && say "==> dry-run complete: all three layers would apply" \
       || { say "==> dry-run found $fails problem(s); fix before --apply"; exit 1; };;
   --apply)
+    trap 'apply_exit_report $?' EXIT
     need_files || exit 1
     for c in proton-backend proton-agent "$(caddy_container)"; do
       [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] || { say "FAIL: $c is not running; nothing changed"; exit 1; }
     done
+    # Pre-flight, before the backend goes live: whatever could refuse later
+    # (an agent hunk, the vhost's shape, a detached mount) refuses now, while
+    # nothing has changed. The backend's own --apply checks its patch before
+    # it touches the container.
+    say "-- pre-flight (nothing changes)"
+    if [ -e "$BK_A/applied" ]; then say "ok: agent already applied, no dry run"
+    else agent --dry-run; fi
+    caddy_preflight
     say "-- 1/3 backend (NAME=$NAME)"
     if [ -e "$BK_B/applied" ]; then say "ok: backend already applied (marker $BK_B/applied), skipping"; else backend --apply; fi
     say "-- 2/3 agent (NAME=$NAME)"

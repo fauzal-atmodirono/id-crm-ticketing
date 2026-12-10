@@ -147,6 +147,9 @@ sudo bash /tmp/proton_deploy_escalate_dialog.sh --apply
 
 What you should see:
 
+- **Pre-flight** (nothing changes yet): the agent patch dry run, then
+  `ok: the edited config validates (scratch copy ...)` and
+  `ok: the Caddy edit can be made (vhost unchanged so far)`.
 - **Backend**:
   - `ok: running image tagged platform-backend:pre-escalate-dialog` and `ok: built ...`
   - `ok: backend healthz`, then `ok : <file>` for each file and an `imports:` line per module
@@ -168,15 +171,34 @@ What you should see:
   - then `ok: the backend answers and the dialog is off`
 - `==> APPLY DONE`, followed by the env lines to add.
 
-It stops at the first failure and says which layer failed:
+**Before anything changes**, `--apply` runs a pre-flight:
 
-- **Backend or agent**: each script restores what it changed itself (the
-  image `latest` tag is put back).
-- **Caddy, validate fails**: the backup goes back in place and Caddy is never
-  reloaded, so the live config never changed.
-- **Caddy, reload fails**: the backup goes back in place and is reloaded.
+- the agent patch dry run (skipped if the agent is already applied);
+- the host/container compare of the vhost;
+- the Caddy edit on a scratch copy.
 
-Re-running `--apply` skips any layer that has an `applied` marker.
+If any of these fails, nothing has changed. The backend's own `--apply` also
+checks its patch before it touches the container.
+
+**After that, a failure stops the run part-way.** On any failure `--apply`
+prints `==> APPLY FAILED`, the layers marked `applied` (with the image each
+container runs), and the next step. Each layer behaves differently:
+
+- **Backend or agent.** The layer script writes its `applied` marker
+  **before** it re-creates the container. If the health check or verify then
+  fails, the container **stays on the new image**: the script only puts the
+  shared `latest` tag back, it does not undo the re-create.
+- **Caddy, validate fails.** The backup goes back in place and Caddy is never
+  reloaded, so the live config never changed. No Caddy marker is written.
+- **Caddy, reload fails.** The backup goes back in place and is reloaded. No
+  Caddy marker is written.
+
+**What to do next.** Either run
+`sudo bash /tmp/proton_deploy_escalate_dialog.sh --rollback` now, or fix the
+cause and re-run `--apply`. Rollback follows the markers (Caddy, then agent,
+then backend). A re-run skips any layer that has an `applied` marker. Do not
+leave the backend marked without the agent: that is the state that emails a
+dialog round twice.
 
 **Why the Caddy step writes in place.** `sed -i` creates a new file (a new
 inode). A bind mount of a single file keeps showing the old one, while
@@ -412,6 +434,13 @@ predates it.
 | Chatwoot rc29 | Put `CHATWOOT_IMAGE` back to the rc28 line `--apply` printed (also in `/backups/predeploy-chatwoot-v4.15.1-custom-rc29-<ts>/rails-image`), then `sudo TAG=v4.15.1-custom-rc29 bash /tmp/proton_deploy_chatwoot_image.sh --rollback` | No Escalate button; SLA Policies shows the WhatsApp field again. |
 | Layers 1-3 | `sudo bash /tmp/proton_deploy_escalate_dialog.sh --rollback` runs Caddy, then agent, then backend. A layer without an `applied` marker is skipped. Then set the two flags to `false` in `proton.env` so a later redeploy starts off. | `ok: vhost restored in place, validated and reloaded`, both layer scripts report the `pre-escalate-dialog` image, then `==> ROLLBACK DONE`. `/escalation/dialog/1` is Rails' HTML 404 again. |
 | `proton.env` | `sudo cp -p /backups/predeploy-env-escalate-dialog/proton.env tenants/proton.env`, then `--recreate` | `--dry-run` env report. |
+
+If the Caddy rollback fails at the compare, validate or reload, it keeps the
+backup and the marker and stops before the agent and backend. Fix the cause
+and run `--rollback` again. The vhost on disk is then already the backup, but
+because the marker is still there the rollback compares, validates and
+reloads it again, so the live config stops routing `/escalation/dialog/*`.
+Only then does it retire the backup and go on to the agent and backend.
 
 If the vhost was edited by hand after `--apply`, the Caddy rollback refuses:
 `the vhost changed since --apply`. Remove ` /escalation/dialog/*` by hand

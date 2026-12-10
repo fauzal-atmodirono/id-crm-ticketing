@@ -98,6 +98,17 @@ class DealerRecord:
     # Which PRO-NET region CCs this dealer's escalations. Empty = no regional
     # CC, never a lookup failure.
     region: str = ""
+    # Role (DEALER_ROLES) -> raw WhatsApp numbers, for the ladder's WhatsApp
+    # rungs. Partial like ``contacts``.
+    whatsapp: dict[str, list[str]] = field(default_factory=dict)
+
+    def whatsapp_for(self, role: str) -> list[str]:
+        """The numbers for *role*, or [].
+
+        No fallback, unlike ``contact("cre")``: there is no group WhatsApp
+        number a legacy record could stand in with.
+        """
+        return list((self.whatsapp or {}).get(role, []))
 
     def contact(self, role: str) -> str:
         """The address for *role*, or "" when it is not configured.
@@ -126,6 +137,8 @@ class DealerRecord:
             and list(self.cc_emails) == list(other.cc_emails)
             and dict(self.contacts) == dict(other.contacts)
             and self.region == other.region
+            and {k: list(v) for k, v in self.whatsapp.items()}
+            == {k: list(v) for k, v in other.whatsapp.items()}
         )
 
     def __hash__(self) -> int:
@@ -136,6 +149,7 @@ class DealerRecord:
                 tuple(self.cc_emails),
                 tuple(sorted((self.contacts or {}).items())),
                 self.region,
+                tuple(sorted((role, tuple(nums)) for role, nums in (self.whatsapp or {}).items())),
             )
         )
 
@@ -178,12 +192,23 @@ def _dealer_record_from_dict(data: dict[str, Any], fallback_key: str) -> DealerR
         if isinstance(raw_contacts, dict)
         else {}
     )
+    raw_whatsapp = data.get("whatsapp")
+    whatsapp = (
+        {
+            role: nums
+            for role, value in raw_whatsapp.items()
+            if role in DEALER_ROLES and (nums := split_numbers(value))
+        }
+        if isinstance(raw_whatsapp, dict)
+        else {}
+    )
     return DealerRecord(
         dealer=str(data.get("dealer", fallback_key)),
         emails=members,
         cc_emails=cc,
         contacts=contacts,
         region=str(data.get("region", "") or ""),
+        whatsapp=whatsapp,
     )
 
 
@@ -351,6 +376,7 @@ class DealerStore:
         cc_emails: list[str] | None = None,
         contacts: dict[str, str] | None = None,
         region: str = "",
+        whatsapp: dict[str, list[str]] | None = None,
     ) -> None:
         """Write a dealer record.
 
@@ -369,6 +395,12 @@ class DealerStore:
                 role: str(email)
                 for role, email in contacts.items()
                 if role in DEALER_ROLES and email
+            }
+        if whatsapp is not None:
+            body["whatsapp"] = {
+                role: nums
+                for role, value in whatsapp.items()
+                if role in DEALER_ROLES and (nums := split_numbers(value))
             }
         if region:
             body["region"] = region

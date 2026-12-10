@@ -496,3 +496,62 @@ def test_pic_record_equality_and_primary() -> None:
     assert a == b and hash(a) == hash(b)
     assert a.primary_whatsapp == "+601"
     assert PicRecord("s", "n", "e", "").primary_whatsapp == ""  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# WhatsApp numbers per dealer role (E1, task 2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dealer_whatsapp_round_trip() -> None:
+    with patch(
+        "chatbot.features.chat.pic_store.firestore.Client", autospec=True
+    ) as MockClient:
+        doc = MagicMock()
+        MockClient.return_value.collection.return_value.document.return_value = doc
+        await _dealer_store().set(
+            "kl",
+            ["desk@kl.my"],
+            whatsapp={
+                "principal": ["+601"],
+                "owner": "+602, +603",  # type: ignore[dict-item]
+                "nobody": ["+609"],
+                "cre": [],
+            },
+        )
+        body = doc.set.call_args.args[0]
+        assert body["whatsapp"] == {"principal": ["+601"], "owner": ["+602", "+603"]}
+
+        doc.get.return_value = _make_snap(True, body)
+        rec = await _dealer_store().get("kl")
+    assert rec is not None
+    assert rec.whatsapp == {"principal": ["+601"], "owner": ["+602", "+603"]}
+    assert rec.whatsapp_for("principal") == ["+601"]
+    assert rec.whatsapp_for("cre") == []
+
+
+@pytest.mark.asyncio
+async def test_dealer_set_without_whatsapp_writes_old_body() -> None:
+    with patch(
+        "chatbot.features.chat.pic_store.firestore.Client", autospec=True
+    ) as MockClient:
+        doc = MagicMock()
+        MockClient.return_value.collection.return_value.document.return_value = doc
+        await _dealer_store().set("kl", ["desk@kl.my"])
+    assert "whatsapp" not in doc.set.call_args.args[0]
+
+
+def test_dealer_doc_without_whatsapp_loads_empty() -> None:
+    rec = _dealer_record_from_dict({"dealer": "kl", "emails": ["a@kl.my"]}, "kl")
+    assert rec.whatsapp == {}
+    bad = _dealer_record_from_dict({"dealer": "kl", "whatsapp": "oops"}, "kl")
+    assert bad.whatsapp == {}
+
+
+def test_dealer_equality_includes_whatsapp() -> None:
+    a = DealerRecord(dealer="kl", whatsapp={"owner": ["+601"]})
+    b = DealerRecord(dealer="kl", whatsapp={"owner": ["+601"]})
+    c = DealerRecord(dealer="kl", whatsapp={"owner": ["+602"]})
+    assert a == b and hash(a) == hash(b)
+    assert a != c

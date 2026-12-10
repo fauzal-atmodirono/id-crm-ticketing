@@ -50,7 +50,7 @@ sudo NAME=workspace-ai bash /tmp/proton_deploy_backend_patch.sh --recreate   # a
 
 `--dry-run` failing means the base is wrong: regenerate, do not force. Phase 4 has no agent hunks.
 
-Fork patches 0116 to 0119 ship in the Chatwoot image (Cloud Build; the rc number is Yuda's
+Fork patches 0116 to 0119 and 0130 ship in the Chatwoot image (Cloud Build; the rc number is Yuda's
 decision). Deploy the backend and the image together: 0117 and 0118 call endpoints that only the
 new backend has, and 0119 sends fields the old backend ignores.
 
@@ -85,8 +85,11 @@ FAQ_TYPING_SUGGESTIONS_ENABLED=true    # lets the typing-suggestion feature exis
 
 ## 5. Known limits
 
-- Cases search and date range cover the cases already loaded in the page only; the server-side
-  `created_at` filter is not built. The search box does not match customer name or phone.
+- Cases From-To date range (fork patch 0130) is fetched server-side from Chatwoot's
+  `POST /conversations/filter` on `created_at`, so it reaches cases older than the loaded pages
+  (same 1,000-case cap and truncation banner). Clearing the range restores the normal list. The
+  search box matches case #, plate, contact name and phone (spaces, dashes and the +60 / 60 / 0
+  prefix ignored) over the loaded cases only; it is not a server-side name or phone search.
 - A summary that the model fails to produce reads "Summary unavailable", is not cached, and is
   retried on the next open (20 s model budget).
 - The pick list shows at most Chatwoot's first search page (15); `choices_truncated` is set when

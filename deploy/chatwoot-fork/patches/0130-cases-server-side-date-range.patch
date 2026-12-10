@@ -1,0 +1,353 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] cases: server-side created_at range and 0/60 phone matching (patch 0130, roadmap M1, review I9)
+
+Review finding I9: the 0116 date range only filtered the loaded pages (capped
+at 1,000), so cases older than those pages never appeared, and the search
+box compared phone digits literally.
+
+- protonCases.js: fetchAllCases takes dateFrom / dateTo. When either is set
+  it pages Chatwoot's POST /conversations/filter (created_at
+  is_greater_than / is_less_than, widened by one day each side because
+  Chatwoot compares against midnight; Mine / Unassigned become assignee_id
+  conditions) with the same page size, MAX_PAGES cap and truncation banner.
+  Clearing the range restores the plain /conversations paging unchanged.
+- ProtonCasesTable.vue emits date-range-change; its exact local-day filter on
+  createdAt stays, so the widened server range is trimmed to the chosen days.
+  Phone search ignores spaces, dashes, + and the 0 / 60 / 00 prefix.
+- ProtonCasesPage.vue re-fetches on a range change like a re-sort (table
+  stays mounted), drops a stale answer, and restores the old range on error.
+- Contact name and phone were already on the row and in the search haystack
+  (0116); name/phone search still covers loaded cases only.
+---
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index 88be440..ddc2d91 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -71,6 +71,83 @@ function firstLabelValue(labels, prefix) {
+   return match ? match.slice(prefix.length) : null;
+ }
+ 
++// 0130: phone numbers compare on digits only, ignoring spaces, dashes, a
++// leading + and the 00 / 60 / 0 trunk-prefix difference (+60 12-345 6789,
++// 0123456789 and 60123456789 are the same line).
++export function normalizePhoneDigits(value) {
++  const raw = value === undefined || value === null ? '' : value;
++  let digits = String(raw).replace(/\D/g, '');
++  if (digits.startsWith('00')) digits = digits.slice(2);
++  if (digits.startsWith('60')) digits = digits.slice(2);
++  else if (digits.startsWith('0')) digits = digits.slice(1);
++  return digits;
++}
++
++export function phoneMatches(query, phone) {
++  const q = normalizePhoneDigits(query);
++  return q.length >= 3 && normalizePhoneDigits(phone).includes(q);
++}
++
++// 0130: shifts an ISO yyyy-mm-dd date by whole days (calendar arithmetic in
++// UTC, so the browser's time zone and DST never move the day).
++export function shiftIsoDate(iso, days) {
++  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
++  if (!match) return null;
++  const date = new Date(Date.UTC(+match[1], +match[2] - 1, +match[3] + days));
++  return date.toISOString().slice(0, 10);
++}
++
++// 0130: the POST /conversations/filter body for a created_at range. Chatwoot
++// compares created_at with is_greater_than / is_less_than against a
++// midnight date, so the range is widened by one day on each side; the Cases
++// table then applies the exact local-day bounds to the rows it receives.
++// Mine / Unassigned map to assignee_id conditions. Returns null when there is
++// no usable range (today's /conversations paging then applies).
++export function buildCreatedAtFilter({
++  dateFrom,
++  dateTo,
++  assigneeType,
++  currentUserId,
++} = {}) {
++  const conditions = [];
++  const from = dateFrom ? shiftIsoDate(dateFrom, -1) : null;
++  const to = dateTo ? shiftIsoDate(dateTo, 1) : null;
++  if (from) {
++    conditions.push({
++      attribute_key: 'created_at',
++      filter_operator: 'is_greater_than',
++      values: [from],
++    });
++  }
++  if (to) {
++    conditions.push({
++      attribute_key: 'created_at',
++      filter_operator: 'is_less_than',
++      values: [to],
++    });
++  }
++  if (!conditions.length) return null;
++  if (assigneeType === 'me' && currentUserId) {
++    conditions.push({
++      attribute_key: 'assignee_id',
++      filter_operator: 'equal_to',
++      values: [currentUserId],
++    });
++  } else if (assigneeType === 'unassigned') {
++    conditions.push({
++      attribute_key: 'assignee_id',
++      filter_operator: 'is_not_present',
++      values: [],
++    });
++  }
++  return {
++    payload: conditions.map((condition, index) => ({
++      ...condition,
++      query_operator: index < conditions.length - 1 ? 'and' : null,
++    })),
++  };
++}
++
+ function blankToNull(value) {
+   if (value === undefined || value === null) return null;
+   if (typeof value === 'string' && value.trim() === '') return null;
+@@ -230,7 +307,24 @@ const COUNT_KEY = {
+   all: 'all_count',
+ };
+ 
+-export async function fetchAllCases({ sortBy, assigneeType } = {}) {
++// `dateFrom` / `dateTo` (optional, 0130, yyyy-mm-dd): fetch the cases created
++// in that range from Chatwoot's POST /conversations/filter instead of paging
++// /conversations, so cases older than the loaded pages are found. Same page
++// size and MAX_PAGES cap; `truncated` works the same. `currentUserId` is the
++// signed-in agent, needed only for the Mine tab. Both unset = today's call.
++export async function fetchAllCases({
++  sortBy,
++  assigneeType,
++  dateFrom,
++  dateTo,
++  currentUserId,
++} = {}) {
++  const queryData = buildCreatedAtFilter({
++    dateFrom,
++    dateTo,
++    assigneeType,
++    currentUserId,
++  });
+   const rows = [];
+   let page = 1;
+   let keepGoing = true;
+@@ -242,23 +336,36 @@ export async function fetchAllCases({ sortBy, assigneeType } = {}) {
+       break;
+     }
+     // eslint-disable-next-line no-await-in-loop
+-    const response = await ConversationApi.get({
+-      status: 'all',
+-      page,
+-      sortBy,
+-      ...(assigneeType ? { assigneeType } : {}),
+-    });
+-    const body = (response && response.data && response.data.data) || {};
++    const response = queryData
++      ? await ConversationApi.filter({ queryData, page })
++      : await ConversationApi.get({
++          status: 'all',
++          page,
++          sortBy,
++          ...(assigneeType ? { assigneeType } : {}),
++        });
++    // /conversations nests meta + payload under `data`; /filter does not.
++    const body =
++      (response &&
++        response.data &&
++        (queryData ? response.data : response.data.data)) ||
++      {};
+     const payload = Array.isArray(body.payload) ? body.payload : [];
+     payload.forEach(conversation => {
+       rows.push(mapConversationToCaseRow(conversation));
+     });
+-    allCount = (body.meta && body.meta[COUNT_KEY[assigneeType] || 'all_count']) || 0;
++    const countKey = queryData
++      ? 'all_count'
++      : COUNT_KEY[assigneeType] || 'all_count';
++    allCount = (body.meta && body.meta[countKey]) || 0;
+     const fetchedSoFar = page * RESULTS_PER_PAGE;
+     keepGoing = payload.length > 0 && fetchedSoFar < allCount;
+     page += 1;
+   }
+-  if (sortBy) rows.splice(0, rows.length, ...sortCaseRows(rows, sortBy));
++  if (sortBy || queryData) {
++    const order = sortBy || DEFAULT_CASE_SORT;
++    rows.splice(0, rows.length, ...sortCaseRows(rows, order));
++  }
+   return {
+     rows,
+     fetchedCount: rows.length,
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index 23940af..42cd270 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -18,6 +18,7 @@
+ <script>
+ import { frontendURL, conversationUrl } from 'dashboard/helper/URLHelper.js';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { phoneMatches } from 'dashboard/api/protonCases';
+ 
+ const ALL = 'all';
+ 
+@@ -61,7 +62,12 @@ export default {
+       dateTo: '',
+     };
+   },
++  emits: ['date-range-change'],
+   computed: {
++    // 0130: one value for both dates so a reset (which clears both) emits once.
++    dateRangeKey() {
++      return `${this.dateFrom}|${this.dateTo}`;
++    },
+     divisionOptions() {
+       return filterOptions(this.cases, 'division');
+     },
+@@ -121,16 +127,12 @@ export default {
+           const plateCompact = String(row.carPlate || '')
+             .toLowerCase()
+             .replace(/[^a-z0-9]/g, '');
+-          // Phone numbers match on digits only (spaces, +, hyphens ignored).
+-          const phoneCompact = String(row.contactPhone || '').replace(
+-            /\D/g,
+-            ''
+-          );
+-          const digitsQ = q.replace(/\D/g, '');
++          // 0130: phone numbers match on digits only (spaces, +, hyphens and
++          // the 0 / 60 / +60 prefix difference ignored).
+           if (
+             !hay.includes(q) &&
+             !(compactQ && plateCompact && plateCompact.includes(compactQ)) &&
+-            !(digitsQ.length >= 3 && phoneCompact.includes(digitsQ))
++            !phoneMatches(q, row.contactPhone)
+           ) {
+             return false;
+           }
+@@ -152,6 +154,11 @@ export default {
+       });
+     },
+   },
++  watch: {
++    dateRangeKey() {
++      this.emitDateRange();
++    },
++  },
+   methods: {
+     // CASE-002: the case's creation instant (unix epoch seconds, from
+     // mapConversationToCaseRow's createdAt) as a short local date-time, so
+@@ -164,6 +171,12 @@ export default {
+         timeStyle: 'short',
+       });
+     },
++    emitDateRange() {
++      this.$emit('date-range-change', {
++        dateFrom: this.dateFrom,
++        dateTo: this.dateTo,
++      });
++    },
+     resetFilters() {
+       this.divisionFilter = ALL;
+       this.caseTypeFilter = ALL;
+@@ -240,7 +253,9 @@ export default {
+               />
+             </div>
+           </div>
+-          <p class="m-0 mt-1 text-xs text-n-slate-10">Searches loaded cases</p>
++          <p class="m-0 mt-1 text-xs text-n-slate-10">
++            Search covers the loaded cases; a date range loads every case in it
++          </p>
+         </div>
+       </template>
+       <div>
+diff --git a/app/javascript/dashboard/views/ProtonCasesPage.vue b/app/javascript/dashboard/views/ProtonCasesPage.vue
+index 4a52453..d72e9dc 100644
+--- a/app/javascript/dashboard/views/ProtonCasesPage.vue
++++ b/app/javascript/dashboard/views/ProtonCasesPage.vue
+@@ -53,6 +53,11 @@ export default {
+       assigneeType:
+         this.$store.getters.getCurrentRole === 'administrator' ? 'all' : 'me',
+       assigneeOptions: ASSIGNEE_TYPES,
++      // 0130: the table's From-To range (yyyy-mm-dd). Set = the list is
++      // fetched from Chatwoot's conversations/filter by created_at.
++      dateFrom: '',
++      dateTo: '',
++      requestId: 0,
+     };
+   },
+   async mounted() {
+@@ -69,16 +74,40 @@ export default {
+       const ok = await this.resort();
+       if (!ok) this.assigneeType = previous;
+     },
++    // 0130: a From-To change re-fetches the matching cases server-side;
++    // clearing both restores the plain paged list. The table stays mounted.
++    async changeDateRange({ dateFrom, dateTo }) {
++      if (dateFrom === this.dateFrom && dateTo === this.dateTo) return;
++      const previous = { dateFrom: this.dateFrom, dateTo: this.dateTo };
++      this.dateFrom = dateFrom;
++      this.dateTo = dateTo;
++      const ok = await this.resort();
++      if (!ok) {
++        this.dateFrom = previous.dateFrom;
++        this.dateTo = previous.dateTo;
++      }
++    },
++    fetchParams() {
++      return {
++        sortBy: this.sortBy,
++        assigneeType: this.assigneeType,
++        dateFrom: this.dateFrom,
++        dateTo: this.dateTo,
++        currentUserId: this.$store.getters.getCurrentUserID,
++      };
++    },
+     // CASE-002: re-fetch in the new order without the full-page "Loading…"
+     // swap, so the table (and the filters chosen in it) stays mounted.
+     async resort() {
+       this.sorting = true;
++      // 0130: a newer fetch (another date change) wins; an older answer that
++      // arrives late is dropped so it cannot overwrite the newer list.
++      this.requestId += 1;
++      const mine = this.requestId;
+       try {
+         const { rows, truncated, fetchedCount, totalCount } =
+-          await fetchAllCases({
+-            sortBy: this.sortBy,
+-            assigneeType: this.assigneeType,
+-          });
++          await fetchAllCases(this.fetchParams());
++        if (mine !== this.requestId) return true;
+         this.cases = rows;
+         this.truncated = truncated;
+         this.fetchedCount = fetchedCount;
+@@ -90,7 +119,7 @@ export default {
+         );
+         return false;
+       } finally {
+-        this.sorting = false;
++        if (mine === this.requestId) this.sorting = false;
+       }
+     },
+     async load() {
+@@ -98,10 +127,7 @@ export default {
+       this.errored = false;
+       try {
+         const { rows, truncated, fetchedCount, totalCount } =
+-          await fetchAllCases({
+-            sortBy: this.sortBy,
+-            assigneeType: this.assigneeType,
+-          });
++          await fetchAllCases(this.fetchParams());
+         this.cases = rows;
+         this.truncated = truncated;
+         this.fetchedCount = fetchedCount;
+@@ -185,7 +211,7 @@ export default {
+           Sorting…
+         </span>
+       </div>
+-      <ProtonCasesTable :cases="cases" />
++      <ProtonCasesTable :cases="cases" @date-range-change="changeDateRange" />
+     </template>
+   </div>
+ </template>

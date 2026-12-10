@@ -57,7 +57,9 @@ def test_assignee_type_goes_to_chatwoot_and_counts_follow_it(tmp_path):
     api = _rebuild(tmp_path, API)
     fetch = api.split("export async function fetchAllCases(", 1)[1]
     assert "...(assigneeType ? { assigneeType } : {})," in fetch
-    assert "body.meta[COUNT_KEY[assigneeType] || 'all_count']" in fetch
+    # 0130 moved the key into `countKey` (all_count when a date range is set)
+    assert "COUNT_KEY[assigneeType] || 'all_count'" in fetch
+    assert "body.meta[countKey]" in fetch
     assert "me: 'mine_count'," in api and "unassigned: 'unassigned_count'," in api
     for label in ("'Mine'", "'Unassigned'", "'All'"):
         assert f"label: {label}" in api
@@ -74,7 +76,8 @@ def test_page_defaults_agents_to_mine_and_refetches_on_change(tmp_path):
     assert "this.$store.getters.getCurrentRole === 'administrator' ? 'all' : 'me'," in page
     assert ':aria-pressed="assigneeType === option.value"' in page
     assert '@click="chooseAssignee(option.value)"' in page
-    assert page.count("assigneeType: this.assigneeType,") == 2  # load() and resort()
+    assert page.count("await fetchAllCases(this.fetchParams());") == 2  # load() and resort()
+    assert "assigneeType: this.assigneeType," in page  # now built once by fetchParams() (0130)
     choose = page.split("async chooseAssignee(value) {", 1)[1].split("},", 1)[0]
     assert "await this.resort();" in choose
 

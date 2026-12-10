@@ -351,7 +351,7 @@ def test_cases_table_has_hide_prop_and_note(tmp_path):
     table = _rebuild(tmp_path, TABLE)
     assert "hideSearchAndDates: {" in table
     assert '<template v-if="!hideSearchAndDates">' in table
-    assert "Searches loaded cases" in table
+    assert "Search covers the loaded cases" in table  # 0130 reworded the note
     assert "row.contactName" in table and "row.contactPhone" in table
 
 
@@ -373,7 +373,12 @@ const ALL = 'all';
 const run = (cases, searchQuery) => {
   const ctx = { cases, divisionFilter: ALL, caseTypeFilter: ALL, statusFilter: ALL,
     channelFilter: ALL, dealerFilter: ALL, searchQuery, dateFrom: '', dateTo: '' };
-  return new Function('ALL', 'return function () {' + body + '}')(ALL).call(ctx).map(r => r.id);
+  const phoneMatches = (q, p) => { // mirrors protonCases.js (0130)
+    const n = v => { let d = String(v == null ? '' : v).replace(/\D/g, '');
+      if (d.startsWith('00')) d = d.slice(2);
+      if (d.startsWith('60')) d = d.slice(2); else if (d.startsWith('0')) d = d.slice(1); return d; };
+    return n(q).length >= 3 && n(p).includes(n(q)); };
+  return new Function('ALL', 'phoneMatches', 'return function () {' + body + '}')(ALL, phoneMatches).call(ctx).map(r => r.id);
 };
 const rows = [
   { id: 1, carPlate: 'VAB 1234', contactName: 'Siti Rahmah', contactPhone: '+60 12-345 6789' },

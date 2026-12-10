@@ -509,6 +509,40 @@ class ProtonConfigClient:
             logger.debug("proton_config: get_escalation_contacts failed", exc_info=True)
             return None
 
+    async def forward_reply(
+        self,
+        conversation_id: int,
+        *,
+        message_id: int,
+        sender: str,
+        to: list[str],
+        cc: list[str],
+        subject: str,
+        text: str,
+    ) -> dict | None:
+        """Ask the backend to forward a reply to the people it left out
+        (POST /escalation/forward-reply/{id}). The backend decides who; this
+        only reports the reply. None on any failure -- never raises."""
+        try:
+            response = await self._client.post(
+                f"/escalation/forward-reply/{conversation_id}",
+                json={
+                    "message_id": message_id,
+                    "sender": sender,
+                    "to": to,
+                    "cc": cc,
+                    "subject": subject,
+                    "text": text,
+                },
+                timeout=self._slow_timeout,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except Exception:
+            logger.debug("proton_config: forward_reply failed", exc_info=True)
+            return None
+        return data if isinstance(data, dict) else None
+
     async def get_escalation_departments(self) -> list[str] | None:
         """Department keys that currently have a PIC configured (GET
         /escalation/departments), for the AI-suggested-department

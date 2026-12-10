@@ -163,6 +163,10 @@ class Settings(BaseSettings):
     team_reply_enabled: bool = False
     # "first_line" (marker line) or "content_attributes".
     case_note_marker: str = "first_line"
+    # Phase 2: ask the backend to forward a dealer reply that left people
+    # out (the backend reads the same env var). Inert without
+    # TEAM_REPLY_ENABLED. Default off.
+    team_reply_forward_enabled: bool = False
     # Post an AI-drafted customer reply as a second private note alongside a
     # linked internal reply. Never sends anything to the customer.
     escalation_reply_draft_enabled: bool = False

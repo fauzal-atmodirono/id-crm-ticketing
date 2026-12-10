@@ -18,10 +18,12 @@ what stops someone guessing a conversation id to inject a private note.
 import logging
 import re
 from datetime import datetime, timezone
+from email.utils import parseaddr
 
 from app.clients.deps import get_chatwoot_client, get_proton_config_client
 from app.config import get_settings
 from app.services import lifecycle, lifecycle_store
+from app.services.dedupe import claim_delivery, count_attempts, record_attempt
 from app.services.case_notes import build_note
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,15 @@ logger = logging.getLogger(__name__)
 _REPLIED_ATTR = "escalation_replied_at"
 _REPLIED_LABEL = "escalation_replied"
 _ORPHAN_LABEL = "escalation_reply"
+
+# Identical to the backend's escalation_email.FORWARD_BANNER (both tests pin
+# the same literal). It leads every forwarded copy, so a copy that comes back
+# (someone replied all to it, an auto-responder echoed it) is recognised.
+FORWARD_BANNER = "Forwarded by Proton CRM because the reply did not include you. Please reply all."
+# Per case, per hour. The banner and the subject check stop a forward from
+# being forwarded again, but two auto-responders that slip past the subject
+# check would otherwise answer each other's forwards forever.
+_FORWARD_CAP_PER_HOUR = 5
 
 # Subject prefixes autoresponders use, lowercased. Deliberately prefixes and
 # not substrings: "our automatic reply system failed" is a human writing
@@ -381,15 +392,25 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
                 sender_email,
                 case_id,
             )
-            await chatwoot.create_message(
-                case_id,
-                (
-                    f"Automatic reply from {sender_name} <{sender_email}> "
-                    "(not counted as a response; the escalation clock is still "
-                    f"running):\n\n{text}"
-                ),
-                private=True,
-            )
+            if settings.team_reply_enabled and not first_reply:
+                # TEAM_REPLY_ENABLED links every reply, so a repeating
+                # out-of-office would add a note per message to a case that
+                # already has a real reply. The first auto-reply is still noted.
+                logger.info(
+                    "escalation_replies: case %s already has a reply, not noting the "
+                    "auto-reply again",
+                    case_id,
+                )
+            else:
+                await chatwoot.create_message(
+                    case_id,
+                    (
+                        f"Automatic reply from {sender_name} <{sender_email}> "
+                        "(not counted as a response; the escalation clock is still "
+                        f"running):\n\n{text}"
+                    ),
+                    private=True,
+                )
         else:
             # Deliberately note-then-stamp, not the reverse: if
             # create_message fails, the exception below aborts before the
@@ -436,6 +457,8 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
                 if settings.escalation_reply_draft_enabled:
                     await _post_draft(case_id, text)
 
+            await _maybe_forward(case_id, payload, sender_email, text)
+
         # Tidy away the throwaway conversation the reply landed in -- but only
         # if it really is a throwaway. Chatwoot does not always file a reply as
         # a new conversation: its SupportMailbox looks up `In-Reply-To` against
@@ -454,6 +477,68 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
         logger.exception(
             "escalation_replies: failed to link reply to conversation %s", case_id
         )
+
+
+def _addresses(value: object) -> list[str]:
+    """The lowercased addresses of a To/Cc value (one string or a list)."""
+    items = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    out: list[str] = []
+    for item in items:
+        address = (parseaddr(str(item))[1] or str(item)).strip().lower()
+        if address:
+            out.append(address)
+    return out
+
+
+async def _maybe_forward(case_id: int, payload: dict, sender_email: str, text: str) -> None:
+    """Ask the backend to forward this internal reply to whoever it left out.
+
+    Runs after the dealer_reply note, only when TEAM_REPLY_ENABLED and
+    TEAM_REPLY_FORWARD_ENABLED are both on. The backend decides who was left
+    out (it knows who the original email went to); the agent only reports the
+    reply, so a sender-controlled To/Cc is never trusted for that.
+
+    Skips, each logged: a forward copy that came back (the banner), a message
+    with no id, a reply already reported (the claim: once per reply, so a
+    redelivered webhook cannot forward twice) and a case over its hourly cap
+    (two auto-responders the subject check misses would otherwise answer each
+    other's forwards forever). Never raises: a failed forward must not undo the
+    link, the stamp or the label.
+    """
+    settings = get_settings()
+    if not (settings.team_reply_enabled and settings.team_reply_forward_enabled):
+        return
+    try:
+        if FORWARD_BANNER in text:
+            logger.info("escalation_replies: conversation %s reply is a forward copy", case_id)
+            return
+        message_id = payload.get("id")
+        if not isinstance(message_id, int):
+            logger.info("escalation_replies: reply has no message id, not forwarding")
+            return
+        if not await claim_delivery(f"reply-forward:{message_id}", "team-reply-forward"):
+            logger.info("escalation_replies: reply %s already reported", message_id)
+            return
+        prefix = f"reply-forward-case:{case_id}"
+        if await count_attempts(prefix, 3600) >= _FORWARD_CAP_PER_HOUR:
+            logger.warning("escalation_replies: forward cap reached for conversation %s", case_id)
+            return
+        await record_attempt(prefix, "team-reply-forward", 3600)
+        proton = get_proton_config_client()
+        if proton is None:
+            return
+        meta = _email_meta(payload)
+        await proton.forward_reply(
+            case_id,
+            message_id=message_id,
+            sender=sender_email,
+            to=_addresses(meta.get("to")),
+            cc=_addresses(meta.get("cc")),
+            subject=str(meta.get("subject") or ""),
+            text=text,
+        )
+    except Exception:
+        logger.exception("escalation_replies: forward request failed for conversation %s", case_id)
 
 
 async def _close_reply_lifecycle(reply_conv_id: int) -> None:

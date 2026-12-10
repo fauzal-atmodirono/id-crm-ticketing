@@ -12,15 +12,18 @@ unclear.
   the Weekly Report is unchanged.
 - ProtonCasesPage.vue: Mine / Unassigned / All buttons (aria-pressed);
   agents start on Mine, administrators on All. Switching re-fetches like a
-  re-sort, keeping the table and its filters mounted. Chatwoot's own
+  re-sort, keeping the table and its filters mounted; if the fetch fails
+  the previous choice is restored so the buttons match the rows still on
+  screen, and the toast reads "Failed to update the cases list". Chatwoot's own
   visibility rules still decide what each choice can contain; giving agents
   unassigned cases is the chatwoot.conversation_unassigned_manage grant in
   Roles & Permissions.
 - ConversationHeader.vue: the id reads "Case #n", followed by its status
   (Open / Pending / Resolved, tooltip "Resolve closes the case"; snoozed
-  keeps its own line) and an "All cases" link to the Cases page. The hunks
-  sit away from 0110's import and header-actions hunks, so this applies
-  with or without it.
+  keeps its own line) and an "All cases" link to the Cases page, shown only
+  where the sidebar shows Cases (feature `cases` and permission
+  `cases.view`). The hunks sit away from 0110's import and header-actions
+  hunks, so this applies with or without it.
 ---
 diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
 index ff677c6..32dbc10 100644
@@ -74,10 +77,19 @@ index ff677c6..32dbc10 100644
      keepGoing = payload.length > 0 && fetchedSoFar < allCount;
      page += 1;
 diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
-index ccd1a8a..138bef2 100644
+index f752def..120310a 100644
 --- a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
 +++ b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
-@@ -95,6 +95,22 @@ const hasMultipleInboxes = computed(
+@@ -17,6 +17,8 @@ import { useInbox } from 'dashboard/composables/useInbox';
+ import { useAlert } from 'dashboard/composables';
+ import { useI18n } from 'vue-i18n';
+ import { copyTextToClipboard } from 'shared/helpers/clipboard';
++import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
+ 
+ const props = defineProps({
+   chat: {
+@@ -96,6 +98,29 @@ const hasMultipleInboxes = computed(
  
  const hasSlaPolicyId = computed(() => props.chat?.sla_policy_id);
  
@@ -96,11 +108,18 @@ index ccd1a8a..138bef2 100644
 +  name: 'proton_cases',
 +  params: { accountId: accountId.value },
 +}));
++// The link is shown on the same check the sidebar uses for Cases, so nobody
++// is offered a page their role or the tenant's features hide.
++const { hasFeature: protonHasFeature } = useCustomFeatures();
++const { hasPermission: protonHasPermission } = useProtonPermissions();
++const showProtonCasesLink = computed(
++  () => protonHasFeature('cases') && protonHasPermission('cases.view')
++);
 +
  const copyConversationId = async () => {
    try {
      await copyTextToClipboard(String(props.chat.id));
-@@ -151,8 +167,25 @@ const copyConversationId = async () => {
+@@ -152,8 +177,27 @@ const copyConversationId = async () => {
              class="truncate text-label-small text-n-slate-11 hover:text-n-slate-12 !p-0 cucursor-pointer"
              @click="copyConversationId"
            >
@@ -117,18 +136,20 @@ index ccd1a8a..138bef2 100644
 +              {{ protonCaseStatus.text }}
 +            </span>
 +          </template>
-+          <span>•</span>
-+          <router-link
-+            :to="protonCasesRoute"
-+            class="text-n-slate-11 hover:text-n-slate-12 hover:underline"
-+          >
-+            All cases
-+          </router-link>
++          <template v-if="showProtonCasesLink">
++            <span>•</span>
++            <router-link
++              :to="protonCasesRoute"
++              class="text-n-slate-11 hover:text-n-slate-12 hover:underline"
++            >
++              All cases
++            </router-link>
++          </template>
            <span v-if="hasMultipleInboxes">•</span>
            <InboxName v-if="hasMultipleInboxes" :inbox="inbox" class="!mx-0" />
            <span v-if="isSnoozed">•</span>
 diff --git a/app/javascript/dashboard/views/ProtonCasesPage.vue b/app/javascript/dashboard/views/ProtonCasesPage.vue
-index b93af70..c5a6a2e 100644
+index b93af70..4a52453 100644
 --- a/app/javascript/dashboard/views/ProtonCasesPage.vue
 +++ b/app/javascript/dashboard/views/ProtonCasesPage.vue
 @@ -21,6 +21,7 @@ import { useAlert } from 'dashboard/composables';
@@ -139,7 +160,7 @@ index b93af70..c5a6a2e 100644
    CASE_SORTS,
    DEFAULT_CASE_SORT,
  } from 'dashboard/api/protonCases';
-@@ -46,19 +47,35 @@ export default {
+@@ -46,25 +47,48 @@ export default {
        sortBy: DEFAULT_CASE_SORT,
        sortOptions: CASE_SORTS,
        sorting: false,
@@ -156,11 +177,14 @@ index b93af70..c5a6a2e 100644
    },
    methods: {
 +    // 0115: switching Mine / Unassigned / All re-fetches like a re-sort, so
-+    // the table and its filters stay mounted.
++    // the table and its filters stay mounted. If the fetch fails the old rows
++    // are still on screen, so the old choice is put back to match them.
 +    async chooseAssignee(value) {
 +      if (value === this.assigneeType || this.sorting) return;
++      const previous = this.assigneeType;
 +      this.assigneeType = value;
-+      await this.resort();
++      const ok = await this.resort();
++      if (!ok) this.assigneeType = previous;
 +    },
      // CASE-002: re-fetch in the new order without the full-page "Loading…"
      // swap, so the table (and the filters chosen in it) stays mounted.
@@ -176,7 +200,18 @@ index b93af70..c5a6a2e 100644
          this.cases = rows;
          this.truncated = truncated;
          this.fetchedCount = fetchedCount;
-@@ -74,7 +91,10 @@ export default {
+         this.totalCount = totalCount;
++        return true;
+       } catch (err) {
+-        useAlert('Failed to sort cases: ' + (err.message || String(err)));
++        useAlert(
++          'Failed to update the cases list: ' + (err.message || String(err))
++        );
++        return false;
+       } finally {
+         this.sorting = false;
+       }
+@@ -74,7 +98,10 @@ export default {
        this.errored = false;
        try {
          const { rows, truncated, fetchedCount, totalCount } =
@@ -188,7 +223,7 @@ index b93af70..c5a6a2e 100644
          this.cases = rows;
          this.truncated = truncated;
          this.fetchedCount = fetchedCount;
-@@ -113,6 +133,24 @@ export default {
+@@ -113,6 +140,24 @@ export default {
          included in the filters below.
        </Banner>
        <div class="flex items-end gap-3 mb-4">

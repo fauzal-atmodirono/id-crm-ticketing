@@ -94,7 +94,41 @@ def test_header_says_case_status_and_links_back():
 
 def test_header_hunks_avoid_0110s_lines():
     # 0110 adds an import after ConversationCallButton and a button before
-    # <MoreActions; 0115 must not edit either spot so the two stack.
-    added = "\n".join(_added(HEADER))
-    assert "import " not in added
-    assert "MoreActions" not in added and "ConversationCallButton" not in added
+    # <MoreActions; 0115 must not edit either spot so the two stack. Its own
+    # two imports go after the last upstream import (copyTextToClipboard).
+    added = _added(HEADER)
+    imports = [l for l in added if l.startswith("import ")]
+    assert imports == [
+        "import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';",
+        "import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';",
+    ]
+    text = "\n".join(added)
+    assert "MoreActions" not in text and "ConversationCallButton" not in text
+    patch = P0115.read_text()
+    assert " import { copyTextToClipboard } from 'shared/helpers/clipboard';" in patch
+
+
+def test_all_cases_link_uses_the_sidebars_cases_check():
+    added = _added(HEADER)
+    assert "() => protonHasFeature('cases') && protonHasPermission('cases.view')" in added
+    assert '<template v-if="showProtonCasesLink">' in added
+    # the link sits inside that template
+    text = "\n".join(added)
+    inside = text.split('<template v-if="showProtonCasesLink">', 1)[1].split("</template>", 1)[0]
+    assert ':to="protonCasesRoute"' in inside and "All cases" in inside
+
+
+def test_failed_assignee_switch_restores_the_previous_choice(tmp_path):
+    page = _rebuild(tmp_path, PAGE)
+    choose = page.split("async chooseAssignee(value) {", 1)[1].split("    },", 1)[0]
+    assert "const previous = this.assigneeType;" in choose
+    assert "const ok = await this.resort();" in choose
+    assert "if (!ok) this.assigneeType = previous;" in choose
+    resort = page.split("async resort() {", 1)[1].split("async load()", 1)[0]
+    assert "return true;" in resort and "return false;" in resort
+
+
+def test_toast_wording_fits_sort_and_assignee_changes(tmp_path):
+    page = _rebuild(tmp_path, PAGE)
+    assert "Failed to sort cases" not in page
+    assert "Failed to update the cases list: " in page

@@ -1032,3 +1032,23 @@ def test_keys_parsing(monkeypatch):
     assert duplicate_detection._enabled_keys() == frozenset({"phone", "plate"})
     monkeypatch.setattr(s, "duplicate_detection_keys", "name")
     assert duplicate_detection._enabled_keys() == frozenset(duplicate_detection._ALL_KEYS)
+
+
+def test_misspelt_keys_warn_once_per_raw_value(monkeypatch, caplog):
+    """_enabled_keys() runs on every webhook; a typo in the env must not flood
+    the log. The warning is cached per distinct raw value."""
+    s = get_settings()
+    duplicate_detection._warned_key_values.clear()
+    monkeypatch.setattr(s, "duplicate_detection_keys", "phone,plat")
+    with caplog.at_level("WARNING", logger="app.services.duplicate_detection"):
+        for _ in range(5):
+            assert duplicate_detection._enabled_keys() == frozenset({"phone"})
+    assert caplog.text.count("ignoring unknown DUPLICATE_DETECTION_KEYS") == 1
+    assert "plat" in caplog.text
+    # A different misspelt value is a new fact: it warns once as well.
+    monkeypatch.setattr(s, "duplicate_detection_keys", "phone,platte")
+    with caplog.at_level("WARNING", logger="app.services.duplicate_detection"):
+        duplicate_detection._enabled_keys()
+        duplicate_detection._enabled_keys()
+    assert caplog.text.count("ignoring unknown DUPLICATE_DETECTION_KEYS") == 2
+    duplicate_detection._warned_key_values.clear()

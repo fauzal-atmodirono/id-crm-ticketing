@@ -164,6 +164,11 @@ _VEHICLE_REASONS = (_REASON_PLATE, _REASON_CHASSIS)
 # Signals `duplicate_detection_keys` may switch on. Blank = all of them.
 _ALL_KEYS = ("contact", "phone", "email", "plate", "chassis")
 
+# Raw `duplicate_detection_keys` values already warned about. _enabled_keys()
+# runs on every conversation webhook, so a typo in the env would otherwise
+# repeat its warning for each one; one warning per distinct raw value is enough.
+_warned_key_values: set[str] = set()
+
 
 def _enabled_keys() -> frozenset[str]:
     """Keys from `duplicate_detection_keys`. Blank = all (today's behaviour).
@@ -174,7 +179,8 @@ def _enabled_keys() -> frozenset[str]:
     if not words:
         return frozenset(_ALL_KEYS)
     unknown = words - set(_ALL_KEYS)
-    if unknown:
+    if unknown and raw not in _warned_key_values:
+        _warned_key_values.add(raw)
         logger.warning(
             "duplicate_detection: ignoring unknown DUPLICATE_DETECTION_KEYS %s",
             ",".join(sorted(unknown)),

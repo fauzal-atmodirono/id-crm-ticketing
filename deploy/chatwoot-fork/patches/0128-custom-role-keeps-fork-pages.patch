@@ -1,0 +1,49 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] Keep Knowledge, My status and Alert preferences for custom-role users
+
+A Chatwoot custom role REPLACES `administrator`/`agent` for its members: they
+get `custom_role.permissions + ['custom_role']`. The fork's RBAC mirror gives a
+member of any backend role with a `chatwoot.*` key a per-user custom role, so
+once the Q1 role grant (Unassigned + own) is ticked on a role, its members lose
+`agent` and the three fork pages gated ['administrator', 'agent'] bounce them:
+Knowledge (0009), My status (0054) and Alert preferences (0057).
+
+Add 'custom_role' to the meta.permissions of exactly those three routes. The
+real gate stays where it was: each sidebar entry is already gated by the
+backend permission (`knowledge` feature, `presence.set_own_status`,
+`alerts.set_own_preferences`) and every call is authorised by the backend.
+Other ['administrator', 'agent'] routes (admin/custom-features, 0073) are left
+alone on purpose.
+
+---
+diff --git a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+index ea86683..f92a482 100644
+--- a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
++++ b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+@@ -31,7 +31,7 @@ export default {
+           path: 'proton/knowledge/:section',
+           name: 'proton_knowledge',
+           component: () => import('../../views/ProtonKnowledgeHost.vue'),
+-          meta: { permissions: ['administrator', 'agent'] },
++          meta: { permissions: ['administrator', 'agent', 'custom_role'] },
+         },
+         {
+           path: 'proton/sla-policies',
+@@ -110,7 +110,7 @@ export default {
+           path: 'proton/my-status',
+           name: 'proton_my_status',
+           component: () => import('../../views/ProtonMyStatusPage.vue'),
+-          meta: { permissions: ['administrator', 'agent'] },
++          meta: { permissions: ['administrator', 'agent', 'custom_role'] },
+         },
+         {
+           // FIX-84: Chatwoot's role check is only a coarse pre-filter here;
+@@ -137,7 +137,7 @@ export default {
+           path: 'proton/alert-preferences',
+           name: 'proton_alert_preferences',
+           component: () => import('../../views/ProtonAlertPreferencesPage.vue'),
+-          meta: { permissions: ['administrator', 'agent'] },
++          meta: { permissions: ['administrator', 'agent', 'custom_role'] },
+         },
+         {
+           path: 'proton/taxonomy',

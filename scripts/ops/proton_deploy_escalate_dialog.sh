@@ -28,6 +28,9 @@
 #   sudo bash /tmp/proton_deploy_escalate_dialog.sh --verify     # files, imports, route, Caddy, public JSON
 #   (you) add the env lines --apply prints to tenants/proton.env (edit in place)
 #   sudo bash /tmp/proton_deploy_escalate_dialog.sh --recreate   # backend re-reads proton.env on ITS image
+#     (refuses while ESCALATE_DIALOG_ENABLED=true and proton-agent fails the agent check)
+#   agent setting changed? sudo NAME=escalate-dialog bash /tmp/proton_deploy_agent_patch.sh --recreate
+#     (never `docker compose ... up agent`: that starts platform-agent:latest, default's image)
 #   sudo bash /tmp/proton_deploy_escalate_dialog.sh --rollback   # Caddy -> agent -> backend
 #
 # Backups: /backups/predeploy-backend-escalate-dialog (backend script),
@@ -436,10 +439,14 @@ public_check() {
   body=$(mktemp)
   code=$(curl -sS -m 20 -o "$body" -w '%{http_code}' "$url" 2>/dev/null || true)
   if [ -z "$code" ] || [ "$code" = 000 ]; then
-    local host; host=$(printf '%s' "$base" | sed -E 's#^https?://##; s#/.*$##')
-    say "  NOTE: $url unreachable from the VM; trying the same URL through the local Caddy"
-    code=$(curl -sS -m 20 --resolve "$host:443:127.0.0.1" -o "$body" -w '%{http_code}' "$url" 2>/dev/null || true)
-    via="local Caddy (re-run the curl from your Mac to cover the load balancer)"
+    # The tenant vhosts are plain http:// sites (add-tenant.sh); TLS ends at
+    # the load balancer. So the VM reaches its own Caddy on port 80 with the
+    # vhost's Host header -- an https/443 try would never answer and would
+    # fail a good --apply.
+    local host; host=$(printf '%s' "$base" | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##')
+    say "  NOTE: $url unreachable from the VM; trying the local Caddy (http://127.0.0.1, Host: $host)"
+    code=$(curl -sS -m 20 -H "Host: $host" -o "$body" -w '%{http_code}' "http://127.0.0.1/escalation/dialog/1" 2>/dev/null || true)
+    via="local Caddy over http (re-run the curl from your Mac to cover the load balancer)"
   fi
   det=$(json_detail "$body")
   if [ "$expect" = info ]; then
@@ -505,6 +512,8 @@ checks = [
      "dept_suggestion stores suggested_department"),
     ("departments" in inspect.signature(proton.ProtonConfigClient.notify_email_escalation).parameters,
      "notify_email_escalation sends departments/dealers lists"),
+    (hasattr(proton, "EscalationNotifyResult"),
+     "no stamp write over a round the backend recorded (R30)"),
 ]
 for ok, what in checks:
     print("  ok :" if ok else "  MISSING:", what)
@@ -599,11 +608,28 @@ main() {
     say "-- public route"; public_check "$(expect_now)" || fails=$((fails + 1))
     [ "$fails" = 0 ] && say "==> VERIFY OK" || { say "==> VERIFY: $fails problem(s)"; exit 1; };;
   --recreate)
+    # Re-creating the backend is what turns the dialog on (it re-reads
+    # proton.env), so never beside an agent without this patch (R25: its
+    # label echo emails every dialog round a second time). That happens when
+    # proton-agent is re-created by a plain `compose up agent`, which starts
+    # platform-agent:latest -- default's image. Only the flag is read from
+    # the env file, never printed with any other value.
+    say "-- agent check (the dialog must never run beside an unpatched agent)"
+    if ! agent_check; then
+      if is_true ESCALATE_DIALOG_ENABLED; then
+        say "FAIL: ESCALATE_DIALOG_ENABLED is true in $ENVF, but proton-agent does not run the escalate-dialog agent. Nothing changed."
+        say "  It was probably re-created with a plain compose up (never use compose up for the agent). Put it back, then re-run --recreate:"
+        say "    sudo NAME=$NAME bash $AGENT_SCRIPT --rollback && sudo NAME=$NAME bash $AGENT_SCRIPT --apply"
+        say "  Or set ESCALATE_DIALOG_ENABLED=false in $ENVF and re-run --recreate."
+        exit 1
+      fi
+      say "NOTE: proton-agent lacks the escalate-dialog agent; fine only while ESCALATE_DIALOG_ENABLED stays off"
+    fi
     say "-- backend re-created on its running image (re-reads $ENVF)"
     backend --recreate
     env_report
     say "-- public route"; public_check "$(expect_now)"
-    say "==> RECREATE DONE (the agent needs no re-create: none of the new lines are agent settings)";;
+    say "==> RECREATE DONE (backend only. After an AGENT setting change: sudo NAME=$NAME bash $AGENT_SCRIPT --recreate -- never compose up agent)";;
   --rollback)
     say "==> ROLLBACK (Caddy -> agent -> backend)"
     # Caddy first: once /escalation/dialog/* is not routed, no new dialog

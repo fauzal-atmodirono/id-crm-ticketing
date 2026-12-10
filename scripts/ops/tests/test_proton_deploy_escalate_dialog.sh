@@ -73,7 +73,10 @@ case "$1" in
       mktemp*) echo /tmp/scratch.x ;;
       "caddy validate --config /tmp/scratch.x/Caddyfile"*) exit "${FAKE_SCRATCH_RC:-0}" ;;
       printenv*) case "$2" in SMTP_HOST) echo smtp.hidden-host.example ;; ESCALATE_DIALOG_ENABLED) echo "${FAKE_FLAG:-}" ;; esac ;;
-      python*) cat >/dev/null 2>&1 || true; exit 0 ;;
+      # agent_check (docker exec -i proton-agent python -): FAKE_AGENT_CHECK_RC
+      # makes it fail, as it does on an agent without this patch.
+      python*) cat >/dev/null 2>&1 || true
+        [ "$ct" = proton-agent ] && exit "${FAKE_AGENT_CHECK_RC:-0}"; exit 0 ;;
       *) exit 0 ;;
     esac ;;
 esac
@@ -83,8 +86,15 @@ SH
 cat > "$T/bin/curl" <<'SH'
 #!/usr/bin/env bash
 echo "curl $*" >> "$FAKE_T/curl.log"
+all="$*"
 out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && { out="$2"; shift; }; shift; done
-case "${FAKE_CURL:-html}" in
+mode="${FAKE_CURL:-html}"
+# lbdown: the public URL is unreachable from the VM, the local Caddy answers
+# plain http (the vhosts are http:// sites) and nothing on 443.
+if [ "$mode" = lbdown ]; then
+  case "$all" in *"http://127.0.0.1/"*) mode=disabled ;; *) mode=down ;; esac
+fi
+case "$mode" in
   html) printf '<!DOCTYPE html><html>404</html>' > "$out"; printf 404 ;;
   disabled) printf '{"detail":"Escalate dialog is disabled (ESCALATE_DIALOG_ENABLED=false)"}' > "$out"; printf 404 ;;
   enabled) printf '{"detail":"Not authenticated"}' > "$out"; printf 401 ;;
@@ -222,6 +232,20 @@ FAKE_CURL=enabled public_check enabled >/dev/null 2>&1 || fail "401 JSON did not
 FAKE_CURL=disabled public_check enabled >/dev/null 2>&1 && fail "the disabled detail passed as 'enabled'"
 pass "public_check: only the backend's JSON passes (HTML 404 fails), and the detail must match the flag"
 
+# --- the local fallback: the vhosts are plain http:// sites (TLS ends at the
+# load balancer), so the VM reaches its own Caddy on http://127.0.0.1 with the
+# vhost's Host header -- never https/443, which would fail a good deploy.
+: > "$T/curl.log"
+out=$(FAKE_CURL=lbdown public_check disabled 2>&1) || { echo "$out"; fail "the local fallback did not pass a good deploy"; }
+fb=$(sed -n 2p "$T/curl.log")
+echo "$fb" | grep -qF -e '-H Host: proton.crm.34-50-103-151.nip.io ' || fail "fallback does not send the vhost's Host header: $fb"
+echo "$fb" | grep -qF 'http://127.0.0.1/escalation/dialog/1' || fail "fallback is not plain http to the local Caddy: $fb"
+grep -qE -e '--resolve|:443|https://127' "$T/curl.log" && fail "fallback still tries https/443: $(cat "$T/curl.log")"
+echo "$out" | grep -q 'via local Caddy' || fail "fallback not named in the output"
+echo "$out" | grep -q 'ok: the backend answers and the dialog is off' || fail "fallback did not run the JSON-detail check"
+FAKE_CURL=down public_check disabled >/dev/null 2>&1 && fail "nothing answering at all passed"
+pass "public_check falls back to http://127.0.0.1 with the vhost's Host header, JSON detail still asserted"
+
 # ============================================================================
 # 3. wrapper end to end with stub layer scripts: order and dry run
 # ============================================================================
@@ -315,6 +339,31 @@ cmp -s "$V" "$T/vhost.orig" || fail "wrapper rollback did not restore the vhost"
 [ "$(tr '\n' ' ' < "$T/layers.log")" = "agent --rollback backend --rollback " ] || fail "rollback order: $(cat "$T/layers.log")"
 grep -q 'caddy reload' "$T/docker.log" || fail "Caddy not reloaded before the layers rolled back"
 pass "wrapper --rollback: Caddy, then agent, then backend"
+
+# --- --recreate (final review I1 / R25): it is what turns the dialog on, so
+# it refuses while ESCALATE_DIALOG_ENABLED=true sits beside an agent that
+# fails agent_check (e.g. re-created by a plain compose up on latest).
+cp "$D/tenants/proton.env" "$T/env.keep"
+printf 'ESCALATE_DIALOG_ENABLED=true\n' >> "$D/tenants/proton.env"
+: > "$T/layers.log"
+rc=0; out=$(FAKE_AGENT_CHECK_RC=1 FAKE_CURL=disabled bash "$W" --recreate 2>&1) || rc=$?
+[ "$rc" != 0 ] || fail "--recreate turned the dialog on beside an agent that fails the check"
+grep -q 'backend --recreate' "$T/layers.log" && fail "--recreate re-created the backend despite the failed agent check"
+echo "$out" | grep -qF 'NAME=escalate-dialog bash' || fail "the refusal does not say how to put the agent back: $out"
+echo "$out" | grep -q 'never .*compose up' || fail "the refusal does not warn off a plain compose up: $out"
+for s in sup3r-secret-pw tok3n-value-xyz smtp.hidden-host.example; do
+  echo "$out" | grep -qF "$s" && fail "--recreate printed a secret ($s)"
+done
+: > "$T/layers.log"
+out=$(FAKE_FLAG=true FAKE_CURL=enabled bash "$W" --recreate 2>&1) || { echo "$out"; fail "--recreate beside a patched agent"; }
+[ "$(tr '\n' ' ' < "$T/layers.log")" = "backend --recreate " ] || fail "--recreate with a patched agent: $(cat "$T/layers.log")"
+cat "$T/env.keep" > "$D/tenants/proton.env"
+: > "$T/layers.log"
+out=$(FAKE_AGENT_CHECK_RC=1 FAKE_CURL=disabled bash "$W" --recreate 2>&1) || { echo "$out"; fail "--recreate with the flag off refused"; }
+grep -q 'backend --recreate' "$T/layers.log" || fail "--recreate with the flag off did not re-create the backend"
+echo "$out" | grep -q 'NOTE: proton-agent' || fail "no note about the unpatched agent with the flag off: $out"
+cmp -s "$D/tenants/proton.env" "$T/env.before" || fail "--recreate tests left proton.env changed"
+pass "--recreate refuses ESCALATE_DIALOG_ENABLED=true beside an agent failing agent_check; flag off it re-creates with a note"
 unset BACKEND_SCRIPT AGENT_SCRIPT
 
 # ============================================================================

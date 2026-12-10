@@ -20,7 +20,7 @@ arrives. Never run the backend layer without the agent layer.
 
 Never copy dev-yuda files to `/opt/platform` (it lags dev-yuda and crash-looped
 prod once). Both patches are hunks only, made from `d2c668e2` (the proton
-base) to `cb38ea10`, without tests, and applied with `patch -p1 -F0` to the
+base) to `48aed7b2`, without tests, and applied with `patch -p1 -F0` to the
 files inside the running containers.
 
 ## 0. Before you start
@@ -155,11 +155,12 @@ What you should see:
   - `ok: backend healthz`, then `ok : <file>` for each file and an `imports:` line per module
   - `tracebacks since start: 0`
   - then `ok: backend serves /escalation/dialog/{conversation_id}`
-- **Agent**: the same pattern, with `platform-agent:pre-escalate-dialog`, then four `ok :` lines:
+- **Agent**: the same pattern, with `platform-agent:pre-escalate-dialog`, then five `ok :` lines:
   - `sync reads escalation_notified_targets ...`
   - `sync acts only on labels THIS event added`
   - `dept_suggestion stores suggested_department`
   - `notify_email_escalation sends departments/dealers lists`
+  - `no stamp write over a round the backend recorded (R30)`
 - **Caddy**:
   - `ok: vhost backed up to /backups/predeploy-caddy-escalate-dialog/proton.caddy`
   - `ok: written in place (inode N kept)`
@@ -169,6 +170,11 @@ What you should see:
 - **Public check**:
   - `GET https://<crm>/escalation/dialog/1 -> HTTP 404, detail: Escalate dialog is disabled (ESCALATE_DIALOG_ENABLED=false)`
   - then `ok: the backend answers and the dialog is off`
+  - If the VM cannot reach its own public URL, the check says so and asks
+    the local Caddy instead, over plain http with the vhost's `Host` header
+    (the vhosts are `http://` sites; TLS ends at the load balancer). The line
+    then ends `(via local Caddy over http ...)`: run the same `curl` from
+    your Mac afterwards to cover the load balancer.
 - `==> APPLY DONE`, followed by the env lines to add.
 
 **Before anything changes**, `--apply` runs a pre-flight:
@@ -225,8 +231,10 @@ must show the JSON
 not Chatwoot's HTML 404 page.
 
 Nothing is visible to users yet: rc28 has no Escalate button. Escalation by
-label (the AI, or a hand-added `escalate`) behaves as before, except that the
-agent now acts only on labels an event **added**.
+label (the AI, or a hand-added `escalate`) behaves as before. The agent's new
+rule, "act only on the labels an event **added**", applies only to a case that
+has an `escalation_notified_targets` record, and nothing writes that record
+while `ESCALATE_DIALOG_ENABLED` is off.
 
 ## 4. You: add the env lines
 
@@ -251,13 +259,38 @@ CRM_PUBLIC_URL=https://proton.crm.34-50-103-151.nip.io   # only if it was missin
 Also add anything else from the checklist you decided on, such as
 `ESCALATION_ATTACHMENT_BUDGET_BYTES` or `ESCALATION_FAILURE_NOTE_ENABLED`.
 
+All of these are **backend** settings; step 5 re-creates the backend. If you
+also change an **agent** setting (`EMAIL_ESCALATION_ENABLED`,
+`ESCALATION_ALL_CHANNELS_ENABLED`, `ESCALATION_REPLY_LINKING_ENABLED`,
+`DEPT_SUGGESTION_ENABLED`, ...), re-create the agent with its own script:
+
+```bash
+sudo NAME=escalate-dialog bash /tmp/proton_deploy_agent_patch.sh --recreate
+```
+
+**Never** `docker compose ... up -d agent`. `proton-agent` does not run
+`platform-agent:latest`; that tag is default's image, without this patch. A
+plain `compose up` starts it, and from then on every dialog round is emailed a
+second time by the agent's label echo (ruling R25). The agent script
+re-creates the container on the image it runs now. If it ever happened, step
+5's `--recreate` refuses to switch the dialog on and prints how to put the
+agent back.
+
 ## 5. Re-create the backend on its new image
 
 ```bash
 sudo bash /tmp/proton_deploy_escalate_dialog.sh --recreate
 ```
 
-This re-creates `proton-backend` on the image it runs now
+It first runs the agent check (the five `ok :` lines from step 3). If
+`ESCALATE_DIALOG_ENABLED=true` is in `proton.env` and the check fails, it
+stops with `FAIL: ... proton-agent does not run the escalate-dialog agent.
+Nothing changed.` and prints how to put the agent back
+(`sudo NAME=escalate-dialog bash /tmp/proton_deploy_agent_patch.sh --rollback`,
+then `--apply`). Only the flag is read from the env file. With the flag off, a
+failed check is only a `NOTE`.
+
+It then re-creates `proton-backend` on the image it runs now
 (`platform-backend:proton-escalate-dialog`, never `latest`), then:
 
 - prints `ok: proton-backend still on <id>`;
@@ -268,11 +301,29 @@ This re-creates `proton-backend` on the image it runs now
 In a browser while signed in, `/escalation/dialog/1` now answers JSON (an
 error detail or the dialog state), never HTML.
 
-The agent is not re-created: none of the new lines are agent settings.
+The agent is not re-created: none of the new lines are agent settings (for
+one that is, see step 4).
 
-From now on, every escalation also writes the notified-targets record. That
-includes AI escalations and hand-added `escalate` labels on WhatsApp/web cases.
-A department or dealer label added later then emails only that new person.
+From now on, two things write the notified-targets record:
+
+- every dialog round;
+- an escalation by label that carries at least one `dept_`/`dealer_` label,
+  on a case the agent escalates (`EMAIL_ESCALATION_ENABLED`, plus
+  `ESCALATION_ALL_CHANNELS_ENABLED` for a non-Email case).
+
+On a case with a record, a department or dealer label added later by hand
+emails only that new person.
+
+AI escalations, `escalate` added alone, and every case escalated before this
+deploy write **no** record. On such a case the dialog cannot tell who was
+emailed. So, when the case carries `escalate` or `escalation_notified_at`, it
+shows the `dept_`/`dealer_` labels already on the case as **already notified**
+(locked; with the stamp's time when there is one) and never emails them again.
+The first dialog round on the case then writes them into the record. A
+`dept_`/`dealer_` label on a case with neither `escalate` nor the stamp is
+treated as a category: it is not shown as notified. Such a case is also not a
+first escalation for the customer: a case carrying `escalate` or the stamp
+gets no second acknowledgement from the dialog.
 
 ## 6. Chatwoot rc29 (fork patches 0110 + 0111)
 
@@ -371,6 +422,22 @@ dry-run report shows both). With those off, there are no `maybe_escalate`
 lines and a hand-added label emails nobody. That is today's behaviour, not a
 fault, and checks 1 and 2 still hold.
 
+**To switch either of them on for the rehearsal**, edit `proton.env` in place
+(`sudo nano`), then re-create the agent with its own script and check it:
+
+```bash
+sudo NAME=escalate-dialog bash /tmp/proton_deploy_agent_patch.sh --recreate
+sudo bash /tmp/proton_deploy_escalate_dialog.sh --verify     # the agent check must print its five ok lines
+```
+
+**Never** `docker compose ... up -d agent`: it starts `platform-agent:latest`
+(default's image, without this patch), and every dialog round is then emailed
+twice (step 4).
+
+**Checks 2 and 4 are mandatory.** Do not tell PRONET that hand-added
+department or dealer labels work until both have passed on proton. If either
+fails, tell them to use the dialog's "Add people" only.
+
 1. **The `escalate` echo sends nothing.** Escalate a test case from the dialog
    (one department plus `dealer_testing`). The backend adds `escalate`,
    `dept_<x>` and `dealer_testing`. Within a minute, expect:
@@ -381,7 +448,7 @@ fault, and checks 1 and 2 still hold.
      notified, skipping` (or `already notified`).
 
    A third mail means the agent layer is not live: roll back (section 9).
-2. **The nested `escalation_notified_targets` round-trips.** The
+2. **Mandatory: the nested `escalation_notified_targets` round-trips.** The
    `rails runner` line shows
    `"escalation_notified_targets"=>{"dept:<x>"=>"2026-...", "dealer:testing"=>"2026-..."}`
    as a **hash**, not a string. Then edit another attribute of the same case
@@ -398,7 +465,7 @@ fault, and checks 1 and 2 still hold.
 
    Repeat it by hand: add `dept_<y>` in the label sidebar on an escalated case.
    That PIC alone is emailed.
-4. **`changed_attributes` carries `label_list`.** Step 3's hand-added label
+4. **Mandatory: `changed_attributes` carries `label_list`.** Step 3's hand-added label
    proves the add side: the agent saw which label was added. If instead the
    log says `no department/dealer label added ... skipping` while `dept_<y>`
    had not been notified, then Chatwoot's webhook did not carry `label_list`
@@ -418,9 +485,24 @@ fault, and checks 1 and 2 still hold.
 
    The handset gets the in-thread acknowledgement only if
    `ESCALATION_ACK_CHAT_TEMPLATE` is set.
+6. **Time one two-target round with a photo.** On a fresh test case with a
+   customer photo (and `ESCALATION_ATTACHMENT_BUDGET_BYTES` above 0), pick
+   one department plus `dealer_testing`, keep "Attach" ticked, and time from
+   the click to the "Escalation sent to ..." alert.
+   - Under about 30 s: nothing to do.
+   - Over about 30 s, the load balancer gives the browser a 5xx (an error
+     toast) while the round **still completes** on the backend: both mails,
+     the record and the private note. A retry then shows both targets as
+     "Already notified" and sends nothing. Tell PRONET: after an error,
+     reopen the case and read the private note before clicking again.
 
 Afterwards, resolve the test cases. Remove their labels only if you want them
 re-armed.
+
+**Monday's run-through (14 Dec) uses fresh `[TEST]` cases**, created that
+morning. Never reuse a rehearsal case (its record and labels show everyone as
+already notified, so nothing would be sent) and never use a real customer's
+case.
 
 ## 9. Rollback
 

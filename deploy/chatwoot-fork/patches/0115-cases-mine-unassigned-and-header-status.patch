@@ -1,0 +1,215 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] cases: Mine / Unassigned / All on the Cases page, and "Case #n · Open" with a link back in the conversation header (MOM #1, #3)
+
+MOM 10 Dec #1: agents should see their own and unassigned cases. #3: the
+link between a case and its conversation, and whether it is open, was
+unclear.
+
+- protonCases.js: fetchAllCases takes an optional assigneeType, passed to
+  Chatwoot's /conversations as assignee_type. Paging and `truncated` use
+  the count Chatwoot returns for that type (mine_count / unassigned_count;
+  all_count is always the unfiltered total). Omitted = today's request, so
+  the Weekly Report is unchanged.
+- ProtonCasesPage.vue: Mine / Unassigned / All buttons (aria-pressed);
+  agents start on Mine, administrators on All. Switching re-fetches like a
+  re-sort, keeping the table and its filters mounted. Chatwoot's own
+  visibility rules still decide what each choice can contain; giving agents
+  unassigned cases is the chatwoot.conversation_unassigned_manage grant in
+  Roles & Permissions.
+- ConversationHeader.vue: the id reads "Case #n", followed by its status
+  (Open / Pending / Resolved, tooltip "Resolve closes the case"; snoozed
+  keeps its own line) and an "All cases" link to the Cases page. The hunks
+  sit away from 0110's import and header-actions hunks, so this applies
+  with or without it.
+---
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index ff677c6..32dbc10 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -201,7 +201,24 @@ export function sortCaseRows(rows, sortBy) {
+ // `sortBy` (optional, a CASE_SORTS value) is passed to Chatwoot as
+ // `sort_by`; omitted, Chatwoot's default last-activity order is kept, so the
+ // Weekly Report's call is unchanged.
+-export async function fetchAllCases({ sortBy } = {}) {
++//
++// `assigneeType` (optional, 0115, MOM #1): Chatwoot's own `assignee_type`
++// ('me' | 'unassigned' | 'all'). Chatwoot answers the matching count in
++// meta (mine_count / unassigned_count / all_count; all_count is ALWAYS the
++// unfiltered total), so paging and `truncated` use the count for the chosen
++// type. Omitted = today's request exactly.
++export const ASSIGNEE_TYPES = [
++  { value: 'me', label: 'Mine' },
++  { value: 'unassigned', label: 'Unassigned' },
++  { value: 'all', label: 'All' },
++];
++const COUNT_KEY = {
++  me: 'mine_count',
++  unassigned: 'unassigned_count',
++  all: 'all_count',
++};
++
++export async function fetchAllCases({ sortBy, assigneeType } = {}) {
+   const rows = [];
+   let page = 1;
+   let keepGoing = true;
+@@ -213,13 +230,18 @@ export async function fetchAllCases({ sortBy } = {}) {
+       break;
+     }
+     // eslint-disable-next-line no-await-in-loop
+-    const response = await ConversationApi.get({ status: 'all', page, sortBy });
++    const response = await ConversationApi.get({
++      status: 'all',
++      page,
++      sortBy,
++      ...(assigneeType ? { assigneeType } : {}),
++    });
+     const body = (response && response.data && response.data.data) || {};
+     const payload = Array.isArray(body.payload) ? body.payload : [];
+     payload.forEach(conversation => {
+       rows.push(mapConversationToCaseRow(conversation));
+     });
+-    allCount = (body.meta && body.meta.all_count) || 0;
++    allCount = (body.meta && body.meta[COUNT_KEY[assigneeType] || 'all_count']) || 0;
+     const fetchedSoFar = page * RESULTS_PER_PAGE;
+     keepGoing = payload.length > 0 && fetchedSoFar < allCount;
+     page += 1;
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+index ccd1a8a..138bef2 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+@@ -95,6 +95,22 @@ const hasMultipleInboxes = computed(
+ 
+ const hasSlaPolicyId = computed(() => props.chat?.sla_policy_id);
+ 
++// Proton (0115, MOM #1/#3): every conversation is a case. Say so in the
++// header, with its status, and link back to the Cases list. Snoozed already
++// has its own line below, so it gets no second badge.
++const PROTON_CASE_STATUS = {
++  open: { text: 'Open', tone: 'text-n-teal-11' },
++  pending: { text: 'Pending', tone: 'text-n-amber-11' },
++  resolved: { text: 'Resolved', tone: 'text-n-slate-11' },
++};
++const protonCaseStatus = computed(
++  () => PROTON_CASE_STATUS[currentChat.value?.status] || null
++);
++const protonCasesRoute = computed(() => ({
++  name: 'proton_cases',
++  params: { accountId: accountId.value },
++}));
++
+ const copyConversationId = async () => {
+   try {
+     await copyTextToClipboard(String(props.chat.id));
+@@ -151,8 +167,25 @@ const copyConversationId = async () => {
+             class="truncate text-label-small text-n-slate-11 hover:text-n-slate-12 !p-0 cucursor-pointer"
+             @click="copyConversationId"
+           >
+-            {{ `#${chat.id}` }}
++            {{ `Case #${chat.id}` }}
+           </button>
++          <template v-if="protonCaseStatus">
++            <span>•</span>
++            <span
++              v-tooltip="'Resolve closes the case'"
++              class="font-medium"
++              :class="protonCaseStatus.tone"
++            >
++              {{ protonCaseStatus.text }}
++            </span>
++          </template>
++          <span>•</span>
++          <router-link
++            :to="protonCasesRoute"
++            class="text-n-slate-11 hover:text-n-slate-12 hover:underline"
++          >
++            All cases
++          </router-link>
+           <span v-if="hasMultipleInboxes">•</span>
+           <InboxName v-if="hasMultipleInboxes" :inbox="inbox" class="!mx-0" />
+           <span v-if="isSnoozed">•</span>
+diff --git a/app/javascript/dashboard/views/ProtonCasesPage.vue b/app/javascript/dashboard/views/ProtonCasesPage.vue
+index b93af70..c5a6a2e 100644
+--- a/app/javascript/dashboard/views/ProtonCasesPage.vue
++++ b/app/javascript/dashboard/views/ProtonCasesPage.vue
+@@ -21,6 +21,7 @@ import { useAlert } from 'dashboard/composables';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import {
+   fetchAllCases,
++  ASSIGNEE_TYPES,
+   CASE_SORTS,
+   DEFAULT_CASE_SORT,
+ } from 'dashboard/api/protonCases';
+@@ -46,19 +47,35 @@ export default {
+       sortBy: DEFAULT_CASE_SORT,
+       sortOptions: CASE_SORTS,
+       sorting: false,
++      // 0115 (MOM #1): Mine / Unassigned / All, server-side. Agents start on
++      // Mine, administrators on All; Chatwoot's own visibility rules still
++      // decide what each choice can contain.
++      assigneeType:
++        this.$store.getters.getCurrentRole === 'administrator' ? 'all' : 'me',
++      assigneeOptions: ASSIGNEE_TYPES,
+     };
+   },
+   async mounted() {
+     await this.load();
+   },
+   methods: {
++    // 0115: switching Mine / Unassigned / All re-fetches like a re-sort, so
++    // the table and its filters stay mounted.
++    async chooseAssignee(value) {
++      if (value === this.assigneeType || this.sorting) return;
++      this.assigneeType = value;
++      await this.resort();
++    },
+     // CASE-002: re-fetch in the new order without the full-page "Loading…"
+     // swap, so the table (and the filters chosen in it) stays mounted.
+     async resort() {
+       this.sorting = true;
+       try {
+         const { rows, truncated, fetchedCount, totalCount } =
+-          await fetchAllCases({ sortBy: this.sortBy });
++          await fetchAllCases({
++            sortBy: this.sortBy,
++            assigneeType: this.assigneeType,
++          });
+         this.cases = rows;
+         this.truncated = truncated;
+         this.fetchedCount = fetchedCount;
+@@ -74,7 +91,10 @@ export default {
+       this.errored = false;
+       try {
+         const { rows, truncated, fetchedCount, totalCount } =
+-          await fetchAllCases({ sortBy: this.sortBy });
++          await fetchAllCases({
++            sortBy: this.sortBy,
++            assigneeType: this.assigneeType,
++          });
+         this.cases = rows;
+         this.truncated = truncated;
+         this.fetchedCount = fetchedCount;
+@@ -113,6 +133,24 @@ export default {
+         included in the filters below.
+       </Banner>
+       <div class="flex items-end gap-3 mb-4">
++        <div role="group" aria-label="Whose cases" class="flex gap-1">
++          <button
++            v-for="option in assigneeOptions"
++            :key="option.value"
++            type="button"
++            :aria-pressed="assigneeType === option.value"
++            :disabled="sorting"
++            class="px-3 py-2 text-sm border rounded-lg border-n-weak disabled:opacity-50"
++            :class="
++              assigneeType === option.value
++                ? 'bg-n-brand text-white border-n-brand'
++                : 'bg-n-alpha-black2 text-n-slate-12'
++            "
++            @click="chooseAssignee(option.value)"
++          >
++            {{ option.label }}
++          </button>
++        </div>
+         <div>
+           <label
+             for="proton-cases-sort"

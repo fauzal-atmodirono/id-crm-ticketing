@@ -118,6 +118,31 @@ BUILT_IN_DEFAULTS: dict[str, AlertRule] = {
 }
 
 
+def defaults_for(settings: Any) -> dict[str, AlertRule]:
+    """`BUILT_IN_DEFAULTS` with this tenant's `new_inbound` channels applied.
+
+    `inbound_alert_default_channels` is a tenant's explicit, deploy-time
+    choice to turn new-message alerts up (Proton asked for sound and desktop
+    at the 10 Dec showcase, MOM #10). It does not change the built-in: blank,
+    or a value with no known modality, keeps toast-only, so the design
+    assertion above still holds for every tenant that has not chosen. Unknown
+    words are logged and dropped. A stored account rule or agent override
+    still wins over it -- this only replaces the bottom layer of `resolve()`,
+    the outage fallback, the admin page's "never configured" rows and `seed()`.
+    """
+    raw = getattr(settings, "inbound_alert_default_channels", "") or ""
+    words = [w.strip().lower() for w in raw.split(",") if w.strip()]
+    unknown = sorted(set(words) - MODALITIES)
+    if unknown:
+        _log.warning("inbound_alert_default_channels_unknown", values=",".join(unknown))
+    chosen = tuple(dict.fromkeys(w for w in words if w in MODALITIES))
+    if not chosen:
+        return BUILT_IN_DEFAULTS
+    out = dict(BUILT_IN_DEFAULTS)
+    out["new_inbound"] = AlertRule(event="new_inbound", scope="my_inbox", modalities=chosen)
+    return out
+
+
 # The answer for an unknown event and for any rule resolved with
 # enabled=False: no modality fires. A dedicated constructor rather than a
 # module-level singleton because `event`/`scope` still carry the caller's
@@ -159,6 +184,7 @@ class AlertRuleStore:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._defaults = defaults_for(settings)
 
     def _client(self) -> firestore.Client:
         return firestore.Client(
@@ -298,7 +324,7 @@ class AlertRuleStore:
             winning = override
         else:
             account = await self.get_account_rule(event)
-            winning = account if account is not None else BUILT_IN_DEFAULTS[event]
+            winning = account if account is not None else self._defaults[event]
 
         if not winning.enabled:
             return _silent(event, winning.scope)
@@ -314,7 +340,7 @@ class AlertRuleStore:
         out: dict[str, AlertRule] = {}
         for event in EVENTS:
             stored = await self.get_account_rule(event)
-            out[event] = stored if stored is not None else BUILT_IN_DEFAULTS[event]
+            out[event] = stored if stored is not None else self._defaults[event]
         return out
 
     async def list_agent_overrides(self, agent_id: int) -> dict[str, AlertRule]:
@@ -347,7 +373,7 @@ class AlertRuleStore:
         Returns how many rules were newly created.
         """
         created = 0
-        for event, rule in BUILT_IN_DEFAULTS.items():
+        for event, rule in self._defaults.items():
             try:
                 existing = await self._read(_account_doc_id(event))
             except Exception as e:

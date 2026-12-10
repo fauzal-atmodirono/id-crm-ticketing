@@ -124,6 +124,10 @@ class Settings(BaseSettings):
     # (WhatsApp-only, or nothing if sla_pic_whatsapp is also empty).
     sla_alert_email_enabled: bool = False
     sla_alert_note_enabled: bool = False
+    # SLA and tier-2 alert emails lead the subject with [CASE-n] (so a reply
+    # links to the case) and add the CRM link when crm_public_url is set
+    # (MOM 10 Dec #16). Default False = today's subject and body exactly.
+    sla_alert_case_link_enabled: bool = False
 
     # --- Task Timers & Agent Reminders (Phase 6) ---
     # How many minutes before SLA breach the My-Tasks app shows a warning colour
@@ -1406,6 +1410,11 @@ class Settings(BaseSettings):
     # Off = no rules exist and no preferences page is mounted, so every agent
     # gets the built-in defaults.
     alert_rules_enabled: bool = False
+    # new_inbound's default channels, comma-separated from sound,desktop,toast
+    # (features/alerts/rules_store.defaults_for). Blank = the built-in
+    # toast-only default. A stored account rule or agent override still wins.
+    # Proton: "sound,desktop,toast" (MOM 10 Dec #10).
+    inbound_alert_default_channels: str = ""
     # Task 4: the hourly channel-volume anomaly detector.
     #
     # Two properties are load-bearing and easy to "simplify" into uselessness.

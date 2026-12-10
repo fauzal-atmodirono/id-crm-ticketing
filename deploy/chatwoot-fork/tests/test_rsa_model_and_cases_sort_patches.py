@@ -132,8 +132,12 @@ def test_sort_options_newest_first_default(cases_api, cases_page):
 
 
 def test_sort_goes_to_chatwoot_server_side(cases_api):
-    assert "export async function fetchAllCases({ sortBy } = {}) {" in cases_api
-    assert "ConversationApi.get({ status: 'all', page, sortBy })" in cases_api
+    # 0115 added the optional assigneeType next to sortBy; sortBy still goes
+    # to Chatwoot as sort_by on every page request.
+    assert "export async function fetchAllCases({ sortBy, assigneeType } = {}) {" in cases_api
+    fetch = cases_api.split("export async function fetchAllCases(", 1)[1]
+    assert "const response = await ConversationApi.get({" in fetch
+    assert "status: 'all'," in fetch and "sortBy," in fetch
 
 
 def test_rows_are_ordered_and_deduped_client_side_too(cases_api):
@@ -149,7 +153,8 @@ def test_page_has_sort_control_and_passes_it(cases_page):
     assert 'v-model="sortBy"' in cases_page
     assert "Sort by" in cases_page
     assert 'v-for="option in sortOptions"' in cases_page
-    assert "await fetchAllCases({ sortBy: this.sortBy });" in cases_page
+    assert "sortBy: this.sortBy," in cases_page
+    assert "await fetchAllCases({" in cases_page
     assert '@change="resort"' in cases_page
 
 

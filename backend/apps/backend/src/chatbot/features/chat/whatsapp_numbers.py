@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 
-E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
+E164_RE = re.compile(r"^\+[1-9][0-9]{7,14}$")  # ASCII digits only: \d also matches Arabic-Indic etc.
 
 _SPLIT_RE = re.compile(r"[,;\n]")
 _DECORATION_RE = re.compile(r"[\s\-.()]")

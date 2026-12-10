@@ -1,0 +1,790 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] conversation header: Escalate button and dialog (patch 0110)
+
+An "Escalate" button in the conversation header, just before the ⋮ menu
+(amber outline, arrow-up-right icon). It reads "Escalated" once anyone has
+been notified on the case. It opens a dialog that escalates to several
+departments (their PIC) and dealers in one round, with the agent's message
+and the customer's photo, and on a later round emails only the people not
+yet notified ("Add people to case #335").
+
+Backend: GET/POST /escalation/dialog/:id (features/chat/
+escalate_dialog_router.py), behind ESCALATE_DIALOG_ENABLED and the caller's
+own cases.manage. The button asks GET on mount and on every conversation
+change and renders nothing on ANY error (404 flag off, 403 no permission,
+401 no session, backend down), so the backend flag is the one switch. With
+it off the header is today's plus one 404 probe per conversation opened.
+Answers that arrive after the agent has moved on are dropped (each load is
+numbered), and a refresh that fails keeps the last good state.
+
+The dialog (components-next/dialog/Dialog.vue):
+- "Escalate case #335", or "Add people to case #335" once anyone was
+  notified; subtitle customer · vehicle · channel.
+- Department chips (aria-pressed). The AI's suggested department carries
+  "AI suggests" on the first escalation; notified ones are locked
+  ("notified").
+- Dealer search by name (case-insensitive), the customer's dealer first
+  ("Customer's dealer"), notified rows locked ("Notified 09:12"; a date is
+  added when it was not today); "No dealer matches “…”." when none match.
+- "Message to the dealer and PIC" (maxlength 2000, the backend's limit).
+- "Attach the customer's photo (dashboard.jpg, 1.2 MB)" when the backend
+  lists attachments; ticked on the first escalation.
+- Summary: "Already notified, won't be emailed again", "Will be emailed
+  now", and "<name> also gets a short update that the case was escalated."
+  on the first escalation of a non-phone case.
+- Cancel, and "Escalate" / "Send to N new", disabled with nothing new to
+  send or while a request is in flight (a same-tick double click returns
+  early too). The first escalation starts with the suggested department
+  and the customer's dealer picked (canvas board A1); a later round starts
+  empty.
+- Success: "Escalation sent to …", close, and the button refetches GET. A
+  failed leg keeps the dialog open with "Not sent to: …. Try again."; the
+  failed picks stay picked and are the only new ones, so the retry sends
+  exactly them. A refused request (e.g. 422 "Nobody to email for dealer
+  'x'") shows the backend's reason in the dialog. A failure that lands
+  after the agent closed the dialog (Escape mid-request) is a toast.
+
+Every button inside the dialog is type="button": Dialog wraps its slot in a
+<form @submit>, and Enter in the dealer search must not escalate. Only the
+new picks are posted; the backend still splits new from already-notified
+under its per-conversation lock. Strings live in the components, as in the
+fork's other Proton components (no i18n changes). No v-html.
+
+Files: api/protonEscalation.js (new; fetchEscalationDialog,
+submitEscalation, through protonAdmin's adminRequest so the Chatwoot
+session reaches the backend), components-next/escalation/
+ProtonEscalateButton.vue and ProtonEscalateDialog.vue (new), and
+ConversationHeader.vue (upstream; one import, one element).
+---
+diff --git a/app/javascript/dashboard/api/protonEscalation.js b/app/javascript/dashboard/api/protonEscalation.js
+new file mode 100644
+index 0000000..f799cde
+--- /dev/null
++++ b/app/javascript/dashboard/api/protonEscalation.js
+@@ -0,0 +1,45 @@
++// protonEscalation.js — OUR file (patch 0110). The conversation header's
++// Escalate dialog talks to the backend's GET/POST /escalation/dialog/:id
++// (features/chat/escalate_dialog_router.py).
++//
++// Through adminRequest, not the shared key alone: the backend gates both
++// routes on the caller's own `cases.manage` permission and names that agent
++// in the email and the audit trail, so it needs the Chatwoot session triplet
++// adminRequest forwards. Any failure throws (protonError's httpFailure: a
++// readable message plus `.status`): 404 = ESCALATE_DIALOG_ENABLED is off,
++// 403 = no cases.manage, 401 = no session, 422 = a target nobody can be
++// emailed at or a message over 2000 characters, 502 = Chatwoot unreadable.
++import { adminRequest } from 'dashboard/api/protonAdmin';
++
++const dialogPath = conversationId =>
++  `/escalation/dialog/${encodeURIComponent(conversationId)}`;
++
++// Who can be picked, who was already notified, the customer line and the
++// attachments the email would carry. Read-only on the backend.
++export function fetchEscalationDialog(conversationId) {
++  return adminRequest(dialogPath(conversationId));
++}
++
++// One escalation round. The backend emails only the targets not notified
++// yet and answers { sent: [{ key, name, ok }], already: [{ key, name, at }] }.
++export function submitEscalation(
++  conversationId,
++  {
++    departments = [],
++    dealers = [],
++    message = '',
++    attachFiles = true,
++    notifyCustomer = true,
++  } = {}
++) {
++  return adminRequest(dialogPath(conversationId), {
++    method: 'POST',
++    body: {
++      departments,
++      dealers,
++      message,
++      attach_files: attachFiles,
++      notify_customer: notifyCustomer,
++    },
++  });
++}
+diff --git a/app/javascript/dashboard/components-next/escalation/ProtonEscalateButton.vue b/app/javascript/dashboard/components-next/escalation/ProtonEscalateButton.vue
+new file mode 100644
+index 0000000..26802c8
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/escalation/ProtonEscalateButton.vue
+@@ -0,0 +1,90 @@
++<script setup>
++// ProtonEscalateButton.vue — OUR file (patch 0110). "Escalate" in the
++// conversation header, just before the ⋮ menu; "Escalated" once anyone has
++// been notified. It opens ProtonEscalateDialog.
++//
++// The backend is the only switch. On mount and on every conversation change
++// the button asks GET /escalation/dialog/:id, and ANY failure renders nothing:
++// 404 (ESCALATE_DIALOG_ENABLED off), 403 (no cases.manage), 401 (no session),
++// a backend that is down. So no Chatwoot-side flag or permission check can
++// disagree with the backend's.
++//
++// Answers can arrive out of order when the agent clicks through
++// conversations quickly; each load takes a sequence number and only the
++// newest one may write `state`, so one conversation's button never shows
++// another's escalation. A refresh (after a round, or on opening the dialog)
++// keeps the last good state if it fails, so a blip does not yank the button
++// or an open dialog away.
++import { ref, computed, watch, onMounted } from 'vue';
++import NextButton from 'dashboard/components-next/button/Button.vue';
++import ProtonEscalateDialog from './ProtonEscalateDialog.vue';
++import { fetchEscalationDialog } from 'dashboard/api/protonEscalation';
++
++const props = defineProps({
++  conversationId: {
++    type: [Number, String],
++    default: null,
++  },
++});
++
++const state = ref(null);
++const dialogRef = ref(null);
++let loadSeq = 0;
++
++async function load({ refresh = false } = {}) {
++  loadSeq += 1;
++  const mine = loadSeq;
++  const conversationId = props.conversationId;
++  if (!refresh) state.value = null;
++  if (!conversationId) return;
++  try {
++    const data = await fetchEscalationDialog(conversationId);
++    if (mine !== loadSeq) return;
++    if (data && typeof data === 'object') state.value = data;
++    else if (!refresh) state.value = null;
++  } catch (_err) {
++    // Not available for this agent or this tenant: render nothing.
++    if (mine === loadSeq && !refresh) state.value = null;
++  }
++}
++
++const label = computed(() =>
++  (state.value?.notified || []).length ? 'Escalated' : 'Escalate'
++);
++
++function openDialog() {
++  dialogRef.value?.open();
++  // Pick up a round a teammate ran since this conversation was opened.
++  load({ refresh: true });
++}
++
++onMounted(load);
++
++watch(
++  () => props.conversationId,
++  () => {
++    dialogRef.value?.close();
++    load();
++  }
++);
++</script>
++
++<template>
++  <div v-if="state" class="flex items-center">
++    <NextButton
++      :label="label"
++      icon="i-lucide-arrow-up-right"
++      color="amber"
++      variant="outline"
++      size="sm"
++      type="button"
++      @click="openDialog"
++    />
++    <ProtonEscalateDialog
++      ref="dialogRef"
++      :conversation-id="conversationId"
++      :state="state"
++      @refresh="load({ refresh: true })"
++    />
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue b/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue
+new file mode 100644
+index 0000000..67006b9
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue
+@@ -0,0 +1,559 @@
++<script setup>
++// ProtonEscalateDialog.vue — OUR file (patch 0110). The Escalate dialog the
++// header button opens: pick departments (their PIC) and dealers, write a
++// message, optionally attach the customer's photo, and send one round
++// through POST /escalation/dialog/:id.
++//
++// `state` is the GET /escalation/dialog/:id body, owned by the button. Who
++// was already notified is the backend's record on the conversation: those
++// targets show locked ("notified" / "Notified 09:12") and are never sent
++// again, so a second round is "Add people to case #N" and emails only the
++// new picks. Only the new picks are posted; the backend still splits new
++// from already-notified under its per-conversation lock, so a teammate's
++// round landing in between cannot double-email anyone.
++//
++// Double click: `sending` is set before the first await, so a second click
++// in the same tick returns at once (the button is also disabled while a
++// request is in flight).
++//
++// After any answer the button refetches GET (`refresh`), so targets that
++// were emailed become locked. A failed leg keeps the dialog open with
++// "Not sent to: …. Try again."; the failed picks stay picked and are the
++// only "new" ones, so the retry sends exactly them. If the agent closed the
++// dialog while the round was in flight, the failure is a toast instead.
++//
++// Strings live here, as in the fork's other Proton components (no i18n
++// file changes).
++import { ref, computed } from 'vue';
++import { useAlert } from 'dashboard/composables';
++import Dialog from 'dashboard/components-next/dialog/Dialog.vue';
++import NextButton from 'dashboard/components-next/button/Button.vue';
++import { submitEscalation } from 'dashboard/api/protonEscalation';
++
++const props = defineProps({
++  conversationId: {
++    type: [Number, String],
++    required: true,
++  },
++  state: {
++    type: Object,
++    required: true,
++  },
++});
++
++const emit = defineEmits(['refresh']);
++
++const MONTHS = [
++  'Jan',
++  'Feb',
++  'Mar',
++  'Apr',
++  'May',
++  'Jun',
++  'Jul',
++  'Aug',
++  'Sep',
++  'Oct',
++  'Nov',
++  'Dec',
++];
++
++const dialogRef = ref(null);
++const pickedDepartments = ref([]);
++const pickedDealers = ref([]);
++const query = ref('');
++const message = ref('');
++const attachFiles = ref(false);
++const sending = ref(false);
++const error = ref('');
++// Whether the dialog is on screen. The agent can close it (Escape, Cancel)
++// while a round is in flight; a failure that lands afterwards is then a
++// toast instead of a line in a dialog nobody sees.
++const visible = ref(false);
++
++// "A", "A and B", "A, B and C" (the backend's join_names).
++function joinNames(names) {
++  if (names.length < 2) return names.join('');
++  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
++}
++
++// Decimal units, as the file sizes Chatwoot shows: 1200000 -> "1.2 MB".
++function formatBytes(size) {
++  if (typeof size !== 'number' || !Number.isFinite(size) || size < 0) {
++    return '';
++  }
++  if (size >= 1000000) {
++    return `${(size / 1000000).toFixed(1).replace(/\.0$/, '')} MB`;
++  }
++  if (size >= 1000) return `${Math.round(size / 1000)} KB`;
++  return `${size} B`;
++}
++
++// "09:12" in the agent's own time zone; "5 Jan 09:12" when not today.
++function formatClock(iso) {
++  if (!iso) return '';
++  const at = new Date(iso);
++  if (Number.isNaN(at.getTime())) return '';
++  const pad = n => String(n).padStart(2, '0');
++  const clock = `${pad(at.getHours())}:${pad(at.getMinutes())}`;
++  if (at.toDateString() === new Date().toDateString()) return clock;
++  return `${at.getDate()} ${MONTHS[at.getMonth()]} ${clock}`;
++}
++
++const deptKey = slug => `dept:${slug}`;
++const dealerKey = slug => `dealer:${slug}`;
++
++const notified = computed(() =>
++  Array.isArray(props.state.notified)
++    ? props.state.notified.filter(n => n && n.key)
++    : []
++);
++const notifiedAt = computed(() => {
++  const out = {};
++  notified.value.forEach(n => {
++    out[n.key] = n.at || '';
++  });
++  return out;
++});
++const isNotified = key =>
++  Object.prototype.hasOwnProperty.call(notifiedAt.value, key);
++
++const isAdding = computed(() => notified.value.length > 0);
++const firstEscalation = computed(() => props.state.first_escalation === true);
++const customer = computed(() => props.state.customer || {});
++const caseNo = computed(() => props.state.case_no || props.conversationId);
++const departmentList = computed(() =>
++  Array.isArray(props.state.departments) ? props.state.departments : []
++);
++const dealerList = computed(() =>
++  Array.isArray(props.state.dealers) ? props.state.dealers : []
++);
++const attachments = computed(() =>
++  Array.isArray(props.state.attachments) ? props.state.attachments : []
++);
++
++const title = computed(() =>
++  isAdding.value
++    ? `Add people to case #${caseNo.value}`
++    : `Escalate case #${caseNo.value}`
++);
++const subtitle = computed(() =>
++  [customer.value.name, customer.value.vehicle, customer.value.channel]
++    .filter(Boolean)
++    .join(' · ')
++);
++
++const departmentChips = computed(() =>
++  departmentList.value.map(dept => {
++    const locked = isNotified(deptKey(dept.key));
++    return {
++      key: dept.key,
++      name: dept.name,
++      locked,
++      on: locked || pickedDepartments.value.includes(dept.key),
++      suggested:
++        firstEscalation.value &&
++        !!dept.key &&
++        dept.key === props.state.suggested_department,
++    };
++  })
++);
++
++// The customer's dealer first (the backend already sorts it there; kept
++// here so the dialog does not depend on it), then the rest as listed.
++const dealerRows = computed(() => {
++  const needle = query.value.trim().toLowerCase();
++  const own = props.state.customer_dealer;
++  return dealerList.value
++    .filter(d => !needle || String(d.name || '').toLowerCase().includes(needle))
++    .map(dealer => {
++      const key = dealerKey(dealer.key);
++      const locked = isNotified(key);
++      let tag = '';
++      if (locked) tag = `Notified ${formatClock(notifiedAt.value[key])}`.trim();
++      else if (own && dealer.key === own) tag = "Customer's dealer";
++      return {
++        key: dealer.key,
++        name: dealer.name,
++        locked,
++        on: locked || pickedDealers.value.includes(dealer.key),
++        tag,
++      };
++    })
++    .sort((a, b) => Number(b.key === own) - Number(a.key === own));
++});
++const noDealerMatch = computed(
++  () => !!query.value.trim() && dealerRows.value.length === 0
++);
++
++const attachmentLabel = computed(() => {
++  const list = attachments.value;
++  const parts = list.map(a =>
++    [a.name, formatBytes(a.size)].filter(Boolean).join(', ')
++  );
++  let noun = `the customer's ${list.length} files`;
++  if (list.length === 1) {
++    noun = /\.pdf$/i.test(String(list[0].name || ''))
++      ? "the customer's file"
++      : "the customer's photo";
++  }
++  return `Attach ${noun} (${parts.join('; ')})`;
++});
++
++const already = computed(() =>
++  notified.value.map(n => ({
++    key: n.key,
++    name: n.name || n.key,
++    at: formatClock(n.at),
++  }))
++);
++
++// Picked and not notified yet: the people this round will email. A picked
++// dealer the search currently hides is still in here.
++const freshDepartments = computed(() =>
++  departmentList.value.filter(
++    d => pickedDepartments.value.includes(d.key) && !isNotified(deptKey(d.key))
++  )
++);
++const freshDealers = computed(() =>
++  dealerList.value.filter(
++    d => pickedDealers.value.includes(d.key) && !isNotified(dealerKey(d.key))
++  )
++);
++const fresh = computed(() => [
++  ...freshDepartments.value.map(d => ({
++    key: deptKey(d.key),
++    name: `${d.name} PIC`,
++    sub: 'PIC in Escalation Routing',
++  })),
++  ...freshDealers.value.map(d => ({
++    key: dealerKey(d.key),
++    name: `${d.name} dealer`,
++    sub: 'Dealer contacts in Escalation Routing',
++  })),
++]);
++
++// The backend acknowledges the customer only on the first escalation and
++// never on a phone case.
++const showCustomerUpdate = computed(
++  () => firstEscalation.value && customer.value.channel !== 'Phone'
++);
++const customerUpdateLine = computed(
++  () =>
++    `${customer.value.name || 'The customer'} also gets a short update that the case was escalated.`
++);
++
++const confirmLabel = computed(() =>
++  isAdding.value ? `Send to ${fresh.value.length} new` : 'Escalate'
++);
++const canSend = computed(() => fresh.value.length > 0 && !sending.value);
++
++function togglePick(list, slug) {
++  list.value = list.value.includes(slug)
++    ? list.value.filter(s => s !== slug)
++    : [...list.value, slug];
++}
++
++function toggleDepartment(dept) {
++  if (!dept || dept.locked || sending.value) return;
++  togglePick(pickedDepartments, dept.key);
++}
++
++function toggleDealer(dealer) {
++  if (!dealer || dealer.locked || sending.value) return;
++  togglePick(pickedDealers, dealer.key);
++}
++
++function chipClass(dept) {
++  if (dept.locked) {
++    return 'border-n-weak bg-n-alpha-2 text-n-slate-11 cursor-default';
++  }
++  if (dept.on) return 'border-n-brand bg-n-brand/10 text-n-blue-11';
++  return 'border-n-weak text-n-slate-12 hover:bg-n-alpha-2';
++}
++
++function boxClass(dealer) {
++  if (!dealer.on) return 'border-n-strong';
++  return dealer.locked
++    ? 'border-n-slate-8 bg-n-slate-8'
++    : 'border-n-brand bg-n-brand';
++}
++
++// First escalation: the AI's suggested department and the customer's own
++// dealer start picked, and the photo starts ticked. A later round starts
++// empty: the agent picks only who to add.
++function open() {
++  const first = firstEscalation.value;
++  const suggested = props.state.suggested_department;
++  const own = props.state.customer_dealer;
++  pickedDepartments.value =
++    first && suggested && departmentList.value.some(d => d.key === suggested)
++      ? [suggested]
++      : [];
++  pickedDealers.value =
++    first && own && dealerList.value.some(d => d.key === own) ? [own] : [];
++  query.value = '';
++  message.value = '';
++  attachFiles.value = first;
++  error.value = '';
++  visible.value = true;
++  dialogRef.value?.open();
++}
++
++function close() {
++  dialogRef.value?.close();
++}
++
++// Dialog emits `close` on Cancel, Escape, a click outside and close().
++function onDialogClosed() {
++  visible.value = false;
++  error.value = '';
++}
++
++function showFailure(text) {
++  if (visible.value) error.value = text;
++  else useAlert(text);
++}
++
++async function submit() {
++  if (sending.value || !fresh.value.length) return;
++  const conversationId = props.conversationId;
++  const payload = {
++    departments: freshDepartments.value.map(d => d.key),
++    dealers: freshDealers.value.map(d => d.key),
++    message: message.value.trim(),
++    attachFiles: attachments.value.length > 0 && attachFiles.value,
++    notifyCustomer: true,
++  };
++  sending.value = true;
++  error.value = '';
++  let result;
++  try {
++    result = await submitEscalation(conversationId, payload);
++  } catch (err) {
++    sending.value = false;
++    showFailure(err?.message || 'The escalation could not be sent. Try again.');
++    return;
++  }
++  sending.value = false;
++  const sent = Array.isArray(result?.sent) ? result.sent : [];
++  const ok = sent.filter(s => s && s.ok === true).map(s => s.name || s.key);
++  const failed = sent
++    .filter(s => s && s.ok !== true)
++    .map(s => s.name || s.key);
++  emit('refresh');
++  if (ok.length) useAlert(`Escalation sent to ${joinNames(ok)}.`);
++  if (failed.length) {
++    showFailure(`Not sent to: ${joinNames(failed)}. Try again.`);
++    return;
++  }
++  if (!ok.length) useAlert('Everyone you picked had already been notified.');
++  close();
++}
++
++defineExpose({ open, close });
++</script>
++
++<template>
++  <Dialog
++    ref="dialogRef"
++    :title="title"
++    width="xl"
++    position="top"
++    overflow-y-auto
++    @close="onDialogClosed"
++  >
++    <template #description>
++      <p v-if="subtitle" class="mb-0 text-sm text-n-slate-11">
++        {{ subtitle }}
++      </p>
++    </template>
++
++    <div class="flex flex-col gap-5">
++      <div class="flex flex-col gap-2">
++        <span class="text-sm font-medium text-n-slate-12">Department</span>
++        <div v-if="departmentChips.length" class="flex flex-wrap gap-2">
++          <button
++            v-for="dept in departmentChips"
++            :key="dept.key"
++            type="button"
++            :aria-pressed="dept.on ? 'true' : 'false'"
++            :disabled="dept.locked"
++            class="flex items-center gap-1.5 h-8 px-3 text-sm font-medium border rounded-full"
++            :class="chipClass(dept)"
++            @click="toggleDepartment(dept)"
++          >
++            {{ dept.name }}
++            <span
++              v-if="dept.suggested"
++              class="px-1.5 text-xs font-medium rounded-full bg-n-iris-3 text-n-iris-11"
++            >
++              AI suggests
++            </span>
++            <span v-if="dept.locked" class="text-xs font-normal text-n-slate-10">
++              notified
++            </span>
++          </button>
++        </div>
++        <p v-else class="mb-0 text-sm text-n-slate-11">
++          No department has a PIC email in Escalation Routing yet.
++        </p>
++      </div>
++
++      <div class="flex flex-col gap-2">
++        <label
++          for="proton-escalate-dealer-search"
++          class="text-sm font-medium text-n-slate-12"
++        >
++          Dealer
++        </label>
++        <template v-if="dealerList.length">
++          <input
++            id="proton-escalate-dealer-search"
++            v-model="query"
++            type="search"
++            autocomplete="off"
++            placeholder="Search dealers by name"
++            class="!mb-0"
++          />
++          <div
++            class="flex flex-col overflow-y-auto border rounded-lg max-h-48 border-n-weak"
++          >
++            <button
++              v-for="dealer in dealerRows"
++              :key="dealer.key"
++              type="button"
++              :aria-pressed="dealer.on ? 'true' : 'false'"
++              :disabled="dealer.locked"
++              class="flex items-center flex-shrink-0 gap-2.5 h-10 px-3 text-sm border-b text-start border-n-weak last:border-b-0 text-n-slate-12 hover:enabled:bg-n-alpha-2 disabled:cursor-default"
++              @click="toggleDealer(dealer)"
++            >
++              <span
++                class="flex items-center justify-center flex-shrink-0 border rounded size-4"
++                :class="boxClass(dealer)"
++              >
++                <span
++                  v-if="dealer.on"
++                  class="text-white i-lucide-check size-3"
++                  aria-hidden="true"
++                />
++              </span>
++              <span class="flex-1 min-w-0 truncate">{{ dealer.name }}</span>
++              <span v-if="dealer.tag" class="text-xs text-n-slate-10">
++                {{ dealer.tag }}
++              </span>
++            </button>
++            <p v-if="noDealerMatch" class="px-3 py-2.5 mb-0 text-sm text-n-slate-11">
++              No dealer matches “{{ query.trim() }}”.
++            </p>
++          </div>
++          <p class="mb-0 text-xs text-n-slate-10">
++            Shows the customer's dealer first. All dealers in Escalation
++            Routing are searchable.
++          </p>
++        </template>
++        <p v-else class="mb-0 text-sm text-n-slate-11">
++          No dealer has an email in Escalation Routing yet.
++        </p>
++      </div>
++
++      <div class="flex flex-col gap-2">
++        <label
++          for="proton-escalate-message"
++          class="text-sm font-medium text-n-slate-12"
++        >
++          Message to the dealer and PIC
++        </label>
++        <textarea
++          id="proton-escalate-message"
++          v-model="message"
++          rows="3"
++          maxlength="2000"
++          placeholder="What should they do? This goes at the top of the email."
++          class="!mb-0 !h-auto resize-y"
++        />
++      </div>
++
++      <label
++        v-if="attachments.length"
++        class="flex items-center gap-2 text-sm text-n-slate-12"
++      >
++        <input v-model="attachFiles" type="checkbox" class="flex-shrink-0 size-4 !m-0" />
++        <span>{{ attachmentLabel }}</span>
++      </label>
++
++      <div
++        class="flex flex-col gap-2 px-3.5 py-3 border rounded-xl border-n-weak bg-n-alpha-1"
++      >
++        <template v-if="already.length">
++          <span
++            class="text-xs font-semibold tracking-wide uppercase text-n-slate-11"
++          >
++            Already notified, won't be emailed again
++          </span>
++          <div
++            v-for="row in already"
++            :key="row.key"
++            class="flex items-center gap-2 text-sm text-n-slate-11"
++          >
++            <span
++              class="flex-shrink-0 i-lucide-check size-3.5 text-n-teal-10"
++              aria-hidden="true"
++            />
++            <span class="flex-1 min-w-0 truncate">{{ row.name }}</span>
++            <span class="text-n-slate-10">{{ row.at }}</span>
++          </div>
++        </template>
++        <span
++          class="text-xs font-semibold tracking-wide uppercase text-n-slate-11"
++        >
++          Will be emailed now
++        </span>
++        <div
++          v-for="row in fresh"
++          :key="row.key"
++          class="flex items-center gap-2 text-sm"
++        >
++          <span
++            class="flex-shrink-0 rounded-full size-1.5 bg-n-amber-9"
++            aria-hidden="true"
++          />
++          <span class="flex-1 min-w-0 font-medium truncate text-n-slate-12">
++            {{ row.name }}
++          </span>
++          <span class="text-xs text-n-slate-10">{{ row.sub }}</span>
++        </div>
++        <p v-if="!fresh.length" class="mb-0 text-sm text-n-slate-11">
++          Pick a department or dealer that hasn't been notified yet.
++        </p>
++        <p v-if="showCustomerUpdate" class="mb-0 text-xs text-n-slate-11">
++          {{ customerUpdateLine }}
++        </p>
++      </div>
++
++      <p v-if="error" role="alert" class="mb-0 text-sm text-n-ruby-11">
++        {{ error }}
++      </p>
++    </div>
++
++    <template #footer>
++      <div class="flex items-center justify-end w-full gap-3">
++        <NextButton
++          type="button"
++          variant="faded"
++          color="slate"
++          label="Cancel"
++          @click="close"
++        />
++        <NextButton
++          type="button"
++          color="amber"
++          :label="confirmLabel"
++          :is-loading="sending"
++          :disabled="!canSend"
++          @click="submit"
++        />
++      </div>
++    </template>
++  </Dialog>
++</template>
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+index ccd1a8a..f752def 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+@@ -9,6 +9,7 @@ import MoreActions from './MoreActions.vue';
+ import Avatar from 'next/avatar/Avatar.vue';
+ import SLACardLabel from './components/SLACardLabel.vue';
+ import ConversationCallButton from './ConversationCallButton.vue';
++import ProtonEscalateButton from 'dashboard/components-next/escalation/ProtonEscalateButton.vue';
+ import wootConstants from 'dashboard/constants/globals';
+ import { conversationListPageURL } from 'dashboard/helper/URLHelper';
+ import { snoozedReopenTime } from 'dashboard/helper/snoozeHelpers';
+@@ -173,6 +174,7 @@ const copyConversationId = async () => {
+         class="hidden md:flex"
+       />
+       <ConversationCallButton :inbox="inbox" :chat="currentChat" />
++      <ProtonEscalateButton :conversation-id="currentChat.id" />
+       <MoreActions :conversation-id="currentChat.id" />
+     </div>
+   </div>

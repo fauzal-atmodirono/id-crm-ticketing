@@ -1,27 +1,87 @@
 diff --git a/agent/app/clients/proton.py b/agent/app/clients/proton.py
-index ece70fe6..930f1f43 100644
+index ece70fe6..7735acc7 100644
 --- a/agent/app/clients/proton.py
 +++ b/agent/app/clients/proton.py
-@@ -598,6 +598,8 @@ class ProtonConfigClient:
+@@ -17,6 +17,7 @@ from __future__ import annotations
+ 
+ import logging
+ import time
++from dataclasses import dataclass
+ from typing import Any
+ 
+ import httpx
+@@ -25,6 +26,29 @@ logger = logging.getLogger(__name__)
+ 
+ MAX_DEBOUNCE_SECONDS = 300.0
+ 
++
++@dataclass(frozen=True)
++class EscalationNotifyResult:
++    """What POST /escalation/notify answered.
++
++    ``accepted``: the backend took the request (a 2xx). ``recorded``: its
++    label path also wrote this round's targets and the
++    ``escalation_notified_at`` stamp itself and read them back (ruling R30),
++    so the caller must not write the stamp again -- that write reads every
++    custom attribute and posts them all back, outside the backend's round
++    lock, and could put back a record a dialog round wrote in between. False
++    whenever the backend did not say so: an older backend, the flag off,
++    today's path, nothing sent, or a write it could not confirm.
++
++    Truthy exactly when accepted, so ``if not result`` still reads as "the
++    call failed"."""
++
++    accepted: bool
++    recorded: bool = False
++
++    def __bool__(self) -> bool:
++        return self.accepted
++
+ _LIFECYCLE_TIMING_KEYS = (
+     "idle_warn_minutes",
+     "idle_close_grace_minutes",
+@@ -598,30 +622,47 @@ class ProtonConfigClient:
          actor_name: str | None = None,
          actor_user_id: int | None = None,
          sla_status: str | None = None,
+-    ) -> bool:
 +        departments: list[str] | None = None,
 +        dealers: list[str] | None = None,
-     ) -> bool:
++    ) -> EscalationNotifyResult:
          """Ask the backend to send the EM-7 two-thread email escalation for a
          natively-escalated Email-channel conversation (POST
-@@ -615,13 +617,22 @@ class ProtonConfigClient:
+         /escalation/notify). Never raises: any error is logged and swallowed,
+         matching assign_agent's pattern.
+ 
+-        Returns True only when the backend accepted the request. The caller
+-        (`sync._maybe_notify_escalation`) stamps its once-per-escalation
+-        guard on that answer, so a send that never happened does not leave a
+-        stamp behind that permanently suppresses the escalation -- which is
+-        why this reports success rather than being purely fire-and-forget.
++        The result is accepted (and truthy) only when the backend accepted
++        the request. The caller (`sync._maybe_notify_escalation`) stamps its
++        once-per-escalation guard on that answer, so a send that never
++        happened does not leave a stamp behind that permanently suppresses
++        the escalation -- which is why this reports success rather than
++        being purely fire-and-forget. ``recorded`` (ruling R30) tells it the
++        backend already wrote the stamp with the round's record, so it
++        writes nothing (see ``EscalationNotifyResult``).
+ 
+         ``actor_name`` / ``actor_user_id`` / ``sla_status`` (FIX-17) name who
+         escalated and where the SLA stood, for the backend's audit trail. All
          optional and omitted from the request when unknown, so an older backend
          (or a caller that does not know) is unaffected; the backend derives
          them itself when absent.
 +
-+        ``departments`` / ``dealers`` (Task 8) are EVERY department and
-+        dealer label on the conversation (``department`` / ``dealer`` carry
-+        only the first of each). With ESCALATE_DIALOG_ENABLED the backend
-+        emails only the ones its ``escalation_notified_targets`` record does
-+        not hold yet; with it off the backend ignores them. Omitted from the
-+        request when None, so a caller that passes none sends today's body.
++        ``departments`` / ``dealers`` (Task 8) are the department and dealer
++        labels to escalate to -- every one on a first escalation; on a case
++        whose ``escalation_notified_targets`` record exists, only the labels
++        ADDED in the triggering event that the record does not hold (ruling
++        R27) -- where ``department`` / ``dealer`` carry only the first of
++        each. With ESCALATE_DIALOG_ENABLED the backend emails only the ones
++        not yet notified and records them; with it off the backend ignores
++        them. Omitted from the request when None, so a caller that passes
++        none sends today's body.
          """
 -        audit_fields = {
 +        optional_fields = {
@@ -35,7 +95,7 @@ index ece70fe6..930f1f43 100644
              )
              if v is not None
          }
-@@ -629,7 +640,7 @@ class ProtonConfigClient:
+@@ -629,7 +670,7 @@ class ProtonConfigClient:
              response = await self._client.post(
                  "/escalation/notify",
                  json={
@@ -44,6 +104,22 @@ index ece70fe6..930f1f43 100644
                      "conversation_id": str(conversation_id),
                      "title": title,
                      "body": body,
+@@ -648,7 +689,13 @@ class ProtonConfigClient:
+                 },
+             )
+             response.raise_for_status()
+-            return True
+         except Exception:
+             logger.debug("proton_config: notify_email_escalation failed", exc_info=True)
+-            return False
++            return EscalationNotifyResult(accepted=False)
++        try:
++            data = response.json()
++        except ValueError:
++            data = None
++        # Only a literal true: anything else keeps today's stamp write.
++        recorded = isinstance(data, dict) and data.get("recorded") is True
++        return EscalationNotifyResult(accepted=True, recorded=recorded)
 diff --git a/agent/app/services/dept_suggestion.py b/agent/app/services/dept_suggestion.py
 index b51a4edd..b4f64acc 100644
 --- a/agent/app/services/dept_suggestion.py
@@ -75,7 +151,7 @@ index b51a4edd..b4f64acc 100644
      except Exception:
          logger.exception(
 diff --git a/agent/app/services/sync.py b/agent/app/services/sync.py
-index b8cbe899..7b24a33c 100644
+index b8cbe899..1c7aa349 100644
 --- a/agent/app/services/sync.py
 +++ b/agent/app/services/sync.py
 @@ -44,6 +44,16 @@ _WHITESPACE_RUN = re.compile(r"\s+")
@@ -221,7 +297,16 @@ index b8cbe899..7b24a33c 100644
  
      title = f"Escalated conversation #{conversation_id}"
      body = f"Conversation #{conversation_id} was escalated by an agent."
-@@ -340,6 +425,13 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
+@@ -318,7 +403,7 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
+             conversation_id,
+         )
+ 
+-    sent = await proton.notify_email_escalation(
++    result = await proton.notify_email_escalation(
+         conversation_id=conversation_id,
+         title=title,
+         body=body,
+@@ -340,8 +425,15 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
          # str(): the attribute is operator-editable and may hold a number;
          # the backend field is a string. Empty/absent -> None (not sent).
          sla_status=(str(existing["sla_status"]) if existing.get("sla_status") else None),
@@ -233,9 +318,12 @@ index b8cbe899..7b24a33c 100644
 +        departments=[k.split(":", 1)[1] for k in send_keys if k.startswith("dept:")],
 +        dealers=[k.split(":", 1)[1] for k in send_keys if k.startswith("dealer:")],
      )
-     if not sent:
+-    if not sent:
++    if not result.accepted:
          # Deliberately notify-then-stamp, and only on a confirmed send.
-@@ -360,6 +452,13 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
+         #
+         # The two orderings trade different failures against each other.
+@@ -360,6 +452,26 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
          # few hundred milliseconds.
          return
  
@@ -246,10 +334,23 @@ index b8cbe899..7b24a33c 100644
 +        # attributes racing an Escalate dialog round on the same case.
 +        return
 +
++    if result.recorded:
++        # Ruling R30: the backend's label path wrote this round's record AND
++        # the stamp, in one write under its per-conversation round lock, and
++        # read them back. The write below reads every custom attribute and
++        # posts them all back, outside that lock, so a dialog round recorded
++        # in between would be put back to the older record -- and its targets
++        # emailed again. The stamp is already there: write nothing.
++        logger.info(
++            "maybe_escalate: backend recorded the round on conversation %s, not stamping",
++            conversation_id,
++        )
++        return
++
      try:
          await get_chatwoot_client().set_custom_attributes(
              conversation_id, {_NOTIFIED_ATTR: datetime.now(timezone.utc).isoformat()}
-@@ -374,35 +473,129 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
+@@ -374,35 +486,129 @@ async def _maybe_notify_escalation(conversation_id: int, labels: list[str]) -> N
          )
  
  
@@ -302,13 +403,7 @@ index b8cbe899..7b24a33c 100644
 +    previous, current = change
 +    return [label for label in current if label not in previous]
 +
- 
--    Reads the stamp straight off the webhook payload (Chatwoot's conversation
--    event data carries `custom_attributes`), so the overwhelmingly common
--    case -- an ordinary `conversation_updated` on a conversation that was
--    never escalated -- costs zero API calls. A payload that happens not to
--    carry `custom_attributes` simply doesn't re-arm: the guard then behaves
--    as a plain once-per-conversation one, which is the safe degradation.
++
 +def _escalate_removed(payload: dict) -> bool:
 +    """Whether THIS event took the `escalate` label off the conversation:
 +    it was in the event's previous labels (the caller has already seen that
@@ -317,7 +412,13 @@ index b8cbe899..7b24a33c 100644
 +    never a removal."""
 +    change = _label_change(payload)
 +    return change is not None and _ESCALATE_LABEL in change[0]
-+
+ 
+-    Reads the stamp straight off the webhook payload (Chatwoot's conversation
+-    event data carries `custom_attributes`), so the overwhelmingly common
+-    case -- an ordinary `conversation_updated` on a conversation that was
+-    never escalated -- costs zero API calls. A payload that happens not to
+-    carry `custom_attributes` simply doesn't re-arm: the guard then behaves
+-    as a plain once-per-conversation one, which is the safe degradation.
 +
 +async def _rearm_escalation_guard(conversation_id: int, payload: dict) -> None:
 +    """Clear the escalation record once `escalate` is gone, so a genuine
@@ -373,12 +474,12 @@ index b8cbe899..7b24a33c 100644
      attrs = payload.get("custom_attributes")
 -    if not isinstance(attrs, dict) or not attrs.get(_NOTIFIED_ATTR):
 +    if not isinstance(attrs, dict):
-         return
++        return
 +    if _notified_target_keys(attrs) is not None:
 +        if not _escalate_removed(payload):
 +            return
 +    elif not attrs.get(_NOTIFIED_ATTR):
-+        return
+         return
 +    clear = {
 +        key: None for key in (_NOTIFIED_ATTR, _TARGETS_ATTR, _ACK_ATTR) if attrs.get(key)
 +    }
@@ -395,7 +496,7 @@ index b8cbe899..7b24a33c 100644
              conversation_id,
          )
  
-@@ -421,16 +614,21 @@ async def maybe_escalate(payload: dict) -> None:
+@@ -421,16 +627,21 @@ async def maybe_escalate(payload: dict) -> None:
      customer branch) would re-run the whole fan-out and send the end customer
      a second `Update on your case:` email, plus a duplicate PIC and dealer
      forward, on every single reply.

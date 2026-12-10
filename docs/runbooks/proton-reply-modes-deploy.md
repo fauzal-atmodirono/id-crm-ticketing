@@ -30,16 +30,22 @@ and Phases 3 to 5 with their fixes) to the branch tip, and applied with
 
 **If the dry run's `--check` fails on a file that proton has not received
 Phases 3 to 5 for**, the patch assumes a base proton does not run. Do not
-force it. Regenerate that patch from proton's actual base and re-run the dry
-run:
+force it. Never diff `<proton's actual base>` against the tip: that range
+carries every other phase's backend and agent code too, which would ship under
+the reply-modes name. Instead replay only the reply-modes commits onto a
+scratch branch at proton's base, resolve, and diff that scratch range:
 
 ```bash
-rtk proxy git diff <proton's actual base> <branch tip> -- backend/apps/backend/src ':(exclude)**/test_*.py' ':(exclude)**/conftest.py' > scripts/ops/patches/backend-reply-modes.patch
-rtk proxy git diff <proton's actual base> <branch tip> -- agent/app ':(exclude)**/test_*.py' ':(exclude)**/conftest.py' > scripts/ops/patches/agent-reply-modes.patch
+git branch scratch-reply-modes <branch tip>
+git rebase --onto <proton-base> bd530ee2 scratch-reply-modes   # resolve conflicts
+rtk proxy git diff <proton-base> scratch-reply-modes -- backend/apps/backend/src ':(exclude)**/test_*.py' ':(exclude)**/conftest.py' > scripts/ops/patches/backend-reply-modes.patch
+rtk proxy git diff <proton-base> scratch-reply-modes -- agent/app ':(exclude)**/test_*.py' ':(exclude)**/conftest.py' > scripts/ops/patches/agent-reply-modes.patch
 ```
 
-(drop `rtk proxy` where `rtk` is not installed). Check that neither patch
-carries a test file (`grep -c '^+++ b/.*test_' <patch>` prints 0).
+(drop `rtk proxy` where `rtk` is not installed; delete the scratch branch
+afterwards). Check that neither patch carries a test file
+(`grep -c '^+++ b/.*test_' <patch>` prints 0) and that no file outside the
+reply-modes work appears in `git diff --stat`.
 
 **The Chatwoot image is your decision.** Which `rcNN` it is called, and which
 other phases' fork patches (0112 to 0119, 0128) ride in the same image, is
@@ -172,13 +178,18 @@ sudo cp -p tenants/proton.env /backups/predeploy-env-reply-modes/proton.env
 sudo nano tenants/proton.env       # edits in place
 ```
 
+Before `TEAM_REPLY_FORWARD_ENABLED=true`: a forged From of an allowed dealer or
+staff address makes the CRM re-send the attacker's text to that sender's group
+under the CRM's identity (the banner and the group limit bound it). Check
+that DMARC is enforced (`p=quarantine` or `reject`) on the dealer domains first.
+
 Add (placeholders only; use the address you chose in R1):
 
 ```
 ESCALATION_REPLY_TO_TEMPLATE=<local>+case{conv_id}@<domain>   # if not already set
 ESCALATION_REPLY_LINKING_ENABLED=true                          # if not already true
 TEAM_REPLY_ENABLED=true
-# TEAM_REPLY_FORWARD_ENABLED=true     only after the first round trip works
+# TEAM_REPLY_FORWARD_ENABLED=true     only after the first round trip works, and DMARC is checked (see below)
 # CASE_NOTE_MARKER=content_attributes only if the R2 probe kept the attribute; leave first_line otherwise
 ```
 
@@ -252,10 +263,11 @@ chatwoot-rails chatwoot-sidekiq`).
 Then switch the Rails flags on one at a time, each with a hard refresh and a
 check (add to `proton.env`, then re-create rails and sidekiq):
 
-- `CUSTOMER_EMAIL_CASE_FOOTER_ENABLED=true`: footer on a test email case.
+- `CUSTOMER_EMAIL_CASE_FOOTER_ENABLED=true` (exactly `true`; `1`, `yes` and
+  `on` do nothing in Rails): footer on a test email case.
 - `EMAIL_THREAD_CLEANUP_ENABLED=true`: the quoted-reply toggle is gone, plain
   text trails collapse.
-- `CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED=true` only after Gmail and Outlook both
+- `CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED=true` (exactly `true`) only after Gmail and Outlook both
   keep the customer's thread (R7).
 
 ### Confirm in the CRM (hard refresh)

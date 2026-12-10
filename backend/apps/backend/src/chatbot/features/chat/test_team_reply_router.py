@@ -206,6 +206,14 @@ def test_customer_address_never_allowed() -> None:
     assert fx.items == []
 
 
+def test_blocked_recipient_refused() -> None:
+    """EMAIL_BLOCKED_RECIPIENTS is dropped at the transport; the API refuses it up front."""
+    client, fx, _cw, _s = _setup(settings=_settings(email_blocked_recipients="PJ@D.example"))
+    res = _post(client, to=["pj@d.example"])
+    assert res.status_code == 422
+    assert fx.items == []
+
+
 def test_history_included_only_when_asked() -> None:
     client, fx, _cw, _s = _setup()
     assert _post(client, include_history=False).status_code == 200

@@ -17,9 +17,9 @@ dealers, never to the customer.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-import re
 from html import escape
 from typing import Literal
 

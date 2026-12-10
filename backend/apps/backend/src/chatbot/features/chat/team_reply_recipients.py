@@ -10,6 +10,7 @@ as a new case). Store failures give fewer recipients, never an exception.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parseaddr
@@ -38,7 +39,12 @@ def own_addresses(settings: Any, conv_id: str) -> set[str]:
     out: set[str] = set()
     reply_to = case_reply_to(settings, conv_id)
     if reply_to:
-        out.add(parseaddr(reply_to)[1].strip().lower() or reply_to.strip().lower())
+        address = parseaddr(reply_to)[1].strip().lower() or reply_to.strip().lower()
+        out.add(address)
+        # The bare inbox address too (and so every other case's plus-tag
+        # resolves to the same one): an agent account on it would land the
+        # mail back in the CRM inbox as a new conversation.
+        out.add(re.sub(r"\+[^@]*@", "@", address))
     sender = parseaddr(str(getattr(settings, "smtp_from", "") or ""))[1].strip().lower()
     if sender:
         out.add(sender)
@@ -52,10 +58,14 @@ async def allowed_recipients(
     agents: list[dict[str, Any]],
     customer_email: str | None,
     own: set[str],
+    blocked: set[str] | None = None,
 ) -> dict[str, Recipient]:
-    """Lowercased email -> Recipient; first entry wins."""
+    """Lowercased email -> Recipient; first entry wins. ``blocked`` is the
+    operator's EMAIL_BLOCKED_RECIPIENTS: the transport drops those silently, so
+    the picker must not offer them (and a POST naming one must 422)."""
     contacts, _degraded = await scan_contacts(pic_store, dealer_store)
     excluded = {a.strip().lower() for a in own} | {(customer_email or "").strip().lower()}
+    excluded |= {a.strip().lower() for a in (blocked or set())}
     excluded.discard("")
     out: dict[str, Recipient] = {}
     for row in [*contacts, *staff_contacts(agents)]:

@@ -225,4 +225,65 @@ async def test_forward_failure_never_breaks_linking(monkeypatch):
     get_proton_config_client.cache_clear()
 
 
+def _notes():
+    return [
+        c
+        for c in respx.calls
+        if c.request.url.path.endswith("/conversations/42/messages")
+        and b"forward it by hand" in c.request.read()
+    ]
+
+
+@respx.mock
+async def test_backend_down_releases_claim_and_notes(monkeypatch):
+    from app.services.dedupe import claim_delivery
+
+    _on(monkeypatch)
+    _stub_chatwoot()
+    respx.post(f"{PROTON}/escalation/forward-reply/42").mock(return_value=httpx.Response(502))
+
+    await escalation_replies.maybe_link_escalation_reply(_payload())
+
+    notes = _notes()
+    assert len(notes) == 1
+    assert b"a@test" in notes[0].request.read()
+    # claim was released, so this claim succeeds (a redelivery would retry)
+    assert await claim_delivery("reply-forward:900", "t") is True
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_cap_hit_posts_note(monkeypatch):
+    _on(monkeypatch)
+    _stub_chatwoot()
+    _stub_forward()
+
+    for mid in range(901, 907):
+        await escalation_replies.maybe_link_escalation_reply(_with_id(mid))
+
+    assert len(_notes()) == 1
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_oversize_inputs_clamped(monkeypatch):
+    _on(monkeypatch)
+    _stub_chatwoot()
+    forward = _stub_forward()
+    payload = _payload()
+    payload["content"] = "x" * 30000
+    email = payload["content_attributes"]["email"]
+    email["subject"] = "Re: [CASE-42] " + "s" * 600
+    email["to"] = ["support+case42@test"] + [f"u{i}@test" for i in range(80)]
+    email["cc"] = [f"c{i}@test" for i in range(80)]
+
+    await escalation_replies.maybe_link_escalation_reply(payload)
+
+    body = json.loads(forward.calls.last.request.read())
+    assert len(body["subject"]) == 500
+    assert len(body["text"]) <= 20000
+    assert len(body["to"]) == 50 and len(body["cc"]) == 50
+    get_proton_config_client.cache_clear()
+
+
 _ = CHATWOOT

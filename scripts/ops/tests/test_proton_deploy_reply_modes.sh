@@ -252,6 +252,16 @@ echo "$out" | grep -q 'TEAM_REPLY_FORWARD_ENABLED=true   only after the first ro
 echo "$out" | grep -q 'env warnings: 0' || fail "a healthy flag-off env should warn about nothing: $out"
 cmp -s "$D/tenants/proton.env" <(printf '%s\n' TENANT=proton SMTP_HOST=smtp.hidden-host.example SMTP_PASSWORD=sup3r-secret-pw SMTP_FROM=care@example.test CHATWOOT_API_TOKEN=tok3n-value-xyz REPORTING_TIMEZONE=UTC RBAC_ENABLED=true ESCALATION_EMAIL_ENABLED=true CASE_NOTE_MARKER=first_line 'ESCALATION_REPLY_TO_TEMPLATE=cases+case{conv_id}@reply.example.test') \
   || fail "env report wrote proton.env"
+for v in 1 yes on True; do
+  printf 'CUSTOMER_EMAIL_CASE_FOOTER_ENABLED=%s\n' "$v" >> "$D/tenants/proton.env"
+  out=$(env_report 2>&1)
+  echo "$out" | grep -q 'CUSTOMER_EMAIL_CASE_FOOTER_ENABLED .*file=false' || fail "CASE_FOOTER=$v reported as true (Rails is strict == 'true'): $out"
+  grep -v '^CUSTOMER_EMAIL_CASE_FOOTER_ENABLED=' "$D/tenants/proton.env" > "$T/env.strict"; cp "$T/env.strict" "$D/tenants/proton.env"
+done
+printf 'CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED=true\n' >> "$D/tenants/proton.env"
+out=$(env_report 2>&1)
+echo "$out" | grep -q 'CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED .*file=true' || fail "exactly true not reported as true"
+grep -v '^CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED=' "$D/tenants/proton.env" > "$T/env.strict"; cp "$T/env.strict" "$D/tenants/proton.env"
 pass "env report: marker and reply-to template values shown, no secret printed, the env lines shown, proton.env untouched"
 
 # --- the three TEAM_REPLY_ENABLED warnings (each alone), and the forward flag

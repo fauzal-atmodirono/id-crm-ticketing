@@ -90,8 +90,8 @@ from chatbot.features.chat.escalate_dialog_router import _attrs, _one_page_reade
 from chatbot.features.chat.escalation_contacts import agent_display_name, read_agents
 from chatbot.features.chat.escalation_content import build_content, collect_messages
 from chatbot.features.chat.escalation_email import render_forward, render_team_reply
-from chatbot.features.chat.escalation_router import _require_api_key
 from chatbot.features.chat.escalation_round_lock import round_lock
+from chatbot.features.chat.escalation_router import _require_api_key
 from chatbot.features.chat.escalation_targets import join_names, notified_targets, target_name
 from chatbot.features.chat.team_reply_recipients import (
     Recipient,
@@ -101,6 +101,7 @@ from chatbot.features.chat.team_reply_recipients import (
     reply_group,
     suggested_recipients,
 )
+from chatbot.features.metrics.email_sender import blocked_recipients
 from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
 
 if TYPE_CHECKING:
@@ -225,6 +226,7 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
             agents=agents,
             customer_email=_customer_email(conv),
             own=own_addresses(settings, conv_id),
+            blocked=blocked_recipients(settings),
         )
 
     def _target_label(conv: dict[str, Any]) -> str | None:

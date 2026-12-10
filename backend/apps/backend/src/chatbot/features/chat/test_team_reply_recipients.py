@@ -100,6 +100,34 @@ async def test_own_addresses_excluded() -> None:
     assert allowed == {}
 
 
+async def test_own_addresses_include_bare_inbox_address() -> None:
+    settings = SimpleNamespace(
+        escalation_reply_to_template="crm+case{conv_id}@proton.example",
+        smtp_from="",
+    )
+    own = own_addresses(settings, "335")
+    assert own == {"crm+case335@proton.example", "crm@proton.example"}
+    agents = [{"id": 9, "name": "Bot", "email": "crm@proton.example"}]
+    allowed = await allowed_recipients(
+        pic_store=None, dealer_store=None, agents=agents, customer_email=None, own=own
+    )
+    assert allowed == {}
+
+
+async def test_blocked_recipients_never_allowed() -> None:
+    allowed = await allowed_recipients(
+        pic_store=_PicStore(),
+        dealer_store=_DealerStore(),
+        agents=AGENTS,
+        customer_email=None,
+        own=set(),
+        blocked={"pic@p.example", "YUDA@proton.example"},
+    )
+    assert "pic@p.example" not in allowed
+    assert "yuda@proton.example" not in allowed
+    assert "pj@d.example" in allowed
+
+
 async def test_store_failure_gives_fewer_recipients() -> None:
     allowed = await allowed_recipients(
         pic_store=_Failing(),

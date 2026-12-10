@@ -23,8 +23,8 @@ from email.utils import parseaddr
 from app.clients.deps import get_chatwoot_client, get_proton_config_client
 from app.config import get_settings
 from app.services import lifecycle, lifecycle_store
-from app.services.dedupe import claim_delivery, count_attempts, record_attempt
 from app.services.case_notes import build_note
+from app.services.dedupe import claim_delivery, record_attempt, release_claim
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,11 @@ FORWARD_BANNER = "Forwarded by Proton CRM because the reply did not include you.
 # being forwarded again, but two auto-responders that slip past the subject
 # check would otherwise answer each other's forwards forever.
 _FORWARD_CAP_PER_HOUR = 5
+# The backend's ForwardReplyIn limits; a longer value would 422 and lose the
+# forward, so the agent clamps before the POST.
+_MAX_SUBJECT = 500
+_MAX_TEXT = 20000
+_MAX_ADDRESSES = 50
 
 # Subject prefixes autoresponders use, lowercased. Deliberately prefixes and
 # not substrings: "our automatic reply system failed" is a human writing
@@ -520,25 +525,46 @@ async def _maybe_forward(case_id: int, payload: dict, sender_email: str, text: s
             logger.info("escalation_replies: reply %s already reported", message_id)
             return
         prefix = f"reply-forward-case:{case_id}"
-        if await count_attempts(prefix, 3600) >= _FORWARD_CAP_PER_HOUR:
+        # Record first and decide on the returned count: counting and then
+        # recording lets two concurrent replies both slip under the cap.
+        if await record_attempt(prefix, "team-reply-forward", 3600) > _FORWARD_CAP_PER_HOUR:
             logger.warning("escalation_replies: forward cap reached for conversation %s", case_id)
+            await _forward_note(case_id, sender_email)
             return
-        await record_attempt(prefix, "team-reply-forward", 3600)
         proton = get_proton_config_client()
         if proton is None:
             return
         meta = _email_meta(payload)
-        await proton.forward_reply(
+        result = await proton.forward_reply(
             case_id,
             message_id=message_id,
             sender=sender_email,
-            to=_addresses(meta.get("to")),
-            cc=_addresses(meta.get("cc")),
-            subject=str(meta.get("subject") or ""),
-            text=text,
+            to=_addresses(meta.get("to"))[:_MAX_ADDRESSES],
+            cc=_addresses(meta.get("cc"))[:_MAX_ADDRESSES],
+            subject=str(meta.get("subject") or "")[:_MAX_SUBJECT],
+            text=text[:_MAX_TEXT],
         )
+        if result is None:
+            # The backend never saw (or refused) the report: keeping the claim
+            # would make the loss permanent, so free it for a redelivery and
+            # tell the agent to forward by hand.
+            await release_claim(f"reply-forward:{message_id}")
+            await _forward_note(case_id, sender_email)
     except Exception:
         logger.exception("escalation_replies: forward request failed for conversation %s", case_id)
+
+
+async def _forward_note(case_id: int, sender_email: str) -> None:
+    """Private note telling the agent a forward was not requested. Never raises."""
+    try:
+        await get_chatwoot_client().create_message(
+            case_id,
+            f"Could not ask for the forward of the reply from {sender_email}; "
+            "please forward it by hand.",
+            private=True,
+        )
+    except Exception:
+        logger.exception("escalation_replies: forward note failed for conversation %s", case_id)
 
 
 async def _close_reply_lifecycle(reply_conv_id: int) -> None:

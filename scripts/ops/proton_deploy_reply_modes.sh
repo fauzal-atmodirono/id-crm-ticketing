@@ -351,6 +351,16 @@ classify() {  # $1 = bool|val, $2 = value -> true|false|set|unset|not-a-boolean
   case "$v" in true|1|yes|on) say true;; false|0|no|off) say false;; *) say not-a-boolean;; esac
 }
 running_value() { docker exec "$1" printenv "$2" 2>/dev/null || true; }
+# Patch 0123 reads its two flags with a strict `== 'true'` (Rails side), so for
+# them only exactly `true` counts: `1`/`yes`/`on` would otherwise show as true
+# here while Rails does nothing.
+STRICT_BOOL="CUSTOMER_EMAIL_CASE_FOOTER_ENABLED CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED"
+flag_class() {  # $1 = name, $2 = value
+  case " $STRICT_BOOL " in
+    *" $1 "*) case "$2" in true) say true;; "") say unset;; *) say false;; esac;;
+    *) classify bool "$2";;
+  esac
+}
 is_true() { [ "$(classify bool "$(env_value "$1")")" = true ]; }
 
 B_BOOL="TEAM_REPLY_ENABLED TEAM_REPLY_FORWARD_ENABLED RBAC_ENABLED EMAIL_THREAD_CLEANUP_ENABLED CUSTOMER_EMAIL_CASE_FOOTER_ENABLED CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED"
@@ -370,7 +380,7 @@ env_report() {
   for n in $B_BOOL $A_BOOL; do
     case " $A_BOOL " in *" $n "*) svc=agent;; *) svc=backend;; esac
     printf '  %-36s [%-7s] file=%-13s running=%s\n' "$n" "$svc" \
-      "$(classify bool "$(env_value "$n")")" "$(classify bool "$(running_value "proton-$svc" "$n")")"
+      "$(flag_class "$n" "$(env_value "$n")")" "$(flag_class "$n" "$(running_value "proton-$svc" "$n")")"
   done
   for n in $AB_BOOL; do
     printf '  %-36s [agent  ] file=%-13s running=%s\n' "$n" \

@@ -230,6 +230,9 @@ class Settings(BaseSettings):
     # return a pick list (`choices`) when multiple contacts match instead of
     # guessing. Default False = byte-identical to today.
     customer360_name_search_enabled: bool = False
+    # Sidebar AI customer summary & latest cases (roadmap M2, MOM 10 Dec #7, #8):
+    # GET /assist/contact-summary?conversation_id=. Default False = 404 (card hides).
+    contact_summary_enabled: bool = False
     # Which environment this deployment is. Its ONLY consumer is the mock-DMS
     # sandbox guard: `main.py` passes it to `MockDmsClient(environment=...)`,
     # which refuses to construct unless it is one of "sandbox", "test" or

@@ -1724,6 +1724,23 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         )
     )
 
+    if chatwoot_client is not None:
+        from chatbot.features.assist.contact_summary_router import (
+            build_contact_summary_router,
+        )
+
+        app.include_router(
+            build_contact_summary_router(
+                chatwoot=chatwoot_client,
+                settings=settings,
+                genai_client=with_surface(_assist_genai, SURFACE_ASSIST_SUGGEST),
+                resolved_case_repo=_resolved_case_repo,
+                transcript_port=_resolved_case_transcript,
+                authz_repo=authz_repo,
+                validator=authz_validator,
+            )
+        )
+
     _wire_media_describe(app, settings, _assist_genai, _shared_tenant_settings_store)
 
     # --- Ask Copilot (multi-turn) ---

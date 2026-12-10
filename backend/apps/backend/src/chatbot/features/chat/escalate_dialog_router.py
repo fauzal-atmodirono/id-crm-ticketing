@@ -12,13 +12,13 @@ POST order, and why it is the order:
 
 1. Every requested department and dealer is checked against the routing
    stores first: an unknown target is a 422 before Chatwoot is touched.
-2. The rest runs under a per-conversation ``asyncio.Lock``. A double click is
-   two POSTs racing; without the lock both read "nobody notified yet" and both
-   email everyone. One lock per process is enough ONLY because the backend
-   runs a single uvicorn worker (backend/apps/backend/Dockerfile, the CMD has
-   no ``--workers``). Running more workers or replicas makes this lock
-   per-worker and the double click can double-send again; revisit this (a
-   Chatwoot-side or Firestore compare-and-set) before scaling out.
+2. The rest runs under the conversation's round lock
+   (``escalation_round_lock.round_lock``). A double click is two POSTs racing;
+   without the lock both read "nobody notified yet" and both email everyone.
+   The lock is shared with the label path (``/escalation/notify`` with
+   department/dealer lists), so a dialog round and a hand-added label cannot
+   interleave either. One lock per process is enough ONLY because the backend
+   runs a single uvicorn worker (see that module before scaling out).
 3. The conversation is read inside the lock, so the "already notified" split
    sees every earlier round. Nothing new: nothing is sent or written.
 4. Send through ``EscalationNotifier.notify_targets``, which reports per
@@ -68,8 +68,7 @@ the caller's ``PiiPolicy``.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -91,6 +90,7 @@ from chatbot.features.chat.escalation_attachments import (
     _rows,
 )
 from chatbot.features.chat.escalation_content import build_content
+from chatbot.features.chat.escalation_round_lock import round_lock
 from chatbot.features.chat.escalation_targets import (
     TARGETS_ATTR,
     display_name,
@@ -278,24 +278,6 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
     data_scope = build_scope_dependency(settings, repo=repo, validator=validator)
     pii_policy = build_pii_dependency(settings, repo=repo, validator=validator)
 
-    # conv_id -> (lock, holders + waiters). Dropped when the last user leaves,
-    # so the dict holds only conversations with a round in flight.
-    locks: dict[str, tuple[asyncio.Lock, int]] = {}
-
-    @asynccontextmanager
-    async def _conversation_lock(conv_id: str) -> AsyncIterator[None]:
-        lock, users = locks.get(conv_id) or (asyncio.Lock(), 0)
-        locks[conv_id] = (lock, users + 1)
-        try:
-            async with lock:
-                yield
-        finally:
-            lock, users = locks[conv_id]
-            if users <= 1:
-                del locks[conv_id]
-            else:
-                locks[conv_id] = (lock, users - 1)
-
     async def _read_conversation(conv_id: str) -> dict[str, Any] | None:
         try:
             data = await chatwoot_request("GET", f"/conversations/{conv_id}", None)
@@ -457,7 +439,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
     async def _locked_round(
         conv_id: str, body: EscalateIn, requested: list[str], user_id: int, scope: Scope
     ) -> dict[str, Any]:
-        async with _conversation_lock(conv_id):
+        async with round_lock(conv_id):
             # Scope is checked on the conversation the round acts on, read
             # under the lock: nothing is sent for a case the caller may not see.
             conv = await _read_in_scope(conv_id, scope)

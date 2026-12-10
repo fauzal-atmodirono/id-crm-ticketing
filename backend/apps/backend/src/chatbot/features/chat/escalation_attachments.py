@@ -17,6 +17,7 @@ recent evidence is the most relevant to whatever was just escalated.
 from __future__ import annotations
 
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 import structlog
 
@@ -95,9 +96,38 @@ def _rows(messages: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
     return out
 
 
+def _mimetype(attachment: dict[str, Any]) -> str:
+    """The real MIME type of a Chatwoot attachment, or ``""``.
+
+    Chatwoot puts a *category* ("image", "file") in ``file_type`` and the MIME
+    type in ``content_type``. Reading ``file_type`` first skipped every real
+    photo as "unsupported type image", so only a value containing ``/`` counts.
+    """
+    for key in ("content_type", "file_type"):
+        value = attachment.get(key)
+        if isinstance(value, str) and "/" in value:
+            return value
+    return ""
+
+
 def _name(attachment: dict[str, Any], index: int) -> str:
+    """Name the file as the PIC should see it.
+
+    Chatwoot payloads carry no file name, so derive it from the blob URL's last
+    path segment, then fall back to ``attachment-N.<extension>``.
+    """
     raw = attachment.get("file_name") or attachment.get("filename")
-    return str(raw) if raw else f"attachment-{index}"
+    if raw:
+        return str(raw)
+    url = attachment.get("data_url") or attachment.get("thumb_url")
+    if url:
+        last = urlparse(str(url)).path.rsplit("/", 1)[-1]
+        if "." in last:
+            return last
+    extension = attachment.get("extension")
+    if extension:
+        return f"attachment-{index}.{str(extension).lstrip('.')}"
+    return f"attachment-{index}"
 
 
 async def collect(
@@ -132,7 +162,7 @@ async def collect(
 
     for index, (_stamp, attachment) in enumerate(_rows(messages), start=1):
         name = _name(attachment, index)
-        mimetype = str(attachment.get("file_type") or attachment.get("content_type") or "")
+        mimetype = _mimetype(attachment)
         url = attachment.get("data_url") or attachment.get("thumb_url")
 
         if mimetype not in allowed:

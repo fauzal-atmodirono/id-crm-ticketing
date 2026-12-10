@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import re
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable
@@ -61,6 +62,7 @@ from chatbot.features.chat.phone.live_events import (
     ToolCall,
     TurnComplete,
 )
+from chatbot.features.chat.phone.recording_glossary import PROTON_MODEL_NAMES
 from chatbot.features.chat.phone.transcript_classifier import classify
 from chatbot.features.chat.phone.transcript_sink import TranscriptSink
 from chatbot.features.chat.ports import ConversationLogResult
@@ -73,6 +75,19 @@ if TYPE_CHECKING:
     from chatbot.platform.config import Settings
 
 _log = structlog.get_logger(__name__)
+
+# Any Proton model name, as a whole token and case-blind ("x50", "S70",
+# "e.MAS 7"): a kb_search query that already has one is about THAT model.
+_PROTON_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(re.escape(n) for n in sorted(PROTON_MODEL_NAMES, key=len, reverse=True))
+    + r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _names_a_proton_model(query: str) -> bool:
+    return _PROTON_MODEL_RE.search(query) is not None
 
 # Cap on the two things finalize() awaits on the websocket teardown path: the
 # in-flight call-start ticket-create task, and the flush-worker drain. Both
@@ -1429,25 +1444,44 @@ class PhoneBridge:
                 outcome=outcome,
             )
 
-    def _single_vehicle_model(self) -> str:
-        """The caller's car model when they have exactly one known car, else ''."""
-        single = self._caller_ctx.single if self._caller_ctx is not None else None
+    def _kb_query_with_car_model(self, query: str) -> str:
+        """PHONE_KB_SINGLE_CAR_MODEL_ENABLED: prefix the caller's only car's
+        model onto a kb_search query so a bare "warranty" retrieves that car's.
+
+        Left alone (the query is returned unchanged) when:
+        * the flag is off;
+        * the caller is not CONFIRMED -- a caller-ID match cannot be cleared
+          mid-call, so "this is not Ahmad" is only honoured for told numbers
+          (`_unconfirm_spoken`); skipping whenever the identity is unconfirmed
+          is the safe reading of that;
+        * the caller does not have exactly one known car;
+        * the query already names ANY Proton model ("S70 price" from an X50
+          owner must stay about the S70), or that car's own model.
+        """
+        if not self._settings.phone_kb_single_car_model_enabled or not self._caller_confirmed:
+            return query
+        single = self._single_candidate()
         if single is None:
-            return ""
+            return query
         known = [v for v in single.vehicles if v.model or v.plate]
         if len(known) != 1:
-            return ""
-        return (known[0].model or "").strip()
+            return query
+        model = (known[0].model or "").strip()
+        if not model or not query or model.casefold() in query.casefold():
+            return query
+        if _names_a_proton_model(query):
+            return query
+        return f"{model} {query}"
 
     async def _dispatch_tool_call(self, event: ToolCall) -> str:
         """Run the tool and answer it; returns the phone_tool_timing outcome
         ("ok", or kb_search's "timeout"/"error" status)."""
         if event.name == "kb_search":
             args = event.args
-            model = self._single_vehicle_model()
             query = str(args.get("query") or "").strip()
-            if model and query and model.casefold() not in query.casefold():
-                args = {**args, "query": f"{model} {query}"}
+            prefixed = self._kb_query_with_car_model(query)
+            if prefixed != query:
+                args = {**args, "query": prefixed}
             result = await dispatch_kb_search(
                 args,
                 self._knowledge,

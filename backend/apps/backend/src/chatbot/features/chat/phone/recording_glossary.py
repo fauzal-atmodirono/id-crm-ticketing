@@ -34,8 +34,9 @@ _log = structlog.get_logger(__name__)
 
 # Models, brands and programmes callers say out loud. Order is irrelevant to
 # the model; kept readable for the operator reviewing the prompt.
-PROTON_GLOSSARY: tuple[str, ...] = (
-    "Proton",
+# The model names alone, shared with the phone bridge's kb_search guard so a
+# query that already names a model is never given a second one.
+PROTON_MODEL_NAMES: tuple[str, ...] = (
     "e.MAS",
     "e.MAS 7",
     "X50",
@@ -46,6 +47,11 @@ PROTON_GLOSSARY: tuple[str, ...] = (
     "Persona",
     "Iriz",
     "Exora",
+)
+
+PROTON_GLOSSARY: tuple[str, ...] = (
+    "Proton",
+    *PROTON_MODEL_NAMES,
     "PRO-NET",
     "RSA",
     "Petaling Jaya",
@@ -105,8 +111,19 @@ async def glossary_terms() -> list[str]:
     return out
 
 
-def build_transcribe_prompt(terms: Iterable[str]) -> str:
+# Only with PHONE_TRANSCRIPT_BACKGROUND_TAG_ENABLED. Both the AI assistant and
+# the human agent sit on the support channel, so "only the main speaker" let a
+# model drop one of them; this names the exception instead.
+BACKGROUND_TAG_SENTENCE = (
+    "On the support channel the AI assistant and the human agent are both AGENT; "
+    "transcribe both in full. Mark only voices in the room behind the person on "
+    "the line as [background]."
+)
+
+
+def build_transcribe_prompt(terms: Iterable[str], *, background_tag: bool = False) -> str:
     glossary = ", ".join(terms)
+    background = f"{BACKGROUND_TAG_SENTENCE} " if background_tag else ""
     return (
         "This is a recording of a Proton (Malaysian car maker) customer support "
         "phone call. It has two sides: the customer and the support side (which "
@@ -118,9 +135,9 @@ def build_transcribe_prompt(terms: Iterable[str]) -> str:
         "spoken and do NOT translate. Use Latin script for Malay and English, "
         "Chinese characters for Mandarin and Tamil script for Tamil; never "
         "output other scripts for noise -- line noise, hold music, breathing and "
-        "crosstalk are not speech. Transcribe only the main speaker on each "
-        "channel; mark other voices as [background]. Mark unclear speech "
-        "[inaudible] rather than guessing at words.\n\n"
+        "crosstalk are not speech. "
+        f"{background}"
+        "Mark unclear speech [inaudible] rather than guessing at words.\n\n"
         "Proton vocabulary (spell these exactly as written when you hear them; "
         "they are model names, dealer locations and programme names): "
         f"{glossary}."

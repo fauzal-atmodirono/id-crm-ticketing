@@ -529,8 +529,10 @@ class Settings(BaseSettings):
     # prefix_padding_ms): the higher, the less a short noise counts as the
     # caller talking. 2026-11-09: raised 300 -> 600 after a 27 Oct call where
     # background noise (transcribed as Hindi) barged in and cut the answer.
-    # 2026-12-10 (MOM #30): raised 600 -> 900 to suppress office chatter.
-    gemini_live_vad_prefix_padding_ms: int = 900
+    # MOM #30 (office chatter) wants 900 on proton, but that is an env value
+    # set at the rehearsal, not a default: at 900 ms a one-word answer or a
+    # spoken CSAT digit can be shorter than the window and never register.
+    gemini_live_vad_prefix_padding_ms: int = 600
     # Silence required before the caller's turn is considered over. Twilio's
     # default is far shorter; on a phone call that produced the model talking
     # over a caller who simply paused to think.
@@ -548,6 +550,11 @@ class Settings(BaseSettings):
     # Default False = keeps orchestrator._knowledge_port unchanged. Measure
     # added latency on a rehearsal call before enabling.
     phone_kb_merged_enabled: bool = False
+    # Phone only (MOM 10 Dec #32): a caller with exactly one known car and a
+    # confirmed identity gets that model prefixed onto kb_search queries that
+    # name no Proton model, and the prompt says "my car" means that model.
+    # Default False = query and prompt unchanged on every channel.
+    phone_kb_single_car_model_enabled: bool = False
     # The phone AI says a short "let me check" before a kb_search lookup
     # instead of going silent. False = today's system instruction, unchanged.
     phone_kb_filler_enabled: bool = False
@@ -641,6 +648,11 @@ class Settings(BaseSettings):
     # for Proton, MOM 10 Dec #31) as a second private note when the transcript
     # is in another language. Blank = disabled (no second note).
     phone_transcript_translate_to: str = ""
+    # Post-call transcript prompts tell the model to mark voices in the room
+    # behind the caller as [background] while keeping both the AI assistant and
+    # the human agent as AGENT. Default False = the prompts exactly as before
+    # this instruction existed.
+    phone_transcript_background_tag_enabled: bool = False
     # Copy the finished recording and its transcript to a bucket the TENANT
     # owns. Twilio is otherwise the only copy, which puts residency in
     # Twilio's region, makes PHONE_RECORDING_RETENTION_DAYS unenforceable

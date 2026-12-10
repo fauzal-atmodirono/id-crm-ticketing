@@ -2243,7 +2243,9 @@ class ChatRouter:
                     self._dealer_slugs(prefetch),
                 )
                 caller_instruction = build_caller_instruction(
-                    caller_ctx, lookup_tool=caller_ctx is None
+                    caller_ctx,
+                    lookup_tool=caller_ctx is None,
+                    single_car_model=settings.phone_kb_single_car_model_enabled,
                 )
                 caller_tools = [SAVE_CALLER_DETAILS_TOOL]
                 if caller_ctx is None:

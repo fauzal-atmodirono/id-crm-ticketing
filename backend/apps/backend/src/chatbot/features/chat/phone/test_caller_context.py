@@ -780,3 +780,10 @@ def test_sip_uri_caller_is_read(raw, expected):
 )
 def test_non_number_sip_or_client_stays_unknown(raw):
     assert usable_caller_id(raw) is None
+
+
+def test_my_car_line_only_with_the_single_car_flag() -> None:
+    off = build_caller_instruction(_ctx([AHMAD]), lookup_tool=False)
+    on = build_caller_instruction(_ctx([AHMAD]), lookup_tool=False, single_car_model=True)
+    assert "'my car'" not in off
+    assert "says 'my car', they mean their Proton X50" in on

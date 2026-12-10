@@ -77,19 +77,80 @@ def test_the_prompt_carries_the_glossary_and_the_language_rules() -> None:
         assert language in prompt
     assert "code-switching is normal" in prompt
     assert "never output other scripts for noise" in prompt
-    assert "Transcribe only the main speaker on each channel; mark other voices as [background]." in prompt
     assert "[inaudible]" in prompt
     # The labels the CRM note readers already rely on.
     assert "CUSTOMER:" in prompt and "AGENT:" in prompt
 
 
-def test_default_transcribe_prompt_also_marks_background_voices() -> None:
+# The prompts exactly as they were at d2c668e2, before the [background] wording.
+_PRE_BRANCH_DEFAULT_PROMPT = (
+    "This is a recording of a customer support phone call. It has two channels: "
+    "the customer and the support side (which may be an AI assistant for part of "
+    "the call and a human agent for the rest). Transcribe the entire call "
+    "verbatim in the language actually spoken -- the callers code-switch between "
+    "English, Bahasa Melayu and Chinese, so do NOT translate. Label every turn "
+    "as CUSTOMER: or AGENT:. If a passage is genuinely unintelligible write "
+    "[inaudible] rather than guessing at words."
+)
+_PRE_BRANCH_GLOSSARY_PROMPT = (
+    "This is a recording of a Proton (Malaysian car maker) customer support "
+    "phone call. It has two sides: the customer and the support side (which "
+    "may be an AI assistant for part of the call and a human agent for the "
+    "rest). Transcribe the entire call verbatim. Label every turn as "
+    "CUSTOMER: or AGENT:.\n\n"
+    "Languages: Malay, English, Mandarin, Tamil; code-switching is normal, "
+    "often within one sentence. Write each passage in the language actually "
+    "spoken and do NOT translate. Use Latin script for Malay and English, "
+    "Chinese characters for Mandarin and Tamil script for Tamil; never "
+    "output other scripts for noise -- line noise, hold music, breathing and "
+    "crosstalk are not speech. Mark unclear speech [inaudible] rather than "
+    "guessing at words.\n\n"
+    "Proton vocabulary (spell these exactly as written when you hear them; "
+    "they are model names, dealer locations and programme names): "
+    "Proton, X50."
+)
+_BACKGROUND_SENTENCE = (
+    "On the support channel the AI assistant and the human agent are both AGENT; "
+    "transcribe both in full. Mark only voices in the room behind the person on "
+    "the line as [background]."
+)
+
+
+def test_flag_off_prompts_are_byte_identical_to_pre_branch() -> None:
     from chatbot.features.chat.phone.recording_transcriber import _TRANSCRIBE_PROMPT
 
+    assert _TRANSCRIBE_PROMPT == _PRE_BRANCH_DEFAULT_PROMPT
+    assert build_transcribe_prompt(["Proton", "X50"]) == _PRE_BRANCH_GLOSSARY_PROMPT
     assert (
-        "Transcribe only the main speaker on each channel; mark other voices as [background]."
-        in _TRANSCRIBE_PROMPT
+        build_transcribe_prompt(["Proton", "X50"], background_tag=False)
+        == _PRE_BRANCH_GLOSSARY_PROMPT
     )
+
+
+def test_flag_on_both_prompts_carry_the_background_wording() -> None:
+    from chatbot.features.chat.phone.recording_transcriber import build_default_prompt
+
+    assert build_default_prompt(background_tag=False) == _PRE_BRANCH_DEFAULT_PROMPT
+    for prompt in (
+        build_default_prompt(background_tag=True),
+        build_transcribe_prompt(["Proton"], background_tag=True),
+    ):
+        assert _BACKGROUND_SENTENCE in prompt
+        assert "[inaudible]" in prompt
+        assert "main speaker" not in prompt
+
+
+async def test_current_prompt_follows_the_flag() -> None:
+    from chatbot.features.chat.phone.recording_transcriber import _current_prompt
+    from chatbot.platform.config import get_settings
+
+    base = get_settings()
+    off = base.model_copy(update={"phone_transcript_background_tag_enabled": False})
+    on = base.model_copy(update={"phone_transcript_background_tag_enabled": True})
+    assert await _current_prompt(off) == _PRE_BRANCH_DEFAULT_PROMPT
+    assert _BACKGROUND_SENTENCE in await _current_prompt(on)
+    glossary_on = on.model_copy(update={"phone_transcript_glossary_enabled": True})
+    assert _BACKGROUND_SENTENCE in await _current_prompt(glossary_on)
 
 
 def test_dealer_slugs_become_spoken_names() -> None:

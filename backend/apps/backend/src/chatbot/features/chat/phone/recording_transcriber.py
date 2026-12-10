@@ -36,6 +36,7 @@ from chatbot.features.chat.phone.recording_archive import (
     note_archive_locations,
 )
 from chatbot.features.chat.phone.recording_glossary import (
+    BACKGROUND_TAG_SENTENCE,
     PROTON_GLOSSARY,
     build_transcribe_prompt,
     glossary_terms,
@@ -44,6 +45,7 @@ from chatbot.features.chat.phone.twilio_recording_cleanup import (
     recording_sid_from_url,
     remove_twilio_copy,
 )
+from chatbot.features.chat.ports import ConversationLogResult
 
 if TYPE_CHECKING:
     from chatbot.platform.config import Settings
@@ -56,21 +58,35 @@ _log = structlog.get_logger(__name__)
 # irrelevant against telephony audio that is already mu-law 8 kHz.
 _RECORDING_FORMAT = ".mp3"
 _TRANSLATE_CHUNK_CHARS = 6000
+# Total wall-clock allowance for the whole translation step. It runs LAST (after
+# the archive and the Twilio cleanup) and is purely additive, so it may be cut
+# off but must never hold anything else up.
+_TRANSLATE_BUDGET_SECONDS = 90
+# Invalid PHONE_TRANSCRIPT_TRANSLATE_TO values already reported (log once, not
+# once per call).
+_WARNED_TARGETS: set[str] = set()
 _SPEAKER_PREFIX_RE = re.compile(r"^(CUSTOMER|AGENT):\s*")
 _ANY_SPEAKER_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]{0,24}:\s*")
 
-# The original prompt, byte-identical, used on every tenant that has not
-# turned on PHONE_TRANSCRIPT_GLOSSARY_ENABLED.
+# The original prompt, byte-identical to what shipped before the [background]
+# wording existed, used on every tenant that has not turned on
+# PHONE_TRANSCRIPT_GLOSSARY_ENABLED (and not the background flag either).
 _TRANSCRIBE_PROMPT = (
     "This is a recording of a customer support phone call. It has two channels: "
     "the customer and the support side (which may be an AI assistant for part of "
     "the call and a human agent for the rest). Transcribe the entire call "
     "verbatim in the language actually spoken -- the callers code-switch between "
     "English, Bahasa Melayu and Chinese, so do NOT translate. Label every turn "
-    "as CUSTOMER: or AGENT:. Transcribe only the main speaker on each channel; "
-    "mark other voices as [background]. If a passage is genuinely unintelligible "
-    "write [inaudible] rather than guessing at words."
+    "as CUSTOMER: or AGENT:. If a passage is genuinely unintelligible write "
+    "[inaudible] rather than guessing at words."
 )
+_TRANSCRIBE_PROMPT_BACKGROUND = _TRANSCRIBE_PROMPT.replace(
+    "as CUSTOMER: or AGENT:. ", f"as CUSTOMER: or AGENT:. {BACKGROUND_TAG_SENTENCE} "
+)
+
+
+def build_default_prompt(*, background_tag: bool = False) -> str:
+    return _TRANSCRIBE_PROMPT_BACKGROUND if background_tag else _TRANSCRIBE_PROMPT
 
 
 async def _current_prompt(settings: Settings) -> str:
@@ -78,13 +94,14 @@ async def _current_prompt(settings: Settings) -> str:
     the four-language/no-noise-script rules, see recording_glossary.py) when
     the tenant enabled it, else the original prompt. Never costs a transcript:
     a glossary failure falls back to the original."""
+    tag = bool(getattr(settings, "phone_transcript_background_tag_enabled", False))
     if not getattr(settings, "phone_transcript_glossary_enabled", False):
-        return _TRANSCRIBE_PROMPT
+        return build_default_prompt(background_tag=tag)
     try:
-        return build_transcribe_prompt(await glossary_terms())
+        return build_transcribe_prompt(await glossary_terms(), background_tag=tag)
     except Exception as e:
         _log.warning("recording_glossary_failed", error=str(e))
-        return build_transcribe_prompt(PROTON_GLOSSARY)
+        return build_transcribe_prompt(PROTON_GLOSSARY, background_tag=tag)
 
 
 async def fetch_recording(settings: Settings, recording_url: str) -> bytes | None:
@@ -273,23 +290,50 @@ def _same_language(detected: str, target: str) -> bool:
     return bool(d and t and d == t)
 
 
+def _translate_target(settings: Settings) -> str:
+    """The configured target as a primary subtag ("EN-GB" -> "en"), or "" when
+    blank or not a language the translator serves (logged once)."""
+    from chatbot.features.assist.translate_router import _LANGUAGE_NAMES  # noqa: PLC0415
+
+    raw = (getattr(settings, "phone_transcript_translate_to", "") or "").strip()
+    if not raw:
+        return ""
+    primary = raw.lower().replace("_", "-").split("-")[0]
+    if primary in _LANGUAGE_NAMES:
+        return primary
+    if raw not in _WARNED_TARGETS:
+        _WARNED_TARGETS.add(raw)
+        _log.warning(
+            "recording_transcript_translate_target_invalid",
+            value=raw,
+            allowed=sorted(_LANGUAGE_NAMES),
+        )
+    return ""
+
+
 async def _maybe_post_translation(
     settings: Settings, log_port: Any, ticket_id: str, transcript: str
 ) -> bool:
     """Post a second private note with the translated transcript when
     `phone_transcript_translate_to` is set and the call was in another
     language (MOM 10 Dec #31). Fail-open: never raises."""
-    target = (getattr(settings, "phone_transcript_translate_to", "") or "").strip().lower()
-    if not target:
+    if not (getattr(settings, "phone_transcript_translate_to", "") or "").strip():
         return False
     try:
+        target = _translate_target(settings)
+        if not target:
+            return False
         from chatbot.features.assist.translate_router import translate_text  # noqa: PLC0415
         from chatbot.platform.metered_genai import (  # noqa: PLC0415
-            SURFACE_ASSIST_TRANSLATE,
+            SURFACE_PHONE_TRANSCRIBE,
             build_metered_genai_client,
         )
 
-        client = build_metered_genai_client(settings, surface=SURFACE_ASSIST_TRANSLATE)
+        # Credential load happens in the constructor; keep it off the loop like
+        # `_transcribe_sync` does. Billed to the phone surface it belongs to.
+        client = await asyncio.to_thread(
+            build_metered_genai_client, settings, surface=SURFACE_PHONE_TRANSCRIBE
+        )
         if client is None:
             return False
         chunks = _chunk_transcript(transcript)
@@ -316,6 +360,32 @@ async def _maybe_post_translation(
     except Exception as e:
         _log.warning("recording_transcript_translate_failed", ticket_id=ticket_id, error=str(e))
         return False
+
+
+async def _translate_within_budget(
+    settings: Settings, log_port: Any, ticket_id: str, transcript: str
+) -> None:
+    """The translation step, last in `process_recording`, capped at
+    `_TRANSLATE_BUDGET_SECONDS` in total. A timeout is logged and dropped."""
+    try:
+        await asyncio.wait_for(
+            _maybe_post_translation(settings, log_port, ticket_id, transcript),
+            timeout=_TRANSLATE_BUDGET_SECONDS,
+        )
+    except TimeoutError:
+        _log.warning(
+            "recording_transcript_translate_failed",
+            ticket_id=ticket_id,
+            reason="timeout",
+            budget_seconds=_TRANSLATE_BUDGET_SECONDS,
+        )
+    except Exception as e:  # belt and braces: nothing here may raise
+        _log.warning(
+            "recording_transcript_translate_failed",
+            ticket_id=ticket_id,
+            reason="error",
+            error=str(e),
+        )
 
 
 async def process_recording(
@@ -351,18 +421,21 @@ async def process_recording(
         audio = await fetch_recording(settings, recording_url)
 
     text: str | None = None
+    transcript_posted = False
     if audio and settings.phone_recording_transcription_enabled:
         text = await transcribe_audio(settings, audio)
         if text:
             try:
-                await log_port.append_conversation_comment(
+                posted = await log_port.append_conversation_comment(
                     ticket_id,
                     "[Full call transcript \u2014 includes the human agent portion, which "
                     "the live AI transcript cannot cover]\n\n" + text,
                 )
                 _log.info("recording_transcript_attached", ticket_id=ticket_id)
                 wrote = True
-                await _maybe_post_translation(settings, log_port, ticket_id, text)
+                # The adapter returns FAILED instead of raising: a translation
+                # must not land without the original it translates.
+                transcript_posted = posted != ConversationLogResult.FAILED
             except Exception as e:
                 _log.error("recording_transcript_attach_failed", ticket_id=ticket_id, error=str(e))
 
@@ -381,4 +454,8 @@ async def process_recording(
             await remove_twilio_copy(
                 settings, sid, _object_name(settings, uris["audio"]), len(audio)
             )
+    # Last of all: additive, bounded, and only after the archive and the Twilio
+    # cleanup (the retention/residency step) can no longer be delayed by it.
+    if text and transcript_posted:
+        await _translate_within_budget(settings, log_port, ticket_id, text)
     return wrote

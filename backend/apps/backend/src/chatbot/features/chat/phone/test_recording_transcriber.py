@@ -416,3 +416,176 @@ async def test_translation_failure_keeps_transcript_note(settings):
         assert await process_recording(s, log_port, "42", _URL, "CA1") is True
 
     assert log_port.append_conversation_comment.await_count == 1
+
+
+# --- Review fixes: translation is last, bounded, validated -------------------
+
+
+def _translating(settings, **extra):
+    return _archiving(settings, phone_transcript_translate_to="en", **extra)
+
+
+async def _run_archived(s, translate_patch, log_port=None):
+    archive = AsyncMock(return_value={"audio": "gs://bucket-x/p/2026-12-01/CA1.mp3"})
+    remove = AsyncMock(return_value=True)
+    log_port = log_port or AsyncMock()
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"audio-bytes")), patch(
+        f"{_T}._transcribe_sync", return_value="CUSTOMER: Salam"
+    ), patch(f"{_T}.archive_call", new=archive), patch(f"{_T}.remove_twilio_copy", new=remove), patch(
+        "chatbot.platform.metered_genai.build_metered_genai_client", return_value=object()
+    ), patch("chatbot.features.assist.translate_router.translate_text", new=translate_patch):
+        await process_recording(s, log_port, "42", _URL, "CA1", recording_sid=_RE)
+    return archive, remove, log_port
+
+
+async def test_translation_runs_after_archive_and_cleanup(settings):
+    order: list[str] = []
+
+    async def _archive(*_a, **_k):
+        order.append("archive")
+        return {"audio": "gs://bucket-x/p/2026-12-01/CA1.mp3"}
+
+    async def _remove(*_a, **_k):
+        order.append("remove")
+        return True
+
+    async def _translate(*_a, **_k):
+        order.append("translate")
+        return {"detected_source_language": "ms", "translation": "CUSTOMER: Hello"}
+
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"a")), patch(
+        f"{_T}._transcribe_sync", return_value="CUSTOMER: Salam"
+    ), patch(f"{_T}.archive_call", new=_archive), patch(f"{_T}.remove_twilio_copy", new=_remove), patch(
+        "chatbot.platform.metered_genai.build_metered_genai_client", return_value=object()
+    ), patch("chatbot.features.assist.translate_router.translate_text", new=_translate):
+        await process_recording(
+            _translating(settings), AsyncMock(), "42", _URL, "CA1", recording_sid=_RE
+        )
+    assert order == ["archive", "remove", "translate"]
+
+
+async def test_translation_that_raises_still_archives_and_cleans_up(settings):
+    archive, remove, log_port = await _run_archived(
+        _translating(settings), AsyncMock(side_effect=RuntimeError("boom"))
+    )
+    archive.assert_awaited_once()
+    remove.assert_awaited_once()
+    assert log_port.append_conversation_comment.await_count >= 1  # transcript note stays
+
+
+async def test_translation_that_hangs_times_out_but_archive_and_cleanup_ran(settings):
+    import asyncio
+
+    async def _hang(*_a, **_k):
+        await asyncio.sleep(30)
+
+    with patch(f"{_T}._TRANSLATE_BUDGET_SECONDS", 0.05), patch(f"{_T}._log") as log:
+        archive, remove, log_port = await _run_archived(_translating(settings), _hang)
+    archive.assert_awaited_once()
+    remove.assert_awaited_once()
+    posted = [c.args[1] for c in log_port.append_conversation_comment.await_args_list]
+    assert not any(t.startswith("[Translation") for t in posted)
+    failed = [
+        c
+        for c in log.warning.call_args_list
+        if c.args[0] == "recording_transcript_translate_failed"
+    ]
+    assert failed and failed[0].kwargs["reason"] == "timeout"
+
+
+def test_translate_budget_is_ninety_seconds():
+    from chatbot.features.chat.phone import recording_transcriber as rt
+
+    assert rt._TRANSLATE_BUDGET_SECONDS == 90
+
+
+async def test_translation_skipped_when_transcript_note_failed(settings):
+    from chatbot.features.chat.ports import ConversationLogResult
+
+    translate = AsyncMock(
+        return_value={"detected_source_language": "ms", "translation": "CUSTOMER: Hello"}
+    )
+    log_port = AsyncMock()
+    log_port.append_conversation_comment.return_value = ConversationLogResult.FAILED
+    s = settings.model_copy(
+        update={
+            "phone_recording_archive_enabled": False,
+            "phone_transcript_translate_to": "en",
+        }
+    )
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"a")), patch(
+        f"{_T}._transcribe_sync", return_value="CUSTOMER: Salam"
+    ), patch(
+        "chatbot.platform.metered_genai.build_metered_genai_client", return_value=object()
+    ), patch("chatbot.features.assist.translate_router.translate_text", new=translate):
+        await process_recording(s, log_port, "42", _URL, "CA1")
+    translate.assert_not_awaited()
+    assert log_port.append_conversation_comment.await_count == 1
+
+
+@pytest.mark.parametrize("target", ["english", "xx", "e", "klingon"])
+async def test_invalid_translate_target_skips_translation(settings, target):
+    from chatbot.features.chat.phone import recording_transcriber as rt
+
+    rt._WARNED_TARGETS.clear()
+    translate = AsyncMock()
+    s = settings.model_copy(
+        update={"phone_recording_archive_enabled": False, "phone_transcript_translate_to": target}
+    )
+    with patch(f"{_T}._log") as log, patch(
+        "chatbot.features.assist.translate_router.translate_text", new=translate
+    ), patch("chatbot.platform.metered_genai.build_metered_genai_client") as build:
+        assert await rt._maybe_post_translation(s, AsyncMock(), "42", "CUSTOMER: Salam") is False
+        assert await rt._maybe_post_translation(s, AsyncMock(), "42", "CUSTOMER: Salam") is False
+    translate.assert_not_awaited()
+    build.assert_not_called()
+    invalid = [
+        c
+        for c in log.warning.call_args_list
+        if c.args[0] == "recording_transcript_translate_target_invalid"
+    ]
+    assert len(invalid) == 1  # logged once, not per call
+
+
+async def test_translate_target_is_normalised_to_primary_subtag(settings):
+    translate = AsyncMock(
+        return_value={"detected_source_language": "ms", "translation": "CUSTOMER: Hello"}
+    )
+    s = settings.model_copy(
+        update={"phone_recording_archive_enabled": False, "phone_transcript_translate_to": "EN-GB"}
+    )
+    log_port = AsyncMock()
+    with patch(f"{_T}.fetch_recording", new=AsyncMock(return_value=b"a")), patch(
+        f"{_T}._transcribe_sync", return_value="CUSTOMER: Salam"
+    ), patch(
+        "chatbot.platform.metered_genai.build_metered_genai_client", return_value=object()
+    ), patch("chatbot.features.assist.translate_router.translate_text", new=translate):
+        await process_recording(s, log_port, "42", _URL, "CA1")
+    assert translate.await_args.args[3] == "en"
+    assert log_port.append_conversation_comment.await_args_list[1].args[1].startswith(
+        "[Translation ms → en]"
+    )
+
+
+async def test_translation_client_is_built_off_the_loop_on_the_phone_surface(settings):
+    import threading
+
+    from chatbot.features.chat.phone import recording_transcriber as rt
+
+    seen: dict = {}
+
+    def _build(_settings, *, surface):
+        seen["thread"] = threading.current_thread()
+        seen["surface"] = surface
+        return object()
+
+    translate = AsyncMock(
+        return_value={"detected_source_language": "ms", "translation": "CUSTOMER: Hello"}
+    )
+    s = settings.model_copy(update={"phone_transcript_translate_to": "en"})
+    with patch("chatbot.platform.metered_genai.build_metered_genai_client", new=_build), patch(
+        "chatbot.features.assist.translate_router.translate_text", new=translate
+    ):
+        assert await rt._maybe_post_translation(s, AsyncMock(), "42", "CUSTOMER: Salam") is True
+    assert seen["thread"] is not threading.main_thread()
+    assert seen["surface"] == "phone.transcribe"

@@ -54,8 +54,9 @@ def test_recognised_single_greets_by_first_name_with_the_car(channel: str) -> No
     # the old confirm-only wording is gone
     assert "Am I speaking" not in text and "confirm identity" not in text
     assert PRIVACY_FLOOR in text
-    expected_who = "caller" if channel == "call" else "customer"
-    assert f"When the {expected_who} says 'my car', they mean their Proton X50." in text
+    # The 'my car' line is phone-only and behind PHONE_KB_SINGLE_CAR_MODEL_ENABLED:
+    # absent by default on every channel (see the single_car_model_line tests).
+    assert "'my car'" not in text
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
@@ -158,3 +159,26 @@ def test_two_cars_may_be_told_apart_by_plate_ending_only() -> None:
 def test_booking_line_mentions_the_known_number_without_reading_it() -> None:
     assert "already have their phone number" in BOOKING_LINE
     assert "full name and email" in BOOKING_LINE
+
+
+def test_single_car_line_is_off_by_default_on_every_channel() -> None:
+    for channel in CHANNELS:
+        text = recognised_paragraph(AHMAD, channel=channel)  # type: ignore[arg-type]
+        assert "'my car'" not in text
+
+
+def test_single_car_line_applies_only_to_the_phone_channel() -> None:
+    call = recognised_paragraph(AHMAD, channel="call", single_car_model_line=True)
+    assert "When the caller says 'my car', they mean their Proton X50. " in call
+    # Chat/WhatsApp prompt is unchanged even with the flag on.
+    chat = recognised_paragraph(AHMAD, channel="chat", single_car_model_line=True)
+    assert chat == recognised_paragraph(AHMAD, channel="chat")
+    # Two cars: never a "my car" guess.
+    lim = recognised_paragraph(LIM, channel="call", single_car_model_line=True)
+    assert lim == recognised_paragraph(LIM, channel="call")
+
+
+def test_call_paragraph_flag_off_is_byte_identical() -> None:
+    assert recognised_paragraph(AHMAD, channel="call") == recognised_paragraph(
+        AHMAD, channel="call", single_car_model_line=False
+    )

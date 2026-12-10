@@ -595,7 +595,7 @@ _SAVE = (
 )
 
 
-def _known_instruction(ctx: CallerContext) -> str:
+def _known_instruction(ctx: CallerContext, *, single_car_model: bool = False) -> str:
     """Recognised (R47: personal from the first sentence) or shared number.
     Built from ``caller_view`` -- no open-case count (ruling 9 Nov: the model
     has no business telling a caller what is on file before an agent has
@@ -604,7 +604,9 @@ def _known_instruction(ctx: CallerContext) -> str:
     customers = view["customers"]
     if len(customers) > 1:
         return shared_paragraph([c["first_name"] for c in customers], channel="call")
-    return recognised_paragraph(customers[0], channel="call")
+    return recognised_paragraph(
+        customers[0], channel="call", single_car_model_line=single_car_model
+    )
 
 
 def is_recognised(ctx: CallerContext | None) -> bool:
@@ -613,8 +615,11 @@ def is_recognised(ctx: CallerContext | None) -> bool:
     return single is not None and bool(single.first_name)
 
 
-def build_caller_instruction(ctx: CallerContext | None, *, lookup_tool: bool) -> str:
-    """The call-flow paragraph appended to the phone system instruction."""
+def build_caller_instruction(
+    ctx: CallerContext | None, *, lookup_tool: bool, single_car_model: bool = False
+) -> str:
+    """The call-flow paragraph appended to the phone system instruction.
+    `single_car_model` is PHONE_KB_SINGLE_CAR_MODEL_ENABLED."""
     if ctx is None:
         if lookup_tool:
             who = (
@@ -628,7 +633,7 @@ def build_caller_instruction(ctx: CallerContext | None, *, lookup_tool: bool) ->
         else:
             who = _UNKNOWN
     elif ctx.candidates:
-        who = _known_instruction(ctx)
+        who = _known_instruction(ctx, single_car_model=single_car_model)
     else:
         who = _UNKNOWN
     # The privacy floor exactly once: a recognised paragraph carries it.

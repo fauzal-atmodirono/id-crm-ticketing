@@ -45,6 +45,7 @@ Optional flags, off by default:
 | `--allow-console-handoff` | Runs AI-001, AI-002 and CONV-033 instead of marking them manual. Their test-console Chat turns are built to hand off, and the backend may open a **real** human handoff that is routed to live agents and can notify PICs. The run can neither tag nor sweep it. |
 | `--allow-config-roundtrip` | ESC-002/003/004, SLA-001, KNOW-008, SET-001 and AUD-001 change a live setting to a `[TEST]` value, prove it (API read-back and the page after a reload), then put the original back in a `finally` and prove that too. SLA-001 and KNOW-008 use an orphan inbox id, or else a temporary `[TEST] … scratch inbox` (API channel, no agents) that the sweep deletes. AUD-001 gives the test agent one extra backend role and removes it. A failed restore fails the test, prints a banner and saves the original to `results/restore-<run>-<what>.json`. |
 | `--allow-ladder-dry-run` | ESC-011 tries a back-dated `[TEST]` dealer case on the escalation ladder; it refuses unless the ladder is in dry run and always resolves and strips the case. On proton it reports Blocked: the ladder only scans `SLA_INBOX_IDS`. |
+| `--allow-escalation-send` | ESC-X01 (`specs/escalate-dialog.spec.ts`) sends one Escalate-dialog round on a `[TEST]` case: it **emails** the test dealer (`dealer_testing`) and one department PIC. It refuses (Blocked) unless every address both route to is the Devoteam test mailbox, and it fails when you are signed in as a Proton staff account. Without the flag it opens the dialog, picks, and cancels. |
 | `--agent-profile <dir>` | A second Chromium profile signed in as a **true agent** (agent role, not a superadmin). CONV-008 (mention), CONV-014 (assignment notification), WF-002/003 (the agent's status seen on the admin's Workforce dashboard) and PLAT-005 (masking without `pii.view`) then run as two people; without it they stay manual. |
 
 Environment overrides: `E2E_BASE_URL`, `E2E_CONSOLE_URL`, `E2E_PROFILE_DIR`,
@@ -113,6 +114,7 @@ New features without a row of their own run as extra tests:
 | VOICE-X02 / X03 | Test console Chat tab: talking as Ahmad, the reply mentions "Ahmad". Talking as Anonymous, it does not. |
 | VOICE-X04 | Test console Phone tab: the "Call as" persona list. It never presses Call. |
 | VOICE-X05 | Test console Demo tab: the seed status of each persona. This is read-only unless `--allow-demo-reset` is passed. |
+| ESC-X01 | The conversation header's Escalate dialog (`specs/escalate-dialog.spec.ts`, needs the escalate-dialog deploy): on a `[TEST]` API-inbox case it picks a department and `dealer_testing` and cancels; with `--allow-escalation-send` it sends, then checks the alert, the private note, the "Escalated" button, the notified record and labels, and that reopening lists both under "Already notified" with nothing to send. |
 
 ## Production safety (live tenant)
 
@@ -143,7 +145,8 @@ New features without a row of their own run as extra tests:
 - The Help Center portal and its article have to be public for HELP-001..003
   to check the public pages. The portal is deleted at the end of HELP-003 and
   again by the sweep.
-- The suite never sends WhatsApp or email. Without `--allow-config-roundtrip`
+- The suite never sends WhatsApp or email, except ESC-X01 with
+  `--allow-escalation-send` (test mailbox only, see the flag table). Without `--allow-config-roundtrip`
   it never changes escalation routing, SLA policies, roles, account or inbox
   settings; with it, only the round trips in the flag table, each restored and
   re-checked. It never changes ladder `dry_run`, AI modes, lifecycle messages,

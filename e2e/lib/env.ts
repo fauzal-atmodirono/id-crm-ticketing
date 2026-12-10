@@ -57,6 +57,12 @@ export const FLAGS = {
   // (the test refuses otherwise), logs the step it would send. The case is
   // resolved and its labels removed afterwards. `--allow-ladder-dry-run`.
   allowLadderDryRun: process.env.E2E_ALLOW_LADDER_DRY_RUN === '1',
+  // Off by default: ESC-X01 SENDS one Escalate-dialog round on a [TEST] case,
+  // which emails the test dealer and one department PIC (the test refuses
+  // unless every address they route to is the Devoteam test mailbox) and
+  // posts the in-thread acknowledgement on the API inbox. Without it ESC-X01
+  // opens the dialog, picks, and cancels. `--allow-escalation-send`.
+  allowEscalationSend: process.env.E2E_ALLOW_ESCALATION_SEND === '1',
 };
 
 // Optional second browser profile signed in as a TRUE agent (agent role, not a

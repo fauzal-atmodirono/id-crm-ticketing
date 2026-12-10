@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // `npm run e2e [-- <playwright args>] [--allow-demo-reset] [--allow-taxonomy-write] [--allow-console-handoff]
-//   [--allow-config-roundtrip] [--allow-ladder-dry-run] [--agent-profile <dir>]`
+//   [--allow-config-roundtrip] [--allow-ladder-dry-run] [--allow-escalation-send] [--agent-profile <dir>]`
 //
 // Thin wrapper over `playwright test`: our own opt-in flags become env vars
 // (Playwright rejects unknown CLI flags); everything else is passed through,
@@ -22,6 +22,7 @@ const own = {
   '--allow-console-handoff': 'E2E_ALLOW_CONSOLE_HANDOFF',
   '--allow-config-roundtrip': 'E2E_ALLOW_CONFIG_ROUNDTRIP',
   '--allow-ladder-dry-run': 'E2E_ALLOW_LADDER_DRY_RUN',
+  '--allow-escalation-send': 'E2E_ALLOW_ESCALATION_SEND',
 };
 const env = { ...process.env };
 const pass = [];

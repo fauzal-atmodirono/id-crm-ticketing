@@ -409,6 +409,8 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
     # twice.
     await _stamp(set_attributes, ticket_id, step, clock)
 
+    action = "whatsapp"
+    ok, error = True, ""
     if step.channel == PHONE:
         await notifier.raise_phone_task(
             conv_id=ticket_id,
@@ -420,11 +422,8 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
             audit, ticket_id, step, dealer, to, cc, elapsed_hours,
             transport="phone_task", delivery_status="task_raised",
         )
-        return {**plan, "action": "phone_task"}
-
-    action = "whatsapp"
-    ok, error = True, ""
-    if to:
+        action = "phone_task"
+    elif to:
         ok, error = notifier.send_ladder_step(
             conv_id=ticket_id,
             step=step,
@@ -441,20 +440,21 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
             error=error,
         )
         if not ok:
-            # Email leg only (the phone branch returned above): a dead mailbox can
-            # pass the first send and fail every reminder, so the CRM must flag it.
+            # Email leg only: a dead mailbox can pass the first send and fail
+            # every reminder, so the CRM must flag it.
             try:
                 await notifier.mark_send_failed(ticket_id)
             except Exception as exc:  # fail-open: never break the sweep
                 _log.warning("escalation_ladder_flag_failed", conv_id=ticket_id, error=str(exc))
         action = "sent" if ok else "failed"
     result: dict[str, Any] = {**plan, "action": action}
-    if to:
+    if to and step.channel != PHONE:
         result["error"] = error
 
     if wa:
         status = await _send_whatsapp_leg(
-            notifier, settings, conv, ticket_id, step, dealer, wa, elapsed_hours, audit
+            notifier, settings, conv, ticket_id,
+            step=step, dealer=dealer, numbers=wa, elapsed_hours=elapsed_hours, audit=audit,
         )
         result["whatsapp_status"] = status
     return result
@@ -465,6 +465,7 @@ async def _send_whatsapp_leg(
     settings: Any,
     conv: dict[str, Any],
     ticket_id: str,
+    *,
     step: EscalationStep,
     dealer: Any,
     numbers: list[str],
@@ -493,6 +494,8 @@ async def _send_whatsapp_leg(
             dry_run=False,
         )
         if wa_result.status == "sent":
+            if not wa_result.numbers:
+                return "failed"  # every send raised: nothing was delivered, nothing to audit
             await _audit_step(
                 audit, ticket_id, step, dealer, wa_result.numbers, [], elapsed_hours,
                 transport="whatsapp", delivery_status="delivered",

@@ -645,3 +645,40 @@ async def test_whatsapp_audit_row() -> None:
     )
     rows2 = [e for e in await audit2.list_for_ticket("42") if e.transport == "whatsapp"]
     assert rows2 == []
+
+
+async def test_phone_rung_with_whatsapp_sends_both() -> None:
+    import json
+
+    table = json.loads(_CONTRACT.read_text())
+    for row in table:
+        if row["step_no"] == 5:
+            row["channels"] = ["phone", "whatsapp"]
+    notifier = _Notifier()
+
+    acted = await sweep_ladder(
+        [_conv(escalated_hours_ago=40, step=4)],
+        settings=_wa_settings(escalation_policy_steps_json=json.dumps(table)),
+        **_wa_deps(notifier),
+    )
+
+    assert _kinds(notifier) == ["stamp", "phone", "whatsapp"]
+    assert acted[0]["action"] == "phone_task"
+    assert acted[0]["whatsapp_status"] == "sent"
+
+
+async def test_all_sends_failing_writes_no_delivered_audit_row() -> None:
+    notifier = _Notifier()
+    audit = InMemoryAuditLog()
+
+    async def _all_fail(**kw: Any) -> WhatsAppResult:
+        return WhatsAppResult("sent", [], 0)
+
+    notifier.send_whatsapp = _all_fail  # type: ignore[method-assign]
+    acted = await sweep_ladder(
+        [_conv(step=2)], settings=_wa_settings(), **_wa_deps(notifier, audit=audit)
+    )
+
+    rows = [e for e in await audit.list_for_ticket("42") if e.transport == "whatsapp"]
+    assert rows == []
+    assert acted[0]["whatsapp_status"] == "failed"

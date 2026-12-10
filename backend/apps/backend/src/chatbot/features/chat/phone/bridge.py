@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
 import re
 import time
 import unicodedata
@@ -187,6 +188,8 @@ _HANDOFF_TICKET_WAIT_SECONDS = 2.0
 # How many numbers one call may look up through lookup_caller -- enough for
 # a misheard number or two, not enough to walk the customer base.
 _MAX_CALLER_LOOKUPS = 3
+# deny_caller_identity waits at most this long for a caller write already running.
+_DENY_WRITE_WAIT_SECONDS = 2.0
 
 
 # Barge-in (2026-11-09): after the Live API reports an interruption, audio and
@@ -361,6 +364,7 @@ class PhoneBridge:
         # PHONE_CALLER_ID_DENIAL_ENABLED: the matched contact's name once the
         # caller said they are not that person (None = never denied).
         self._identity_denied_name: str | None = None
+        self._contact_writes_blocked = False
         self._spoken_tried: set[str] = set()
         # Set once the caller is confirmed (or no longer worth waiting for); a
         # call with no confirmed number defers its conversation create until
@@ -632,7 +636,8 @@ class PhoneBridge:
             priority=handoff_priority(texts=[reason, summary]),
             name=self._caller_name(),
             mobile=self._caller_phone or "",
-            mobile_unverified=bool(self._caller_phone) and self._caller_source != SOURCE_CALLER_ID,
+            mobile_unverified=bool(self._caller_phone)
+            and (self._caller_source != SOURCE_CALLER_ID or bool(self._identity_denied_name)),
             vehicle_model=model,
             vehicle_plate=plate,
             dealer=self._note_dealer(),
@@ -760,7 +765,7 @@ class PhoneBridge:
             )
         await self._create_ticket_at_start(call_sid)
 
-    def _handle_deny_caller_identity(self) -> dict[str, Any]:
+    async def _handle_deny_caller_identity(self) -> dict[str, Any]:
         """The caller says they are not the matched contact. Mirrors
         `_unconfirm_spoken` but for ANY confirmed match (caller ID too): the
         identity, name prefix and contact writes stop for the rest of the
@@ -777,9 +782,17 @@ class PhoneBridge:
         if not self._caller_confirmed or ctx is None or not ctx.candidates:
             return {"status": "nothing_to_clear"}
         single = ctx.single
-        self._identity_denied_name = (
-            (single.name if single is not None else "") or "the registered contact"
-        )
+        # First name only: the case belongs to the new caller now.
+        denied = (single.first_name or single.name) if single is not None else ""
+        self._identity_denied_name = denied or "the registered contact"
+        # Blocks any write still queued behind a save_caller_details that came
+        # before this call, then waits (bounded) for one already running.
+        self._contact_writes_blocked = True
+        task = self._caller_write_task
+        if task is not None and not task.done():
+            await asyncio.wait({task}, timeout=_DENY_WRITE_WAIT_SECONDS)
+        if self.caller_details.name and names_match(self.caller_details.name, denied):
+            self.caller_details = dataclasses.replace(self.caller_details, name="")
         self._caller_ctx = None
         self._caller_confirmed = False
         self._confirmed_phone = None
@@ -927,10 +940,17 @@ class PhoneBridge:
                 and self._caller_phone is not None
                 and self._caller_phone == self._confirmed_phone
             ),
-            # Passed only after a denial so every other save is unchanged.
+            # Passed only with the denial flag on so every other save is unchanged.
             **(
-                {"identity_denied_name": self._identity_denied_name}
-                if self._identity_denied_name
+                {
+                    "write_allowed": lambda: not self._contact_writes_blocked,
+                    **(
+                        {"identity_denied_name": self._identity_denied_name}
+                        if self._identity_denied_name
+                        else {}
+                    ),
+                }
+                if self._settings.phone_caller_id_denial_enabled
                 else {}
             ),
         )
@@ -1551,7 +1571,7 @@ class PhoneBridge:
             )
         elif event.name == "deny_caller_identity" and self._caller_service is not None:
             await self._live.send_tool_response(
-                event.id, event.name, self._handle_deny_caller_identity()
+                event.id, event.name, await self._handle_deny_caller_identity()
             )
         elif event.name == "lookup_caller" and self._caller_service is not None:
             result = await self._handle_lookup_caller(event.args)

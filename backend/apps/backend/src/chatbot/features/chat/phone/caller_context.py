@@ -595,10 +595,10 @@ _SAVE = (
 )
 
 _DENY = (
-    "If the caller says they are NOT the person you greeted (e.g. 'this is not "
-    "<name>'), call deny_caller_identity at once, apologise briefly, ask their name, "
-    "and from then on treat them as a new caller: never use the earlier name, car or "
-    "dealer. "
+    "If the caller says they are NOT the person we recognised (e.g. 'this is not "
+    "<name>'), call deny_caller_identity FIRST, before save_caller_details, apologise "
+    "briefly, ask their name, and from then on treat them as a new caller: never use "
+    "the earlier name, car or dealer. "
 )
 
 
@@ -649,7 +649,9 @@ def build_caller_instruction(
         who = _UNKNOWN
     # The privacy floor exactly once: a recognised paragraph carries it.
     privacy = "" if PRIVACY_FLOOR in who else PRIVACY_FLOOR
-    deny = _DENY if denial_tool and ctx is not None and ctx.candidates else ""
+    # A told number (lookup_caller) can be matched later, so the text is also
+    # present whenever the lookup tool is.
+    deny = _DENY if denial_tool and (lookup_tool or (ctx is not None and ctx.candidates)) else ""
     return _FLOW + privacy + who + _SAVE + deny
 
 
@@ -977,6 +979,7 @@ class CallerContextService:
         dealer_slug: str | None,
         contact_writes: bool = False,
         identity_denied_name: str | None = None,
+        write_allowed: Callable[[], bool] | None = None,
     ) -> None:
         """Write what the caller said. Never raises; bounded by the caller.
 
@@ -994,6 +997,7 @@ class CallerContextService:
                 dealer_slug=dealer_slug,
                 contact_writes=contact_writes,
                 identity_denied_name=identity_denied_name,
+                write_allowed=write_allowed,
             )
         except Exception as e:
             _log.warning(
@@ -1010,6 +1014,7 @@ class CallerContextService:
         dealer_slug: str | None,
         contact_writes: bool,
         identity_denied_name: str | None = None,
+        write_allowed: Callable[[], bool] | None = None,
     ) -> None:
         attrs: dict[str, Any] = {}
         if identity_denied_name:
@@ -1072,5 +1077,10 @@ class CallerContextService:
             custom["vehicle_model"] = details.model
         if custom:
             payload["custom_attributes"] = custom
+        if write_allowed is not None and not write_allowed():
+            # The caller denied being this contact while the lookup above was
+            # in flight: nothing reaches the contact.
+            _log.info("phone_caller_contact_write_skipped_identity_denied", phone=mask(phone))
+            return
         if payload:
             await self._chatwoot.update_contact(int(contact["id"]), payload)

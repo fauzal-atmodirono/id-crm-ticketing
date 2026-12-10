@@ -253,3 +253,59 @@ async def test_dial_status_lookup_passes_the_callers_number_only_with_the_flag()
     orch._settings = _settings()
     await ChatRouter(orch)._find_call_ticket("phone-CA1", {"From": "client:x"})
     orch._conversation_log_port.find_conversation_ticket.assert_awaited_once_with("phone-CA1")
+
+
+# --- PHONE_CALLER_ID_DENIAL_ENABLED wiring --------------------------------------
+
+
+def _ahmad_params() -> tuple[_Service, dict[str, str]]:
+    ctx = CallerContext.from_candidates(
+        PHONE,
+        "caller_id",
+        [{"contact_id": 11, "name": "Ahmad bin Ali", "vehicles": [{"model": "Proton X50"}]}],
+    )
+    return _Service(ctx), {
+        "caller": PHONE,
+        "caller_source": "caller_id",
+        "caller_sig": sign_caller(TOKEN, "CA1", "caller_id", PHONE),
+    }
+
+
+def test_stream_denial_tool_and_text_only_with_the_flag() -> None:
+    svc, params = _ahmad_params()
+    off = _stream(_settings(), svc, params)
+    on = _stream(_settings(phone_caller_id_denial_enabled=True), svc, params)
+    assert "deny_caller_identity" not in off["tools"]
+    assert "deny_caller_identity" not in off["instruction"]
+    assert "deny_caller_identity" in on["tools"]
+    assert "deny_caller_identity" in on["instruction"]
+    # everything else is unchanged by the flag
+    assert [t for t in on["tools"] if t != "deny_caller_identity"] == off["tools"]
+    from chatbot.features.chat.phone.caller_context import _DENY
+
+    assert on["instruction"].replace(_DENY, "") == off["instruction"]
+
+
+def test_stream_denial_tool_offered_when_the_number_must_be_told() -> None:
+    cap = _stream(
+        _settings(phone_caller_id_denial_enabled=True),
+        _Service(),
+        {"caller": PHONE, "caller_source": "caller_id", "caller_sig": "forged"},
+    )
+    assert "lookup_caller" in cap["tools"] and "deny_caller_identity" in cap["tools"]
+    off = _stream(
+        _settings(),
+        _Service(),
+        {"caller": PHONE, "caller_source": "caller_id", "caller_sig": "forged"},
+    )
+    assert "deny_caller_identity" not in off["tools"]
+    assert "deny_caller_identity" not in off["instruction"]
+
+
+def test_stream_flag_on_without_caller_context_offers_no_denial_tool() -> None:
+    cap = _stream(
+        _settings(phone_caller_context_enabled=False, phone_caller_id_denial_enabled=True),
+        None,
+        None,
+    )
+    assert "deny_caller_identity" not in cap["tools"]

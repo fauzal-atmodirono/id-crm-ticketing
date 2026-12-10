@@ -50,8 +50,8 @@ PHONE_CALLER_ID_DENIAL_ENABLED=true   # optional; needs PHONE_CALLER_CONTEXT_ENA
 7. A single-car caller asks "what is the warranty": the kb_search query log shows
    `Proton X50 warranty`; "S70 price" from the same caller stays `S70 price`.
 8. Caller ID match, then "this is not Ahmad" (needs `PHONE_CALLER_ID_DENIAL_ENABLED=true`): the AI
-   calls `deny_caller_identity`, apologises, asks the caller's name, and from then on does not
-   name Ahmad's car or dealer. Pass: kb_search queries lose the model prefix, the case carries
+   calls `deny_caller_identity` first (before saving the new name), apologises, asks the caller's name, and from then on does not
+   name Ahmad's car or dealer. Also works for a number the caller told and lookup_caller matched. Pass: kb_search queries lose the model prefix, the case carries
    `caller_identity_denied` = "Caller said they are not Ahmad ...", the handoff note says so and
    shows no vehicle from Ahmad's record, and nothing is written to Ahmad's contact. The phone
    number link stays; the conversation was already created on Ahmad's contact and stays there

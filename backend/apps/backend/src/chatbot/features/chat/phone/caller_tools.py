@@ -74,7 +74,8 @@ DENY_CALLER_IDENTITY_TOOL = types.Tool(
             description=(
                 "Call this when the caller says they are NOT the person you greeted (for "
                 "example 'this is not Ahmad', 'I am his wife'). It drops the recognised "
-                "identity for the rest of the call. Follow its `guidance`."
+                "identity for the rest of the call. Call it BEFORE save_caller_details when the "
+                "caller gives a different name. Follow its `guidance`."
             ),
             parameters=types.Schema(type=types.Type.OBJECT, properties={}),
         )

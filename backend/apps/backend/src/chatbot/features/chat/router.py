@@ -2255,7 +2255,9 @@ class ChatRouter:
                 caller_tools = [SAVE_CALLER_DETAILS_TOOL]
                 if caller_ctx is None:
                     caller_tools.append(LOOKUP_CALLER_TOOL)
-                elif settings.phone_caller_id_denial_enabled and caller_ctx.candidates:
+                if settings.phone_caller_id_denial_enabled:
+                    # Also with no caller ID: a number the caller tells and
+                    # lookup_caller matches can be denied too.
                     caller_tools.append(DENY_CALLER_IDENTITY_TOOL)
             lookup_ms = _ms(time.monotonic() - lookup_started)
             # 2026-11-09 language: start in the caller's known language (web

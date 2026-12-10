@@ -9,6 +9,7 @@ text unchanged.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from chatbot.features.chat.phone.bridge import PhoneBridge
@@ -62,7 +63,7 @@ async def test_denial_clears_the_caller_id_identity_but_keeps_the_number() -> No
     last = svc.saves[-1]
     assert last["phone"] == PHONE
     assert last["contact_writes"] is False
-    assert last["identity_denied_name"] == "Ahmad bin Ali"
+    assert last["identity_denied_name"] == "Ahmad"
 
 
 async def test_denial_stops_the_kb_model_prefix() -> None:
@@ -92,7 +93,8 @@ async def test_denial_is_recorded_on_the_handoff_note_and_name_is_not_ahmads() -
     bridge.handoff = {"reason": "wants a human", "summary": "asks about warranty"}
     note = bridge._handoff_note("T-1")
     assert note.name == ""
-    assert "not Ahmad bin Ali" in note.summary
+    assert "not Ahmad" in note.summary and "bin Ali" not in note.summary
+    assert note.mobile_unverified is True
     assert note.vehicle_model == ""
 
 
@@ -155,7 +157,58 @@ def test_instruction_names_the_denial_tool_only_when_offered() -> None:
     assert build_caller_instruction(None, lookup_tool=False, denial_tool=True) == (
         build_caller_instruction(None, lookup_tool=False)
     )
+    # lookup possible -> a told match can be denied too, so the text is present
+    told = build_caller_instruction(None, lookup_tool=True, denial_tool=True)
+    assert "deny_caller_identity" in told
+    assert "deny_caller_identity" not in build_caller_instruction(None, lookup_tool=True)
+    # deny FIRST, before saving what the new person said
+    assert "FIRST" in on
 
 
 def test_denial_setting_defaults_off() -> None:
     assert Settings().phone_caller_id_denial_enabled is False
+
+
+async def test_save_then_deny_never_writes_to_the_matched_contact() -> None:
+    """The model saves the new person's details, then denies: the in-flight
+    write must not reach Ahmad's contact."""
+    from chatbot.features.chat.phone.test_caller_context import _FakeChatwoot, _service
+
+    cw = _FakeChatwoot(
+        contacts=[{"id": 11, "name": "Ahmad bin Ali", "phone_number": PHONE}], delay=0.05
+    )
+    svc = _service(cw)
+    ctx = CallerContext.from_candidates(PHONE, "caller_id", [AHMAD])
+    bridge, live, _ = _bridge(
+        [
+            ToolCall(
+                id="s1",
+                name="save_caller_details",
+                args={"name": "Siti", "vehicle_registration": "B 123", "vehicle_model": "Saga"},
+            ),
+            _deny(),
+        ],
+        service=svc,  # type: ignore[arg-type]
+        ctx=ctx,
+        settings=_settings(phone_caller_id_denial_enabled=True),
+    )
+    real_send = live.send_tool_response
+
+    async def slow_send(call_id: str, name: str, response: dict[str, object]) -> None:
+        await real_send(call_id, name, response)
+        await asyncio.sleep(0.01)  # the detached write starts (and waits on the search)
+
+    live.send_tool_response = slow_send  # type: ignore[method-assign]
+    await bridge.handle_twilio(_start())
+    await bridge.pump()
+    assert live.tool_responses[1][2]["status"] == "cleared"
+    await bridge.finalize()
+    assert cw.contact_updates == []
+    assert any("caller_identity_denied" in a for _, a in cw.conv_attrs)
+
+
+async def test_a_name_saved_before_the_denial_that_is_the_contacts_is_dropped() -> None:
+    bridge, _, _, _ = await _denied_call(
+        ToolCall(id="s1", name="save_caller_details", args={"name": "Ahmad"}), _deny()
+    )
+    assert bridge.caller_details.name == ""

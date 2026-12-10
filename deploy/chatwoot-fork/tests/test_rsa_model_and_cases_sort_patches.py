@@ -156,7 +156,7 @@ def test_page_has_sort_control_and_passes_it(cases_page):
     assert "Sort by" in cases_page
     assert 'v-for="option in sortOptions"' in cases_page
     assert "sortBy: this.sortBy," in cases_page
-    assert "await fetchAllCases(this.fetchParams());" in cases_page
+    assert "await fetchAllCases(this.fetchParams(" in cases_page
     assert '@change="resort"' in cases_page
 
 

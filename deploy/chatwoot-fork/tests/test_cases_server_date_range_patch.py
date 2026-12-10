@@ -146,7 +146,7 @@ def test_filter_body_widens_range_and_scopes_assignee(after, tmp_path):
     both = out[1]["payload"]
     assert [(c["attribute_key"], c["filter_operator"], c["values"]) for c in both] == [
         ("created_at", "is_greater_than", ["2026-02-28"]),
-        ("created_at", "is_less_than", ["2026-04-01"]),
+        ("created_at", "is_less_than", ["2026-04-02"]),
     ]
     assert [c["query_operator"] for c in both] == ["and", None]
     mine = out[2]["payload"]
@@ -156,7 +156,7 @@ def test_filter_body_widens_range_and_scopes_assignee(after, tmp_path):
     }
     assert mine[0]["values"] == ["2025-12-31"]
     un = out[3]["payload"]
-    assert un[0]["values"] == ["2027-01-01"]
+    assert un[0]["values"] == ["2027-01-02"]
     assert un[1]["filter_operator"] == "is_not_present"
 
 
@@ -178,6 +178,81 @@ def test_range_pages_the_filter_endpoint(after, tmp_path):
     assert out["firstId"] == 204  # newest created_at first
     assert out["calls"] == [["filter", 1], ["filter", 2]]
     assert out["conds"] == 2
+
+
+def test_mine_without_user_id_throws(after, tmp_path):
+    out = _run(after, tmp_path, """
+      try { m.buildCreatedAtFilter({ dateFrom: '2026-01-01', assigneeType: 'me' }); return 'no throw'; }
+      catch (e) { return e.message; }
+    """)
+    assert "without a signed-in user" in out
+
+
+def test_stale_flag_stops_paging(after, tmp_path):
+    out = _run(after, tmp_path, """
+      api.filterRes = async () => ({ data: { meta: { all_count: 500 },
+        payload: Array.from({ length: 25 }, (_, i) => ({ id: i, created_at: i, meta: {} })) } });
+      await m.fetchAllCases({ dateFrom: '2026-03-01', isStale: () => true });
+      return api.calls.length;
+    """)
+    assert out == 1
+
+
+def _page_run(after: Path, tmp_path: Path, body: str):
+    if not node:
+        pytest.skip("node not available")
+    text = (after / PAGE).read_text()
+    script = text.split("<script>", 1)[1].split("</script>", 1)[0]
+    script = "\n".join(l for l in script.splitlines() if not l.startswith("import ") and not l.startswith("} from") and not l.startswith("  fetchAllCases,") and not l.startswith("  ASSIGNEE_TYPES,") and not l.startswith("  CASE_SORTS,") and not l.startswith("  DEFAULT_CASE_SORT,") and not l.startswith("import {") and l.strip() != "{")
+    script = script.replace("export default", "const page =")
+    (tmp_path / "page.js").write_text(
+        "const ASSIGNEE_TYPES=[], CASE_SORTS=[], DEFAULT_CASE_SORT='created_at_desc';\n"
+        "const useAlert = m => globalThis.alerts.push(m);\n"
+        "const useCustomFeatures = () => ({ t: () => '' });\n"
+        "const ProtonCasesTable = {}, Banner = {};\n"
+        "let fetchAllCases = (...a) => globalThis.fetchImpl(...a);\n"
+        + script + "\n"
+        "globalThis.alerts = [];\n"
+        "const ctx = { ...page.data.call({ $store: { getters: { getCurrentRole: 'administrator', getCurrentUserID: 1 } } }),\n"
+        "  $store: { getters: { getCurrentRole: 'administrator', getCurrentUserID: 1 } } };\n"
+        "for (const k of Object.keys(page.methods)) ctx[k] = page.methods[k].bind(ctx);\n"
+        "const out = await (async () => {\n" + body + "\n})();\n"
+        "console.log(JSON.stringify(out));\n"
+    )
+    (tmp_path / "page.mjs").write_text((tmp_path / "page.js").read_text())
+    r = subprocess.run([node, str(tmp_path / "page.mjs")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def test_stale_failure_does_not_revert_the_range(after, tmp_path):
+    out = _page_run(after, tmp_path, """
+      const gates = [];
+      globalThis.fetchImpl = (p) => new Promise((res, rej) => gates.push({ p, res, rej }));
+      const a = ctx.changeDateRange({ dateFrom: '2026-01-01', dateTo: '' });
+      const b = ctx.changeDateRange({ dateFrom: '2026-02-01', dateTo: '' });
+      const staleSignal = gates[0].p.isStale();
+      gates[1].res({ rows: [{ id: 2 }], truncated: false, fetchedCount: 1, totalCount: 1 });
+      await b;
+      gates[0].rej(new Error('boom'));
+      await a;
+      return { from: ctx.dateFrom, alerts: globalThis.alerts, cases: ctx.cases.length,
+               staleSignal, freshSignal: gates[1].p.isStale(), sorting: ctx.sorting };
+    """)
+    assert out["from"] == "2026-02-01"
+    assert out["alerts"] == []
+    assert out["cases"] == 1
+    assert out["staleSignal"] is True and out["freshSignal"] is False
+    assert out["sorting"] is False
+
+
+def test_latest_failure_reverts_and_toasts(after, tmp_path):
+    out = _page_run(after, tmp_path, """
+      globalThis.fetchImpl = async () => { throw new Error('boom'); };
+      await ctx.changeDateRange({ dateFrom: '2026-02-01', dateTo: '' });
+      return { from: ctx.dateFrom, alerts: globalThis.alerts.length };
+    """)
+    assert out == {"from": "", "alerts": 1}
 
 
 def test_no_range_keeps_todays_conversations_call(after, tmp_path):

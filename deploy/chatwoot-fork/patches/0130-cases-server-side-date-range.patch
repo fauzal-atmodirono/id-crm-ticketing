@@ -20,16 +20,17 @@ box compared phone digits literally.
   (0116); name/phone search still covers loaded cases only.
 ---
 diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
-index 88be440..ddc2d91 100644
+index 88be440..348b35b 100644
 --- a/app/javascript/dashboard/api/protonCases.js
 +++ b/app/javascript/dashboard/api/protonCases.js
-@@ -71,6 +71,83 @@ function firstLabelValue(labels, prefix) {
+@@ -71,6 +71,89 @@ function firstLabelValue(labels, prefix) {
    return match ? match.slice(prefix.length) : null;
  }
  
 +// 0130: phone numbers compare on digits only, ignoring spaces, dashes, a
 +// leading + and the 00 / 60 / 0 trunk-prefix difference (+60 12-345 6789,
 +// 0123456789 and 60123456789 are the same line).
++// Malaysian prefixes only; a local 08... vs +628... (Indonesia) is not folded.
 +export function normalizePhoneDigits(value) {
 +  const raw = value === undefined || value === null ? '' : value;
 +  let digits = String(raw).replace(/\D/g, '');
@@ -55,7 +56,7 @@ index 88be440..ddc2d91 100644
 +
 +// 0130: the POST /conversations/filter body for a created_at range. Chatwoot
 +// compares created_at with is_greater_than / is_less_than against a
-+// midnight date, so the range is widened by one day on each side; the Cases
++// midnight date, so the range is widened by a day or two on each side; the Cases
 +// table then applies the exact local-day bounds to the rows it receives.
 +// Mine / Unassigned map to assignee_id conditions. Returns null when there is
 +// no usable range (today's /conversations paging then applies).
@@ -67,7 +68,8 @@ index 88be440..ddc2d91 100644
 +} = {}) {
 +  const conditions = [];
 +  const from = dateFrom ? shiftIsoDate(dateFrom, -1) : null;
-+  const to = dateTo ? shiftIsoDate(dateTo, 1) : null;
++  // +2 (not +1) so a browser west of UTC still gets its last local hours.
++  const to = dateTo ? shiftIsoDate(dateTo, 2) : null;
 +  if (from) {
 +    conditions.push({
 +      attribute_key: 'created_at',
@@ -83,7 +85,11 @@ index 88be440..ddc2d91 100644
 +    });
 +  }
 +  if (!conditions.length) return null;
-+  if (assigneeType === 'me' && currentUserId) {
++  if (assigneeType === 'me' && !currentUserId) {
++    // Never fall back to an unscoped range under the Mine tab.
++    throw new Error('Cannot load Mine cases without a signed-in user');
++  }
++  if (assigneeType === 'me') {
 +    conditions.push({
 +      attribute_key: 'assignee_id',
 +      filter_operator: 'equal_to',
@@ -107,7 +113,7 @@ index 88be440..ddc2d91 100644
  function blankToNull(value) {
    if (value === undefined || value === null) return null;
    if (typeof value === 'string' && value.trim() === '') return null;
-@@ -230,7 +307,24 @@ const COUNT_KEY = {
+@@ -230,7 +313,25 @@ const COUNT_KEY = {
    all: 'all_count',
  };
  
@@ -123,6 +129,7 @@ index 88be440..ddc2d91 100644
 +  dateFrom,
 +  dateTo,
 +  currentUserId,
++  isStale,
 +} = {}) {
 +  const queryData = buildCreatedAtFilter({
 +    dateFrom,
@@ -133,7 +140,7 @@ index 88be440..ddc2d91 100644
    const rows = [];
    let page = 1;
    let keepGoing = true;
-@@ -242,23 +336,36 @@ export async function fetchAllCases({ sortBy, assigneeType } = {}) {
+@@ -242,23 +343,38 @@ export async function fetchAllCases({ sortBy, assigneeType } = {}) {
        break;
      }
      // eslint-disable-next-line no-await-in-loop
@@ -153,6 +160,8 @@ index 88be440..ddc2d91 100644
 +          ...(assigneeType ? { assigneeType } : {}),
 +        });
 +    // /conversations nests meta + payload under `data`; /filter does not.
++    // A newer request replaced this one: stop paging, the caller drops it.
++    if (isStale && isStale()) break;
 +    const body =
 +      (response &&
 +        response.data &&
@@ -261,7 +270,7 @@ index 23940af..42cd270 100644
        </template>
        <div>
 diff --git a/app/javascript/dashboard/views/ProtonCasesPage.vue b/app/javascript/dashboard/views/ProtonCasesPage.vue
-index 4a52453..d72e9dc 100644
+index 4a52453..9ebacb6 100644
 --- a/app/javascript/dashboard/views/ProtonCasesPage.vue
 +++ b/app/javascript/dashboard/views/ProtonCasesPage.vue
 @@ -53,6 +53,11 @@ export default {
@@ -276,7 +285,7 @@ index 4a52453..d72e9dc 100644
      };
    },
    async mounted() {
-@@ -69,16 +74,40 @@ export default {
+@@ -69,28 +74,55 @@ export default {
        const ok = await this.resort();
        if (!ok) this.assigneeType = previous;
      },
@@ -293,8 +302,9 @@ index 4a52453..d72e9dc 100644
 +        this.dateTo = previous.dateTo;
 +      }
 +    },
-+    fetchParams() {
++    fetchParams(requestId) {
 +      return {
++        isStale: requestId ? () => requestId !== this.requestId : undefined,
 +        sortBy: this.sortBy,
 +        assigneeType: this.assigneeType,
 +        dateFrom: this.dateFrom,
@@ -316,12 +326,18 @@ index 4a52453..d72e9dc 100644
 -            sortBy: this.sortBy,
 -            assigneeType: this.assigneeType,
 -          });
-+          await fetchAllCases(this.fetchParams());
++          await fetchAllCases(this.fetchParams(mine));
 +        if (mine !== this.requestId) return true;
          this.cases = rows;
          this.truncated = truncated;
          this.fetchedCount = fetchedCount;
-@@ -90,7 +119,7 @@ export default {
+         this.totalCount = totalCount;
+         return true;
+       } catch (err) {
++        // A superseded request that fails must not toast or revert anything.
++        if (mine !== this.requestId) return true;
+         useAlert(
+           'Failed to update the cases list: ' + (err.message || String(err))
          );
          return false;
        } finally {
@@ -330,7 +346,7 @@ index 4a52453..d72e9dc 100644
        }
      },
      async load() {
-@@ -98,10 +127,7 @@ export default {
+@@ -98,10 +130,7 @@ export default {
        this.errored = false;
        try {
          const { rows, truncated, fetchedCount, totalCount } =
@@ -342,7 +358,7 @@ index 4a52453..d72e9dc 100644
          this.cases = rows;
          this.truncated = truncated;
          this.fetchedCount = fetchedCount;
-@@ -185,7 +211,7 @@ export default {
+@@ -185,7 +214,7 @@ export default {
            Sorting…
          </span>
        </div>

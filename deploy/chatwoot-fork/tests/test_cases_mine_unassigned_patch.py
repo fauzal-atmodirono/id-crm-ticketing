@@ -76,7 +76,7 @@ def test_page_defaults_agents_to_mine_and_refetches_on_change(tmp_path):
     assert "this.$store.getters.getCurrentRole === 'administrator' ? 'all' : 'me'," in page
     assert ':aria-pressed="assigneeType === option.value"' in page
     assert '@click="chooseAssignee(option.value)"' in page
-    assert page.count("await fetchAllCases(this.fetchParams());") == 2  # load() and resort()
+    assert page.count("await fetchAllCases(this.fetchParams(") == 2  # load() and resort()
     assert "assigneeType: this.assigneeType," in page  # now built once by fetchParams() (0130)
     choose = page.split("async chooseAssignee(value) {", 1)[1].split("},", 1)[0]
     assert "await this.resort();" in choose

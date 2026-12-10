@@ -98,6 +98,12 @@ x-chatwoot-env: &chatwoot-env
   # incoming email. The SPA feature `email_thread_cleanup` follows this flag
   # via 0058's unified mechanism, so this one line is the whole switch.
   EMAIL_THREAD_CLEANUP_ENABLED: ${EMAIL_THREAD_CLEANUP_ENABLED:-false}
+  # Case number in the customer's email (fork patch 0123). Read when the mail
+  # is built, which happens in sidekiq: it shares this anchor with rails.
+  # FOOTER: "Your case number is #n. Reply to this email to continue." at the
+  # end of an Email-channel reply. SUBJECT: appends " [Case #n]" to the subject.
+  CUSTOMER_EMAIL_CASE_FOOTER_ENABLED: ${CUSTOMER_EMAIL_CASE_FOOTER_ENABLED:-false}
+  CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED: ${CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED:-false}
   # MFA / two-factor login (FIX-25, RFP 2026_028 7.3). Upstream Chatwoot turns the
   # profile-page "Two-factor authentication" card on ONLY when all three
   # ActiveRecord encryption keys are present (Chatwoot.mfa_enabled?). Empty =

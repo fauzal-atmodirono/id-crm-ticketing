@@ -1,0 +1,68 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] customer emails: the case number in the footer and, optionally, the subject (patch 0123)
+
+Two default-off Rails flags, both read from ENV when the mail is built (sidekiq
+shares x-chatwoot-env with rails):
+
+- CUSTOMER_EMAIL_CASE_FOOTER_ENABLED: email_reply.html.erb ends with "Your case
+  number is #<display_id>. Reply to this email to continue." email_reply is the
+  mail an Email-channel inbox sends for an agent's reply, so the footer reaches
+  exactly those.
+- CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED: conversation_reply_mailer.rb's subject
+  gains " [Case #<display_id>]" on Email-channel inboxes, unless it already
+  carries "[Case #n]" or upstream's own "[#n]". Turn it on only after a Gmail
+  and an Outlook check that the customer's thread stays one thread.
+
+Upstream's mail_subject keeps its body under the new name upstream_mail_subject
+(the one changed line); the new mail_subject returns it untouched unless the
+flag is on, an Email inbox is in play and the tag is not already there. Flags
+off = byte-identical mail (the footer is three tag-only lines, which Erubi
+trims, so nothing at all is emitted with the flag off). The footer is static
+text plus the integer display_id: no html_safe, no user content.
+---
+diff --git a/app/mailers/conversation_reply_mailer.rb b/app/mailers/conversation_reply_mailer.rb
+index 20e194f..0cbc822 100644
+--- a/app/mailers/conversation_reply_mailer.rb
++++ b/app/mailers/conversation_reply_mailer.rb
+@@ -112,7 +112,22 @@ class ConversationReplyMailer < ApplicationMailer
+     should_use_conversation_email_address? ? parse_email(@account.support_email) : parse_email(inbox_from_email_address)
+   end
+ 
++  # Fork patch 0123: the customer-facing subject, optionally tagged with the
++  # case number. Off (the default) it is exactly upstream's subject. The tag
++  # is added to Email-channel inboxes only and never twice: the subject may
++  # already carry "[Case #n]" or upstream's own "[#n]" prefix, and a subject
++  # that changed on a later reply would split the customer's thread.
+   def mail_subject
++    subject = upstream_mail_subject
++    return subject unless ENV.fetch('CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED', 'false') == 'true' && @inbox.email?
++
++    case_id = @conversation.display_id
++    return subject if subject.include?("[Case ##{case_id}]") || subject.include?("[##{case_id}]")
++
++    "#{subject} [Case ##{case_id}]"
++  end
++
++  def upstream_mail_subject
+     subject = @conversation.additional_attributes['mail_subject']
+     return "[##{@conversation.display_id}] #{I18n.t('conversations.reply.email_subject')}" if subject.nil?
+ 
+diff --git a/app/views/mailers/conversation_reply_mailer/email_reply.html.erb b/app/views/mailers/conversation_reply_mailer/email_reply.html.erb
+index aae8d3c..62cd8b0 100644
+--- a/app/views/mailers/conversation_reply_mailer/email_reply.html.erb
++++ b/app/views/mailers/conversation_reply_mailer/email_reply.html.erb
+@@ -1,11 +1,14 @@
+ <% if @message.content_attributes.dig('email', 'html_content', 'reply').present? %>
+ <%= @message.content_attributes.dig('email', 'html_content', 'reply').html_safe %>
+ <% elsif @message.content %>
+ <%= @message.outgoing_content.html_safe %>
+ <% end %>
+ <% if @large_attachments.present? %>
+ <p>Attachments:</p>
+ <% @large_attachments.each do |attachment| %>
+ <p><a href="<%= attachment.file_url %>" target="_blank"><%= attachment.file.filename.to_s %></a></p>
+ <% end %>
+ <% end %>
++<% if ENV.fetch('CUSTOMER_EMAIL_CASE_FOOTER_ENABLED', 'false') == 'true' %>
++<p>Your case number is #<%= @conversation.display_id %>. Reply to this email to continue.</p>
++<% end %>

@@ -118,6 +118,11 @@ COPY --from=builder /app/app/views/platform/api/v1/models/_user.json.jbuilder /a
 # file is left out of this stage.
 COPY --from=builder /app/app/services/filter_service.rb /app/app/services/filter_service.rb
 
+# Patch 0123 (case number in customer emails) edits the reply mailer and its
+# email_reply view; the mail is built in sidekiq, which runs this same image.
+COPY --from=builder /app/app/mailers/conversation_reply_mailer.rb /app/app/mailers/conversation_reply_mailer.rb
+COPY --from=builder /app/app/views/mailers/conversation_reply_mailer/email_reply.html.erb /app/app/views/mailers/conversation_reply_mailer/email_reply.html.erb
+
 # Overwrite the baked-in upstream .git_sha so the in-app "Build <sha>" display
 # (and GET /api) reflects OUR commit, not upstream's frozen v4.15.1 release
 # commit — see the PROTON_BUILD_SHA comment near the top of this file.

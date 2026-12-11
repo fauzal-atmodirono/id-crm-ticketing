@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -13,6 +13,11 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from chatbot.features.metrics.anomaly import flag_anomalies
 from chatbot.features.metrics.export import render_pdf, render_xlsx
 from chatbot.features.metrics.freshness import record_sync_completed
+from chatbot.features.metrics.monthly_report import (
+    fetch_monthly_report,
+    last_full_month,
+    render_monthly_xlsx,
+)
 from chatbot.features.metrics.sync import ensure_views, run_sync
 from chatbot.features.metrics.weekly_report import (
     fetch_weekly_report,
@@ -24,6 +29,7 @@ from chatbot.features.metrics.weekly_report import (
 
 if TYPE_CHECKING:
     from chatbot.features.metrics.email_port import EmailReportPort
+    from chatbot.features.metrics.period import PeriodRange
     from chatbot.features.metrics.query_port import MetricsQueryPort
     from chatbot.platform.config import Settings
 
@@ -231,4 +237,88 @@ def start_weekly_report_scheduler(
         day=settings.weekly_report_email_day,
         hour=settings.weekly_report_email_hour,
     )
+    return sched
+
+
+_MONTHLY_TZ = "Asia/Kuala_Lumpur"  # the 1st at 08:00 here, whatever REPORTING_TIMEZONE is
+
+
+def run_monthly_report_job(
+    settings: Settings,
+    query_port: MetricsQueryPort,
+    email_port: EmailReportPort,
+    scorecard: Callable[[PeriodRange], Awaitable[list[dict[str, Any]]]],
+    *,
+    today: date | None = None,
+) -> None:
+    """Email the previous calendar month's bundle (XLSX). Never raises.
+
+    Sends only when `monthly_report_email_enabled` AND recipients are set; with
+    either missing nothing is queried and nothing is sent. `scorecard(period)`
+    returns the C1 rows (month + YTD); a failing scorecard degrades to no rows
+    in the sheet rather than losing the whole report.
+    """
+    try:
+        recipients = settings.monthly_report_recipient_list()
+        if not settings.monthly_report_email_enabled or not recipients:
+            _log.info("monthly_report_skipped", enabled=settings.monthly_report_email_enabled)
+            return
+        period = last_full_month(today or local_today(_MONTHLY_TZ))
+
+        async def _build() -> Any:
+            try:
+                rows = await scorecard(period)
+            except Exception as exc:
+                _log.warning("monthly_report_scorecard_failed", error=str(exc))
+                rows = []
+            return await fetch_monthly_report(query_port, period, rows)
+
+        report = asyncio.run(_build())
+        name = f"monthly-report-{period.start:%Y-%m}.xlsx"
+        data = render_monthly_xlsx(report, tz_name=settings.reporting_timezone)
+        body = "Attached: the monthly report (scorecard with month and year-to-date, then the report sections)."
+        attachments = [(name, data, _XLSX_MIME)]
+        if len(data) > _MAX_ATTACHMENT_BYTES:
+            attachments = []
+            body += (
+                f"\n\nNot attached: {name} is over the 20 MB limit. "
+                "Download it from the Monthly Report page."
+            )
+        email_port.send_report(
+            recipients,
+            f"Monthly Report {period.start.isoformat()} to {period.end.isoformat()}",
+            body,
+            attachments,
+        )
+    except Exception as e:  # a scheduled report must never crash the app
+        _log.error("monthly_report_job_failed", error=str(e))
+
+
+def start_monthly_report_scheduler(
+    settings: Settings,
+    query_port: MetricsQueryPort,
+    email_port: EmailReportPort,
+    scorecard: Callable[[PeriodRange], Awaitable[list[dict[str, Any]]]],
+    *,
+    scheduler: Any | None = None,
+) -> Any | None:
+    """Start the monthly cron (1st, 08:00 Asia/Kuala_Lumpur) when enabled; else None."""
+    if not settings.monthly_report_email_enabled:
+        return None
+    try:
+        sched = scheduler or BackgroundScheduler(timezone=_MONTHLY_TZ)
+        sched.add_job(
+            lambda: run_monthly_report_job(settings, query_port, email_port, scorecard),
+            trigger="cron",
+            day=1,
+            hour=8,
+            minute=0,
+            id="monthly_report_email",
+            replace_existing=True,
+        )
+        sched.start()
+    except Exception as e:  # a bad schedule must never crash-loop the backend
+        _log.warning("monthly_report_scheduler_not_started", error=str(e))
+        return None
+    _log.info("monthly_report_scheduler_started")
     return sched

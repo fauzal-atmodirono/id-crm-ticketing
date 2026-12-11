@@ -27,6 +27,11 @@ from chatbot.features.authz.data_scope import (
     build_unscoped_only_dependency,
 )
 from chatbot.features.metrics.export import render_csv, render_pdf, render_xlsx
+from chatbot.features.metrics.monthly_report import (
+    fetch_monthly_report,
+    month_period,
+    render_monthly_xlsx,
+)
 from chatbot.features.metrics.period import PeriodRange
 from chatbot.features.metrics.weekly_report import (
     fetch_weekly_report,
@@ -45,7 +50,11 @@ _MAX_WINDOW_DAYS = 31
 _XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
-def build_metrics_export_router(port: MetricsQueryPort, settings: Settings) -> APIRouter:
+def build_metrics_export_router(  # noqa: PLR0915
+    port: MetricsQueryPort,
+    settings: Settings,
+    scorecard: Callable[[PeriodRange], Awaitable[list[dict[str, Any]]]] | None = None,
+) -> APIRouter:
     # Wave 2 Task 28: every route declares a data-scope stance, the same one
     # as its JSON twin in insights_router.py. `unscoped_only`: no scope
     # dimension on every block, so a data-scoped caller is refused
@@ -128,6 +137,36 @@ def build_metrics_export_router(port: MetricsQueryPort, settings: Settings) -> A
             ),
             media_type=_XLSX,
             headers={"Content-Disposition": f"attachment; filename={stem}.xlsx"},
+        )
+
+    @router.get("/metrics/monthly-report/export", dependencies=unscoped_only)
+    async def export_monthly(
+        month: str,
+        format: str = "xlsx",
+        x_api_key: str | None = Header(default=None),
+    ) -> Response:
+        """The Monthly Report bundle (Appendix C1) for calendar month YYYY-MM."""
+        _require_key(x_api_key)
+        if format != "xlsx":
+            raise HTTPException(status_code=400, detail="format must be xlsx")
+        try:
+            year, mon = (int(x) for x in month.split("-"))
+            period = month_period(year, mon)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="month must be YYYY-MM") from None
+        try:
+            rows = await scorecard(period) if scorecard else []
+        except Exception:
+            rows = []  # the scorecard sheet degrades; the sections still export
+        report = await fetch_monthly_report(port, period, rows)
+        return Response(
+            content=render_monthly_xlsx(
+                report, tz_name=getattr(settings, "reporting_timezone", "UTC")
+            ),
+            media_type=_XLSX,
+            headers={
+                "Content-Disposition": f"attachment; filename=monthly-report-{period.start:%Y-%m}.xlsx"
+            },
         )
 
     def _csv_route(

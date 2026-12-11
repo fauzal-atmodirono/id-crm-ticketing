@@ -55,66 +55,67 @@ def test_the_endpoint_is_key_gated():
     assert _client().get("/metrics/control-items").status_code == 401
 
 
-def test_the_response_always_contains_exactly_fourteen_rows():
+def test_the_response_always_contains_exactly_fifteen_rows():
     res = _client().get("/metrics/control-items", headers=HEADERS)
     assert res.status_code == 200
-    assert len(res.json()["items"]) == 14
+    assert len(res.json()["items"]) == 15
 
 
-def test_the_five_unsupported_rows_report_no_data():
+def test_the_seven_unsupported_rows_report_no_data():
     rows = _rows(_client().get("/metrics/control-items", headers=HEADERS))
-    for number in (10, 11, 12, 13, 14):
+    for number in (2, 3, 7, 9, 12, 14, 15):
         assert rows[number]["status"] in ("no_data", "no_target")
         assert rows[number]["measurable"] is False
 
 
-def test_abandon_rate_reports_no_data_and_not_zero_percent():
-    """The false claim this package must never make."""
+def test_an_unmeasured_row_reports_no_data_and_not_zero():
+    """The false claim this package must never make (was the abandon row; that
+    row is now measured, so the guard uses WhatsApp response, row 7)."""
     rows = _rows(_client().get("/metrics/control-items", headers=HEADERS))
-    abandon = rows[10]
+    whatsapp = rows[7]
 
-    assert abandon["actual"] is None
-    assert abandon["actual"] != 0
-    assert abandon["status"] != "missed"
-    assert "not a zero-abandon result" in abandon["blocking_reason"]
+    assert whatsapp["actual"] is None
+    assert whatsapp["actual"] != 0
+    assert whatsapp["status"] != "missed"
+    assert "Task 32" in whatsapp["blocking_reason"]
 
 
 def test_each_no_data_row_carries_a_human_readable_blocking_reason():
     rows = _rows(_client().get("/metrics/control-items", headers=HEADERS))
-    for number in (10, 11, 12, 13, 14):
+    for number in (2, 3, 7, 9, 12, 14, 15):
         assert rows[number]["blocking_reason"]
 
 
 def test_a_supported_row_populates_from_the_actuals_provider():
-    targets = {"first_response": Target("first_response", "lte", 120, "minutes")}
+    targets = {"aht": Target("aht", "lte", 300, "seconds")}
     rows = _rows(
-        _client(targets=targets, actuals={3: 90.0}).get(
+        _client(targets=targets, actuals={6: 250.0}).get(
             "/metrics/control-items", headers=HEADERS
         )
     )
-    assert rows[3]["actual"] == 90.0
-    assert rows[3]["status"] == "met"
+    assert rows[6]["actual"] == 250.0
+    assert rows[6]["status"] == "met"
 
 
 def test_a_row_whose_target_is_unset_reports_no_target_not_missed():
-    rows = _rows(_client(actuals={3: 90.0}).get("/metrics/control-items", headers=HEADERS))
-    assert rows[3]["status"] == "no_target"
+    rows = _rows(_client(actuals={1: 90.0}).get("/metrics/control-items", headers=HEADERS))
+    assert rows[1]["status"] == "no_target"
 
 
 def test_a_measured_zero_is_not_reported_as_no_data():
     """0 is a measurement. Only None is an absence."""
-    targets = {"reopen_rate": Target("reopen_rate", "lte", 5, "percent")}
+    targets = {"abandon_rate_wh": Target("abandon_rate_wh", "lte", 5, "percent")}
     rows = _rows(
-        _client(targets=targets, actuals={5: 0.0}).get(
+        _client(targets=targets, actuals={11: 0.0}).get(
             "/metrics/control-items", headers=HEADERS
         )
     )
-    assert rows[5]["actual"] == 0.0
-    assert rows[5]["status"] == "met"
+    assert rows[11]["actual"] == 0.0
+    assert rows[11]["status"] == "met"
 
 
 def test_an_actuals_failure_degrades_every_row_to_no_data_never_to_missed():
-    targets = {"first_response": Target("first_response", "lte", 120, "minutes")}
+    targets = {"aht": Target("aht", "lte", 300, "seconds")}
     rows = _rows(
         _client(targets=targets, actuals=RuntimeError("bigquery down")).get(
             "/metrics/control-items", headers=HEADERS

@@ -36,7 +36,7 @@ _COLLECTION = "report_targets"
 # silently stored: a target in an unknown unit is a number the slide will
 # print with the wrong label, which is worse than a rejected edit.
 SUPPORTED_UNITS = frozenset(
-    {"minutes", "working_minutes", "hours", "working_hours", "days", "working_days",
+    {"seconds", "minutes", "working_minutes", "hours", "working_hours", "days", "working_days",
      "percent", "count", "score"}
 )
 
@@ -71,6 +71,23 @@ class Target:
                 f"Supported: {', '.join(sorted(SUPPORTED_UNITS))}."
             )
         return self
+
+
+# Proton's RFP thresholds for the Monthly Report scorecard rows that have a
+# stated target (Appendix C1: AQT < 20 s, AHT < 5 min, abandon in working
+# hours < 5 %, RSA AHT < 10 min). `resolve()` falls back to these ONLY when the
+# store has no document for the key, so an operator edit always wins and no
+# Firestore write is needed at boot. Rows the RFP gives no target for have
+# no entry here and report the actual only.
+RFP_DEFAULT_TARGETS: dict[str, Target] = {
+    t.key: t
+    for t in (
+        Target("aqt_wh", "lte", 20, "seconds"),
+        Target("aht", "lte", 300, "seconds"),
+        Target("abandon_rate_wh", "lte", 5, "percent"),
+        Target("rsa_aht", "lte", 600, "seconds"),
+    )
+}
 
 
 def _doc_id(key: str, scope: str) -> str:
@@ -110,7 +127,8 @@ class TargetsStore:
             scoped = await self.get(key, scope)
             if scoped is not None:
                 return scoped
-        return await self.get(key, "")
+        stored = await self.get(key, "")
+        return stored if stored is not None else RFP_DEFAULT_TARGETS.get(key)
 
     async def set(self, target: Target) -> None:
         target.validate()

@@ -81,7 +81,11 @@ from chatbot.features.chat.sla import start_sla_scheduler
 from chatbot.features.health_enrichment import build_health_router
 from chatbot.features.metrics.anomaly_router import build_metrics_anomaly_router
 from chatbot.features.metrics.dashboard_router import build_metrics_query_router
-from chatbot.features.metrics.email_port import build_email_report_port, build_weekly_email_port
+from chatbot.features.metrics.email_port import (
+    build_email_report_port,
+    build_monthly_email_port,
+    build_weekly_email_port,
+)
 from chatbot.features.metrics.email_sender import SmtpEmailSender
 from chatbot.features.metrics.export_router import build_metrics_export_router
 from chatbot.features.metrics.faq_feedback_adapter import build_faq_feedback_port
@@ -93,6 +97,7 @@ from chatbot.features.metrics.query_adapter import build_metrics_query_port
 from chatbot.features.metrics.scheduler import (
     start_metrics_scheduler,
     start_report_scheduler,
+    start_monthly_report_scheduler,
     start_weekly_report_scheduler,
 )
 from chatbot.features.routing.acw import build_acw_controller, start_acw_sweeper
@@ -430,7 +435,22 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
     # It reads the same BigQuery views the reporting endpoints do, so an unstamped
     # figure here is the one most likely to be quoted as live in a meeting.
     app.include_router(build_metrics_query_router(query_port, settings))
-    app.include_router(build_metrics_export_router(query_port, settings))
+    # Task 25 (Appendix C1): the scorecard's actuals provider reads the call
+    # queue (daily_stats) plus the BigQuery views; one scorecard function feeds
+    # the control-items page, the monthly export and the monthly cron.
+    from chatbot.features.metrics.control_items_actuals import build_actuals_provider
+    from chatbot.features.metrics.scorecard import build_scorecard
+    from chatbot.features.metrics.targets_store import build_targets_store
+
+    targets_store = build_targets_store(settings)
+    actuals_provider = build_actuals_provider(
+        query_port, lambda: _call_queue_store_for(app, settings)
+    )
+
+    async def monthly_scorecard(period):
+        return await build_scorecard(period, "", targets_store, actuals_provider)
+
+    app.include_router(build_metrics_export_router(query_port, settings, monthly_scorecard))
     app.include_router(build_metrics_anomaly_router(query_port, settings))
     app.include_router(
         build_metrics_insights_router(
@@ -441,14 +461,11 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
         )
     )
 
-    # P5: the fourteen-row control-item slide. The actuals provider is
-    # deliberately not wired yet -- every row then reports `no_data` with its
-    # reason, which is the honest state until the per-row queries land, and is
-    # never rendered as a missed target.
+    # C1 scorecard (15 rows, month + YTD). Rows with no source report `no_data`
+    # with the task that will supply them, never zero.
     from chatbot.features.metrics.control_items_router import build_control_items_router
-    from chatbot.features.metrics.targets_store import build_targets_store
 
-    app.include_router(build_control_items_router(build_targets_store(settings), settings))
+    app.include_router(build_control_items_router(targets_store, settings, actuals_provider))
 
     report_scheduler = start_report_scheduler(
         settings, query_port, build_email_report_port(settings)
@@ -467,6 +484,15 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
         @app.on_event("shutdown")
         def _stop_weekly_scheduler() -> None:
             weekly_scheduler.shutdown(wait=False)
+
+    monthly_scheduler = start_monthly_report_scheduler(
+        settings, query_port, build_monthly_email_port(settings), monthly_scorecard
+    )
+    if monthly_scheduler is not None:
+
+        @app.on_event("shutdown")
+        def _stop_monthly_scheduler() -> None:
+            monthly_scheduler.shutdown(wait=False)
 
     metrics_scheduler = start_metrics_scheduler(settings)
     if metrics_scheduler is not None:

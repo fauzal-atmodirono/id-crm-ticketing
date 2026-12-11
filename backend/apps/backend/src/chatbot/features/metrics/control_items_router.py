@@ -1,6 +1,6 @@
-"""GET /metrics/control-items — the fourteen-row slide, evaluated.
+"""GET /metrics/control-items — the fifteen-row C1 scorecard, month + YTD.
 
-Always fourteen rows. A row with no source reports `no_data` and its reason;
+Always fifteen rows. A row with no source reports `no_data` and its reason;
 it is never omitted and never rendered as zero. Omitting it would be its own
 kind of dishonesty -- the client counts the rows against the printed page.
 """
@@ -8,22 +8,17 @@ kind of dishonesty -- the client counts the rows against the printed page.
 from __future__ import annotations
 
 import hmac
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
-import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException
 
 from chatbot.features.authz.data_scope import build_unscoped_only_dependency
-from chatbot.features.metrics.attainment import evaluate
-from chatbot.features.metrics.control_items import CONTROL_ITEMS
 from chatbot.features.metrics.period_query import PeriodQuery, parse_period_or_400
+from chatbot.features.metrics.scorecard import build_scorecard
 
 if TYPE_CHECKING:
     from chatbot.features.metrics.targets_store import TargetsStore
     from chatbot.platform.config import Settings
-
-_log = structlog.get_logger(__name__)
 
 
 def build_control_items_router(
@@ -31,7 +26,7 @@ def build_control_items_router(
     settings: Settings,
     actuals_provider: Any | None = None,
 ) -> APIRouter:
-    """`actuals_provider(period) -> dict[str, float | None]` supplies measured
+    """`actuals_provider(period, scope) -> dict[str, float | None]` supplies measured
     values keyed by control-item number. Absent, or returning None for a key,
     means "not measured" -- which is a legitimate answer here, not an error."""
     # Wave 2 Task 28: no view behind this router carries a scope dimension
@@ -60,33 +55,7 @@ def build_control_items_router(
         _require_key(x_api_key)
         period = parse_period_or_400(period_query)
 
-        actuals: dict[int, float | None] = {}
-        if actuals_provider is not None:
-            try:
-                actuals = await actuals_provider(period, scope)
-            except Exception as exc:
-                # Every row degrades to no_data, which is the honest outcome
-                # of "we could not measure anything this run" -- and is still
-                # never reported as missed.
-                _log.warning("control_items_actuals_failed", error=str(exc))
-                actuals = {}
-
-        rows: list[dict[str, Any]] = []
-        for item in CONTROL_ITEMS:
-            target = (
-                await targets_store.resolve(item.target_key, scope)
-                if item.target_key
-                else None
-            )
-            actual = actuals.get(item.number) if item.measurable else None
-            attainment = evaluate(actual, target)
-            rows.append({
-                "number": item.number,
-                "label": item.label,
-                "measurable": item.measurable,
-                "blocking_reason": item.blocking_reason,
-                **asdict(attainment),
-            })
+        rows = await build_scorecard(period, scope, targets_store, actuals_provider)
 
         measured = sum(1 for r in rows if r["status"] in ("met", "missed"))
         return {

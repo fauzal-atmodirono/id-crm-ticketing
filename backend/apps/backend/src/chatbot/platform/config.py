@@ -418,6 +418,13 @@ class Settings(BaseSettings):
     # empty = smtp_from. Gmail requires it to match the authenticated mailbox.
     weekly_report_smtp_from: str = ""
 
+    # Task 25 (Appendix C1): monthly report (scorecard + sections, XLSX) emailed
+    # on the 1st at 08:00 Asia/Kuala_Lumpur for the previous calendar month.
+    # Default OFF and no recipients: nothing is sent until both are set.
+    monthly_report_email_enabled: bool = False
+    # Comma-separated.
+    monthly_report_recipients: str = ""
+
     # Bot-metrics anomaly detection thresholds
     # Z-score multiplier for channel-volume anomaly detection
     anomaly_zscore_k: float = 3.0
@@ -443,6 +450,9 @@ class Settings(BaseSettings):
         except ValueError:
             return 8
         return hour if 0 <= hour <= 23 else 8
+
+    def monthly_report_recipient_list(self) -> list[str]:
+        return [r.strip() for r in self.monthly_report_recipients.split(",") if r.strip()]
 
     def weekly_report_recipient_list(self) -> list[str]:
         return [r.strip() for r in self.weekly_report_email_recipients.split(",") if r.strip()]

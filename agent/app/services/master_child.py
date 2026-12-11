@@ -13,6 +13,10 @@ here, behind the account webhook:
     private note "Closed with master case #N.", optionally send the child's
     customer ONE short message (`master_child_notify_customer_enabled`), then
     resolve it.
+  - **`maybe_unlink_reopened_child`** (`conversation_status_changed` or
+    `conversation_updated` whose `changed_attributes` show the status going
+    from `resolved` back to `open` or `pending`): a child that reopens --
+    the customer wrote again -- is UNLINKED. See "Reopening" below.
   - **`is_child`**: the question lifecycle (no resolution survey on a child:
     the customer was served on the master) and `sync.maybe_escalate` (a
     child's `escalate` label emails nobody: escalations happen on the master)
@@ -21,21 +25,33 @@ here, behind the account webhook:
 **Order per child: note, message, resolve.** Each child's own
 `conversation_status_changed` then arrives here too, carrying its
 `master_case_id`, and is ignored -- a child is never a master (the backend
-refuses a two-level link), so the cascade cannot recurse.
+refuses a two-level link), so the cascade cannot recurse. Its status moved
+open -> resolved, which is not a reopen, so it does not unlink it either.
 
-**Idempotency.** The child's status is the guard: a child already resolved is
-skipped, so a redelivered or repeated resolve of the master does nothing for
-it. The customer message additionally takes a claim per (child, master) in
-`processed_deliveries`, so it is sent at most once per link even if the master
-is resolved, reopened and resolved again; a failed send releases the claim so
-a later resolve can retry it. Re-resolving a master whose child the customer
-reopened meanwhile does close that child again (with a fresh note): the link
-still says the master is where the issue is handled.
+**Idempotency.** Each child is closed at most once per link. Before its note
+the cascade takes a claim per (child, master) in `processed_deliveries` (the
+insert-or-skip `claim_delivery` the webhook dedupe uses), so neither a
+redelivered resolve nor two runs of one resolve at the same moment can post a
+second note or resolve it twice; the child's live status is also checked, and
+a child already resolved is skipped without a claim. A failed close releases
+its claim, so the master's next resolve retries it. The customer message has
+its own claim per (child, master), so it is sent at most once per link even
+when a close is retried.
 
-**Reopening (proposal decision 5, default).** A child customer who writes
-again after closure reopens the child the normal Chatwoot way; nothing here
-reacts to that, and the master is not reopened. The agent sees the banner
-"Handled under master case #N" on the reopened child and decides.
+**Reopening (proposal decision 5, as decided 11 Dec).** A child that goes from
+resolved back to open or pending -- its customer wrote again -- stops being a
+child: `master_case_id` is cleared, the child gets the private note "Reopened
+by the customer -- now handled as its own case (was under master case #N).",
+and the master gets "Child case #M was reopened by the customer and is now
+handled on its own." From then on it is a normal case everywhere (SLA,
+escalation ladder, Escalate, reports, survey): every engine reads the link
+live. The master is not reopened. The unlink also releases the child's two
+claims, so an agent who links it again starts a new link. Only a real
+resolved -> open/pending change counts: Chatwoot names the previous status in
+`changed_attributes`, and without it nothing is unlinked. An agent who reopens
+a child by hand reopens it just the same and it is unlinked the same way.
+Chatwoot sends two events for one reopen; a claim held for the length of the
+unlink makes the second a no-op (it then finds the link already gone).
 
 **Phone calls** get no customer message (nobody is in a chat window to read
 it), only the note and the resolve.
@@ -47,11 +63,16 @@ and the next child is still processed. Flag off (`master_child_cases_enabled`)
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.clients.deps import get_chatwoot_client
 from app.config import get_settings
+from app.db.models import AiAction
+from app.db.session import async_session_maker
 from app.services.dedupe import claim_delivery, release_claim
 from app.services.lifecycle import is_phone_call_conversation
 
@@ -67,6 +88,23 @@ _PAGE_SIZE = 25
 
 CLOSED_NOTE = "Closed with master case #{master}."
 CUSTOMER_MESSAGE = "Your request has been resolved under case #{master}."
+REOPENED_CHILD_NOTE = (
+    "Reopened by the customer — now handled as its own case (was under master case #{master})."
+)
+REOPENED_MASTER_NOTE = (
+    "Child case #{child} was reopened by the customer and is now handled on its own."
+)
+# What a reopen moves a conversation to: open, or pending on a bot inbox.
+_REOPENED = frozenset({"open", "pending"})
+_CLAIM_SOURCE = "master-child"
+
+
+def _close_claim(child_id: int, master_id: int) -> str:
+    return f"master-child-close:{child_id}:{master_id}"
+
+
+def _notify_claim(child_id: int, master_id: int) -> str:
+    return f"master-child-notify:{child_id}:{master_id}"
 
 
 def case_id(value: Any) -> int | None:
@@ -166,19 +204,31 @@ async def _close_child(chatwoot: Any, settings: Any, master_id: int, child: dict
         return  # unlinked (or relinked) in the meantime
     if str(current.get("status") or "") == RESOLVED:
         return
+    # One close per link: a second run of this resolve (redelivered, or
+    # running at the same moment and past the status check above) stops here.
+    claim = _close_claim(child_id, master_id)
+    if not await claim_delivery(claim, _CLAIM_SOURCE):
+        return
 
-    await chatwoot.create_message(child_id, CLOSED_NOTE.format(master=master_id), private=True)
-
-    if settings.master_child_notify_customer_enabled and not is_phone_call_conversation(current):
-        await _tell_customer_once(chatwoot, child_id, master_id)
-
-    await chatwoot.toggle_status(child_id, RESOLVED)
+    try:
+        await chatwoot.create_message(
+            child_id, CLOSED_NOTE.format(master=master_id), private=True
+        )
+        if settings.master_child_notify_customer_enabled and not is_phone_call_conversation(
+            current
+        ):
+            await _tell_customer_once(chatwoot, child_id, master_id)
+        await chatwoot.toggle_status(child_id, RESOLVED)
+    except Exception:
+        # Not closed: give the claim back so the master's next resolve retries.
+        await _release_quietly(claim)
+        raise
     logger.info("master_child: child %s closed with master %s", child_id, master_id)
 
 
 async def _tell_customer_once(chatwoot: Any, child_id: int, master_id: int) -> None:
-    claim = f"master-child-notify:{child_id}:{master_id}"
-    if not await claim_delivery(claim, "master-child"):
+    claim = _notify_claim(child_id, master_id)
+    if not await claim_delivery(claim, _CLAIM_SOURCE):
         return
     try:
         await chatwoot.create_message(
@@ -186,4 +236,115 @@ async def _tell_customer_once(chatwoot: Any, child_id: int, master_id: int) -> N
         )
     except Exception:
         logger.warning("master_child: customer message to %s failed, will retry", child_id)
+        await _release_quietly(claim)
+
+
+async def _release_quietly(claim: str) -> None:
+    try:
         await release_claim(claim)
+    except Exception:
+        logger.exception("master_child: could not release claim %s", claim)
+
+
+# --- a reopened child is unlinked ----------------------------------------------
+
+
+def _status_change(payload: dict) -> tuple[str | None, str | None]:
+    """(previous, current) status from Chatwoot's `changed_attributes`, a
+    list of single-key dicts; (None, None) when the event names no status
+    change (then nobody can tell a reopen from anything else)."""
+    for change in payload.get("changed_attributes") or []:
+        if not isinstance(change, dict):
+            continue
+        status = change.get("status")
+        if isinstance(status, dict):
+            previous = status.get("previous_value")
+            current = status.get("current_value")
+            return (
+                str(previous) if previous is not None else None,
+                str(current) if current is not None else None,
+            )
+    return None, None
+
+
+async def maybe_unlink_reopened_child(payload: dict) -> None:
+    """A child that goes from resolved back to open or pending is unlinked:
+    it is a normal case from then on. Never raises."""
+    settings = get_settings()
+    if not settings.master_child_cases_enabled:
+        return
+    previous, current = _status_change(payload)
+    status = str(payload.get("status") or current or "")
+    if previous != RESOLVED or status not in _REOPENED:
+        return  # not a reopen: the cascade's own resolve is open -> resolved
+    child_id = case_id(payload.get("id"))
+    master_id = master_of(payload)
+    if child_id is None or master_id is None:
+        return
+    # Held only while unlinking: Chatwoot sends a reopen as two events, and the
+    # second must not post the notes again. Once the link is gone, the live
+    # read below turns any later copy into a no-op, so nothing needs to stay.
+    lock = f"master-child-unlink:{child_id}:{master_id}"
+    try:
+        if not await claim_delivery(lock, _CLAIM_SOURCE):
+            return
+    except Exception:
+        logger.exception("master_child: could not claim the unlink of %s", child_id)
+        return
+    try:
+        await _unlink(get_chatwoot_client(), child_id, master_id)
+    except Exception:
+        logger.exception(
+            "master_child: unlinking reopened child %s from master %s failed",
+            child_id,
+            master_id,
+        )
+    finally:
+        await _release_quietly(lock)
+
+
+async def _unlink(chatwoot: Any, child_id: int, master_id: int) -> None:
+    live = await chatwoot.get_conversation(child_id)
+    if master_of(live) != master_id:
+        return  # already unlinked, or relinked elsewhere, in the meantime
+
+    await chatwoot.set_custom_attributes(child_id, {MASTER_ATTR: None})
+    # set_custom_attributes logs and skips on a failed read instead of
+    # raising, so the notes wait until the link is seen gone.
+    if master_of(await chatwoot.get_conversation(child_id)) is not None:
+        logger.warning("master_child: link on reopened child %s was not cleared", child_id)
+        return
+    logger.info("master_child: reopened child %s unlinked from master %s", child_id, master_id)
+
+    # A new link, if an agent makes one, closes and tells the customer afresh.
+    await _release_quietly(_close_claim(child_id, master_id))
+    await _release_quietly(_notify_claim(child_id, master_id))
+    await _record_unlink(child_id, master_id)
+
+    for conv_id, text in (
+        (child_id, REOPENED_CHILD_NOTE.format(master=master_id)),
+        (master_id, REOPENED_MASTER_NOTE.format(child=child_id)),
+    ):
+        try:
+            await chatwoot.create_message(conv_id, text, private=True)
+        except Exception:
+            logger.warning("master_child: unlink note on %s failed", conv_id)
+
+
+async def _record_unlink(child_id: int, master_id: int) -> None:
+    """Audit row in ai_actions (the agent's audit table, as lifecycle's survey
+    rows): the backend records the CRM's own link/unlink clicks, this is the
+    one unlink no agent clicked. Fail-open."""
+    try:
+        async with async_session_maker() as session:
+            session.add(
+                AiAction(
+                    conversation_ref=f"chatwoot:{child_id}",
+                    decision="master_child_unlink",
+                    model="master-child",
+                    output=json.dumps({"master_case_id": master_id, "reason": "reopened"}),
+                )
+            )
+            await session.commit()
+    except SQLAlchemyError:
+        logger.exception("master_child: could not record the unlink of %s", child_id)

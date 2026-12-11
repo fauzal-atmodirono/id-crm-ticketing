@@ -252,7 +252,8 @@ class Settings(BaseSettings):
     # master case is resolved, each of its open children (custom attribute
     # `master_case_id` = the master) is resolved too, with a private note
     # "Closed with master case #N"; a child gets no resolution survey and its
-    # `escalate` label emails nobody (the master is escalated instead). One
+    # `escalate` label emails nobody (the master is escalated instead). A
+    # child its customer reopens is unlinked and becomes a normal case. One
     # env line serves the backend and the agent. Default off.
     master_child_cases_enabled: bool = False
     # The proposal's option (b): when the master closes, each child's

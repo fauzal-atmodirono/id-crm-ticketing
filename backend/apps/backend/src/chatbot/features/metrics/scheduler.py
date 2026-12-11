@@ -11,6 +11,10 @@ import structlog
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from chatbot.features.metrics.anomaly import flag_anomalies
+from chatbot.features.metrics.anomaly_thresholds_store import (
+    GRAIN_DAILY,
+    build_anomaly_thresholds_store,
+)
 from chatbot.features.metrics.export import render_pdf, render_xlsx
 from chatbot.features.metrics.freshness import record_sync_completed
 from chatbot.features.metrics.monthly_report import (
@@ -93,6 +97,18 @@ def run_sync_job(
         return {}
 
 
+def _daily_email_thresholds(settings: Settings) -> tuple[float, int]:
+    """The daily anomaly email's (k, floor) -- the SAME values the dashboard's
+    `/metrics/anomalies` uses (Task 35 fix round 1), so the page and the email
+    cannot disagree. Flag off: env, and the store is never built or read. Flag
+    on: the admin-edited daily thresholds, falling back to env exactly as the
+    store does (unset, invalid, or a Firestore outage all resolve to env)."""
+    if not settings.anomaly_thresholds_admin_enabled:
+        return settings.anomaly_zscore_k, settings.anomaly_min_baseline
+    resolved = asyncio.run(build_anomaly_thresholds_store(settings).resolve(GRAIN_DAILY))
+    return resolved.zscore_k, resolved.min_baseline
+
+
 def run_report_job(
     settings: Settings,
     query_port: MetricsQueryPort,
@@ -113,7 +129,8 @@ def run_report_job(
                 ],
             )
         rows = asyncio.run(query_port.fetch_anomalies())
-        flagged = flag_anomalies(rows, settings.anomaly_zscore_k, settings.anomaly_min_baseline)
+        zscore_k, min_baseline = _daily_email_thresholds(settings)
+        flagged = flag_anomalies(rows, zscore_k, min_baseline)
         if flagged and recipients:
             lines = "\n".join(
                 f"- {a.channel}: {a.current_volume} (baseline {a.baseline_mean:.0f}, z={a.z_score:.1f})"

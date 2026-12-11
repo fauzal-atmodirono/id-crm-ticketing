@@ -20,6 +20,9 @@ baseline and z-score -- so an edit needs no view rebuild. The hourly view still
 prints the ENV tunables on its rows, but those columns never reach this
 response: every `hours[]` row carries the floor actually applied, which is the
 echoed one. Flag off: the store is never read and neither response gains a key.
+The daily anomaly EMAIL (`scheduler.run_report_job`) resolves the daily grain
+the same way, so with the flag on the page and the email apply the same pair;
+with it off both use env.
 
 Task 35 B (hourly only, behind the same `anomaly_hourly_enabled` gate, no flag
 of its own): the response also says `reporting_timezone`, `reference_hour` (ISO,

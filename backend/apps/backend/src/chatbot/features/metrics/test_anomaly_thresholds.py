@@ -51,8 +51,10 @@ from chatbot.features.metrics.anomaly_thresholds_store import (
     Thresholds,
     validate_thresholds,
 )
+from chatbot.features.metrics.email_port import MockEmailReport
 from chatbot.features.metrics.freshness import reset_sync_clock
 from chatbot.features.metrics.query_port import MockMetricsQuery
+from chatbot.features.metrics.scheduler import run_report_job
 from chatbot.platform.config import Settings
 
 ADMIN_KEY = "adm"
@@ -391,6 +393,42 @@ def test_put_refuses_non_finite_k_with_422_not_a_500(fs: _FakeFirestore, literal
     assert fs.docs() == {}
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"daily": {"zscore_k": 3, "min_baseline": NaN}}',
+        '{"daily": {"zscore_k": 3, "min_baseline": 1e400}}',
+        '{"daily": {"zscore_k": 3, "min_baseline": Infinity}}',
+        '{"daily": {"zscore_k": 1e400, "min_baseline": 5}}',
+        '{"daily": {"zscore_k": 3, "min_baseline": 5, "x": Infinity}}',
+        '{"daily": NaN}',
+        '{"daily": Infinity}',
+        '{"daily": [NaN]}',
+        '{"weekly": NaN}',
+        '{"hourly": {"zscore_k": 3, "min_baseline": 5}, "weekly": -Infinity}',
+        "NaN",
+        "[NaN]",
+        '"text"',
+        "not json",
+    ],
+)
+def test_put_refuses_unencodable_or_malformed_input_with_422_not_a_500(
+    fs: _FakeFirestore, raw: str
+) -> None:
+    """Fix round 1: FastAPI's default 422 handler echoes the offending input,
+    and JSON cannot encode NaN/Infinity (1e400 parses to inf), so ANY such value
+    anywhere in the body -- not only in `zscore_k` -- used to become a 500."""
+    client = TestClient(_admin().app, raise_server_exceptions=False)
+    res = client.put(
+        "/admin/anomaly-thresholds",
+        content=raw,
+        headers={**_H, "content-type": "application/json"},
+    )
+    assert res.status_code == 422, res.text
+    assert isinstance(res.json()["detail"], str)
+    assert fs.docs() == {}
+
+
 def test_put_refuses_an_unknown_grain() -> None:
     res = _admin().put(
         "/admin/anomaly-thresholds",
@@ -569,4 +607,53 @@ def test_flag_off_the_hourly_endpoint_uses_env_and_adds_no_thresholds_key(
     assert "thresholds_source" not in body
     assert (body["zscore_k"], body["min_baseline"]) == (3.5, 5)
     assert [a["channel"] for a in body["anomalies"]] == ["whatsapp"]
+    assert fs.reads == 0
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1: the daily anomaly EMAIL uses the same thresholds as the page
+# ---------------------------------------------------------------------------
+
+_ALERT_SUBJECT = "Channel anomaly detected"
+
+
+def _alerts(email: MockEmailReport) -> list[dict[str, Any]]:
+    return [m for m in email.sent if _ALERT_SUBJECT in m["subject"]]
+
+
+def test_a_stored_daily_floor_suppresses_the_anomaly_email(fs: _FakeFirestore) -> None:
+    """With the flag on, the email and the page cannot disagree: whatsapp's
+    baseline (90) is under the stored floor (100), so neither flags it."""
+    fs.docs()[GRAIN_DAILY] = {"zscore_k": 3.0, "min_baseline": 100}
+    email = MockEmailReport()
+    run_report_job(_settings(report_recipients="mgmt@x.com"), MockMetricsQuery(), email)
+    assert _alerts(email) == []
+    # the report itself still went out
+    assert any(len(m["attachments"]) == 2 for m in email.sent)
+
+
+def test_with_no_stored_value_the_email_falls_back_to_env(fs: _FakeFirestore) -> None:
+    email = MockEmailReport()
+    run_report_job(_settings(report_recipients="mgmt@x.com"), MockMetricsQuery(), email)
+    [alert] = _alerts(email)
+    assert "whatsapp" in alert["body"]
+    assert fs.reads == 1  # flag on: the store WAS consulted, and was empty
+
+
+def test_a_store_outage_does_not_stop_the_anomaly_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(STORE_CLIENT, lambda *_a, **_k: _DeadFirestore())
+    email = MockEmailReport()
+    run_report_job(_settings(report_recipients="mgmt@x.com"), MockMetricsQuery(), email)
+    [alert] = _alerts(email)  # env thresholds: whatsapp flagged
+    assert "whatsapp" in alert["body"]
+
+
+def test_flag_off_the_email_uses_env_and_never_touches_the_store(fs: _FakeFirestore) -> None:
+    fs.docs()[GRAIN_DAILY] = {"zscore_k": 3.0, "min_baseline": 100}  # must be ignored
+    email = MockEmailReport()
+    run_report_job(
+        _settings(admin=False, report_recipients="mgmt@x.com"), MockMetricsQuery(), email
+    )
+    [alert] = _alerts(email)
+    assert "whatsapp" in alert["body"]
     assert fs.reads == 0

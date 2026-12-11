@@ -199,17 +199,38 @@ Built from the proposal's defaults by a background agent in its own worktree: `m
 - [ ] **Step 2-4:** Fix if it fails (send `created_at` bounds as MYT day bounds converted to UTC); PASS.
 - [ ] **Step 5:** Commit into patch 0136 (Phase 1 ships 0136 with this fix included).
 
-### Task 11: WhatsApp alerts and ladder reminders (#12, #13)
+### Task 11: WhatsApp staff alerts in mock mode until Proton's Meta Business is connected (#12, #13)
 
-- [ ] **Step 1:** Draft the two templates (`ladder_reminder`, `pic_alert`) text for Yuda's approval (Bahasa Melayu + English variables: case number, link, dealer).
-- [ ] **Step 2:** After Yuda says yes, submit them through the Twilio Content API for Meta approval (outward action: confirm first).
-- [ ] **Step 3:** When approved: SIDs into `WHATSAPP_TEMPLATE_SIDS_JSON` (Yuda edits env), ladder stays dry run, test to Yuda's own number only, then `ESCALATION_WHATSAPP_ENABLED=true`. Trap: setting `pic_alert` sends from the AI escalation path regardless of the flag; set it only together with the test.
+Yuda, 11 Dec: the templates must live under **Proton's own Meta Business / WhatsApp Business Account**, so nothing is submitted from our Twilio. Build a mock first, so Proton can see every alert the CRM would send, on the case itself, without Meta.
+
+Approved template text (kept for when Proton's account is connected):
+- `pic_alert`: "Proton CRM: case #{{1}} ({{2}}) has been escalated to you. Dealer: {{3}}. Open the case here: {{4}} and reply to the escalation email when done."
+- `ladder_reminder`: "Proton CRM reminder, stage {{1}}: case #{{2}} (dealer {{3}}) has been waiting {{4}} working hours for a reply. Open it here: {{5}} and reply to the escalation email."
+
+**Files:** `backend/.../features/chat/whatsapp_templates.py` (built-in draft bodies per key + `render(key, variables) -> str`), a new mock sender (`whatsapp_mock.py`) with the same `send_template` / `send_message` surface the escalation legs use, wiring in `main.py`, `platform/config.py` + `deploy/tenants/example.env` (`WHATSAPP_ALERTS_MOCK_ENABLED=false`), tests beside them.
+
+Behaviour with `WHATSAPP_ALERTS_MOCK_ENABLED=true`: every **staff** WhatsApp alert (pic_alert, dealer_alert, sla_alert, agent_unavailable_alert, ladder_reminder, and the free-text fallback) calls Twilio **never**; instead one private note on the case: `📱 WhatsApp alert — MOCK, not sent (waiting for Proton's Meta approval)` / `To: <role> <masked number, last 3 digits>` / `Template: <key>` / the rendered text. Templates resolve without SIDs in mock mode. Customer-facing WhatsApp is untouched. No customer data in the note beyond what the template carries.
+
+- [ ] **Step 1: Failing tests:** `mock sends nothing to Twilio` (stub Twilio asserts zero calls) ; `mock posts one private note with the rendered pic_alert text`; `number is masked to the last 3 digits`; `mock off leaves today's behaviour byte-identical`; `customer replies on WhatsApp are not mocked`; `ladder reminder in mock renders all five variables`.
+- [ ] **Step 2-4:** Implement; PASS; backend suite green.
+- [ ] **Step 5:** Commit + kit patch; on proton set `WHATSAPP_ALERTS_MOCK_ENABLED=true` and `ESCALATION_WHATSAPP_ENABLED=true` (Yuda edits env) and check one `[TEST]` escalation shows the mock note.
+- [ ] **Later (needs Proton):** Proton connects its Meta Business to Twilio (their WABA as sender); templates submitted there with the text above; SIDs into `WHATSAPP_TEMPLATE_SIDS_JSON`; test to Yuda's own number; mock off. Trap kept: a `pic_alert` SID sends from the AI escalation path regardless of the flag.
 
 ### Task 12: Admin steps never done (#20, #35, #38)
 
 - [ ] **Step 1:** Custom features → turn on `faq_typing_suggestions`; verify typing "charging" in a reply shows FAQ chips.
 - [ ] **Step 2:** Create the contest automation rule (keywords: contest, peraduan, giveaway, cabutan bertuah, win, menang; Yuda confirms the list) → label `contest`; verify on a `[TEST]` message.
 - [ ] **Step 3:** #20 real Gemini check: a `[TEST]` WhatsApp low-priority service question → AI asks which dealer; the named dealer appears as "AI suggests" in the Escalate dialog.
+
+### Task 12b: FAQ suggestions while typing show up for ordinary wording (#38, fork patch 0142)
+
+Found when T12 step 1 was checked on proton: generic drafts score 0.57-0.61 on `/kb/suggest` and the threshold is 0.65, so "how long does charging take for an EV" shows nothing; the chip text is cut off; the chip stays after the draft is cleared.
+
+**Files:** the composer component changed by patch `0118-faq-typing-suggestions.patch` (`FAQ_TYPING_MIN_CHARS`, the score threshold, the chip markup) and its spec.
+
+- [ ] **Step 1: Failing tests:** `shows a suggestion scoring 0.59` (stub `/kb/suggest` returning score 0.59 → chip rendered); `hides a suggestion scoring 0.57`; `clears the chip when the draft drops below 12 characters`; `chip shows the full question in its title attribute`.
+- [ ] **Step 2-4:** threshold constant `0.58`; chip text wraps to two lines max with the full question as `title`; clear the suggestion when the draft is shorter than `FAQ_TYPING_MIN_CHARS`. PASS + eslint.
+- [ ] **Step 5:** Commit; patch `0142-faq-typing-threshold.patch`; ships with Phase 1's image.
 
 ### Task 13: Phone checks on a real call (#30, #31, #32)
 
@@ -280,10 +301,71 @@ Columns: departments `slug,pic_name,pic_email,whatsapp_numbers,cc_emails,tier2_e
 
 - [ ] **Step 1:** One page for Proton: A19 case ID format (with our pattern tokens), A20 routing CSV templates, A21 mapping CSV template, A22 import format, A23 done, A24 reporting requirements, #6 system name, #22 form-fill decision. Each with the exact file or answer needed.
 
+## Phase 6: Reports the RFP asks for (MOM #40)
+
+Source: `docs/analysis/2026-12-11-rfp-reporting-audit.md` (87 rows: 25 met, 56 partial, 6 gaps). The RFP (4.48–4.82) and Appendix C1 (monthly) / C2 (weekly) are the spec; Proton's sample decks are the layout reference. Report pages follow the existing Weekly Report page's components. Every task's acceptance: the figure appears on a report page for a chosen period and matches a hand count on `[DEMO]` data.
+
+### Task 22: Reopen rate is never zero by mistake (4.60, 4.55, 4.56-5) — a bug
+**Files:** `backend/.../metrics/mapping.py:446` (read `reopen_count` from `custom_attributes`, fall back to `additional_attributes`), `metrics/test_mapping.py`; one-off backfill note in the runbook.
+- [ ] Failing test `reopen_count is read from custom_attributes` (a conversation with `custom_attributes.reopen_count=2` maps to 2); `old additional_attributes value still read`. Fix; PASS; commit + kit.
+
+### Task 23: Check proton's SLA bucket targets (C1-S7)
+- [ ] On proton's Weekly Report, "SLA Compliance by Bucket" shows `<24 / 24-48 / 48-72 / >72` labels, not blanks. If blank, Yuda removes the empty `RESOLUTION_SLA_TARGETS_JSON=` line from `proton.env`; `example.env:613` gets the default value instead of blank (commit).
+
+### Task 24: One period and filter bar on every report page (4.81, 4.51)
+**Files:** fork patch 0143: a shared `ReportFilterBar` (period: this week / last week / this month / last month / custom range; channel; division; agent; dealer) used by Weekly, Departments, Case lifecycle, Agents, Bot, RSA; every `/metrics/*` call passes `from`/`to` and the chosen filters (backend already accepts them, `filter_query.py`).
+- [ ] Failing specs: `every report request carries from and to`; `changing the period refetches`; `filters appear in the query string`. Implement; PASS.
+
+### Task 25: Monthly Report page (Appendix C1, 4.78)
+**Files:** fork patch 0144 `ProtonMonthlyReport.vue` + sidebar entry "Monthly Report"; backend: `/metrics/control-items` rows redefined to C1's 15 summary rows with actuals and YTD; monthly bundle (PDF/XLSX) in `export_router.py` and a monthly cron in `scheduler.py` (flag `MONTHLY_REPORT_EMAIL_ENABLED=false`).
+Sections, in C1 order: channel summary + channel × type matrix; incoming calls (WH / non-WH, % in 20 s); AQT and AHT trends (AHT after T30); inquiry / complaint / feedback trend and analysis tables (after T27); escalated to dealer / HQ / N/A; dealer complaint trend; dealer turnaround with slowest cases and reasons; WIP list with delay reason; temp-close list (after T29); RSA call + case tables; the 15-row scorecard (month + YTD vs target).
+- [ ] Failing tests: backend `control items return C1's 15 rows with month and ytd actuals`; fork `monthly report renders every C1 section title`; `month picker sets from/to to the calendar month`. Implement section by section; a section whose data is not captured yet shows "Not captured yet — see Task N" instead of a zero.
+
+### Task 26: Weekly Report matches Appendix C2
+**Files:** fork patch 0145 on `ProtonWeeklyReport.vue`, `protonCases.js` row fields, `ProtonCasesTable` full layout.
+- [ ] Failing specs: `inquiries by channel shows 4 weeks with week-over-week %`; `inquiries by division shows per-division change`; `WIP list has channel, customer, model, delay reason, action taken, next action`; `outstanding by aging × division chart`. Implement; PASS.
+
+### Task 27: Concern × vehicle-model pivot (C1-6/7, C2-3/8)
+**Files:** `bigquery_schema.py` new view `v_concern_model_pivot` (day, case_type, division, category, subcategory, vehicle_model, count), endpoint `/metrics/concern-pivot?from&to&case_type`, query adapter keeps `case_detail`; fork table on Monthly and Weekly.
+- [ ] Failing tests: `pivot groups by division, category and model`; `case_type filter returns complaints only`. Implement; PASS.
+
+### Task 28: Dealer and department response ranking (4.59, C1-9/10)
+**Files:** `mapping.py` + BQ schema map `escalation_notified_at`, `escalation_replied_at`, `escalation_notified_targets`; view `v_escalation_response` (2-working-hour first response rate, resolution rate, resolution time per dealer and department); endpoint; ranked table on Departments and Monthly; dealer views gain case_type and delay_reason.
+- [ ] Failing tests: `reply within 2 working hours counts as on time`; `ranking orders by rate then volume`; `complaint filter`. Implement; PASS.
+
+### Task 29: Temp-closed state and escalated-to-HQ (4.77, C1-8, C1-12)
+**Files:** fork action "Temp close" on the case (writes `case_state=TEMP_CLOSED` with a reason); `chat/router.py:228` maps it; `escalated_to` gains `hq` (set when the Escalate dialog picks an internal department with no dealer); endpoint for `v_case_state_trend`; fix the state-trend overwrite (patch 0020:695).
+- [ ] Failing tests: `temp close writes TEMP_CLOSED`; `escalation to a department only is HQ`; `state trend keeps every division`. Implement; PASS.
+
+### Task 30: Call data for the call-centre reports (4.69-1, C1-3/4/5/13, S4/S5/S10/S12)
+**Files:** `chat/phone/call_queue.py` visit row gains `answered_at`, `hangup_at`, `talk_seconds`, `agent_id`, `in_working_hours`, `is_rsa`, `misdial`; written from dial-status `DialCallDuration`, conference caller-status, queue entry (RSA line by inbox/number), and a softphone "Misdial" end-of-call choice; aggregation for AHT, AQT in working hours, abandon in working hours, % answered in 20 s.
+- [ ] Failing tests: `talk seconds stored from DialCallDuration`; `call outside working hours flagged`; `RSA number flags is_rsa`; `misdial excluded from AQT`. Implement; PASS.
+
+### Task 31: Survey after a human-handled call (4.63, 4.72)
+**Files:** `bridge.py:2388` path extended: after an agent-handled call ends, the same NPS/CSAT survey runs (flag `PHONE_HUMAN_SURVEY_ENABLED=false`); `v_csat_by_agent` endpoint + Agents page column.
+- [ ] Failing tests: `human-handled call gets the survey when the flag is on`; `rating is attributed to the agent`. Implement; PASS.
+
+### Task 32: Ranking, bands and percentages from data we hold (4.70, 4.69-3, C1-S8, 4.65)
+**Files:** BQ: complaint-only ranking and peak hours with day; per-channel response attainment view; fork: resolution distribution in day bands (same day / 1–2 / 3–5 / 5+ days), % resolved within target, stale "call-centre metrics not built" placeholder removed, agent names instead of ids, "Bot vs Agent" relabelled.
+- [ ] Failing tests per view/section. Implement; PASS.
+
+### Task 33: AI report gaps (4.56-4, -5, -8)
+**Files:** agent: export `ai_actions` handoff reason and suggest-mode draft acceptance (sent as-is / edited / discarded) to BigQuery; backend: log agent KB searches; views for escalation reasons, accuracy, KB gaps ("many agents searched X, no FAQ").
+- [ ] Failing tests per export and view. Implement; PASS.
+
+### Task 34: Agent attendance and after-call work over a period (4.73, 4.69-2)
+**Files:** fork hook posting login/logout events to the presence store; `/workforce/history?from&to` (working days, first login, last logout, minutes per status, ACW minutes); Workforce page tab "History".
+- [ ] Failing tests: `login and logout recorded`; `ACW minutes summed over a range`. Implement; PASS.
+
+### Task 35: Exports and live anomaly (4.82, 4.79, 4.80)
+**Files:** period-aware CSV/XLSX export button on every report section; hourly anomaly tile + alert emitter (thresholds editable in the admin page instead of env); by-tag report page.
+- [ ] Failing tests per export route and emitter. Implement; PASS.
+
 ## Order and deploys
 
 1. Phase 1 (T1-T5) → rc32, same day.
 2. Phase 3 checks T8, T9, T12, T13 in parallel with Phase 2 build (they need no code).
 3. Phase 2 (T6-T7) → backend/agent kits + rc33.
-4. Phase 4 (T15-T18) → kits + rc34; T11 and T14 when Meta / the test page allow.
-5. T20 after each deploy; T21 now.
+4. T11 (WhatsApp mock) after T6 merges; Phase 4 (T15-T18) → kits + rc34; T14 when the test page allows.
+5. Phase 6 (T22-T35): T22-T23 first (bug + check), then T24-T26 (filters, Monthly, Weekly), then data capture T28-T31, then T32-T35.
+6. T20 after each deploy; T21 now.

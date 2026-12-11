@@ -53,6 +53,7 @@ from chatbot.features.chat.phone.handoff_target import (
     queue_hold_twiml,
     within_business_hours,
 )
+from chatbot.features.chat.phone.human_survey import AI_SURVEYED_TAG
 from chatbot.features.chat.phone.ivr_router import ivr_base_url
 from chatbot.features.chat.phone.kb_tool import dispatch_kb_search
 from chatbot.features.chat.phone.live_events import (
@@ -2410,6 +2411,14 @@ class PhoneBridge:
                     await record_nps_agent_attribution(self._log_port, ticket_id, agent_id)
             elif self.handoff is None and self.csat_score is not None:
                 await record_csat_on_ticket(self._log_port, ticket_id, self.csat_score, "phone")
+            elif (
+                self._settings.phone_human_survey_enabled
+                and (self.nps_score is not None or self.csat_score is not None)
+            ):
+                # Task 31: the AI took a rating and THEN handed off. The score
+                # stays unrecorded (as before), but the caller was asked: the
+                # survey after the human leg must not ask them again.
+                await self._log_port.add_ticket_tag(ticket_id, AI_SURVEYED_TAG)
         except Exception as e:
             _log.error(
                 "phone_finalize_failed",

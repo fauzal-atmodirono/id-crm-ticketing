@@ -780,6 +780,19 @@ class Settings(BaseSettings):
     # TwiML error that drops a live call, so this is a hard cap, not a
     # preference.
     phone_fanout_max_agents: int = 10
+    # Task 31 (RFP 4.63, 4.72): survey after a HUMAN-handled call. When the
+    # agent ends a handed-off call and the caller is still on the line, the
+    # dial-status `completed` callback reconnects the caller to a survey-only
+    # Gemini Live session (phone/human_survey.py) that asks the same CSAT (or
+    # sampled NPS) question the AI asks, records the score on the call's
+    # conversation (channel "phone") attributed to the agent who ANSWERED, and
+    # hangs up -- hard-capped at 60 s; silence records nothing. No survey when
+    # nobody answered, the caller hung up first, or the AI already asked on
+    # this call. Off (default) -> the completed callback hangs up exactly as
+    # today. Inert without phone_handoff_enabled (no dial-status route);
+    # attribution to the answering agent needs phone_agent_softphone_enabled
+    # (a PSTN leg has no agent behind it -- the score is still recorded).
+    phone_human_survey_enabled: bool = False
     # FIX-15 (RFP 4.6): Hold / Resume / Transfer buttons on the softphone.
     # Default off -> no hook in dial-status, /voice/agent/call/* 404, nothing
     # changes. DEPENDS ON phone_agent_softphone_enabled (validator below).

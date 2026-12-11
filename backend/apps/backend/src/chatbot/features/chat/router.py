@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hmac
 import json
 import re
@@ -70,6 +71,20 @@ from chatbot.features.chat.phone.handoff_csat_tools import (
     REQUEST_HANDOFF_TOOL,
     SUBMIT_CSAT_TOOL,
     SUBMIT_NPS_TOOL,
+)
+from chatbot.features.chat.phone.human_survey import (
+    AI_SURVEYED_TAG,
+    CSAT_QUESTION,
+    NPS_QUESTION,
+    SURVEY_CONVERSATION_PARAM,
+    SURVEY_DIAL_PARAM,
+    SURVEY_SIG_PARAM,
+    HumanSurveySession,
+    human_survey_twiml,
+    is_survey_start,
+    record_human_survey,
+    survey_instruction,
+    verify_survey,
 )
 from chatbot.features.chat.phone.recording_transcriber import process_recording
 from chatbot.features.chat.phone import ivr
@@ -161,6 +176,9 @@ _FANOUT_LOOKUP_TIMEOUT_SECONDS = 3.0
 _QUEUE_ABANDON_DEFER_SECONDS = 5.0
 _QUEUE_RETRY_PATH = "/webhooks/phone/queue/retry"
 _QUEUE_STATUS_PATH = "/webhooks/phone/queue/status"
+# Task 31: cap on writing the survey's score after the survey stream ended
+# (a couple of Chatwoot calls; nothing live is waiting on it any more).
+_HUMAN_SURVEY_RECORD_TIMEOUT_SECONDS = 30.0
 # A dial ends `canceled` when the caller hung up while it rang: nobody is
 # left to put into the queue (an already-open visit just keeps its loop; the
 # status callback closes it as abandoned).
@@ -374,6 +392,13 @@ def _call_sid_from_start(msg: dict[str, Any]) -> str | None:
         csid = start.get("callSid")
         return str(csid) if csid else None
     return None
+
+
+def _custom_parameters(msg: dict[str, Any]) -> dict[str, Any]:
+    """The "start" frame's `customParameters` (the TwiML `<Parameter>`s), or {}."""
+    start = msg.get("start")
+    custom = start.get("customParameters") if isinstance(start, dict) else None
+    return custom if isinstance(custom, dict) else {}
 
 
 # Twilio Media Streams sends {"event": "connected"} BEFORE "start" (live
@@ -2171,6 +2196,12 @@ class ChatRouter:
             # pump_task begins forwarding audio frames.
             start_msg = await _receive_start_frame(websocket)
             call_sid = _call_sid_from_start(start_msg)
+            survey_custom = _custom_parameters(start_msg)
+            if settings.phone_human_survey_enabled and is_survey_start(survey_custom):
+                # Task 31: the caller is back from a human agent for the
+                # survey only -- never the AI path below (phone/human_survey.py).
+                await self._run_human_survey(websocket, start_msg, call_sid, survey_custom)
+                return
             prefetch = self._caller_prefetch.take(call_sid)
             # 2026-11-09 fast start: play the PDPA notice FIRST, while the
             # lookup and the Gemini Live connect below run -- the caller hears
@@ -2237,9 +2268,8 @@ class ChatRouter:
                 rating_instruction = (
                     "Do NOT ask for a rating mid-conversation. ONLY once the caller clearly signals "
                     "they are finished (e.g. 'no, that's all', 'nothing else', 'goodbye'), ask — "
-                    "in the caller's language, never switching to English for it — 'On "
-                    "a scale of 0 to 10, how likely are you to recommend us to a friend or "
-                    "colleague?' then STOP and wait — do not thank them, wrap up, or say anything "
+                    "in the caller's language, never switching to English for it — "
+                    f"'{NPS_QUESTION}' then STOP and wait — do not thank them, wrap up, or say anything "
                     "else until the caller replies with a number. Only after they say a number, "
                     "call submit_nps with it and then give a brief thank-you. Do NOT ask for a "
                     "rating if you handed off to a human. No markdown — this is spoken aloud."
@@ -2248,8 +2278,8 @@ class ChatRouter:
                 rating_instruction = (
                     "Do NOT ask for a rating mid-conversation. ONLY once the caller clearly signals "
                     "they are finished (e.g. 'no, that's all', 'nothing else', 'goodbye'), ask — "
-                    "in the caller's language, never switching to English for it — 'How "
-                    "would you rate your experience from 1 to 5?' then STOP and wait — do not thank "
+                    "in the caller's language, never switching to English for it — "
+                    f"'{CSAT_QUESTION}' then STOP and wait — do not thank "
                     "them, wrap up, or say anything else until the caller replies with a number. "
                     "Only after they say a number, call submit_csat with it and then give a brief "
                     "thank-you. Do NOT ask for a rating if you handed off to a human. No markdown — "
@@ -2395,6 +2425,97 @@ class ChatRouter:
             pass
         except Exception as e:
             _log.error("phone_stream_failed", error=str(e))
+
+    async def _run_human_survey(
+        self,
+        websocket: WebSocket,
+        start_msg: dict[str, Any],
+        call_sid: str | None,
+        custom: dict[str, Any],
+    ) -> None:
+        """Task 31: the survey-only stream (see phone/human_survey.py).
+
+        Refuses -- no Gemini session, nothing recorded -- a stream whose
+        parameters were not signed by `_human_survey_twiml` for this CallSid.
+        The answering agent is looked up (Twilio) while the question is asked,
+        and the score is written only after the session ended, on the
+        conversation the signed parameters name. Closes the stream itself:
+        with no TwiML verb after `<Connect>`, that hangs the call up. Never
+        raises."""
+        settings = self.orchestrator._settings
+        conversation_id = str(custom.get(SURVEY_CONVERSATION_PARAM) or "")
+        dial_call_sid = str(custom.get(SURVEY_DIAL_PARAM) or "")
+        if not call_sid or not verify_survey(
+            settings.twilio_auth_token,
+            call_sid,
+            conversation_id,
+            dial_call_sid,
+            str(custom.get(SURVEY_SIG_PARAM) or ""),
+        ):
+            _log.warning("phone_human_survey_param_rejected", call_sid=call_sid)
+            with contextlib.suppress(Exception):
+                await websocket.close()
+            return
+        # The same per-call decision the AI path makes: NPS for a sampled call.
+        nps_mode = should_survey_nps(f"phone-{call_sid}", settings.nps_sample_rate)
+        agent_task = asyncio.create_task(self._survey_answering_agent(call_sid, dial_call_sid))
+        session: HumanSurveySession | None = None
+        try:
+            async with self._live_session_factory(
+                settings,
+                survey_instruction(nps_mode, settings.gemini_live_language),
+                [SUBMIT_NPS_TOOL if nps_mode else SUBMIT_CSAT_TOOL],
+            ) as live:
+                session = HumanSurveySession(live, websocket.send_json, nps_mode=nps_mode)
+                await session.handle_twilio(start_msg)
+
+                async def receive() -> dict[str, Any]:
+                    raw = json.loads(await websocket.receive_text())
+                    return raw if isinstance(raw, dict) else {}
+
+                await session.run(receive)
+        except Exception as e:
+            _log.error("phone_human_survey_failed", call_sid=call_sid, error=str(e))
+        agent_id = await agent_task
+        score = session.score if session is not None else None
+        _log.info(
+            "phone_human_survey_ended",
+            call_sid=call_sid,
+            nps=nps_mode,
+            rated=score is not None,
+            timed_out=bool(session and session.timed_out),
+            agent_known=agent_id is not None,
+        )
+        if score is not None:
+            try:
+                await asyncio.wait_for(
+                    record_human_survey(
+                        self.orchestrator._conversation_log_port,
+                        conversation_id,
+                        score,
+                        nps_mode=nps_mode,
+                        agent_id=agent_id,
+                    ),
+                    timeout=_HUMAN_SURVEY_RECORD_TIMEOUT_SECONDS,
+                )
+            except Exception as e:
+                _log.error("phone_human_survey_record_failed", call_sid=call_sid, error=str(e))
+        with contextlib.suppress(Exception):
+            await websocket.close()
+
+    async def _survey_answering_agent(self, call_sid: str, dial_call_sid: str) -> int | None:
+        """The agent who answered the human leg (its `client:agent_<id>`), or
+        None: softphone off, no leg sid, a PSTN leg, or a failed lookup. The
+        same lookup ACW uses, bounded; never raises."""
+        if not self.orchestrator._settings.phone_agent_softphone_enabled or not dial_call_sid:
+            return None
+        try:
+            return await asyncio.wait_for(
+                self._answering_agent_id(dial_call_sid), timeout=_QUEUE_LOOKUP_TIMEOUT_SECONDS
+            )
+        except Exception as e:
+            _log.warning("phone_human_survey_agent_lookup_failed", call_sid=call_sid, error=str(e))
+            return None
 
     async def phone_recording_status_webhook(
         self, request: Request, background_tasks: BackgroundTasks
@@ -2725,6 +2846,13 @@ class ChatRouter:
                 background_tasks.add_task(
                     self._record_queue_talk, call_sid, params, datetime.now(UTC)
                 )
+            # Task 31: with the flag on, a caller still on the line after the
+            # agent hung up is reconnected for the survey instead. Flag off ->
+            # no lookup at all, today's hang-up.
+            if settings.phone_human_survey_enabled:
+                survey = await self._human_survey_twiml(call_sid, params)
+                if survey is not None:
+                    return Response(content=survey, media_type="application/xml")
             return Response(content=_DIAL_HANGUP_TWIML, media_type="application/xml")
 
         _log.info("phone_dial_status_unanswered", call_sid=call_sid, status=status)
@@ -2822,6 +2950,58 @@ class ChatRouter:
         except Exception as e:
             _log.error("phone_hold_transfer_dial_hook_failed", call_sid=call_sid, error=str(e))
             return None
+
+    async def _human_survey_twiml(self, call_sid: str, params: dict[str, str]) -> str | None:
+        """Task 31: the survey TwiML for a `completed` dial, or None (= hang up
+        as today). Called only with phone_human_survey_enabled on.
+
+        None unless the caller is still connected (`CallStatus` in-progress:
+        Twilio sends `completed` when the caller hung up first), the call's
+        conversation is found, and the AI did not already survey this call
+        (`AI_SURVEYED_TAG`). The lookups sit in front of a live caller's
+        TwiML, so they are bounded together and any failure is a None."""
+        settings = self.orchestrator._settings
+        if params.get("CallStatus", "") != "in-progress":
+            _log.info("phone_human_survey_skipped", call_sid=call_sid, reason="caller_gone")
+            return None
+        if not settings.twilio_auth_token or not (
+            settings.public_wss_base_url or settings.twilio_webhook_base_url
+        ):
+            _log.warning("phone_human_survey_skipped", call_sid=call_sid, reason="unconfigured")
+            return None
+        try:
+            ticket_id, ai_surveyed = await asyncio.wait_for(
+                self._survey_conversation(call_sid, params),
+                timeout=_QUEUE_LOOKUP_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            _log.warning("phone_human_survey_lookup_failed", call_sid=call_sid, error=str(e))
+            return None
+        if ticket_id is None:
+            _log.info("phone_human_survey_skipped", call_sid=call_sid, reason="no_conversation")
+            return None
+        if ai_surveyed:
+            _log.info("phone_human_survey_skipped", call_sid=call_sid, reason="ai_surveyed")
+            return None
+        _log.info("phone_human_survey_started", call_sid=call_sid)
+        return human_survey_twiml(
+            self._phone_wss_url(),
+            settings.twilio_auth_token,
+            call_sid,
+            ticket_id,
+            params.get("DialCallSid", "").strip(),
+        )
+
+    async def _survey_conversation(
+        self, call_sid: str, params: dict[str, str]
+    ) -> tuple[str | None, bool]:
+        """(the call's conversation, whether the AI already surveyed it).
+        Never creates a conversation."""
+        ticket_id = await self._find_call_ticket(f"phone-{call_sid}", params)
+        if ticket_id is None:
+            return None, False
+        port = self.orchestrator._conversation_log_port
+        return ticket_id, await port.has_ticket_tag(ticket_id, AI_SURVEYED_TAG)
 
     async def phone_queue_status_webhook(
         self, request: Request, background_tasks: BackgroundTasks

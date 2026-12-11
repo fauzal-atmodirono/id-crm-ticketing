@@ -41,6 +41,11 @@ _NPS_TAG = re.compile(r"^nps_(10|[0-9])$")
 # nps.py's module docstring), so a row never needs to choose between the
 # two attributions.
 _NPS_AGENT_TAG = re.compile(r"^nps_agent_(.+)$")
+# Task 31: the CSAT sibling, `csat.record_csat_agent_attribution`. The survey
+# after a human-handled phone call stamps the agent who ANSWERED the call, who
+# need not be the assignee; a CSAT-bearing row is attributed to it the same
+# way. Nothing else writes it, so every other row is unchanged.
+_CSAT_AGENT_TAG = re.compile(r"^csat_agent_(.+)$")
 
 CATEGORY_TO_DIVISION = {
     "apps": "Apps",
@@ -243,6 +248,8 @@ def map_ticket_to_row(ticket: dict[str, object]) -> ConversationRow | None:
     # assignee -- see _NPS_AGENT_TAG's comment above.
     if nps is not None:
         agent_id = _first_tag(tags, _NPS_AGENT_TAG) or agent_id
+    elif csat is not None:
+        agent_id = _first_tag(tags, _CSAT_AGENT_TAG) or agent_id
     division = CATEGORY_TO_DIVISION.get(category.lower()) if category else None
 
     resolved_at, first_response_at, reopen_count = _timing_from_metric_set(
@@ -628,6 +635,8 @@ def map_chatwoot_conversation_to_row(
     # current assignee -- see _NPS_AGENT_TAG's comment above.
     if nps is not None:
         agent_id = _first_tag(labels, _NPS_AGENT_TAG) or agent_id
+    elif csat is not None:
+        agent_id = _first_tag(labels, _CSAT_AGENT_TAG) or agent_id
     dealer = _first_tag(labels, _DEALER_TAG)
     dealer_escalated_at = custom_attrs.get("dealer_escalated_at")
     reopen_count = _chatwoot_reopen_count(conv)

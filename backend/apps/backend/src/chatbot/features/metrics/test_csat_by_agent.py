@@ -19,6 +19,7 @@ import inspect
 
 from chatbot.features.metrics import sync
 from chatbot.features.metrics.bigquery_schema import view_ddls
+from chatbot.features.metrics.mapping import map_chatwoot_conversation_to_row, map_ticket_to_row
 
 PROJECT, DATASET = "proj", "ds"
 
@@ -157,3 +158,59 @@ def test_the_view_honours_the_reporting_timezone() -> None:
     )
     assert "DATE(created_at, 'Asia/Kuala_Lumpur') AS day" in zoned["v_csat_by_agent"]
     assert "DATE(created_at)" not in zoned["v_csat_by_agent"]
+
+
+# ---------------------------------------------------------------------------
+# Task 31: a CSAT score is attributed to the agent stamped when it was taken
+# ---------------------------------------------------------------------------
+
+
+def _phone_conv(labels: list[str], assignee: int | None = 7) -> dict[str, object]:
+    meta: dict[str, object] = {"sender": {"identifier": "phone-CA1"}}
+    if assignee is not None:
+        meta["assignee"] = {"id": assignee}
+    return {
+        "id": 42,
+        "status": "open",
+        "labels": labels,
+        "created_at": 1_780_000_000,
+        "meta": meta,
+    }
+
+
+def test_a_csat_row_goes_to_the_agent_who_answered_not_the_assignee() -> None:
+    """The survey after a human-handled call stamps `csat_agent_<id>` (the
+    agent who ANSWERED); `v_csat_by_agent` groups by the row's `agent_id`, so
+    the row must carry that agent, not the conversation's assignee."""
+    row = map_chatwoot_conversation_to_row(_phone_conv(["csat_4", "csat_agent_29"]))
+    assert row is not None
+    assert row.csat_score == 4
+    assert row.agent_id == "29"
+
+
+def test_a_csat_row_without_the_tag_keeps_the_assignee() -> None:
+    row = map_chatwoot_conversation_to_row(_phone_conv(["csat_4"]))
+    assert row is not None
+    assert row.agent_id == "7"
+
+
+def test_the_tag_alone_does_not_move_a_row_with_no_rating() -> None:
+    row = map_chatwoot_conversation_to_row(_phone_conv(["csat_agent_29"]))
+    assert row is not None
+    assert row.csat_score is None
+    assert row.agent_id == "7"
+
+
+def test_the_zendesk_mapping_honours_the_tag_too() -> None:
+    row = map_ticket_to_row(
+        {
+            "id": 1,
+            "external_id": "phone-CA1",
+            "status": "solved",
+            "tags": ["csat_5", "csat_agent_29"],
+            "assignee_id": 7,
+            "created_at": "2026-12-01T00:00:00Z",
+        }
+    )
+    assert row is not None
+    assert row.agent_id == "29"

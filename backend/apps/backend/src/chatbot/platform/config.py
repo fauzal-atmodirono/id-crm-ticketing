@@ -1310,6 +1310,15 @@ class Settings(BaseSettings):
     # = both routes 404. Needs RBAC on: callers act as themselves (cases.manage).
     escalate_dialog_enabled: bool = False
 
+    # Master and child cases (docs/proposals/2026-12-11-master-child-cases.md):
+    # GET/POST/DELETE /case-links/{id}, the child's `master_case_id` attribute
+    # honoured by the SLA engine, the escalation ladder, the Escalate dialog
+    # and the BigQuery sync. Off (default) = the routes 404 and a stray
+    # `master_case_id` attribute changes nothing anywhere. Needs RBAC on:
+    # callers act as themselves (cases.manage). Read by the agent too (the
+    # close-the-children cascade).
+    master_child_cases_enabled: bool = False
+
     # Reply-To template for escalation mail, e.g.
     # "support+case{conv_id}@proton.example". Empty (default) means no
     # Reply-To and no [CASE-n] subject tag -- mail is byte-identical to

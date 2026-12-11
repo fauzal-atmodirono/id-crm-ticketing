@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 from app.clients.deps import get_chatwoot_client, get_proton_config_client
 from app.config import get_settings
 from app.services.business_hours import is_within_business_hours, next_working_instant
+from app.services.master_child import is_child
 
 logger = logging.getLogger(__name__)
 
@@ -639,6 +640,15 @@ async def maybe_escalate(payload: dict) -> None:
         return
     if _ESCALATE_LABEL not in labels:
         await _rearm_escalation_guard(conversation_id, payload)
+        return
+
+    # A child case (master_child.py) is escalated on its master: its own
+    # `escalate` label emails nobody.
+    if is_child(payload):
+        logger.info(
+            "maybe_escalate: conversation %s is a child case, escalate the master",
+            conversation_id,
+        )
         return
 
     await _maybe_notify_escalation(conversation_id, labels, payload)

@@ -227,8 +227,10 @@ http://${HOST_PREFIX}crm.${PUBLIC_IP}.nip.io {
 	# CRM's Escalate button, fork patch 0110, and Reply to dealer & team). The
 	# rest of /escalation/* (notify, contacts, acknowledge, departments,
 	# forward-reply) is service-to-service behind the shared API key and must
-	# stay unreachable from this public vhost.
-	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/* /voice/* /alerts/* /calls/* /escalation/dialog/* /escalation/team-reply/*
+	# stay unreachable from this public vhost. /case-links/* is the master and
+	# child cases API (fork patch 0138), also session + cases.manage; it is its
+	# own prefix so that the shared-secret /cases/* routes stay unrouted.
+	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/* /voice/* /alerts/* /calls/* /escalation/dialog/* /escalation/team-reply/* /case-links/*
 	reverse_proxy @proton_backend ${TENANT}-backend:8080
 	reverse_proxy ${TENANT}-chatwoot-rails:3000
 }

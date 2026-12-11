@@ -18,6 +18,7 @@ import httpx
 import structlog
 from google.cloud import bigquery
 
+from chatbot.features.chat.master_child import is_child_case
 from chatbot.features.metrics.bigquery_schema import (
     CONVERSATIONS_SCHEMA,
     ai_cost_view_ddls,
@@ -392,6 +393,10 @@ def run_sync(
     """Fetch conversations, map to rows, augment with business-hours timing,
     load. Returns counts. Injectable for tests.
 
+    With ``settings.master_child_cases_enabled`` on, a child case (one that
+    carries ``master_case_id``) is dropped the same way: reports count the
+    master only.
+
     When ``settings.metrics_exclude_demo_seed`` is True, conversations
     carrying the ``demo_seed`` custom-attribute marker (stamped by
     ``deploy/scripts/seed_demo_data/``) are dropped before mapping, so they
@@ -414,6 +419,13 @@ def run_sync(
     conversations = (fetch or fetch_metrics_conversations)(settings)
     if settings.metrics_exclude_demo_seed:
         conversations = [c for c in conversations if not _is_demo_seed(c)]
+    # Master and child cases (proposal default 1): one issue counts once, so a
+    # child case never reaches the warehouse and every view (volume, SLA,
+    # resolution, CSAT/NPS) counts the master only. Dropped here rather than
+    # in each view: the views are derived from one DDL (`windowed_aggregate_
+    # sql` parses it), and a row that is not loaded cannot be miscounted by a
+    # view someone adds later. Flag off: never a child, nothing dropped.
+    conversations = [c for c in conversations if not is_child_case(c, settings)]
     fetch_inbox_fn = fetch_inbox or fetch_inbox_hours
     inbox_cache: dict[int, dict[str, Any] | None] = {}
 

@@ -908,3 +908,31 @@ def test_round_note_unchanged_with_team_reply_off() -> None:
     assert len(cw.notes) == 1
     assert cw.notes[0].startswith("Escalation email sent for case #335 to ")
     assert [p for p in cw.posts if p[1] == "/conversations/335/messages"] == []
+
+
+# --- master and child cases --------------------------------------------------
+
+
+def test_a_child_case_is_escalated_on_its_master() -> None:
+    cw = FakeChatwoot(_conv(attrs={"master_case_id": 300}))
+    notifier = FakeNotifier()
+    settings = _settings(master_child_cases_enabled=True)
+    res = _post(_client(cw, notifier, settings=settings), departments=["aftersales"])
+    assert res.status_code == 409
+    assert res.json()["detail"] == (
+        "Case #335 is handled under master case #300. Escalate the master case instead."
+    )
+    assert notifier.calls == []
+    assert cw.writes() == []
+
+
+def test_a_reopened_child_the_agent_unlinked_escalates_like_any_case() -> None:
+    """A child the customer reopened has its master_case_id cleared to null by
+    the agent (master_child.maybe_unlink_reopened_child): no 409 any more."""
+    cw = FakeChatwoot(_conv(attrs={"master_case_id": None}))
+    notifier = FakeNotifier()
+    settings = _settings(master_child_cases_enabled=True)
+    res = _post(_client(cw, notifier, settings=settings), departments=["aftersales"])
+    assert res.status_code == 200
+    assert [s["key"] for s in res.json()["sent"]] == ["dept:aftersales"]
+    assert len(notifier.calls) == 1

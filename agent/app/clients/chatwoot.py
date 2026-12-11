@@ -168,13 +168,15 @@ class ChatwootClient:
         return [c for c in (payload or []) if isinstance(c, dict)]
 
     async def filter_conversations(
-        self, filters: list[dict[str, Any]]
+        self, filters: list[dict[str, Any]], page: int | None = None
     ) -> list[dict[str, Any]]:
         """`POST /conversations/filter`. A filter on a custom attribute the
-        account has no definition for is a 422 -- callers fail open."""
+        account has no definition for is a 422 -- callers fail open.
+        Chatwoot pages the result by 25; `page` is 1-based, omitted = first."""
         response = await self._client.post(
             f"/api/v1/accounts/{self.account_id}/conversations/filter",
             json={"payload": filters},
+            params={"page": page} if page is not None else None,
         )
         response.raise_for_status()
         payload = response.json().get("payload")

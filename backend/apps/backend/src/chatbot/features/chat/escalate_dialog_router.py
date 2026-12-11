@@ -117,6 +117,7 @@ from chatbot.features.chat.escalation_targets import (
     target_slugs,
 )
 from chatbot.features.chat.handoff_note import is_phone_conversation
+from chatbot.features.chat.master_child import is_child_case, master_of
 from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
 
 if TYPE_CHECKING:
@@ -463,6 +464,16 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             # Scope is checked on the conversation the round acts on, read
             # under the lock: nothing is sent for a case the caller may not see.
             conv = await _read_in_scope(conv_id, scope)
+            # A child case is escalated on its master (master_child.py):
+            # nobody is emailed from here, and the reason names the master.
+            if is_child_case(conv, settings):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Case #{conv_id} is handled under master case #{master_of(conv)}. "
+                        "Escalate the master case instead."
+                    ),
+                )
             attrs = _attrs(conv)
             labels = conv.get("labels")
             notified = notified_targets(attrs, labels)

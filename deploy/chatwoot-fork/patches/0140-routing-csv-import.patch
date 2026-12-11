@@ -1,0 +1,424 @@
+diff --git a/app/javascript/dashboard/api/protonAdmin.js b/app/javascript/dashboard/api/protonAdmin.js
+index 083dfa3..faae6e6 100644
+--- a/app/javascript/dashboard/api/protonAdmin.js
++++ b/app/javascript/dashboard/api/protonAdmin.js
+@@ -15,7 +15,10 @@ import { httpFailure } from 'dashboard/helper/protonError';
+ 
+ // `signal` (patch 0088): optional AbortSignal so a caller can time a request
+ // out; omitted = exactly the request this always sent.
+-export async function adminRequest(path, { method = 'GET', body, signal } = {}) {
++export async function adminRequest(
++  path,
++  { method = 'GET', body, signal, form } = {}
++) {
+   const { backendUrl, backendKey } = useProtonConfig();
+   if (!backendUrl) throw new Error('PROTON_BACKEND_URL not configured');
+ 
+@@ -24,7 +27,8 @@ export async function adminRequest(path, { method = 'GET', body, signal } = {})
+   const response = await fetch(`${backendUrl}${path}`, {
+     method,
+     headers: {
+-      'Content-Type': 'application/json',
++      // multipart (`form`): the browser sets the boundary itself
++      ...(form ? {} : { 'Content-Type': 'application/json' }),
+       ...(backendKey ? { 'x-api-key': backendKey } : {}),
+       ...(authData
+         ? {
+@@ -34,6 +38,7 @@ export async function adminRequest(path, { method = 'GET', body, signal } = {})
+           }
+         : {}),
+     },
++    ...(form ? { body: form } : {}),
+     ...(body ? { body: JSON.stringify(body) } : {}),
+     ...(signal ? { signal } : {}),
+   });
+@@ -345,3 +350,24 @@ export async function setTermProfile(profile) {
+ export function getAiActivity() {
+   return adminRequest('/admin/ai-activity');
+ }
++
++// CSV import (patch 0140): POST /admin/escalation/{departments,dealers}/bulk.
++// All-or-nothing by default -- a bad row answers 422 with { detail: { message,
++// errors: [{ row, reason }] } } and nothing is saved; { partial: true } sends
++// ?partial=true to import the valid rows. 200 -> { imported, created, errors }.
++function bulkImport(kind, file, { partial = false } = {}) {
++  const form = new FormData();
++  form.append('file', file);
++  return adminRequest(
++    `/admin/escalation/${kind}/bulk${partial ? '?partial=true' : ''}`,
++    { method: 'POST', form }
++  );
++}
++
++export function bulkImportDepartments(file, opts) {
++  return bulkImport('departments', file, opts);
++}
++
++export function bulkImportDealers(file, opts) {
++  return bulkImport('dealers', file, opts);
++}
+diff --git a/app/javascript/dashboard/views/escalationRouting/DealersTab.vue b/app/javascript/dashboard/views/escalationRouting/DealersTab.vue
+index 7cf5225..a733f86 100644
+--- a/app/javascript/dashboard/views/escalationRouting/DealersTab.vue
++++ b/app/javascript/dashboard/views/escalationRouting/DealersTab.vue
+@@ -4,6 +4,7 @@
+ // A dealer-scoped user (role with a dealer_slugs data scope) cannot create a
+ // dealer -- the API would 403 -- so Add is hidden for them.
+ import { computed, ref, watch } from 'vue';
++import RoutingCsvImport from './RoutingCsvImport.vue';
+ import DealerDrawer from './DealerDrawer.vue';
+ import { dealerMembers, matches } from './routingHelpers';
+ 
+@@ -68,6 +69,7 @@ function onSaved() {
+           class="flex-1 !mb-0 !p-0 !h-auto text-sm bg-transparent border-0 outline-none text-n-slate-12"
+         />
+       </label>
++      <RoutingCsvImport v-if="canAdd" kind="dealers" @imported="emit('saved')" />
+       <button
+         v-if="canAdd"
+         type="button"
+diff --git a/app/javascript/dashboard/views/escalationRouting/DepartmentsTab.vue b/app/javascript/dashboard/views/escalationRouting/DepartmentsTab.vue
+index 234740f..567ad3f 100644
+--- a/app/javascript/dashboard/views/escalationRouting/DepartmentsTab.vue
++++ b/app/javascript/dashboard/views/escalationRouting/DepartmentsTab.vue
+@@ -3,6 +3,7 @@
+ // PicDrawer. No inline editing -- that was the old page's 7-column table of
+ // 32-px inputs.
+ import { computed, ref, watch } from 'vue';
++import RoutingCsvImport from './RoutingCsvImport.vue';
+ import PicDrawer from './PicDrawer.vue';
+ import { matches, splitEmails } from './routingHelpers';
+ 
+@@ -65,6 +66,7 @@ function onSaved() {
+           class="flex-1 !mb-0 !p-0 !h-auto text-sm bg-transparent border-0 outline-none text-n-slate-12"
+         />
+       </label>
++      <RoutingCsvImport v-if="canAdd" kind="departments" @imported="emit('saved')" />
+       <button
+         v-if="canAdd"
+         type="button"
+diff --git a/app/javascript/dashboard/views/escalationRouting/RoutingCsvImport.vue b/app/javascript/dashboard/views/escalationRouting/RoutingCsvImport.vue
+new file mode 100644
+index 0000000..206a523
+--- /dev/null
++++ b/app/javascript/dashboard/views/escalationRouting/RoutingCsvImport.vue
+@@ -0,0 +1,177 @@
++<script setup>
++// CSV import for the Departments and Dealers tabs (patch 0140, MOM #15). Same
++// flow as the FAQ bulk upload (KnowledgeFaqs.vue, patch 0040): pick a file,
++// all-or-nothing by default, show the bad row numbers, then offer "Import the
++// valid rows only" (re-sends with ?partial=true). The backend upserts by slug
++// and never deletes; an empty optional cell keeps the current value.
++import { ref } from 'vue';
++import { useAlert } from 'dashboard/composables';
++import {
++  bulkImportDepartments,
++  bulkImportDealers,
++} from 'dashboard/api/protonAdmin';
++
++const props = defineProps({
++  // 'departments' | 'dealers'
++  kind: { type: String, required: true },
++});
++const emit = defineEmits(['imported']);
++
++// header row only: an example row would import as a live routing record
++const TEMPLATES = {
++  departments: {
++    file: 'escalation-departments.csv',
++    csv: 'slug,pic_name,pic_email,whatsapp_numbers,cc_emails,tier2_email\n',
++  },
++  dealers: {
++    file: 'escalation-dealers.csv',
++    csv: 'slug,name,emails,whatsapp_numbers,region\n',
++  },
++};
++
++const HINTS = {
++  departments:
++    'Columns: slug (department key, e.g. sales), pic_name, pic_email (one email), whatsapp_numbers (optional, e.g. +60123456789), cc_emails (optional), tier2_email (optional, the manager woken when the first alert goes unanswered).',
++  dealers:
++    'Columns: slug (dealer key), name (for your reference, not stored), emails (at least one), whatsapp_numbers (optional, the dealer CRE numbers, e.g. +60123456789), region (optional, the PRO-NET region).',
++};
++
++const fileInput = ref(null);
++const uploading = ref(false);
++// a rejected upload: { file, errors } so the operator can fix the CSV or
++// re-send the valid rows only
++const rejected = ref(null);
++
++function rowErrors(err) {
++  try {
++    const body = JSON.parse(err.detail);
++    const list = body?.detail?.errors ?? body?.errors;
++    return Array.isArray(list) ? list : null;
++  } catch (_e) {
++    return null;
++  }
++}
++
++function summary(result) {
++  const created = result.created || 0;
++  const skipped = Array.isArray(result.errors) ? result.errors.length : 0;
++  const noun = `${props.kind === 'dealers' ? 'dealer' : 'department'}${created === 1 ? '' : 's'}`;
++  return `Import: ${created} ${noun} saved${skipped ? `, ${skipped} row${skipped === 1 ? '' : 's'} skipped` : ''}.`;
++}
++
++async function run(file, partial) {
++  uploading.value = true;
++  try {
++    const call =
++      props.kind === 'dealers' ? bulkImportDealers : bulkImportDepartments;
++    const result = await call(file, { partial });
++    if (result.imported === false) {
++      rejected.value = { file, errors: result.errors || [] };
++      return;
++    }
++    rejected.value = null;
++    useAlert(summary(result));
++    emit('imported');
++  } catch (err) {
++    const errors = err.status === 422 ? rowErrors(err) : null;
++    if (errors) {
++      rejected.value = { file, errors };
++    } else {
++      useAlert(`Import failed: ${err.message}`);
++    }
++  } finally {
++    uploading.value = false;
++  }
++}
++
++function onFile(event) {
++  const file = event.target.files && event.target.files[0];
++  if (!file) return;
++  // reset so the same file can be re-picked after a fix
++  event.target.value = '';
++  rejected.value = null;
++  run(file, false);
++}
++
++function importValidRows() {
++  if (rejected.value) run(rejected.value.file, true);
++}
++
++function downloadTemplate() {
++  const { file, csv } = TEMPLATES[props.kind];
++  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
++  const a = document.createElement('a');
++  a.href = url;
++  a.download = file;
++  a.click();
++  URL.revokeObjectURL(url);
++}
++</script>
++
++<template>
++  <!-- two roots: the buttons sit in the tab's header row, the error panel wraps to its own line -->
++  <div class="flex items-center gap-3">
++    <button
++      type="button"
++      class="flex items-center h-10 gap-1.5 px-4 text-sm font-medium border rounded-lg text-n-slate-12 border-n-weak hover:bg-n-alpha-black1 disabled:opacity-50"
++      :disabled="uploading"
++      @click="fileInput && fileInput.click()"
++    >
++      <span class="i-lucide-upload size-4" aria-hidden="true" />
++      {{ uploading ? 'Uploading…' : 'Import CSV' }}
++    </button>
++    <input
++      ref="fileInput"
++      type="file"
++      accept=".csv"
++      class="hidden"
++      @change="onFile"
++    />
++    <button
++      type="button"
++      class="text-sm font-medium text-n-brand hover:underline"
++      @click="downloadTemplate"
++    >
++      Download template
++    </button>
++  </div>
++
++  <p class="m-0 text-xs basis-full text-n-slate-11">
++    {{ HINTS[kind] }} Separate several values with ; An empty cell keeps the
++    current value.
++  </p>
++
++  <div
++    v-if="rejected"
++    class="basis-full px-4 py-3 text-sm border rounded-lg border-n-weak text-n-slate-12"
++  >
++    <div class="font-medium">
++      Nothing imported — fix the errors or import the valid rows only.
++    </div>
++    <ul class="mt-1 text-xs list-disc list-inside text-n-slate-11">
++      <li v-for="e in rejected.errors.slice(0, 10)" :key="e.row">
++        row {{ e.row }}: {{ e.reason }}
++      </li>
++    </ul>
++    <p v-if="rejected.errors.length > 10" class="mt-1 text-xs text-n-slate-11">
++      and {{ rejected.errors.length - 10 }} more
++    </p>
++    <div class="flex gap-2 mt-2">
++      <button
++        type="button"
++        class="px-3 py-1.5 text-sm font-medium text-white rounded-lg bg-n-brand hover:brightness-95 disabled:opacity-50"
++        :disabled="uploading"
++        @click="importValidRows"
++      >
++        Import the valid rows only
++      </button>
++      <button
++        type="button"
++        class="px-3 py-1.5 text-sm font-medium border rounded-lg text-n-slate-12 border-n-weak hover:bg-n-alpha-black1"
++        @click="rejected = null"
++      >
++        Dismiss
++      </button>
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/views/escalationRouting/specs/RoutingImport.spec.js b/app/javascript/dashboard/views/escalationRouting/specs/RoutingImport.spec.js
+new file mode 100644
+index 0000000..bf7f4dc
+--- /dev/null
++++ b/app/javascript/dashboard/views/escalationRouting/specs/RoutingImport.spec.js
+@@ -0,0 +1,136 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import DepartmentsTab from '../DepartmentsTab.vue';
++import DealersTab from '../DealersTab.vue';
++import {
++  bulkImportDepartments,
++  bulkImportDealers,
++} from 'dashboard/api/protonAdmin';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/api/protonAdmin', async importOriginal => ({
++  ...(await importOriginal()),
++  bulkImportDepartments: vi.fn(),
++  bulkImportDealers: vi.fn(),
++}));
++
++const csv = new File(['slug,pic_name,pic_email\nsales,A,a@x.com\n'], 'd.csv', {
++  type: 'text/csv',
++});
++
++const rejection = () => {
++  const err = new Error('rejected');
++  err.status = 422;
++  err.detail = JSON.stringify({
++    detail: {
++      message: 'nothing imported: fix these rows',
++      errors: [
++        { row: 3, reason: 'pic_email is not a valid email' },
++        { row: 5, reason: 'slug is required' },
++      ],
++    },
++  });
++  return err;
++};
++
++const pick = async (wrapper, file) => {
++  const input = wrapper.find('input[type="file"]');
++  Object.defineProperty(input.element, 'files', { value: [file] });
++  await input.trigger('change');
++  await flushPromises();
++};
++
++describe('routing CSV import', () => {
++  beforeEach(() => {
++    bulkImportDepartments.mockReset();
++    bulkImportDealers.mockReset();
++  });
++
++  it('departments import posts the file and reloads the list', async () => {
++    bulkImportDepartments.mockResolvedValue({
++      imported: true,
++      created: 2,
++      errors: [],
++    });
++    const wrapper = mount(DepartmentsTab);
++    await pick(wrapper, csv);
++    expect(bulkImportDepartments).toHaveBeenCalledWith(csv, {
++      partial: false,
++    });
++    expect(wrapper.emitted('saved')).toHaveLength(1);
++  });
++
++  it('a 422 shows row numbers and offers importing the valid rows', async () => {
++    bulkImportDepartments.mockRejectedValue(rejection());
++    const wrapper = mount(DepartmentsTab);
++    await pick(wrapper, csv);
++    expect(wrapper.text()).toContain('row 3: pic_email is not a valid email');
++    expect(wrapper.text()).toContain('row 5: slug is required');
++    expect(wrapper.text()).toContain('Import the valid rows only');
++    expect(wrapper.emitted('saved')).toBeUndefined();
++  });
++
++  it('importing the valid rows sends partial=true', async () => {
++    bulkImportDepartments.mockRejectedValueOnce(rejection());
++    bulkImportDepartments.mockResolvedValueOnce({
++      imported: true,
++      created: 1,
++      errors: [{ row: 3, reason: 'bad' }],
++    });
++    const wrapper = mount(DepartmentsTab);
++    await pick(wrapper, csv);
++    const btn = wrapper
++      .findAll('button')
++      .find(b => b.text().includes('Import the valid rows only'));
++    await btn.trigger('click');
++    await flushPromises();
++    expect(bulkImportDepartments).toHaveBeenLastCalledWith(csv, {
++      partial: true,
++    });
++    expect(wrapper.emitted('saved')).toHaveLength(1);
++    expect(wrapper.text()).not.toContain('Import the valid rows only');
++  });
++
++  it('dealers tab has its own import', async () => {
++    bulkImportDealers.mockResolvedValue({
++      imported: true,
++      created: 1,
++      errors: [],
++    });
++    const wrapper = mount(DealersTab, { props: { roles: [] } });
++    await pick(wrapper, csv);
++    expect(bulkImportDealers).toHaveBeenCalledWith(csv, { partial: false });
++    expect(bulkImportDepartments).not.toHaveBeenCalled();
++    expect(wrapper.emitted('saved')).toHaveLength(1);
++    expect(wrapper.text()).toContain('Download template');
++  });
++
++  it('downloaded template has the header row only', async () => {
++    let blob;
++    URL.createObjectURL = vi.fn(x => {
++      blob = x;
++      return 'blob:x';
++    });
++    URL.revokeObjectURL = vi.fn();
++    const read = () =>
++      new Promise(resolve => {
++        const r = new FileReader();
++        r.onload = () => resolve(r.result);
++        r.readAsText(blob);
++      });
++    const find = w =>
++      w.findAll('button').find(x => x.text().includes('Download template'));
++    const dep = mount(DepartmentsTab);
++    await find(dep).trigger('click');
++    expect((await read()).trim().split('\n')).toEqual([
++      'slug,pic_name,pic_email,whatsapp_numbers,cc_emails,tier2_email',
++    ]);
++    const dealers = mount(DealersTab, { props: { roles: [] } });
++    await find(dealers).trigger('click');
++    expect((await read()).trim().split('\n')).toEqual([
++      'slug,name,emails,whatsapp_numbers,region',
++    ]);
++    expect(dealers.text()).toContain('not stored');
++    expect(dealers.text()).toContain('Separate several values with ;');
++    expect(dealers.text()).toContain('An empty cell keeps the current value.');
++  });
++});

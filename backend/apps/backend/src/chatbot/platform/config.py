@@ -821,6 +821,18 @@ class Settings(BaseSettings):
     # Budget for the chat note's Chatwoot reads/writes (inline in /chat/turn).
     handoff_note_timeout_seconds: float = 5.0
 
+    # --- MOM #20: the AI asks which dealer (2026-12-11) ---------------------
+    # See features/chat/dealer_ask.py. On: the /chat/turn agent asks a LOW or
+    # MEDIUM priority dealer-type case (service, repair, parts, warranty,
+    # delivery) once which Proton dealer / service centre they use -- never on
+    # HIGH/URGENT, never holding up a handoff -- and gets a record_dealer_tool
+    # that matches the answer against the configured dealers. A single match
+    # is written to the crm- conversation as `suggested_dealer` (first write
+    # wins) on handoff, shown in the handoff note, and offered by the Escalate
+    # dialog as "AI suggests". Off (default) = instruction and tool list
+    # byte-identical.
+    ai_ask_dealer_enabled: bool = False
+
     # Test console "Demo" tab + `python -m chatbot.features.demo.seed`: seed /
     # reset the [DEMO] phone personas (contacts, history, Farid's RSA
     # incident). Off (default) = no /demo/* route and the CLI refuses. Reset

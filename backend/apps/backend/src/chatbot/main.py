@@ -748,6 +748,21 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             chatwoot_client, settings, dealer_source=_note_dealer_slugs
         )
 
+    # MOM #20 (features/chat/dealer_ask.py): the AI asks a low/medium case
+    # which dealer they use. record_dealer_tool matches against the same
+    # dealers the handoff note uses (DealerStore + DEALER_EMAIL_MAP_JSON);
+    # the crm- handoff writes `suggested_dealer` through the Chatwoot adapter.
+    # Flag off = neither is passed, so no tool and no write.
+    _ask_dealer_source = None
+    _ask_dealer_chatwoot = None
+    if settings.ai_ask_dealer_enabled:
+
+        async def _ask_dealer_source() -> list[object]:
+            records: list[object] = list(await dealer_store.list_all())
+            return records + list(build_dealer_email_map(settings))
+
+        _ask_dealer_chatwoot = chatwoot_client
+
     # Brief 6 (2026-11-09): /chat/turn + /voice/turn caller context. The
     # phone path's bounded, fail-open lookup, read-only here; built only with
     # the flag on and a Chatwoot adapter, None leaves every turn as before.
@@ -779,6 +794,8 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         tenant_settings_store=_shared_tenant_settings_store,
         handoff_note_service=_handoff_note_service,
         caller_context_lookup=_turn_caller_lookup,
+        dealer_source=_ask_dealer_source,
+        crm_chatwoot=_ask_dealer_chatwoot,
     )
 
     # --- P6: after-call work, built before the chat router that consumes it ---

@@ -385,6 +385,10 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
         )
         messages = await request("GET", f"/conversations/{conv_id}/messages", None)
         suggested = _slug(attrs.get("suggested_department"))
+        # MOM #20: the dealer the WhatsApp AI matched from what the customer
+        # said (dealer_ask.py, AI_ASK_DEALER_ENABLED). Same rule as the
+        # department: only an option the dialog can actually send to.
+        suggested_dealer = _slug(attrs.get("suggested_dealer"))
         customer_dealer = _slug(attrs.get("caller_dealer"))
         customer_dealer_or_none = customer_dealer if customer_dealer in options["dealer"] else None
         labels = conv.get("labels")
@@ -405,6 +409,9 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             "departments": _listed(options["dept"]),
             "dealers": _listed(options["dealer"], first=customer_dealer_or_none),
             "suggested_department": suggested if suggested in options["dept"] else None,
+            "suggested_dealer": (
+                suggested_dealer if suggested_dealer in options["dealer"] else None
+            ),
             "customer_dealer": customer_dealer_or_none,
             # A label counted by R29 on a case with no stamp has no time:
             # null, which the dialog shows as a plain "Notified".

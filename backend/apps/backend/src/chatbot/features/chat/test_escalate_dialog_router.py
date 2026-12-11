@@ -261,6 +261,7 @@ def test_state_lists_departments_with_pic_and_dealers_with_email() -> None:
             {"key": "shah_alam", "name": "Shah Alam"},
         ],
         "suggested_department": None,
+        "suggested_dealer": None,
         "customer_dealer": None,
         "notified": [],
         "attachments": [{"name": "dashboard.jpg", "size": 1200000}],
@@ -308,6 +309,19 @@ def test_state_drops_a_suggestion_or_dealer_nobody_can_be_emailed_at() -> None:
     body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
     assert body["suggested_department"] is None
     assert body["customer_dealer"] is None
+
+
+def test_state_returns_the_ai_suggested_dealer_only_when_it_is_an_option() -> None:
+    """MOM #20: the AI's ``suggested_dealer`` attribute, mirrored like
+    ``suggested_department`` -- null unless it is one of the dealer options."""
+    cw = FakeChatwoot(_conv(attrs={"suggested_dealer": "Bangsar"}))
+    body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
+    assert body["suggested_dealer"] == "bangsar"
+
+    for unknown in ("ampang", "nowhere", "", None):  # no email / not configured / blank
+        cw = FakeChatwoot(_conv(attrs={"suggested_dealer": unknown}))
+        body = _client(cw, FakeNotifier()).get(_URL, headers=_AUTH).json()
+        assert body["suggested_dealer"] is None
 
 
 def test_state_reports_notified_targets() -> None:

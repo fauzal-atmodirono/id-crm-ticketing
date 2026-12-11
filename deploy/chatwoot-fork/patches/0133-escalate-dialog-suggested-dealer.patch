@@ -1,0 +1,110 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] escalate dialog: mark and pre-tick the AI's suggested dealer (patch 0133)
+
+MOM #20. There is no customer-to-dealer mapping, so on LOW and MEDIUM
+priority cases the WhatsApp AI asks the customer which Proton dealer or
+service centre they use (backend AI_ASK_DEALER_ENABLED, default off). A
+single match against the configured dealers is stored on the conversation
+as the `suggested_dealer` custom attribute (first write wins), and GET
+/escalation/dialog/:id returns it as `suggested_dealer` only when it is one
+of the dealer options (the same rule as `suggested_department`).
+
+The dialog shows that dealer row with the same "AI suggests" badge the
+department chip uses, lists it right after the customer's own dealer, and
+on a first escalation pre-ticks it -- only when nothing else is ticked, so
+the customer's confirmed dealer (`customer_dealer`) still wins. Backend
+flag off = the field is never set, the dialog is unchanged.
+---
+diff --git a/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue b/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue
+index 67006b9..38a8afb 100644
+--- a/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue
++++ b/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue
+@@ -22,6 +22,14 @@
+ // only "new" ones, so the retry sends exactly them. If the agent closed the
+ // dialog while the round was in flight, the failure is a toast instead.
+ //
++// AI-suggested dealer (patch 0133, MOM #20): `state.suggested_dealer` is the
++// dealer the WhatsApp AI matched from what the customer said (backend
++// AI_ASK_DEALER_ENABLED; GET returns it only when it is one of the dealer
++// options). The row gets the department's "AI suggests" badge and is
++// pre-ticked on a first escalation only when nothing else is ticked: the
++// customer's confirmed dealer (`customer_dealer`) still wins. A suggestion,
++// never a decision -- the agent can untick it.
++//
+ // Strings live here, as in the fork's other Proton components (no i18n
+ // file changes).
+ import { ref, computed } from 'vue';
+@@ -160,10 +168,12 @@ const departmentChips = computed(() =>
+ );
+ 
+ // The customer's dealer first (the backend already sorts it there; kept
+-// here so the dialog does not depend on it), then the rest as listed.
++// here so the dialog does not depend on it), then the AI's suggestion, then
++// the rest as listed.
+ const dealerRows = computed(() => {
+   const needle = query.value.trim().toLowerCase();
+   const own = props.state.customer_dealer;
++  const suggestedDealer = props.state.suggested_dealer;
+   return dealerList.value
+     .filter(d => !needle || String(d.name || '').toLowerCase().includes(needle))
+     .map(dealer => {
+@@ -178,9 +188,17 @@ const dealerRows = computed(() => {
+         locked,
+         on: locked || pickedDealers.value.includes(dealer.key),
+         tag,
++        suggested:
++          firstEscalation.value &&
++          !!dealer.key &&
++          dealer.key === props.state.suggested_dealer,
+       };
+     })
+-    .sort((a, b) => Number(b.key === own) - Number(a.key === own));
++    .sort(
++      (a, b) =>
++        Number(b.key === own) - Number(a.key === own) ||
++        Number(b.key === suggestedDealer) - Number(a.key === suggestedDealer)
++    );
+ });
+ const noDealerMatch = computed(
+   () => !!query.value.trim() && dealerRows.value.length === 0
+@@ -280,8 +298,9 @@ function boxClass(dealer) {
+ }
+ 
+ // First escalation: the AI's suggested department and the customer's own
+-// dealer start picked, and the photo starts ticked. A later round starts
+-// empty: the agent picks only who to add.
++// dealer start picked (else the AI's suggested dealer, when nothing else is
++// picked), and the photo starts ticked. A later round starts empty: the
++// agent picks only who to add.
+ function open() {
+   const first = firstEscalation.value;
+   const suggested = props.state.suggested_department;
+@@ -292,6 +311,15 @@ function open() {
+       : [];
+   pickedDealers.value =
+     first && own && dealerList.value.some(d => d.key === own) ? [own] : [];
++  const suggestedDealer = props.state.suggested_dealer;
++  if (
++    first &&
++    !pickedDealers.value.length &&
++    suggestedDealer &&
++    dealerList.value.some(d => d.key === suggestedDealer)
++  ) {
++    pickedDealers.value = [suggestedDealer];
++  }
+   query.value = '';
+   message.value = '';
+   attachFiles.value = first;
+@@ -439,6 +467,12 @@ defineExpose({ open, close });
+                 />
+               </span>
+               <span class="flex-1 min-w-0 truncate">{{ dealer.name }}</span>
++              <span
++                v-if="dealer.suggested"
++                class="px-1.5 text-xs font-medium rounded-full bg-n-iris-3 text-n-iris-11"
++              >
++                AI suggests
++              </span>
+               <span v-if="dealer.tag" class="text-xs text-n-slate-10">
+                 {{ dealer.tag }}
+               </span>

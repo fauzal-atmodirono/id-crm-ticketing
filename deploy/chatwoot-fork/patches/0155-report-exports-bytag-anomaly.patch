@@ -1,0 +1,3996 @@
+diff --git a/app/javascript/dashboard/api/protonMetrics.js b/app/javascript/dashboard/api/protonMetrics.js
+index 8fe86ce..88b8487 100644
+--- a/app/javascript/dashboard/api/protonMetrics.js
++++ b/app/javascript/dashboard/api/protonMetrics.js
+@@ -81,6 +81,26 @@ export function getAnomalies() {
+   return metricsRequest('/metrics/anomalies');
+ }
+ 
++// GET /metrics/anomalies/hourly -> { status: 'ok' | 'unavailable', hours: [{
++//   channel, hour_of_day, current_volume, baseline_mean, baseline_stddev,
++//   baseline_days, z_score, status, min_baseline }], anomalies: [...flagged],
++//   zscore_k, min_baseline }. EVERY evaluated hour is returned, not only the
++//   detections. 404 unless the backend has anomaly_hourly_enabled (and on an
++//   older backend), so callers treat `.status === 404` as "not available".
++export function getHourlyAnomalies() {
++  return metricsRequest('/metrics/anomalies/hourly');
++}
++
++// GET /metrics/by-tag -> { by_tag: [{ month, tag, channel, cases, month_start,
++//   bucket }], note } plus, once the backend half adds `_with_scopes`,
++//   `scopes: { by_tag: { status } }` in the shape of the other endpoints.
++//   Today's handler sends NO `scopes`; callers must handle both. Period-
++//   capable, no bar filters. `note` says a case with several labels is counted once per label, so the
++//   rows overlap and must not be summed into a total.
++export function getByTag(query) {
++  return metricsRequest(`/metrics/by-tag${reportQueryString('by-tag', query)}`);
++}
++
+ // GET /metrics/departments -> { dept_pic: [], reopen: [],
+ //   category_by_vehicle_model: [] } -- period + `department` filter (P4 gave
+ //   the views a day column; category_by_vehicle_model stays all-time).
+diff --git a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+index a693e77..fbdc195 100644
+--- a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
++++ b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+@@ -12,6 +12,7 @@ import { FEATURE_FLAGS } from 'dashboard/featureFlags';
+ import { useWindowSize, useEventListener } from '@vueuse/core';
+ import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { byTagMenuItems } from './protonReportItems';
+ import { useProtonInboundAlerts } from 'dashboard/composables/useProtonInboundAlerts';
+ 
+ import Button from 'dashboard/components-next/button/Button.vue';
+@@ -874,6 +875,7 @@ const menuItems = computed(() => {
+               },
+             ]
+           : []),
++        ...byTagMenuItems(protonHasFeature, accountScopedRoute),
+         ...(protonHasFeature('reports_case_lifecycle')
+           ? [
+               {
+diff --git a/app/javascript/dashboard/components-next/sidebar/protonReportItems.js b/app/javascript/dashboard/components-next/sidebar/protonReportItems.js
+new file mode 100644
+index 0000000..e54cdff
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/sidebar/protonReportItems.js
+@@ -0,0 +1,20 @@
++// protonReportItems.js — OUR file (Task 35). The Reports sidebar entries that
++// are gated by a Proton feature key, kept out of Sidebar.vue's long menu
++// builder so they can be tested without mounting the whole sidebar.
++
++// By Tag (RFP 4.80) is a sibling of Departments & PIC, so it is shown to the
++// same tenants: it reuses the existing `reports_departments` key. A new key
++// would not be in the platform's feature switchboard (custom_features.py) and
++// the entry would never appear.
++export const BY_TAG_FEATURE = 'reports_departments';
++
++export function byTagMenuItems(hasFeature, accountScopedRoute) {
++  if (!hasFeature(BY_TAG_FEATURE)) return [];
++  return [
++    {
++      name: 'Reports ByTag',
++      label: 'By Tag',
++      to: accountScopedRoute('proton_by_tag_reports'),
++    },
++  ];
++}
+diff --git a/app/javascript/dashboard/components-next/sidebar/specs/protonReportItems.spec.js b/app/javascript/dashboard/components-next/sidebar/specs/protonReportItems.spec.js
+new file mode 100644
+index 0000000..bea5f03
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/sidebar/specs/protonReportItems.spec.js
+@@ -0,0 +1,41 @@
++import { byTagMenuItems } from '../protonReportItems';
++// Mounting the whole Sidebar pulls in the router, store and softphone, so the
++// wiring is pinned from its source instead: the spread uses the SAME check
++// (protonHasFeature) as the neighbouring Reports entries.
++import sidebarSource from '../Sidebar.vue?raw';
++
++// The feature keys the platform switchboard actually exposes for reports.
++const route = name => ({ name });
++const tenantWith =
++  (...keys) =>
++  key =>
++    keys.includes(key);
++
++describe('protonReportItems', () => {
++  it('by tag appears in the sidebar for a tenant with Proton reports', () => {
++    const items = byTagMenuItems(
++      tenantWith('reports_weekly', 'reports_departments', 'reports_anomaly'),
++      route
++    );
++    expect(items).toHaveLength(1);
++    expect(items[0].label).toBe('By Tag');
++    expect(items[0].to).toEqual({ name: 'proton_by_tag_reports' });
++  });
++
++  it('by tag is hidden for a tenant without the departments report', () => {
++    expect(byTagMenuItems(tenantWith('reports_weekly'), route)).toEqual([]);
++  });
++
++  it('the sidebar menu composes the by tag item with its neighbours gate', () => {
++    expect(sidebarSource).toContain(
++      '...byTagMenuItems(protonHasFeature, accountScopedRoute)'
++    );
++    const reports = sidebarSource.slice(
++      sidebarSource.indexOf('...byTagMenuItems')
++    );
++    // Same group as Case Lifecycle, gated by the same helper.
++    expect(
++      reports.indexOf("protonHasFeature('reports_case_lifecycle')")
++    ).toBeLessThan(400);
++  });
++});
+diff --git a/app/javascript/dashboard/helper/csvExport.js b/app/javascript/dashboard/helper/csvExport.js
+new file mode 100644
+index 0000000..b577a97
+--- /dev/null
++++ b/app/javascript/dashboard/helper/csvExport.js
+@@ -0,0 +1,124 @@
++// csvExport.js — OUR file (Task 35, RFP 4.82). Pure helpers behind the
++// per-section "Download CSV" control on the Proton report pages.
++//
++// The CSV is built from the rows a section already holds, with the columns it
++// already renders, so the file always matches the screen. CSV only: XLSX stays
++// with the backend bundle exports on the Weekly and Monthly pages.
++//
++//  - A no-data cell (null / undefined / NaN) is EMPTY, never 0: a zero is a
++//    claim that nothing happened, a blank says nobody measured it.
++//  - A text value that starts with = + - @ (or a tab / CR) gets a leading ' so
++//    a spreadsheet does not run it as a formula (CSV injection). Real numbers
++//    are written as they are: a negative number is data, not a formula.
++//  - A UTF-8 BOM leads the file so Excel reads non-ASCII names (Malay, ...).
++
++import { REPORT_TIMEZONE } from 'dashboard/routes/dashboard/settings/reports/components/proton/reportBands';
++
++// A 0..1 fraction as a percent number rounded to one decimal, or null when
++// there is no value. Report rates are fractions on the wire; a column headed
++// "(%)" must hold percent, never the raw fraction.
++export const toPercent = v =>
++  v == null || v === '' || Number.isNaN(Number(v))
++    ? null
++    : Math.round(Number(v) * 1000) / 10;
++
++export const CSV_BOM = '﻿';
++
++const FORMULA_START = /^[=+\-@\t\r]/;
++
++export function csvCell(value) {
++  if (value === null || value === undefined) return '';
++  if (typeof value === 'number') {
++    return Number.isFinite(value) ? `${value}` : '';
++  }
++  let text = typeof value === 'string' ? value : String(value);
++  if (FORMULA_START.test(text)) text = `'${text}`;
++  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
++}
++
++// columns: [{ header, value: row => any }] (or `key` instead of `value`).
++export function buildCsv(columns, rows) {
++  const read = (col, row) => (col.value ? col.value(row) : row?.[col.key]);
++  const lines = [columns.map(col => csvCell(col.header)).join(',')];
++  (rows || []).forEach(row => {
++    lines.push(columns.map(col => csvCell(read(col, row))).join(','));
++  });
++  return `${CSV_BOM}${lines.join('\r\n')}\r\n`;
++}
++
++const slugify = text =>
++  String(text)
++    .toLowerCase()
++    .replace(/[^a-z0-9]+/g, '-')
++    .replace(/^-|-$/g, '');
++
++// `<section-slug>_<from>_<to>.csv`, or `<slug>_all-time.csv` with no period.
++export function csvFilename(slug, period) {
++  const base = slugify(slug) || 'report';
++  if (period?.from && period?.to) {
++    return `${base}_${period.from}_${period.to}.csv`;
++  }
++  return `${base}_all-time.csv`;
++}
++
++const klParts = new Intl.DateTimeFormat('en-CA', {
++  timeZone: REPORT_TIMEZONE,
++  year: 'numeric',
++  month: '2-digit',
++  day: '2-digit',
++  hour: '2-digit',
++  minute: '2-digit',
++  hourCycle: 'h23',
++});
++
++const klPartsOf = ms => {
++  const out = {};
++  klParts.formatToParts(new Date(ms)).forEach(p => {
++    out[p.type] = p.value;
++  });
++  return out;
++};
++
++// "YYYY-MM-DD" on the reporting (Kuala Lumpur) calendar.
++export function klDate(ms = Date.now()) {
++  const p = klPartsOf(ms);
++  return `${p.year}-${p.month}-${p.day}`;
++}
++
++// A case timestamp in epoch SECONDS as "YYYY-MM-DD HH:mm" in Kuala Lumpur time
++// (the reporting timezone), or null when unreadable. Never UTC: a case created
++// at 03:00 KL is the previous day in UTC.
++export function formatKlDateTime(epochSeconds) {
++  const n = Number(epochSeconds);
++  if (epochSeconds == null || epochSeconds === '' || Number.isNaN(n)) {
++    return null;
++  }
++  const p = klPartsOf(n * 1000);
++  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
++}
++
++// Which dates a file's numbers cover:
++//   'period'      the report bar's period (default),
++//   'all-time'    a block the backend does not scope to the period,
++//   'snapshot'    the state right now (open cases, today's anomalies), named
++//                 for the day it was taken, in KL,
++//   { from, to }  a fixed window other than the period (4 weeks, 6 months).
++export function exportFilename(slug, window, period, now = Date.now()) {
++  const base = slugify(slug) || 'report';
++  if (window === 'all-time') return `${base}_all-time.csv`;
++  if (window === 'snapshot') return `${base}_as-of_${klDate(now)}.csv`;
++  if (window && typeof window === 'object') return csvFilename(slug, window);
++  return csvFilename(slug, period);
++}
++
++export function downloadCsv(filename, csv) {
++  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
++  const url = URL.createObjectURL(blob);
++  const link = document.createElement('a');
++  link.href = url;
++  link.download = filename;
++  document.body.appendChild(link);
++  link.click();
++  document.body.removeChild(link);
++  URL.revokeObjectURL(url);
++}
+diff --git a/app/javascript/dashboard/helper/reportQuery.js b/app/javascript/dashboard/helper/reportQuery.js
+index 152753b..bde8416 100644
+--- a/app/javascript/dashboard/helper/reportQuery.js
++++ b/app/javascript/dashboard/helper/reportQuery.js
+@@ -23,6 +23,8 @@
+ //                      v_first_response_by_channel {channel}
+ //                      v_resolution_time {channel,division}
+ //                      v_nps_by_agent {agent_id,channel}            -> none
++//   by-tag             none (view has tag, channel; the endpoint takes neither
++//                      as a bar filter)
+ //   lifecycle, volume-by-type, dashboard, ai-performance: no filter params
+ //   declared at all (an undeclared param is silently dropped, so sending one
+ //   would look filtered and not be).
+@@ -59,6 +61,12 @@ export const ENDPOINT_FILTERS = {
+   // the browser (the aggregate endpoint takes neither), by incident_date and
+   // purchased_from.
+   'rsa-incidents': ['dealer'],
++  // Volume per tag (Task 35, RFP 4.80). v_volume_by_tag carries `tag` and
++  // `channel`, but GET /metrics/by-tag declares neither bar filter: its only
++  // extra param is `tag`, a single-tag narrowing the page does not use, and
++  // the handler passes the view no MetricFilters. A `channel` sent here would
++  // be silently dropped and look filtered, so period only.
++  'by-tag': [],
+ };
+ 
+ export const PERIOD_PRESETS = [
+diff --git a/app/javascript/dashboard/helper/specs/csvExport.spec.js b/app/javascript/dashboard/helper/specs/csvExport.spec.js
+new file mode 100644
+index 0000000..4deef3b
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/csvExport.spec.js
+@@ -0,0 +1,105 @@
++import {
++  buildCsv,
++  csvFilename,
++  exportFilename,
++  formatKlDateTime,
++  toPercent,
++  CSV_BOM,
++} from 'dashboard/helper/csvExport';
++
++const COLUMNS = [
++  { header: 'Department', key: 'department' },
++  { header: 'Cases', value: r => r.cases },
++  { header: 'Avg First Response (min)', value: r => r.frt },
++];
++
++describe('csvExport', () => {
++  it('csv has headers and one line per rendered row', () => {
++    const csv = buildCsv(COLUMNS, [
++      { department: 'Sales', cases: 4, frt: 1.5 },
++      { department: 'Service', cases: 2, frt: 3 },
++    ]);
++    const lines = csv.replace(CSV_BOM, '').trim().split('\r\n');
++    expect(lines).toEqual([
++      'Department,Cases,Avg First Response (min)',
++      'Sales,4,1.5',
++      'Service,2,3',
++    ]);
++  });
++
++  it('no-data cells are empty, not zero', () => {
++    const csv = buildCsv(COLUMNS, [
++      { department: 'Sales', cases: 0, frt: null },
++      { department: null, cases: undefined, frt: NaN },
++    ]);
++    const lines = csv.replace(CSV_BOM, '').trim().split('\r\n');
++    expect(lines[1]).toBe('Sales,0,');
++    expect(lines[2]).toBe(',,');
++  });
++
++  it('formula-looking values are escaped', () => {
++    const csv = buildCsv(
++      [{ header: 'Name', key: 'name' }],
++      [
++        { name: '=SUM(A1)' },
++        { name: '+1' },
++        { name: '-2+3' },
++        { name: '@cmd' },
++        { name: 'a,"b"' },
++      ]
++    );
++    const lines = csv.replace(CSV_BOM, '').trim().split('\r\n');
++    expect(lines.slice(1)).toEqual([
++      "'=SUM(A1)",
++      "'+1",
++      "'-2+3",
++      "'@cmd",
++      '"a,""b"""',
++    ]);
++  });
++
++  it('keeps a negative number as a number', () => {
++    const csv = buildCsv([{ header: 'Delta', key: 'd' }], [{ d: -3 }]);
++    expect(csv).toContain('\r\n-3\r\n');
++  });
++
++  it('csv starts with a BOM', () => {
++    expect(buildCsv(COLUMNS, []).charCodeAt(0)).toBe(0xfeff);
++  });
++
++  it('filename carries the period', () => {
++    expect(
++      csvFilename('Dept PIC Performance', {
++        from: '2026-12-07',
++        to: '2026-12-13',
++      })
++    ).toBe('dept-pic-performance_2026-12-07_2026-12-13.csv');
++    expect(csvFilename('sla', null)).toBe('sla_all-time.csv');
++  });
++
++  it('snapshot and wider-window names say what they cover', () => {
++    const now = Date.parse('2026-12-11T17:30:00Z'); // 01:30 on the 12th in KL
++    expect(exportFilename('aging', 'snapshot', null, now)).toBe(
++      'aging_as-of_2026-12-12.csv'
++    );
++    expect(
++      exportFilename('trend', { from: '2026-07-01', to: '2026-12-31' }, null)
++    ).toBe('trend_2026-07-01_2026-12-31.csv');
++    expect(
++      exportFilename('x', 'all-time', { from: '2026-12-01', to: '2026-12-05' })
++    ).toBe('x_all-time.csv');
++  });
++
++  it('formats a case time in KL, not UTC', () => {
++    // 2026-11-30 19:00 UTC is 03:00 on 1 Dec in KL
++    expect(formatKlDateTime(Date.parse('2026-11-30T19:00:00Z') / 1000)).toBe(
++      '2026-12-01 03:00'
++    );
++    expect(formatKlDateTime(null)).toBeNull();
++  });
++
++  it('toPercent turns a fraction into a rounded percent', () => {
++    expect(toPercent(0.875)).toBe(87.5);
++    expect(toPercent(null)).toBeNull();
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonAnomaly.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonAnomaly.vue
+index e2fc391..8011b8c 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonAnomaly.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonAnomaly.vue
+@@ -1,6 +1,8 @@
+ <script setup>
+ import { ref, onMounted } from 'vue';
+ import ReportMetricCard from './components/ReportMetricCard.vue';
++import AnomalyHourTile from './components/proton/AnomalyHourTile.vue';
++import ReportExportButton from './components/proton/ReportExportButton.vue';
+ import { getAnomalies } from 'dashboard/api/protonMetrics';
+ 
+ // ── Data ──────────────────────────────────────────────────────────────────────
+@@ -43,6 +45,14 @@ const computeDeviation = row => {
+   return (current_volume - baseline_mean) / baseline_stddev;
+ };
+ 
++const EXPORT_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Current volume', key: 'current_volume' },
++  { header: 'Baseline mean', key: 'baseline_mean' },
++  { header: 'Baseline std dev', key: 'baseline_stddev' },
++  { header: 'Deviation (std devs)', value: computeDeviation },
++];
++
+ const BADGE_NEUTRAL =
+   'inline-flex items-center justify-center px-2 py-0.5 rounded text-xs font-medium bg-n-alpha-2 text-n-slate-11';
+ const BADGE_WARN =
+@@ -61,6 +71,9 @@ const deviationBadgeClass = deviation => {
+ 
+ <template>
+   <div class="flex flex-col gap-6 px-6 py-5">
++    <!-- Task 35 (4.79): current hour vs its expected band; self-fetching -->
++    <AnomalyHourTile />
++
+     <!-- Loading state -->
+     <woot-loading-state
+       v-if="loading"
+@@ -95,6 +108,13 @@ const deviationBadgeClass = deviation => {
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Flagged Channels
++          <ReportExportButton
++            slug="flagged-channels"
++            :columns="EXPORT_COLUMNS"
++            :rows="anomalies"
++            :loading="loading"
++            window="snapshot"
++          />
+         </h3>
+ 
+         <!-- Empty state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonByTag.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonByTag.vue
+new file mode 100644
+index 0000000..21c9950
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonByTag.vue
+@@ -0,0 +1,185 @@
++<script setup>
++// ProtonByTag.vue — OUR file (Task 35, RFP 4.80). Case volume per label from
++// GET /metrics/by-tag. Same shape as the other Proton report pages: the shared
++// period bar, a scope badge, the filter note, and the Download CSV control.
++//
++// The backend's `note` is rendered verbatim: a case with several labels is
++// counted once per label, so these rows overlap and are NOT summed into a
++// total anywhere on this page.
++import { ref, computed, onMounted, watch } from 'vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
++import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ReportFilterNote from './components/proton/ReportFilterNote.vue';
++import ReportExportButton from './components/proton/ReportExportButton.vue';
++import {
++  scopeEmptyMessage,
++  scopeHasRenderableRows,
++} from './components/proton/reportScope';
++import { getByTag } from 'dashboard/api/protonMetrics';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import { fmtNum } from 'dashboard/helper/reportFormat';
++
++const rows = ref([]);
++const note = ref('');
++// null = the backend did not say. Today's /metrics/by-tag sends no `scopes`;
++// the backend half adds `scopes: { by_tag: { status } }`. An absent status is
++// never read as "ok": rows show when there are any, and an empty answer is a
++// dash, not an "in this period" claim.
++const scope = ref(null);
++const error = ref(null);
++const loading = ref(true);
++
++const { reportQuery } = useReportFilters();
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
++  try {
++    const result = await getByTag(reportQuery.value);
++    if (!isLatest()) return;
++    scope.value = result.scopes?.by_tag?.status ?? null;
++    rows.value =
++      scope.value === null || scopeHasRenderableRows(scope.value)
++        ? (result.by_tag ?? [])
++        : [];
++    note.value = result.note ?? '';
++  } catch (e) {
++    if (!isLatest()) return;
++    error.value =
++      e?.status === 404
++        ? 'By-tag figures are not available on this backend yet'
++        : e.message || 'Failed to load tag data';
++  } finally {
++    if (isLatest()) loading.value = false;
++  }
++}
++
++onMounted(load);
++watch(reportQuery, load);
++
++const periodOf = row => row.bucket ?? row.month ?? null;
++
++// By period (bucket) first, then the busiest tag.
++const sortedRows = computed(() =>
++  [...rows.value].sort((a, b) => {
++    const pa = String(periodOf(a) ?? '');
++    const pb = String(periodOf(b) ?? '');
++    return pa.localeCompare(pb) || (b.cases ?? 0) - (a.cases ?? 0);
++  })
++);
++const emptyText = computed(() =>
++  scope.value === null ? '—' : scopeEmptyMessage(scope.value)
++);
++
++const EXPORT_COLUMNS = [
++  { header: 'Period', value: periodOf },
++  { header: 'Tag', key: 'tag' },
++  { header: 'Channel', key: 'channel' },
++  { header: 'Cases', key: 'cases' },
++];
++</script>
++
++<template>
++  <div class="flex flex-col gap-6 px-6 py-5">
++    <ReportFilterBar :endpoints="['by-tag']" />
++
++    <woot-loading-state
++      v-if="loading"
++      class="text-xs"
++      message="Loading tag data…"
++    />
++
++    <div
++      v-else-if="error"
++      class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++    >
++      {{ error }}
++    </div>
++
++    <div
++      v-else
++      class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++    >
++      <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
++        Volume by Tag
++        <ProtonScopeBadge
++          v-if="scope"
++          class="ml-2 align-middle"
++          :status="scope"
++        />
++        <ReportFilterNote endpoint="by-tag" />
++        <ReportExportButton
++          slug="volume-by-tag"
++          :columns="EXPORT_COLUMNS"
++          :rows="sortedRows"
++          :loading="loading"
++        />
++      </h3>
++
++      <p
++        v-if="note"
++        data-test="by-tag-note"
++        class="mb-4 text-xs text-n-slate-10"
++      >
++        {{ note }}
++      </p>
++
++      <div
++        v-if="!sortedRows.length"
++        class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++      >
++        {{ emptyText }}
++      </div>
++
++      <div v-else class="overflow-x-auto">
++        <table class="w-full text-sm">
++          <thead>
++            <tr class="border-b border-n-container">
++              <th
++                class="text-left py-2 pr-4 font-medium text-n-slate-11 whitespace-nowrap"
++              >
++                Period
++              </th>
++              <th
++                class="text-left py-2 pr-4 font-medium text-n-slate-11 whitespace-nowrap"
++              >
++                Tag
++              </th>
++              <th
++                class="text-left py-2 pr-4 font-medium text-n-slate-11 whitespace-nowrap"
++              >
++                Channel
++              </th>
++              <th
++                class="text-right py-2 font-medium text-n-slate-11 whitespace-nowrap"
++              >
++                Cases
++              </th>
++            </tr>
++          </thead>
++          <tbody>
++            <tr
++              v-for="(row, idx) in sortedRows"
++              :key="`${periodOf(row)}-${row.tag}-${row.channel}-${idx}`"
++              class="border-b border-n-container last:border-0"
++            >
++              <td class="py-3 pr-4 text-n-slate-11">
++                {{ periodOf(row) ?? '—' }}
++              </td>
++              <td class="py-3 pr-4 text-n-slate-12">{{ row.tag ?? '—' }}</td>
++              <td class="py-3 pr-4 text-n-slate-11">
++                {{ row.channel ?? '—' }}
++              </td>
++              <td class="py-3 text-right text-n-slate-12">
++                {{ fmtNum(row.cases, 0) }}
++              </td>
++            </tr>
++          </tbody>
++        </table>
++      </div>
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+index 6e1daf1..77393b7 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+@@ -17,6 +17,7 @@ import {
+ } from './components/proton/reportBands';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ReportExportButton from './components/proton/ReportExportButton.vue';
+ import ReportFilterNote from './components/proton/ReportFilterNote.vue';
+ import { activeFilters } from 'dashboard/helper/reportQuery';
+ import { SCOPE_STATUS } from './components/proton/reportScope';
+@@ -242,6 +243,34 @@ const stateTrendCollection = computed(() => {
+   return { labels: months, datasets };
+ });
+ 
++const BAND_COLUMNS = [
++  { header: 'Band', key: 'band' },
++  { header: 'Cases', key: 'cases' },
++];
++const resolutionTimeExportRows = computed(() => {
++  const c = resolutionHistogramCollection.value;
++  return c
++    ? c.labels.map((band, i) => ({ band, cases: c.datasets[0].data[i] }))
++    : [];
++});
++const dayBandExportRows = computed(() =>
++  (dayBands.value ?? []).map(b => ({ band: b.label, cases: b.count }))
++);
++
++const STATE_TREND_COLUMNS = [
++  { header: 'Month', key: 'month' },
++  { header: 'Status', key: 'status' },
++  { header: 'Cases', key: 'cases' },
++];
++const RECENT_CASES_COLUMNS = [
++  { header: 'Conversation ID', key: 'conversation_id' },
++  { header: 'Channel', key: 'channel' },
++  { header: 'Department', key: 'department' },
++  { header: t('partner'), key: 'dealer' },
++  { header: 'Status', key: 'status' },
++  { header: 'Resolution (min)', key: 'resolution_minutes' },
++];
++
+ const lineChartOptions = {
+   plugins: { legend: { display: true, position: 'bottom' } },
+   scales: { y: { beginAtZero: true } },
+@@ -289,6 +318,12 @@ const recentCases = computed(() => {
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Resolution-Time Distribution <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+           <ReportFilterNote unfiltered />
++          <ReportExportButton
++            slug="resolution-time-distribution"
++            :columns="BAND_COLUMNS"
++            :rows="resolutionTimeExportRows"
++            :loading="loading"
++          />
+         </h3>
+ 
+         <div
+@@ -319,6 +354,12 @@ const recentCases = computed(() => {
+             :status="UNFILTERED"
+           />
+           <ReportFilterNote data-test="bands-unfiltered" unfiltered />
++          <ReportExportButton
++            slug="resolution-by-days"
++            :columns="BAND_COLUMNS"
++            :rows="dayBandExportRows"
++            :loading="loading"
++          />
+         </h3>
+ 
+         <div class="flex flex-col md:flex-row gap-6">
+@@ -367,6 +408,12 @@ const recentCases = computed(() => {
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Case State Trend <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+           <ReportFilterNote endpoint="lifecycle" />
++          <ReportExportButton
++            slug="case-state-trend"
++            :columns="STATE_TREND_COLUMNS"
++            :rows="stateTrend"
++            :loading="loading"
++          />
+         </h3>
+ 
+         <div
+@@ -390,6 +437,12 @@ const recentCases = computed(() => {
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">Recent Cases <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+           <ReportFilterNote unfiltered />
++          <ReportExportButton
++            slug="recent-cases"
++            :columns="RECENT_CASES_COLUMNS"
++            :rows="recentCases"
++            :loading="loading"
++          />
+         </h3>
+ 
+         <div
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+index 1ebd961..e973be4 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+@@ -5,12 +5,14 @@ import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import { getDepartments, getCallCentre } from 'dashboard/api/protonMetrics';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ReportExportButton from './components/proton/ReportExportButton.vue';
+ import ReportFilterNote from './components/proton/ReportFilterNote.vue';
+ import EscalationResponseTable from './components/proton/EscalationResponseTable.vue';
+ import { SCOPE_STATUS } from './components/proton/reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import { fmtPct } from 'dashboard/helper/reportFormat';
++import { toPercent } from 'dashboard/helper/csvExport';
+ 
+ const { t } = useCustomFeatures();
+ 
+@@ -65,6 +67,42 @@ const fmtNum = (n, decimals = 1) => {
+   });
+ };
+ 
++// ── CSV exports (Task 35): the columns each table below renders ─────────────
++
++const DEPT_PIC_COLUMNS = [
++  { header: 'Department', key: 'department' },
++  { header: 'PIC', key: 'pic' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Avg First Response (min)', key: 'avg_first_response_min' },
++  { header: 'Avg Resolution (min)', key: 'avg_resolution_min' },
++  {
++    header: 'Resolution Rate (%)',
++    value: r => toPercent(r.resolution_rate),
++  },
++];
++const REOPEN_COLUMNS = [
++  { header: t('partner'), key: 'dealer' },
++  { header: 'Department', key: 'department' },
++  { header: 'PIC', key: 'pic' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Reopened', key: 'reopened' },
++  { header: 'Reopen Rate (%)', value: r => toPercent(r.reopen_rate) },
++];
++const COMPLAINT_COLUMNS = [
++  { header: 'Category', key: 'category' },
++  { header: 'Subcategory', key: 'subcategory' },
++  { header: 'Division', key: 'division' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Share (%)', value: r => toPercent(r.share_pct) },
++];
++const CATEGORY_MODEL_COLUMNS = [
++  { header: 'Category', key: 'category' },
++  { header: 'Subcategory', key: 'subcategory' },
++  { header: t('asset_model'), key: 'vehicle_model' },
++  { header: 'Case Type', key: 'case_type' },
++  { header: 'Cases', key: 'cases' },
++];
++
+ // ── Dept/PIC table — sorted by cases desc ────────────────────────────────────
+ 
+ const sortedDeptPic = computed(() =>
+@@ -155,6 +193,12 @@ const sortedCategoryByVehicleModel = computed(() =>
+           Department / PIC Performance
+           <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+           <ReportFilterNote endpoint="departments" />
++          <ReportExportButton
++            slug="department-pic-performance"
++            :columns="DEPT_PIC_COLUMNS"
++            :rows="sortedDeptPic"
++            :loading="loading"
++          />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -269,6 +313,12 @@ const sortedCategoryByVehicleModel = computed(() =>
+           Reopen / Case Reopen Rate (CRR)
+           <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+           <ReportFilterNote endpoint="departments" />
++          <ReportExportButton
++            slug="reopen-rate"
++            :columns="REOPEN_COLUMNS"
++            :rows="reopen"
++            :loading="loading"
++          />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -354,6 +404,13 @@ const sortedCategoryByVehicleModel = computed(() =>
+           Complaint-Type Ranking
+           <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+           <ReportFilterNote endpoint="callcenter" />
++          <ReportExportButton
++            slug="complaint-type-ranking"
++            window="all-time"
++            :columns="COMPLAINT_COLUMNS"
++            :rows="sortedComplaintTypes"
++            :loading="loading"
++          />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -431,6 +488,13 @@ const sortedCategoryByVehicleModel = computed(() =>
+           Category × {{ t('asset_model') }}
+           <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+           <ReportFilterNote data-test="category-unfiltered" unfiltered />
++          <ReportExportButton
++            slug="category-by-model"
++            window="all-time"
++            :columns="CATEGORY_MODEL_COLUMNS"
++            :rows="sortedCategoryByVehicleModel"
++            :loading="loading"
++          />
+         </h3>
+ 
+         <!-- Empty state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+index 5a7465c..62ba82d 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+@@ -25,6 +25,7 @@ import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ReportHeader from './components/ReportHeader.vue';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
+ import ReportFilterNote from './components/proton/ReportFilterNote.vue';
++import ReportExportButton from './components/proton/ReportExportButton.vue';
+ import ConcernModelPivot from './components/proton/ConcernModelPivot.vue';
+ import EscalationResponseTable from './components/proton/EscalationResponseTable.vue';
+ import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
+@@ -39,6 +40,7 @@ import {
+   getControlItems,
+ } from 'dashboard/api/protonMetrics';
+ import { currentOf } from 'dashboard/helper/reportQuery';
++import { formatKlDateTime } from 'dashboard/helper/csvExport';
+ import { fmtNum, fmtPct } from 'dashboard/helper/reportFormat';
+ import {
+   isInquiry,
+@@ -390,6 +392,228 @@ const rsaIncidents = computed(() =>
+ // ── Scorecard ────────────────────────────────────────────────────────────
+ // Whatever rows come back; YTD only when a row carries it.
+ const scorecard = computed(() => control.value?.items ?? []);
++
++// ── CSV exports (Task 35): one column map per block, same rows as rendered ──
++const pctOf = v =>
++  v == null || Number.isNaN(Number(v))
++    ? null
++    : Math.round(Number(v) * 1000) / 10;
++const METRIC_COLUMNS = [
++  { header: 'Metric', key: 'metric' },
++  { header: 'Value', key: 'value' },
++];
++const CHANNEL_SUMMARY_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Share (%)', value: r => pctOf(r.share) },
++];
++// A pivot ({ cols, rows: [{ label, counts, total }] }) as a table.
++const pivotColumns = (first, p) => [
++  { header: first, key: 'label' },
++  ...p.cols.map(col => ({ header: col, value: r => r.counts[col] ?? 0 })),
++  { header: 'Total', key: 'total' },
++];
++const channelMatrixColumns = computed(() =>
++  pivotColumns('Channel', channelMatrix.value)
++);
++const divisionByTypeColumns = computed(() =>
++  pivotColumns('Division', divisionByType.value)
++);
++// A bar collection's series flattened: one row per period x series.
++const seriesRows = collection =>
++  collection
++    ? collection.datasets.flatMap(ds =>
++        collection.labels.map((label, i) => ({
++          period: label,
++          series: ds.label,
++          value: ds.data[i],
++        }))
++      )
++    : [];
++const SERIES_COLUMNS = [
++  { header: 'Period', key: 'period' },
++  { header: 'Series', key: 'series' },
++  { header: 'Value', key: 'value' },
++];
++const incomingCallRows = computed(() => {
++  const c = calls.value;
++  const rows = [
++    {
++      metric: `Calls offered, working hours${careSuffix.value}`,
++      value: c.whOffered,
++    },
++  ];
++  if (c.careline) {
++    rows.push({ metric: 'RSA calls, working hours', value: c.rsaWhOffered });
++  }
++  rows.push(
++    {
++      metric: `Calls offered, outside working hours${c.careline ? ' (all calls incl. RSA)' : ''}`,
++      value: c.nonWhOffered,
++    },
++    { metric: 'Misdials', value: c.misdial },
++    { metric: 'All calls recorded (incl. misdials)', value: c.offered },
++    {
++      metric: `Answered in the target time, working hours${careSuffix.value}`,
++      value: c.whWithin,
++    },
++    {
++      metric: 'Answered in the target time (% of offered)',
++      value: c.whWithinPct,
++    },
++    {
++      metric: `Abandoned, working hours${careSuffix.value}`,
++      value: c.whAbandoned,
++    }
++  );
++  return rows;
++});
++const aqtAhtRows = computed(() => [
++  ...seriesRows(aqtCollection.value),
++  ...seriesRows(ahtCollection.value),
++]);
++const trendExportRows = computed(() => seriesRows(trendCollection.value));
++// The trend reads the six months ending with the selected month, not the month.
++const trendWindow = computed(() => monthWindow(period.value)?.period ?? 'period');
++const escalatedRows = computed(() => [
++  { metric: 'Escalated to a dealer', value: dealerEscalated.value },
++  { metric: 'Escalated to HQ', value: null },
++  { metric: 'Not escalated (N/A)', value: null },
++]);
++const DEALER_TREND_COLUMNS = [
++  { header: 'Dealer', key: 'dealer' },
++  { header: 'Escalated', key: 'cases_escalated' },
++];
++const DEALER_TURNAROUND_COLUMNS = [
++  { header: 'Dealer', key: 'dealer' },
++  { header: 'Avg days', key: 'avg_turnaround_days' },
++  { header: 'Median days', key: 'p50_turnaround_days' },
++  { header: 'P90 days', key: 'p90_turnaround_days' },
++];
++const SLOWEST_COLUMNS = [
++  {
++    header: 'Case',
++    value: r => (r.conversation_id != null ? `#${r.conversation_id}` : null),
++  },
++  { header: 'Days', key: 'turnaround_days' },
++  { header: 'Reason', value: () => null },
++];
++const agingExportRows = computed(() =>
++  seriesRows(agingCollection.value).map(r => ({
++    division: r.period,
++    bucket: r.series,
++    cases: r.value,
++  }))
++);
++const AGING_COLUMNS = [
++  { header: 'Division', key: 'division' },
++  { header: 'Aging bucket', key: 'bucket' },
++  { header: 'Open cases', key: 'cases' },
++];
++const WIP_COLUMNS = [
++  { header: 'Case', value: r => (r.id != null ? `#${r.id}` : null) },
++  { header: 'Case reference', key: 'caseRef' },
++  { header: 'Created (KL)', value: r => formatKlDateTime(r.createdAt) },
++  { header: 'Case type', key: 'caseType' },
++  { header: 'Status', key: 'status' },
++  { header: 'Channel', key: 'channel' },
++  { header: 'Division', key: 'division' },
++  { header: 'Dealer', key: 'dealer' },
++  { header: 'Concern', key: 'concern' },
++  { header: 'Assignee', key: 'assigneeName' },
++  { header: 'Delay reason', key: 'delayReason' },
++  { header: 'Action taken', key: 'actionTaken' },
++  { header: 'Next action', key: 'nextAction' },
++];
++const rsaCallRows = computed(() => {
++  const r = rsaCalls.value;
++  const rows = [
++    { metric: 'RSA calls offered', value: r.offered },
++    { metric: 'Answered', value: r.answered },
++    { metric: 'Abandoned', value: r.abandoned },
++    {
++      metric: 'Answered in the target time (% of offered)',
++      value: r.withinPct,
++    },
++    { metric: 'AHT (seconds)', value: r.aht },
++  ];
++  if (r.hasWithin10) {
++    rows.push({
++      metric: '% within 10 min (of timed RSA calls)',
++      value: r.within10Pct,
++    });
++  }
++  return rows;
++});
++const RSA_CASE_COLUMNS = [
++  { header: 'Date', key: 'incident_date' },
++  { header: 'Vehicle', key: 'vehicle_no' },
++  { header: 'Model', key: 'vehicle_model' },
++  { header: 'Cause', key: 'cause' },
++  { header: 'Purchased from', key: 'purchased_from' },
++  { header: 'Called in', key: 'customer_called_in_time' },
++  { header: 'Arrived at breakdown', key: 'time_arrived_breakdown_area' },
++  { header: 'Late reason', key: 'late_reason' },
++];
++const SCORECARD_COLUMNS = [
++  { header: 'Number', key: 'number' },
++  { header: 'Control item', key: 'label' },
++  { header: 'Unit', key: 'unit' },
++  { header: 'Target', key: 'target' },
++  { header: 'Actual', key: 'actual' },
++  { header: 'Variance', key: 'variance' },
++  { header: 'Status', key: 'status' },
++  { header: 'YTD actual', key: 'ytdActual' },
++  { header: 'YTD variance', key: 'ytdVariance' },
++  { header: 'YTD status', key: 'ytdStatus' },
++  { header: 'Blocking reason', key: 'blockingReason' },
++];
++// One row per item, then one extra row per breakdown line (month and YTD);
++// a key the backend could not measure has an empty value, never 0.
++// statusLabel gives a dash for a missing status; a file cell is empty instead.
++const statusOrNull = status => (status == null ? null : statusLabel(status));
++const scorecardExportRows = computed(() =>
++  scorecard.value.flatMap(item => {
++    const rows = [
++      {
++        number: item.number,
++        label: item.label,
++        unit: item.unit,
++        target: item.target,
++        actual: item.actual,
++        variance: item.variance,
++        status: statusOrNull(item.status),
++        blockingReason: item.blocking_reason,
++        ytdActual: item.ytd?.actual,
++        ytdVariance: item.ytd?.variance,
++        ytdStatus: item.ytd ? statusOrNull(item.ytd.status) : null,
++      },
++    ];
++    const lines = (breakdown, unmeasured, suffix, ytd) => {
++      Object.entries(breakdown ?? {}).forEach(([key, value]) =>
++        rows.push({
++          number: item.number,
++          label: `${item.label} — ${key}${suffix}`,
++          unit: item.unit,
++          [ytd ? 'ytdActual' : 'actual']: value,
++        })
++      );
++      (unmeasured ?? []).forEach(key =>
++        rows.push({
++          number: item.number,
++          label: `${item.label} — ${key}${suffix}`,
++          unit: item.unit,
++          status: 'Not measured',
++        })
++      );
++    };
++    lines(item.breakdown, item.breakdown_unmeasured, '', false);
++    if (item.ytd) {
++      lines(item.ytd.breakdown, item.ytd.breakdown_unmeasured, ' (YTD)', true);
++    }
++    return rows;
++  })
++);
+ </script>
+ 
+ <template>
+@@ -422,6 +646,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+       </h3>
+       <ProtonScopeBadge :status="volumeScope" />
+       <ReportFilterNote endpoint="volume-by-type" />
++      <ReportExportButton
++        slug="monthly-channel-summary"
++        :columns="CHANNEL_SUMMARY_COLUMNS"
++        :rows="channelSummary"
++        :loading="volumeLoader.loading.value"
++      />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">{{ periodTitle }}</p>
+     <woot-loading-state
+@@ -486,6 +716,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+       <h3 class="text-sm font-semibold text-n-slate-12">Channel × Case Type</h3>
+       <ProtonScopeBadge :status="volumeScope" />
+       <ReportFilterNote endpoint="volume-by-type" />
++      <ReportExportButton
++        slug="monthly-channel-by-case-type"
++        :columns="channelMatrixColumns"
++        :rows="channelMatrix.rows"
++        :loading="volumeLoader.loading.value"
++      />
+     </div>
+     <woot-loading-state
+       v-if="volumeLoader.loading.value"
+@@ -556,6 +792,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+         all calls (older backend)
+       </span>
+       <ReportFilterNote endpoint="callcenter" />
++      <ReportExportButton
++        slug="monthly-incoming-calls"
++        :columns="METRIC_COLUMNS"
++        :rows="queueState === 'ready' ? incomingCallRows : []"
++        :loading="callLoader.loading.value"
++      />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Misdials are left out. Where the backend sends careline figures, the
+@@ -654,6 +896,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+         all calls (older backend)
+       </span>
+       <ReportFilterNote endpoint="callcenter" />
++      <ReportExportButton
++        slug="monthly-aqt-aht-trend"
++        :columns="SERIES_COLUMNS"
++        :rows="queueState === 'ready' ? aqtAhtRows : []"
++        :loading="callLoader.loading.value"
++      />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Average queue time (answered calls, working hours) and average handling
+@@ -704,6 +952,13 @@ const scorecard = computed(() => control.value?.items ?? []);
+       </h3>
+       <ProtonScopeBadge :status="trendScope" />
+       <ReportFilterNote endpoint="volume-by-type" />
++      <ReportExportButton
++        slug="monthly-case-type-trend"
++        :window="trendWindow"
++        :columns="SERIES_COLUMNS"
++        :rows="trendExportRows"
++        :loading="trendLoader.loading.value"
++      />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Cases by type for the six months ending with this month, then division by
+@@ -736,6 +991,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+         </h4>
+         <ProtonScopeBadge :status="volumeScope" />
+         <ReportFilterNote endpoint="volume-by-type" />
++        <ReportExportButton
++          slug="monthly-division-by-case-type"
++          :columns="divisionByTypeColumns"
++          :rows="divisionByType.rows"
++          :loading="volumeLoader.loading.value"
++        />
+       </div>
+       <div class="overflow-x-auto">
+         <table class="w-full text-sm text-left">
+@@ -813,6 +1074,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+       </h3>
+       <ProtonScopeBadge :status="dealerScope" />
+       <ReportFilterNote endpoint="dealer-escalation" />
++      <ReportExportButton
++        slug="monthly-escalated-to-dealer-hq"
++        :columns="METRIC_COLUMNS"
++        :rows="dealerRenderable ? escalatedRows : []"
++        :loading="dealerLoader.loading.value"
++      />
+     </div>
+     <woot-loading-state
+       v-if="dealerLoader.loading.value"
+@@ -867,6 +1134,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+       </h3>
+       <ProtonScopeBadge :status="dealerScope" />
+       <ReportFilterNote endpoint="dealer-escalation" />
++      <ReportExportButton
++        slug="monthly-dealer-escalation-trend"
++        :columns="DEALER_TREND_COLUMNS"
++        :rows="dealerRenderable ? dealers : []"
++        :loading="dealerLoader.loading.value"
++      />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Cases escalated to each dealer this month. The view carries no case type,
+@@ -923,6 +1196,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+       <h3 class="text-sm font-semibold text-n-slate-12">Dealer Turnaround</h3>
+       <ProtonScopeBadge :status="dealerScope" />
+       <ReportFilterNote endpoint="dealer-escalation" />
++      <ReportExportButton
++        slug="monthly-dealer-turnaround"
++        :columns="DEALER_TURNAROUND_COLUMNS"
++        :rows="dealerRenderable ? dealers : []"
++        :loading="dealerLoader.loading.value"
++      />
+     </div>
+     <woot-loading-state
+       v-if="dealerLoader.loading.value"
+@@ -988,6 +1267,13 @@ const scorecard = computed(() => control.value?.items ?? []);
+         <h4 class="text-xs font-semibold text-n-slate-11">Slowest cases</h4>
+         <ProtonScopeBadge :status="ALL_TIME" />
+         <ReportFilterNote unfiltered />
++        <ReportExportButton
++          slug="monthly-slowest-cases"
++          window="all-time"
++          :columns="SLOWEST_COLUMNS"
++          :rows="dealerRenderable ? slowest : []"
++          :loading="dealerLoader.loading.value"
++        />
+       </div>
+       <table v-if="slowest.length" class="w-full text-sm text-left mb-2">
+         <thead>
+@@ -1049,6 +1335,13 @@ const scorecard = computed(() => control.value?.items ?? []);
+         </h4>
+         <ProtonScopeBadge :status="agingScope" />
+         <ReportFilterNote endpoint="case-aging" />
++        <ReportExportButton
++          slug="monthly-outstanding-by-aging-division"
++          window="snapshot"
++          :columns="AGING_COLUMNS"
++          :rows="agingExportRows"
++          :loading="agingLoader.loading.value"
++        />
+       </div>
+       <div class="h-56">
+         <BarChart
+@@ -1070,6 +1363,13 @@ const scorecard = computed(() => control.value?.items ?? []);
+     </div>
+     <div v-else data-test="monthly-cases">
+       <ReportFilterNote data-test="wip-list-unfiltered" unfiltered />
++      <ReportExportButton
++        slug="monthly-wip-cases"
++        window="snapshot"
++        :columns="WIP_COLUMNS"
++        :rows="wip"
++        :loading="casesLoading"
++      />
+       <ProtonCasesTable :cases="wip" hide-search-and-dates />
+     </div>
+   </div>
+@@ -1094,6 +1394,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+       <h3 class="text-sm font-semibold text-n-slate-12">RSA Call Analysis</h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
+       <ReportFilterNote endpoint="callcenter" />
++      <ReportExportButton
++        slug="monthly-rsa-call-analysis"
++        :columns="METRIC_COLUMNS"
++        :rows="queueState === 'ready' ? rsaCallRows : []"
++        :loading="callLoader.loading.value"
++      />
+     </div>
+     <woot-loading-state
+       v-if="callLoader.loading.value"
+@@ -1176,6 +1482,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+       <!-- Windowed by incident_date only (windowRsaIncidents); unlike the RSA
+            page, no dealer filter is applied here, so every filter is ignored. -->
+       <ReportFilterNote data-test="rsa-cases-ignored" unfiltered />
++      <ReportExportButton
++        slug="monthly-rsa-case-table"
++        :columns="RSA_CASE_COLUMNS"
++        :rows="rsaIncidents"
++        :loading="incidentsLoading"
++      />
+     </div>
+     <woot-loading-state
+       v-if="incidentsLoading"
+@@ -1253,6 +1565,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+       </h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
+       <ReportFilterNote endpoint="control-items" />
++      <ReportExportButton
++        slug="monthly-control-item-scorecard"
++        :columns="SCORECARD_COLUMNS"
++        :rows="scorecardExportRows"
++        :loading="controlLoader.loading.value"
++      />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       The month against target, and year to date where the backend provides it.
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index 38dab5c..a6b5d36 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -40,6 +40,7 @@ import V4Button from 'dashboard/components-next/button/Button.vue';
+ import ReportHeader from './components/ReportHeader.vue';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
+ import ReportFilterNote from './components/proton/ReportFilterNote.vue';
++import ReportExportButton from './components/proton/ReportExportButton.vue';
+ import ConcernModelPivot from './components/proton/ConcernModelPivot.vue';
+ import ProtonDealerEscalationSection from './components/proton/ProtonDealerEscalationSection.vue';
+ import ProtonSlaComplianceSection from './components/proton/ProtonSlaComplianceSection.vue';
+@@ -58,6 +59,7 @@ import {
+   protonBackendHeaders,
+ } from 'dashboard/api/protonMetrics';
+ import { currentOf } from 'dashboard/helper/reportQuery';
++import { formatKlDateTime } from 'dashboard/helper/csvExport';
+ import { fmtNum, fmtPct, localDate } from 'dashboard/helper/reportFormat';
+ import {
+   fourWeekWindow,
+@@ -133,7 +135,6 @@ async function loadPeriodScoped() {
+   }
+ }
+ 
+-
+ // ── Appendix C2: 4-week inquiries by channel ─────────────────────────────
+ // One extra /metrics/volume-by-type request at week granularity, from the
+ // Monday 3 weeks before the period's last week to the period's end (patch
+@@ -578,6 +579,130 @@ async function downloadReport(format) {
+   }
+ }
+ 
++// ── CSV exports (Task 35): one column map per block, same rows as rendered ──
++const pctOf = v =>
++  v == null || Number.isNaN(Number(v))
++    ? null
++    : Math.round(Number(v) * 1000) / 10;
++const CHANNEL_MIX_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Cases', key: 'volume' },
++  { header: 'Share (%)', value: r => pctOf(r.sharePct) },
++];
++const TYPE_DIVISION_COLUMNS = [
++  { header: 'Case type', key: 'case_type' },
++  { header: 'Division', key: 'division' },
++  { header: 'Cases', key: 'volume' },
++];
++const inquiryChannelColumns = computed(() => {
++  const weeks = inquiryChannelRows.value[0]?.weeks ?? [];
++  return [
++    { header: 'Channel', key: 'channel' },
++    ...weeks.map((w, i) => ({
++      header: `${w.key} cases`,
++      value: r => r.weeks[i]?.volume,
++    })),
++    ...weeks.map((w, i) => ({
++      header: `${w.key} change vs week before (%)`,
++      value: r => r.weeks[i]?.wowPct,
++    })),
++    { header: 'Share of last week (%)', value: r => pctOf(r.lastWeekShare) },
++  ];
++});
++const INQUIRY_DIVISION_COLUMNS = [
++  { header: 'Division', key: 'division' },
++  { header: 'This period', key: 'current' },
++  { header: 'Previous period', key: 'previous' },
++  { header: 'Change (%)', value: r => (r.isNew ? null : r.changePct) },
++  { header: 'New', value: r => (r.isNew ? 'new' : null) },
++];
++const STATE_TREND_COLUMNS = [
++  { header: 'Division', key: 'division' },
++  { header: 'Status', key: 'status' },
++  { header: 'Cases', key: 'cases' },
++];
++const DEPT_PIC_COLUMNS = [
++  { header: 'Department', key: 'department' },
++  { header: 'PIC', key: 'pic' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Avg first response (min)', key: 'avg_first_response_min' },
++  { header: 'Resolution rate (%)', value: r => pctOf(r.resolution_rate) },
++];
++const REOPEN_COLUMNS = [
++  { header: t('partner'), key: 'dealer' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Reopened', key: 'reopened' },
++  { header: 'Reopen rate (%)', value: r => pctOf(r.reopen_rate) },
++];
++const CATEGORY_MODEL_COLUMNS = [
++  { header: 'Category', key: 'category' },
++  { header: t('asset_model'), key: 'vehicle_model' },
++  { header: 'Case type', key: 'case_type' },
++  { header: 'Cases', key: 'cases' },
++];
++const SLA_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Division', key: 'division' },
++  { header: 'With SLA', key: 'with_sla' },
++  { header: 'Met', key: 'met' },
++  { header: 'Achievement (%)', value: r => pctOf(r.sla_achievement_rate) },
++];
++const FIRST_RESPONSE_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Avg first response (min)', key: 'avg_first_response_min' },
++  { header: 'P90 first response (min)', key: 'p90_first_response_min' },
++];
++const RESOLUTION_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Division', key: 'division' },
++  { header: 'Avg (min)', key: 'avg_min' },
++  { header: 'P50 (min)', key: 'p50_min' },
++  { header: 'P90 (min)', key: 'p90_min' },
++];
++const COMPLAINT_COLUMNS = [
++  { header: 'Category', key: 'category' },
++  { header: 'Subcategory', key: 'subcategory' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Share (%)', value: r => pctOf(r.share_pct) },
++];
++const NPS_COLUMNS = [
++  { header: 'Agent', value: r => agentName(r.agent_id) },
++  { header: 'Channel', key: 'channel' },
++  { header: 'Respondents', key: 'respondents' },
++  { header: 'NPS', key: 'nps' },
++];
++const AGING_COLUMNS = [
++  { header: 'Division', key: 'division' },
++  { header: 'Aging bucket', key: 'bucket' },
++  { header: 'Open cases', key: 'cases' },
++];
++// The stacked chart's series flattened: one row per division x aging bucket.
++const agingExportRows = computed(() => {
++  const c = agingCollection.value;
++  if (!c) return [];
++  return c.datasets.flatMap(ds =>
++    c.labels.map((division, i) => ({
++      division,
++      bucket: ds.label,
++      cases: ds.data[i],
++    }))
++  );
++});
++const PER_CASE_COLUMNS = [
++  { header: 'Case', value: r => (r.id != null ? `#${r.id}` : null) },
++  { header: 'Case reference', key: 'caseRef' },
++  { header: 'Created (KL)', value: r => formatKlDateTime(r.createdAt) },
++  { header: 'Case type', key: 'caseType' },
++  { header: 'Status', key: 'status' },
++  { header: 'Channel', key: 'channel' },
++  { header: 'Division', key: 'division' },
++  { header: t('partner'), key: 'dealer' },
++  { header: 'Concern', key: 'concern' },
++  { header: 'Assignee', key: 'assigneeName' },
++  { header: 'Car plate', key: 'carPlate' },
++  { header: 'Purchased from', key: 'purchasedFrom' },
++];
++
+ watch(reportQuery, () => {
+   loadWeeks();
+   loadAging();
+@@ -674,9 +799,9 @@ onMounted(() => {
+       <li>
+         <strong class="text-n-slate-12">The period</strong> is whatever the bar
+         above selects: this week (Monday–Sunday, the default), last week, this
+-        or last month, or a custom range — set it to a Friday–Thursday window
+-        to match Proton's own weekly deck. The range shown in the bar is the
+-        exact one every period-scoped number on this page is queried against.
++        or last month, or a custom range — set it to a Friday–Thursday window to
++        match Proton's own weekly deck. The range shown in the bar is the exact
++        one every period-scoped number on this page is queried against.
+       </li>
+       <li>
+         <strong class="text-n-slate-12">"wh" in SLA buckets</strong> means
+@@ -743,7 +868,15 @@ onMounted(() => {
+         </span>
+       </div>
+ 
+-      <h4 class="text-xs font-semibold text-n-slate-11 mb-2">Channel mix</h4>
++      <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
++        Channel mix
++        <ReportExportButton
++          slug="weekly-channel-mix"
++          :columns="CHANNEL_MIX_COLUMNS"
++          :rows="channelMix"
++          :loading="loadingPeriod"
++        />
++      </h4>
+       <div class="overflow-x-auto mb-6">
+         <table class="w-full text-sm text-left">
+           <thead>
+@@ -783,6 +916,12 @@ onMounted(() => {
+ 
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         By case type &amp; division
++        <ReportExportButton
++          slug="weekly-case-type-division"
++          :columns="TYPE_DIVISION_COLUMNS"
++          :rows="volumeByTypeDivisionAggregated"
++          :loading="loadingPeriod"
++        />
+       </h4>
+       <div class="overflow-x-auto">
+         <table class="w-full text-sm text-left">
+@@ -832,6 +971,13 @@ onMounted(() => {
+       </h3>
+       <ProtonScopeBadge :status="weeklyScopeStatus" />
+       <ReportFilterNote endpoint="volume-by-type" />
++      <ReportExportButton
++        slug="inquiries-by-channel-4-weeks"
++        :window="fourWeeks?.period ?? 'period'"
++        :columns="inquiryChannelColumns"
++        :rows="inquiryChannelRows"
++        :loading="loadingWeeks"
++      />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">{{ fourWeekSubtitle }}</p>
+     <woot-loading-state
+@@ -913,6 +1059,12 @@ onMounted(() => {
+       </h3>
+       <ProtonScopeBadge :status="volumeScopeStatus" />
+       <ReportFilterNote endpoint="volume-by-type" />
++      <ReportExportButton
++        slug="inquiries-by-division"
++        :columns="INQUIRY_DIVISION_COLUMNS"
++        :rows="inquiryDivisionRows"
++        :loading="loadingPeriod"
++      />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Inquiries only, this period against the previous period of the same
+@@ -1004,6 +1156,12 @@ onMounted(() => {
+       <h3 class="text-sm font-semibold text-n-slate-12">Case Status Trend</h3>
+       <ProtonScopeBadge :status="stateTrendScopeStatus" />
+       <ReportFilterNote endpoint="lifecycle" />
++      <ReportExportButton
++        slug="case-status-trend"
++        :columns="STATE_TREND_COLUMNS"
++        :rows="stateTrendAggregated"
++        :loading="loadingPeriod"
++      />
+     </div>
+ 
+     <!-- Headline and table both live only in this v-else branch — see the
+@@ -1106,6 +1264,12 @@ onMounted(() => {
+     <template v-else>
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         By department &amp; PIC (top {{ TOP_N }})
++        <ReportExportButton
++          slug="weekly-department-pic"
++          :columns="DEPT_PIC_COLUMNS"
++          :rows="deptPicRows"
++          :loading="loadingDepartments"
++        />
+       </h4>
+       <div v-if="deptPicRows.length" class="overflow-x-auto mb-6">
+         <table class="w-full text-sm text-left">
+@@ -1161,6 +1325,12 @@ onMounted(() => {
+ 
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         Reopened cases by {{ t('partner', 'lower') }} (top {{ TOP_N }})
++        <ReportExportButton
++          slug="weekly-reopen"
++          :columns="REOPEN_COLUMNS"
++          :rows="reopenRows"
++          :loading="loadingDepartments"
++        />
+       </h4>
+       <div v-if="reopenRows.length" class="overflow-x-auto mb-6">
+         <table class="w-full text-sm text-left">
+@@ -1213,6 +1383,13 @@ onMounted(() => {
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         Category × {{ t('asset_model', 'lower') }} (top {{ TOP_N }})
+         <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++        <ReportExportButton
++          slug="weekly-category-by-model"
++          window="all-time"
++          :columns="CATEGORY_MODEL_COLUMNS"
++          :rows="categoryByVehicleModelRows"
++          :loading="loadingDepartments"
++        />
+       </h4>
+       <div v-if="categoryByVehicleModelRows.length" class="overflow-x-auto">
+         <table class="w-full text-sm text-left">
+@@ -1289,6 +1466,12 @@ onMounted(() => {
+     <template v-else>
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         SLA achievement
++        <ReportExportButton
++          slug="weekly-sla-achievement"
++          :columns="SLA_COLUMNS"
++          :rows="slaRows"
++          :loading="loadingCallCentre"
++        />
+       </h4>
+       <div v-if="slaRows.length" class="overflow-x-auto mb-6">
+         <table class="w-full text-sm text-left">
+@@ -1343,6 +1526,12 @@ onMounted(() => {
+ 
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         First response time
++        <ReportExportButton
++          slug="weekly-first-response"
++          :columns="FIRST_RESPONSE_COLUMNS"
++          :rows="firstResponseRows"
++          :loading="loadingCallCentre"
++        />
+       </h4>
+       <div v-if="firstResponseRows.length" class="overflow-x-auto mb-6">
+         <table class="w-full text-sm text-left">
+@@ -1391,6 +1580,12 @@ onMounted(() => {
+            whole channel's. -->
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         Resolution time by channel &amp; division
++        <ReportExportButton
++          slug="weekly-resolution-time"
++          :columns="RESOLUTION_COLUMNS"
++          :rows="resolutionTimeRows"
++          :loading="loadingCallCentre"
++        />
+       </h4>
+       <div v-if="resolutionTimeRows.length" class="overflow-x-auto mb-6">
+         <table class="w-full text-sm text-left">
+@@ -1446,6 +1641,13 @@ onMounted(() => {
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         Complaint types (top {{ TOP_N }})
+         <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++        <ReportExportButton
++          slug="weekly-complaint-types"
++          window="all-time"
++          :columns="COMPLAINT_COLUMNS"
++          :rows="complaintTypeRows"
++          :loading="loadingCallCentre"
++        />
+       </h4>
+       <div v-if="complaintTypeRows.length" class="overflow-x-auto mb-6">
+         <table class="w-full text-sm text-left">
+@@ -1490,7 +1692,15 @@ onMounted(() => {
+         </table>
+       </div>
+ 
+-      <h4 class="text-xs font-semibold text-n-slate-11 mb-2">Agent NPS</h4>
++      <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
++        Agent NPS
++        <ReportExportButton
++          slug="weekly-agent-nps"
++          :columns="NPS_COLUMNS"
++          :rows="npsByAgentRows"
++          :loading="loadingCallCentre"
++        />
++      </h4>
+       <div v-if="npsByAgentRows.length" class="overflow-x-auto">
+         <table class="w-full text-sm text-left">
+           <thead>
+@@ -1576,6 +1786,13 @@ onMounted(() => {
+       </h3>
+       <ProtonScopeBadge :status="agingScope" />
+       <ReportFilterNote endpoint="case-aging" />
++      <ReportExportButton
++        slug="outstanding-by-aging-division"
++        window="snapshot"
++        :columns="AGING_COLUMNS"
++        :rows="agingExportRows"
++        :loading="loadingAging"
++      />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">Open cases now, by age.</p>
+     <woot-loading-state
+@@ -1616,6 +1833,12 @@ onMounted(() => {
+         :status="erroredCases ? SCOPE_STATUS.UNAVAILABLE : SCOPE_STATUS.OK"
+       />
+       <ReportFilterNote data-test="percase-unfiltered" unfiltered />
++      <ReportExportButton
++        slug="per-case-detail"
++        :columns="PER_CASE_COLUMNS"
++        :rows="weekCases"
++        :loading="loadingCases"
++      />
+     </div>
+ 
+     <woot-loading-state
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/AnomalyHourTile.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/AnomalyHourTile.vue
+new file mode 100644
+index 0000000..d5a1bad
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/AnomalyHourTile.vue
+@@ -0,0 +1,223 @@
++<script setup>
++// AnomalyHourTile.vue — OUR file (Task 35, RFP 4.79). One hour's case volume
++// against the band each channel is expected to fall in, from
++// GET /metrics/anomalies/hourly.
++//
++// Which hour: v_channel_anomaly_hourly evaluates ONE reference hour, the last
++// COMPLETED hour (now - 1h, truncated), against the same hour on the preceding
++// days. If several hours ever come back only the latest (max hour_of_day) is
++// used; hours are never summed together.
++//
++// Which zone: `hour_of_day` is in the backend's REPORTING_TIMEZONE. The hour is
++// labelled with the response's `reporting_timezone` when it carries one and
++// has NO zone suffix otherwise -- a zone is never assumed.
++//
++// The band is per channel (mean +/- k * stddev, floored at 0). A band for the
++// whole hour would sum k * stddev across channels and overstate it, so there
++// is none: the headline is the hour's total cases and a verdict, then one line
++// per channel. Only rows the backend marked `normal` or `flagged` are
++// comparable; `insufficient_volume` and `no_baseline` are left out of the
++// verdict.
++//
++// Honest non-numbers: no rows -> "—"; a 404 (hourly detection not switched on,
++// or an older backend) and `status: unavailable` -> a placeholder, never a
++// blank tile or a 0.
++import { ref, computed, onMounted } from 'vue';
++import { getHourlyAnomalies } from 'dashboard/api/protonMetrics';
++import { formatKlDateTime } from 'dashboard/helper/csvExport';
++
++const loading = ref(true);
++const placeholder = ref('');
++const result = ref(null);
++
++onMounted(async () => {
++  try {
++    const response = await getHourlyAnomalies();
++    if (response?.status === 'unavailable') {
++      placeholder.value =
++        'Hourly figures are temporarily unavailable. Try again shortly.';
++    } else {
++      result.value = response;
++    }
++  } catch (e) {
++    placeholder.value =
++      e?.status === 404
++        ? 'Hourly anomaly detection is not available on this backend yet.'
++        : e?.message || 'Failed to load hourly anomaly data';
++  } finally {
++    loading.value = false;
++  }
++});
++
++const STATUS_TEXT = {
++  flagged: 'Above expected',
++  normal: 'Within expected',
++  insufficient_volume: 'Too little traffic to judge',
++  no_baseline: 'No baseline yet',
++};
++const COMPARABLE = ['normal', 'flagged'];
++
++const allHours = computed(() => result.value?.hours ?? []);
++const latestHour = computed(() =>
++  allHours.value.length
++    ? Math.max(...allHours.value.map(h => Number(h.hour_of_day) || 0))
++    : null
++);
++const hours = computed(() =>
++  allHours.value.filter(h => (Number(h.hour_of_day) || 0) === latestHour.value)
++);
++const k = computed(() => Number(result.value?.zscore_k) || 0);
++
++const bandOf = h => {
++  if (!COMPARABLE.includes(h.status) || h.baseline_mean == null) return null;
++  const spread = k.value * (h.baseline_stddev ?? 0);
++  return {
++    low: Math.round(Math.max(0, h.baseline_mean - spread)),
++    high: Math.round(h.baseline_mean + spread),
++  };
++};
++
++const lines = computed(() =>
++  hours.value.map(h => {
++    const band = bandOf(h);
++    return {
++      channel: h.channel,
++      cases: h.current_volume,
++      band: band ? `${band.low} – ${band.high}` : '—',
++      status: STATUS_TEXT[h.status] ?? '—',
++    };
++  })
++);
++
++const total = computed(() =>
++  hours.value.length
++    ? hours.value.reduce((s, h) => s + (h.current_volume ?? 0), 0)
++    : null
++);
++
++const verdict = computed(() => {
++  if (!hours.value.length) return '';
++  const flagged = hours.value.filter(h => h.status === 'flagged');
++  if (flagged.length) {
++    return `Above expected: ${flagged.map(h => h.channel).join(', ')}`;
++  }
++  if (hours.value.some(h => h.status === 'normal')) return 'Within expected';
++  if (hours.value.every(h => h.status === 'insufficient_volume')) {
++    return 'Too little traffic to judge';
++  }
++  return 'No baseline yet';
++});
++
++const hourLabel = computed(() => {
++  if (latestHour.value == null) return '';
++  const hh = `${String(latestHour.value).padStart(2, '0')}:00`;
++  const zone = result.value?.reporting_timezone;
++  return zone ? `${hh} ${zone}` : hh;
++});
++
++// When the figures were last synced, in Kuala Lumpur time, if the backend says.
++const asOf = computed(() => {
++  const stamp = result.value?.synced_at ?? result.value?.reference_hour;
++  const ms = stamp ? Date.parse(stamp) : NaN;
++  const text = Number.isNaN(ms) ? null : formatKlDateTime(ms / 1000);
++  return text ? `${text} KL` : '';
++});
++</script>
++
++<template>
++  <div
++    class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
++      Latest Hour vs Expected
++      <span
++        class="ml-2 inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium align-middle bg-n-teal-3 text-n-teal-11"
++        data-test="anomaly-pill"
++        title="Read from the latest sync, not a per-second feed"
++      >
++        Latest hour
++      </span>
++      <span
++        v-if="hourLabel"
++        data-test="anomaly-hour"
++        class="ml-2 text-xs font-normal text-n-slate-10"
++      >
++        {{ hourLabel }}
++      </span>
++      <span
++        v-if="asOf"
++        data-test="anomaly-as-of"
++        class="ml-2 text-xs font-normal text-n-slate-10"
++      >
++        Data as of {{ asOf }}
++      </span>
++    </h3>
++
++    <woot-loading-state
++      v-if="loading"
++      class="text-xs"
++      message="Loading hourly anomaly data…"
++    />
++
++    <div
++      v-else-if="placeholder"
++      data-test="anomaly-placeholder"
++      class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++    >
++      {{ placeholder }}
++    </div>
++
++    <template v-else>
++      <div class="flex flex-wrap gap-8">
++        <div>
++          <p class="text-xs text-n-slate-11">Cases in that hour</p>
++          <p
++            data-test="anomaly-current"
++            class="text-2xl font-semibold text-n-slate-12 tabular-nums"
++          >
++            {{ total ?? '—' }}
++          </p>
++        </div>
++        <div v-if="verdict">
++          <p class="text-xs text-n-slate-11">Status</p>
++          <p
++            data-test="anomaly-verdict"
++            class="text-sm font-medium text-n-slate-12 mt-2"
++          >
++            {{ verdict }}
++          </p>
++        </div>
++      </div>
++
++      <table v-if="lines.length" class="w-full text-sm mt-4">
++        <thead>
++          <tr class="border-b border-n-container text-left text-n-slate-11">
++            <th class="py-2 pr-4 font-medium">Channel</th>
++            <th class="py-2 pr-4 font-medium text-right">Cases</th>
++            <th class="py-2 pr-4 font-medium text-right">Expected</th>
++            <th class="py-2 font-medium">Status</th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="line in lines"
++            :key="line.channel"
++            data-test="anomaly-channel"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-4 text-n-slate-12 capitalize">
++              {{ line.channel }}
++            </td>
++            <td class="py-2 pr-4 text-right tabular-nums text-n-slate-12">
++              {{ line.cases }}
++            </td>
++            <td class="py-2 pr-4 text-right tabular-nums text-n-slate-11">
++              {{ line.band }}
++            </td>
++            <td class="py-2 text-n-slate-11">{{ line.status }}</td>
++          </tr>
++        </tbody>
++      </table>
++    </template>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
+index af4fd97..9f074c1 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
+@@ -16,6 +16,7 @@ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import { getConcernPivot } from 'dashboard/api/protonMetrics';
+ import { fmtNum } from 'dashboard/helper/reportFormat';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
+ import ReportFilterNote from './ReportFilterNote.vue';
+ import {
+   SCOPE_STATUS,
+@@ -69,6 +70,48 @@ const pivot = computed(() =>
+ );
+ const hasRows = computed(() => (pivot.value?.lines.length ?? 0) > 0);
+ 
++const LEVELS = ['Division', 'Category', 'Subcategory'];
++// Each line keeps the names of the groups above it, so a subtotal row (Level =
++// Division or Category) can be told from a leaf row (Level = Subcategory).
++const exportLines = computed(() => {
++  let division = null;
++  let category = null;
++  return (pivot.value?.lines ?? []).map(line => {
++    if (line.level === 0) {
++      division = line.label;
++      category = null;
++    } else if (line.level === 1) {
++      category = line.label;
++    }
++    return {
++      ...line,
++      level: LEVELS[line.level],
++      division,
++      category: line.level >= 1 ? category : null,
++      subcategory: line.level === 2 ? line.label : null,
++    };
++  });
++});
++const exportColumns = computed(() => [
++  { header: 'Level', key: 'level' },
++  { header: 'Division', key: 'division' },
++  { header: 'Category', key: 'category' },
++  { header: 'Subcategory', key: 'subcategory' },
++  ...(pivot.value?.columns ?? []).map((col, i) => ({
++    header: col,
++    value: r => r.cells[i],
++  })),
++  { header: 'Total', key: 'total' },
++]);
++const exportRows = computed(() =>
++  pivot.value && hasRows.value
++    ? [
++        ...exportLines.value,
++        { level: 'Total', ...pivot.value.grand },
++      ]
++    : []
++);
++
+ const INDENT = ['pl-0', 'pl-4', 'pl-8'];
+ const ROW_CLASS = [
+   'font-semibold text-n-slate-12 bg-n-alpha-1',
+@@ -91,6 +134,12 @@ onMounted(load);
+       <h3 class="text-sm font-semibold text-n-slate-12">{{ title }}</h3>
+       <ProtonScopeBadge v-if="result && !errored" :status="scope" />
+       <ReportFilterNote data-test="pivot-ignored" endpoint="concern-pivot" />
++      <ReportExportButton
++        :slug="title"
++        :columns="exportColumns"
++        :rows="exportRows"
++        :loading="loading"
++      />
+     </div>
+     <woot-loading-state v-if="loading" class="text-xs" message="Loading…" />
+     <p v-else-if="notCaptured" class="text-sm text-n-slate-10">
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
+index bd59f74..26ce488 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
+@@ -18,6 +18,7 @@ import { getEscalationResponse } from 'dashboard/api/protonMetrics';
+ import { getDealerList } from 'dashboard/composables/useDealerList';
+ import { fmtNum, fmtPct } from 'dashboard/helper/reportFormat';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
+ import ReportFilterNote from './ReportFilterNote.vue';
+ import {
+   SCOPE_STATUS,
+@@ -126,6 +127,23 @@ const onTimeTip = row => {
+   return undefined;
+ };
+ 
++const pct = rate =>
++  rate == null || Number.isNaN(Number(rate))
++    ? null
++    : Math.round(Number(rate) * 1000) / 10;
++
++const exportColumns = computed(() => [
++  { header: 'Rank', key: 'rank' },
++  { header: tab.value === 'dealer' ? 'Dealer' : 'Department', value: nameOf },
++  { header: 'Notified', key: 'notified' },
++  { header: 'Replied within 2 working hrs', key: 'replied_on_time' },
++  { header: 'Replies measured', key: 'reply_measured' },
++  { header: 'On-time rate (%)', value: r => pct(r.on_time_rate) },
++  { header: 'Resolved', key: 'resolved' },
++  { header: 'Resolution rate (%)', value: r => pct(r.resolution_rate) },
++  { header: 'Avg resolution (hrs)', key: 'avg_resolution_hours' },
++]);
++
+ function pickCaseType(value) {
+   if (caseType.value === value) return;
+   caseType.value = value;
+@@ -152,6 +170,12 @@ onMounted(() => {
+       </h3>
+       <ProtonScopeBadge v-if="result && !errored" :status="scope" />
+       <ReportFilterNote endpoint="escalation-response" />
++      <ReportExportButton
++        :slug="`escalation-response-${tab}-${caseType ? caseType.toLowerCase() : 'all'}`"
++        :columns="exportColumns"
++        :rows="visible"
++        :loading="loading"
++      />
+       <div class="flex gap-1 ml-auto">
+         <button
+           v-for="ct in CASE_TYPES"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
+index 98f8e5a..e956fa4 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
+@@ -2,6 +2,7 @@
+ import { ref, computed, onMounted, watch } from 'vue';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
+ import { SCOPE_STATUS } from './reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getCallCentre } from 'dashboard/api/protonMetrics';
+@@ -47,6 +48,15 @@ const sortedAgents = computed(() =>
+   [...agents.value].sort((a, b) => (b.cases ?? 0) - (a.cases ?? 0))
+ );
+ 
++const EXPORT_COLUMNS = [
++  { header: 'Agent', value: r => agentName(r.agent_id) },
++  { header: 'PIC', key: 'pic' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Avg First Response (min)', key: 'avg_first_response_min' },
++  { header: 'Avg Resolution (min)', key: 'avg_resolution_min' },
++  { header: 'Resolved', key: 'resolved_cases' },
++];
++
+ function fmtMin(val) {
+   if (val == null || Number.isNaN(Number(val))) return '—';
+   return Number(Number(val).toFixed(1));
+@@ -59,6 +69,12 @@ function fmtMin(val) {
+   >
+     <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+       Tasks per Agent (Proton) <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++      <ReportExportButton
++        slug="tasks-per-agent"
++        :columns="EXPORT_COLUMNS"
++        :rows="sortedAgents"
++        :loading="loading"
++      />
+     </h3>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue
+index 7d59a65..5d8d71c 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue
+@@ -1,6 +1,8 @@
+ <script setup>
+ import { ref, computed, onMounted, watch } from 'vue';
+ import ReportMetricCard from '../ReportMetricCard.vue';
++import ReportExportButton from './ReportExportButton.vue';
++import { toPercent } from 'dashboard/helper/csvExport';
+ import { getAiPerformance } from 'dashboard/api/protonMetrics';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+@@ -179,6 +181,132 @@ const kbTopics = computed(() =>
+   groupTop('kb_improvement', r => r.topic, 'unanswered_cases', 10)
+ );
+ 
++// ── CSV exports (Task 35): the figures each block renders ────────────────────
++// A block the backend could not read (`unavailable`) exports empty cells: its
++// on-screen figures are "not real zeros". A block the backend could not scope
++// to the dates is named all-time, like the on-screen caption says.
++const windowOf = (...keys) =>
++  keys.some(key => allTime(key)) ? 'all-time' : 'period';
++const ratio = (num, den) => (den ? toPercent(num / den) : null);
++const gone = (key, value) => (unavailable(key) ? null : value);
++const METRIC_COLUMNS = [
++  { header: 'Metric', key: 'metric' },
++  { header: 'Value', key: 'value' },
++];
++const headlineRows = computed(() => [
++  {
++    metric: 'Cases (resolution basis)',
++    value: gone('resolution', resolution.value.cases),
++  },
++  {
++    metric: 'AI-resolved cases',
++    value: gone('resolution', resolution.value.aiResolved),
++  },
++  {
++    metric: 'AI case resolution (%)',
++    value: gone(
++      'resolution',
++      ratio(resolution.value.aiResolved, resolution.value.cases)
++    ),
++  },
++  {
++    metric: 'AI-deflected cases',
++    value: gone('deflection', deflection.value.deflected),
++  },
++  {
++    metric: 'Cases involving a human',
++    value: gone('deflection', deflection.value.humanInvolved),
++  },
++  {
++    metric: 'AI deflection rate (%)',
++    value: gone(
++      'deflection',
++      ratio(deflection.value.deflected, deflection.value.cases)
++    ),
++  },
++  {
++    metric: 'AI resolutions reopened',
++    value: gone('accuracy', accuracy.value.reopened),
++  },
++  {
++    metric: 'AI resolutions not reopened (%)',
++    value: gone(
++      'accuracy',
++      ratio(
++        accuracy.value.aiResolved - accuracy.value.reopened,
++        accuracy.value.aiResolved
++      )
++    ),
++  },
++]);
++const aiVsHumanRows = computed(() => {
++  const all = aiVsHuman.value.reduce((s, r) => s + r.cases, 0);
++  return aiVsHuman.value.map(r => ({
++    label: r.label,
++    cases: gone('ai_vs_human', r.cases),
++    share: gone('ai_vs_human', ratio(r.cases, all)),
++  }));
++});
++const AI_VS_HUMAN_COLUMNS = [
++  { header: 'Handling', key: 'label' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Share (%)', key: 'share' },
++];
++const csatRows = computed(() => {
++  const score = key => {
++    const list = rows('csat').filter(r => r.resolution_path === key);
++    const respondents = sum(list, 'respondents');
++    const weighted = list.reduce(
++      (s, r) => s + (r.avg_score ?? 0) * (r.respondents ?? 0),
++      0
++    );
++    return {
++      avg:
++        unavailable('csat') || !respondents
++          ? null
++          : Number((weighted / respondents).toFixed(2)),
++      respondents: unavailable('csat') ? null : respondents,
++    };
++  };
++  return [
++    { path: 'AI-resolved', ...score('ai_resolved') },
++    { path: 'Human-resolved', ...score('agent_resolved') },
++  ];
++});
++const CSAT_COLUMNS = [
++  { header: 'Resolved by', key: 'path' },
++  { header: 'Avg CSAT score', key: 'avg' },
++  { header: 'Responses', key: 'respondents' },
++];
++const REASON_COLUMNS = [
++  { header: 'Escalation reason', key: 'label' },
++  { header: 'Cases', value: r => gone('escalation_reasons', r.count) },
++];
++const ROOT_COLUMNS = [
++  { header: 'Week starting', value: () => rootCause.value.week },
++  { header: 'Category', key: 'category' },
++  { header: 'Subcategory', key: 'subcategory' },
++  { header: 'Cases', key: 'cases' },
++  {
++    header: 'Change vs week before (%)',
++    value: r => toPercent(r.wow_growth_rate),
++  },
++  { header: 'New', value: r => (r.wow_growth_rate == null ? 'new' : null) },
++];
++// The week the recurring-issues table covers: Monday to Sunday.
++const rootCauseWindow = computed(() => {
++  if (allTime('root_cause')) return 'all-time';
++  const week = rootCause.value.week;
++  if (!week) return 'period';
++  const end = new Date(`${week}T00:00:00Z`);
++  end.setUTCDate(end.getUTCDate() + 6);
++  return { from: week, to: end.toISOString().slice(0, 10) };
++});
++const KB_COLUMNS = [
++  { header: 'Suggested FAQ topic', key: 'label' },
++  { header: 'Unanswered cases', value: r => gone('kb_improvement', r.count) },
++];
++
+ const hasAnyData = computed(() =>
+   Object.values(blocks.value).some(list => list.length)
+ );
+@@ -189,9 +317,7 @@ const hasAnyData = computed(() =>
+     <div
+       class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+     >
+-      <h2 class="text-base font-semibold text-n-slate-12">
+-        AI Performance
+-      </h2>
++      <h2 class="text-base font-semibold text-n-slate-12">AI Performance</h2>
+       <p class="text-xs text-n-slate-10 mt-1">
+         Resolution, deflection, satisfaction, escalation, accuracy, root cause
+         and knowledge base gaps for AI-handled conversations
+@@ -267,6 +393,15 @@ const hasAnyData = computed(() =>
+         <p class="text-xs text-n-slate-10 mt-1">
+           {{ firstOf('accuracy', 'accuracy_basis') }}
+         </p>
++        <div class="mt-3">
++          <ReportExportButton
++            slug="ai-headline-rates"
++            :columns="METRIC_COLUMNS"
++            :rows="headlineRows"
++            :loading="loading"
++            :window="windowOf('resolution', 'deflection', 'accuracy')"
++          />
++        </div>
+       </div>
+ 
+       <!-- 2: AI vs human volume -->
+@@ -275,8 +410,18 @@ const hasAnyData = computed(() =>
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           AI vs Human Handling
++          <ReportExportButton
++            slug="ai-vs-human-handling"
++            :columns="AI_VS_HUMAN_COLUMNS"
++            :rows="aiVsHumanRows"
++            :loading="loading"
++            :window="windowOf('ai_vs_human')"
++          />
+         </h3>
+-        <p v-if="unavailable('ai_vs_human')" class="text-xs text-n-ruby-11 mb-3">
++        <p
++          v-if="unavailable('ai_vs_human')"
++          class="text-xs text-n-ruby-11 mb-3"
++        >
+           Temporarily unavailable. The figures below are not real zeros.
+         </p>
+         <table class="w-full text-sm">
+@@ -299,6 +444,13 @@ const hasAnyData = computed(() =>
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           AI Response Satisfaction (CSAT)
++          <ReportExportButton
++            slug="ai-csat"
++            :columns="CSAT_COLUMNS"
++            :rows="csatRows"
++            :loading="loading"
++            :window="windowOf('csat')"
++          />
+         </h3>
+         <p v-if="unavailable('csat')" class="text-xs text-n-ruby-11 mb-3">
+           Temporarily unavailable. The figures below are not real zeros.
+@@ -330,8 +482,18 @@ const hasAnyData = computed(() =>
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           AI Escalation Reasons
++          <ReportExportButton
++            slug="ai-escalation-reasons"
++            :columns="REASON_COLUMNS"
++            :rows="escalationReasons"
++            :loading="loading"
++            :window="windowOf('escalation_reasons')"
++          />
+         </h3>
+-        <p v-if="unavailable('escalation_reasons')" class="text-xs text-n-ruby-11 mb-3">
++        <p
++          v-if="unavailable('escalation_reasons')"
++          class="text-xs text-n-ruby-11 mb-3"
++        >
+           Temporarily unavailable. The figures below are not real zeros.
+         </p>
+         <table v-if="escalationReasons.length" class="w-full text-sm">
+@@ -355,6 +517,13 @@ const hasAnyData = computed(() =>
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Recurring Issues (last complete week starting
+           {{ rootCause.week || '—' }})
++          <ReportExportButton
++            slug="ai-recurring-issues"
++            :columns="ROOT_COLUMNS"
++            :rows="rootCause.items"
++            :loading="loading"
++            :window="rootCauseWindow"
++          />
+         </h3>
+         <table v-if="rootCause.items.length" class="w-full text-sm">
+           <thead>
+@@ -390,6 +559,13 @@ const hasAnyData = computed(() =>
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Knowledge Base Gaps (suggested FAQ topics)
++          <ReportExportButton
++            slug="ai-kb-gaps"
++            :columns="KB_COLUMNS"
++            :rows="kbTopics"
++            :loading="loading"
++            :window="windowOf('kb_improvement')"
++          />
+         </h3>
+         <table v-if="kbTopics.length" class="w-full text-sm">
+           <tbody>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
+index 605e8d5..07b58b4 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
+@@ -6,6 +6,7 @@ import { SCOPE_STATUS } from './reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import DoughnutChart from 'shared/components/charts/DoughnutChart.vue';
++import ReportExportButton from './ReportExportButton.vue';
+ import ReportMetricCard from '../ReportMetricCard.vue';
+ import { getDashboard, getCallCentre } from 'dashboard/api/protonMetrics';
+ 
+@@ -355,6 +356,74 @@ const peakHoursCollection = computed(() => {
+   };
+ });
+ 
++// ── CSV exports (Task 35): the data behind each chart ────────────────────────
++
++const pct1 = v =>
++  v == null || Number.isNaN(Number(v))
++    ? null
++    : Number((Number(v) * 100).toFixed(1));
++const VOLUME_COLUMNS = [
++  { header: 'Month', key: 'month' },
++  { header: 'Channel', key: 'channel' },
++  { header: 'Volume', key: 'volume' },
++];
++const resolutionExportRows = computed(() => {
++  if (!resolution.value.length) return [];
++  const sum = key => resolution.value.reduce((s, r) => s + (r[key] ?? 0), 0);
++  // The chart says "no resolution data" when both are 0; the file leaves the
++  // cells empty rather than claim 0 and 0.
++  const none = !sum('closed_by_bot') && !sum('transfer_to_agent');
++  return [
++    { label: 'Resolved', cases: none ? null : sum('closed_by_bot') },
++    { label: 'Unresolved', cases: none ? null : sum('transfer_to_agent') },
++  ];
++});
++const RESOLUTION_COLUMNS = [
++  { header: 'Outcome', key: 'label' },
++  { header: 'Cases', key: 'cases' },
++];
++const SPEED_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  {
++    header: 'Turn',
++    value: r => (r.is_first_turn ? 'First turn' : 'Subsequent turn'),
++  },
++  { header: 'P99 latency (ms)', key: 'p99_latency_ms' },
++];
++const FALLBACK_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Fallback rate (%)', value: r => pct1(r.fallback_rate) },
++];
++const BOUNCE_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Bounce rate (%)', value: r => pct1(r.bounce_rate) },
++];
++const QUALITY_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Avg accuracy', key: 'avg_accuracy' },
++  { header: 'Avg quality', key: 'avg_quality' },
++];
++const FIRST_RESPONSE_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Avg first response (min)', key: 'avg_first_response_min' },
++  { header: 'P90 first response (min)', key: 'p90_first_response_min' },
++];
++const RESOLUTION_TIME_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Avg resolution (min)', key: 'avg_min' },
++  { header: 'P90 resolution (min)', key: 'p90_min' },
++];
++const peakHourExportRows = computed(() => {
++  const c = peakHoursCollection.value;
++  return c
++    ? c.labels.map((hour, i) => ({ hour, volume: c.datasets[0].data[i] }))
++    : [];
++});
++const PEAK_COLUMNS = [
++  { header: 'Hour of day', key: 'hour' },
++  { header: 'Volume', key: 'volume' },
++];
++
+ // ── Overall empty guard ────────────────────────────────────────────────────────
+ 
+ const hasAnyData = computed(
+@@ -429,7 +498,14 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Volume by Channel <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          Volume by Channel
++          <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ReportExportButton
++            slug="bot-volume-by-channel"
++            :columns="VOLUME_COLUMNS"
++            :rows="volume"
++            :loading="loading"
++          />
+         </h3>
+         <div v-if="volumeCollection" class="h-72">
+           <BarChart
+@@ -450,7 +526,15 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Resolved vs Unresolved <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          Resolved vs Unresolved
++          <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          <ReportExportButton
++            slug="bot-resolved-vs-unresolved"
++            window="all-time"
++            :columns="RESOLUTION_COLUMNS"
++            :rows="resolutionExportRows"
++            :loading="loading"
++          />
+         </h3>
+         <div v-if="resolutionCollection" class="h-64">
+           <DoughnutChart :collection="resolutionCollection" />
+@@ -468,7 +552,15 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Response Speed P99 by Channel (ms) <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          Response Speed P99 by Channel (ms)
++          <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          <ReportExportButton
++            slug="bot-response-speed-p99"
++            window="all-time"
++            :columns="SPEED_COLUMNS"
++            :rows="speed"
++            :loading="loading"
++          />
+         </h3>
+         <div v-if="speedCollection" class="h-64">
+           <BarChart
+@@ -491,7 +583,15 @@ const hasAnyData = computed(
+           class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+         >
+           <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-            Fallback Rate by Channel <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++            Fallback Rate by Channel
++            <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++            <ReportExportButton
++              slug="bot-fallback-rate"
++              window="all-time"
++              :columns="FALLBACK_COLUMNS"
++              :rows="fallback"
++              :loading="loading"
++            />
+           </h3>
+           <div v-if="fallbackCollection" class="h-64">
+             <BarChart
+@@ -512,7 +612,15 @@ const hasAnyData = computed(
+           class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+         >
+           <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-            Bounce Rate by Channel <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++            Bounce Rate by Channel
++            <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++            <ReportExportButton
++              slug="bot-bounce-rate"
++              window="all-time"
++              :columns="BOUNCE_COLUMNS"
++              :rows="bounce"
++              :loading="loading"
++            />
+           </h3>
+           <div v-if="bounceCollection" class="h-64">
+             <BarChart
+@@ -534,7 +642,15 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Quality by Channel <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          Quality by Channel
++          <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          <ReportExportButton
++            slug="bot-quality"
++            window="all-time"
++            :columns="QUALITY_COLUMNS"
++            :rows="quality"
++            :loading="loading"
++          />
+         </h3>
+         <div v-if="qualityCollection" class="h-64">
+           <BarChart
+@@ -555,7 +671,14 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          First Response Time by Channel (minutes) <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          First Response Time by Channel (minutes)
++          <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ReportExportButton
++            slug="bot-first-response"
++            :columns="FIRST_RESPONSE_COLUMNS"
++            :rows="firstResponse"
++            :loading="loading"
++          />
+         </h3>
+         <div v-if="firstResponseCollection" class="h-64">
+           <BarChart
+@@ -576,7 +699,14 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Resolution Time by Channel (minutes) <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          Resolution Time by Channel (minutes)
++          <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ReportExportButton
++            slug="bot-resolution-time"
++            :columns="RESOLUTION_TIME_COLUMNS"
++            :rows="resolutionTime"
++            :loading="loading"
++          />
+         </h3>
+         <div v-if="resolutionTimeCollection" class="h-64">
+           <BarChart
+@@ -597,7 +727,15 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Peak Hours (Volume by Hour of Day) <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          Peak Hours (Volume by Hour of Day)
++          <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          <ReportExportButton
++            slug="bot-peak-hours"
++            window="all-time"
++            :columns="PEAK_COLUMNS"
++            :rows="peakHourExportRows"
++            :loading="loading"
++          />
+         </h3>
+         <div v-if="peakHoursCollection" class="h-64">
+           <BarChart
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
+index 317d726..09c93c6 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
+@@ -2,6 +2,7 @@
+ import { ref, computed, onMounted, watch } from 'vue';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
+ import { SCOPE_STATUS } from './reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getCallCentre } from 'dashboard/api/protonMetrics';
+@@ -126,10 +127,39 @@ const cards = computed(() => {
+     {
+       title: 'Sent to voicemail',
+       value: String(t.voicemail),
+-      definition: 'Calls that were left to record a voicemail instead of waiting.',
++      definition:
++        'Calls that were left to record a voicemail instead of waiting.',
++    },
++  ];
++});
++
++// ── CSV export (Task 35): the six KPI figures as metric / value ──────────────
++// Raw numbers, not the "62.5%" / "1 min 05 s" display text: percentages are in
++// percent, waits in seconds. A figure with nothing behind it is empty.
++const ratio = (part, whole) =>
++  whole > 0 ? Math.round((part / whole) * 1000) / 10 : null;
++const exportRows = computed(() => {
++  if (state.value !== 'ready') return [];
++  const t = totals.value;
++  return [
++    { metric: 'Calls offered', value: t.offered },
++    {
++      metric: 'Answered within 20 seconds (% of offered)',
++      value: ratio(t.withinTarget, t.offered),
++    },
++    {
++      metric: 'Abandoned in queue (% of offered)',
++      value: ratio(t.abandoned, t.offered),
+     },
++    { metric: 'Average wait (seconds)', value: t.avgWait },
++    { metric: 'Longest wait (seconds)', value: t.longestWait },
++    { metric: 'Sent to voicemail', value: t.voicemail },
+   ];
+ });
++const EXPORT_COLUMNS = [
++  { header: 'Metric', key: 'metric' },
++  { header: 'Value', key: 'value' },
++];
+ </script>
+ 
+ <template>
+@@ -139,6 +169,12 @@ const cards = computed(() => {
+     <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+       Call Queue
+       <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++      <ReportExportButton
++        slug="call-queue"
++        :columns="EXPORT_COLUMNS"
++        :rows="exportRows"
++        :loading="loading"
++      />
+     </h3>
+ 
+     <p v-if="loading" class="text-sm text-n-slate-10">Loading…</p>
+@@ -163,11 +199,10 @@ const cards = computed(() => {
+       </div>
+     </div>
+     <p v-if="state === 'ready'" class="text-xs text-n-slate-10 mt-4">
+-      Each call counts once, from the moment it first rang an agent.
+-      "Abandoned in queue" is a caller who hung up before anyone picked up,
+-      at any point while waiting. The separate abandoned-call rate for phone
+-      handoffs looks at each call's first ring only, so the two figures can
+-      differ.
++      Each call counts once, from the moment it first rang an agent. "Abandoned
++      in queue" is a caller who hung up before anyone picked up, at any point
++      while waiting. The separate abandoned-call rate for phone handoffs looks
++      at each call's first ring only, so the two figures can differ.
+     </p>
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
+index 98b9965..2d659d2 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
+@@ -2,6 +2,7 @@
+ import { ref, computed, onMounted, watch } from 'vue';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
+ import { SCOPE_STATUS } from './reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+@@ -164,6 +165,61 @@ const npsAgentChartCollection = computed(() => {
+     ],
+   };
+ });
++
++// ── CSV exports (Task 35) ─────────────────────────────────────────────────────
++// Two files, because the page mixes two windows: the CSAT and NPS split are all
++// time (the dashboard does not scope them), the per-agent NPS follows the
++// selected period.
++//
++// Both read the raw rows, not the chart series: a chart draws "no data" as a
++// 0 bar, a file must leave the cell empty.
++const csatNpsRows = computed(() => [
++  ...csat.value.map(r => ({
++    measure: 'Avg CSAT score',
++    group: r.channel ?? null,
++    value:
++      r.avg_score == null || Number.isNaN(Number(r.avg_score))
++        ? null
++        : Number(Number(r.avg_score).toFixed(2)),
++  })),
++  ...(npsDoughnutCollection.value
++    ? npsDoughnutCollection.value.labels.map((label, i) => ({
++        measure: 'NPS respondents',
++        group: label,
++        value: npsDoughnutCollection.value.datasets[0].data[i],
++      }))
++    : []),
++]);
++const CSAT_COLUMNS = [
++  { header: 'Measure', key: 'measure' },
++  { header: 'Group', key: 'group' },
++  { header: 'Value', key: 'value' },
++];
++
++// Per agent, respondent-weighted across channels. A row with no `nps` carries
++// no score and does not count; an agent with no respondents has an empty NPS.
++const agentNpsRows = computed(() => {
++  const byAgent = new Map();
++  npsByAgent.value.forEach(r => {
++    const id = r.agent_id ?? 'Unknown';
++    const o = byAgent.get(id) ?? { respondents: 0, weighted: 0 };
++    if (r.nps != null && !Number.isNaN(Number(r.nps))) {
++      o.respondents += r.respondents ?? 0;
++      o.weighted += Number(r.nps) * (r.respondents ?? 0);
++    }
++    byAgent.set(id, o);
++  });
++  return [...byAgent.entries()].map(([id, o]) => ({
++    agent: id === 'Unknown' ? id : agentName(id),
++    respondents: o.respondents,
++    nps: o.respondents ? Number((o.weighted / o.respondents).toFixed(1)) : null,
++  }));
++});
++const AGENT_NPS_COLUMNS = [
++  { header: 'Agent', key: 'agent' },
++  { header: 'Respondents', key: 'respondents' },
++  { header: 'NPS', key: 'nps' },
++];
+ </script>
+ 
+ <template>
+@@ -171,8 +227,26 @@ const npsAgentChartCollection = computed(() => {
+     class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+     <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-      Cross-Channel CSAT & NPS <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+-      <span class="ml-2 text-xs font-normal text-n-slate-10">NPS by agent follows the selected period</span>
++      Cross-Channel CSAT & NPS
++      <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++      <span class="ml-2 text-xs font-normal text-n-slate-10"
++        >NPS by agent follows the selected period</span
++      >
++      <ReportExportButton
++        slug="cross-channel-csat-nps"
++        :columns="CSAT_COLUMNS"
++        :rows="csatNpsRows"
++        :loading="loading"
++        window="all-time"
++        label="Download CSAT CSV"
++      />
++      <ReportExportButton
++        slug="agent-nps"
++        :columns="AGENT_NPS_COLUMNS"
++        :rows="agentNpsRows"
++        :loading="loading"
++        label="Download agent NPS CSV"
++      />
+     </h3>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue
+index 0d2f8a1..77694f8 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue
+@@ -4,6 +4,7 @@ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getDealerEscalation } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
+ import ReportFilterNote from './ReportFilterNote.vue';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ 
+@@ -58,6 +59,14 @@ watch(reportQuery, load);
+ 
+ // ── Computed ───────────────────────────────────────────────────────────────────
+ 
++const EXPORT_COLUMNS = [
++  { header: t('partner'), key: 'dealer' },
++  { header: 'Cases Escalated', key: 'cases_escalated' },
++  { header: 'Avg Turnaround (days)', key: 'avg_turnaround_days' },
++  { header: 'P50 (days)', key: 'p50_turnaround_days' },
++  { header: 'P90 (days)', key: 'p90_turnaround_days' },
++];
++
+ const sortedByDealer = computed(() =>
+   [...byDealer.value].sort(
+     (a, b) => (b.cases_escalated ?? 0) - (a.cases_escalated ?? 0)
+@@ -80,6 +89,12 @@ function fmtDays(val) {
+       </h3>
+       <ProtonScopeBadge v-if="scopeStatus" :status="scopeStatus" />
+       <ReportFilterNote data-test="by-dealer-ignored" endpoint="dealer-escalation" />
++      <ReportExportButton
++        slug="dealer-escalation-turnaround"
++        :columns="EXPORT_COLUMNS"
++        :rows="sortedByDealer"
++        :loading="loading"
++      />
+     </div>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
+index 4192ff8..ed3f292 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
+@@ -5,6 +5,7 @@ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import { getSlaBuckets } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
+ import ReportFilterNote from './ReportFilterNote.vue';
+ 
+ // `scopeStatus` is optional and unused by every existing embedding of this
+@@ -92,6 +93,12 @@ const slaBucketCollection = computed(() => {
+   return { labels: bucketLabels, datasets };
+ });
+ 
++const EXPORT_COLUMNS = [
++  { header: 'Case Type', key: 'case_type' },
++  { header: 'Bucket', key: 'bucket_label' },
++  { header: 'Cases', key: 'cases' },
++];
++
+ const barChartOptions = {
+   plugins: { legend: { display: true, position: 'bottom' } },
+   scales: { y: { beginAtZero: true } },
+@@ -108,6 +115,12 @@ const barChartOptions = {
+       </h3>
+       <ProtonScopeBadge v-if="scopeStatus" :status="scopeStatus" />
+       <ReportFilterNote endpoint="sla-buckets" />
++      <ReportExportButton
++        slug="sla-compliance-by-bucket"
++        :columns="EXPORT_COLUMNS"
++        :rows="buckets"
++        :loading="loading"
++      />
+     </div>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
+index 9786817..128a52c 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
+@@ -2,6 +2,8 @@
+ import { ref, computed, onMounted, watch } from 'vue';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
++import { toPercent } from 'dashboard/helper/csvExport';
+ import ReportFilterNote from './ReportFilterNote.vue';
+ import { SCOPE_STATUS } from './reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+@@ -68,6 +70,16 @@ const slaChartCollection = computed(() => {
+   };
+ });
+ 
++const EXPORT_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  {
++    header: 'SLA Achievement Rate (%)',
++    value: r => toPercent(r.sla_achievement_rate),
++  },
++  { header: 'With SLA', key: 'with_sla' },
++  { header: 'Met', key: 'met' },
++];
++
+ const barChartOptions = {
+   plugins: { legend: { display: false } },
+   scales: { y: { beginAtZero: true } },
+@@ -82,6 +94,12 @@ const barChartOptions = {
+       Cross-Channel SLA Achievement
+       <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+       <ReportFilterNote data-test="sla-not-applied" endpoint="callcenter" />
++      <ReportExportButton
++        slug="cross-channel-sla"
++        :columns="EXPORT_COLUMNS"
++        :rows="sla"
++        :loading="loading"
++      />
+     </h3>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue
+index 0c41cbe..6a9514f 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue
+@@ -4,6 +4,7 @@ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getCaseAging } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
+ import ReportFilterNote from './ReportFilterNote.vue';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ 
+@@ -55,6 +56,15 @@ watch(reportQuery, load);
+ 
+ // ── Helpers ────────────────────────────────────────────────────────────────────
+ 
++const EXPORT_COLUMNS = [
++  { header: 'Case Type', key: 'case_type' },
++  { header: 'Division', key: 'division' },
++  { header: t('partner'), key: 'dealer' },
++  { header: 'PIC', key: 'pic' },
++  { header: 'Age (days)', key: 'age_days' },
++  { header: 'Bucket', key: 'bucket_label' },
++];
++
+ function fmtDays(val) {
+   if (val == null || Number.isNaN(Number(val))) return '—';
+   return Number(Number(val).toFixed(1));
+@@ -71,6 +81,12 @@ function fmtDays(val) {
+       </h3>
+       <ProtonScopeBadge v-if="scopeStatus" :status="scopeStatus" />
+       <ReportFilterNote endpoint="case-aging" />
++      <ReportExportButton
++        slug="case-aging"
++        :columns="EXPORT_COLUMNS"
++        :rows="cases"
++        :loading="loading"
++      />
+     </div>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportExportButton.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportExportButton.vue
+new file mode 100644
+index 0000000..792bb46
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportExportButton.vue
+@@ -0,0 +1,52 @@
++<script setup>
++// ReportExportButton.vue — OUR file (Task 35, RFP 4.82). The one "Download
++// CSV" control every Proton report section carries in its header, next to the
++// scope badge / filter note. Builds the file in the browser from the rows the
++// section already holds (see helper/csvExport.js), named for the section and
++// the current period. Disabled while loading or with nothing to export.
++import { computed } from 'vue';
++import NextButton from 'dashboard/components-next/button/Button.vue';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import {
++  buildCsv,
++  exportFilename,
++  downloadCsv,
++} from 'dashboard/helper/csvExport';
++
++const props = defineProps({
++  slug: { type: String, required: true },
++  columns: { type: Array, required: true },
++  rows: { type: Array, default: () => [] },
++  loading: { type: Boolean, default: false },
++  // Which dates the rows cover; names the file. 'period' | 'all-time' |
++  // 'snapshot' | { from, to }. See exportFilename in helper/csvExport.js.
++  window: { type: [String, Object], default: 'period' },
++  label: { type: String, default: 'Download CSV' },
++});
++
++const { appliedPeriod } = useReportFilters();
++
++const disabled = computed(() => props.loading || !props.rows?.length);
++
++function download() {
++  if (disabled.value) return;
++  downloadCsv(
++    exportFilename(props.slug, props.window, appliedPeriod.value),
++    buildCsv(props.columns, props.rows)
++  );
++}
++</script>
++
++<template>
++  <NextButton
++    data-test="export-csv"
++    class="ml-2 align-middle"
++    :label="label"
++    icon="i-lucide-download"
++    size="xs"
++    slate
++    faded
++    :disabled="disabled"
++    @click="download"
++  />
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/AnomalyHourTile.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/AnomalyHourTile.spec.js
+new file mode 100644
+index 0000000..2381017
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/AnomalyHourTile.spec.js
+@@ -0,0 +1,160 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import AnomalyHourTile from '../AnomalyHourTile.vue';
++import { getHourlyAnomalies } from 'dashboard/api/protonMetrics';
++
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getHourlyAnomalies: vi.fn(),
++}));
++
++const mountTile = () =>
++  mount(AnomalyHourTile, { global: { stubs: { 'woot-loading-state': true } } });
++
++const HOUR = {
++  channel: 'whatsapp',
++  hour_of_day: 14,
++  current_volume: 30,
++  baseline_mean: 10,
++  baseline_stddev: 2,
++  baseline_days: 14,
++  z_score: 10,
++  status: 'flagged',
++  min_baseline: 5,
++};
++const EMAIL = {
++  ...HOUR,
++  channel: 'email',
++  current_volume: 4,
++  baseline_mean: 5,
++  baseline_stddev: 1,
++  status: 'normal',
++};
++const NEW_CHANNEL = {
++  ...HOUR,
++  channel: 'sms',
++  current_volume: 2,
++  baseline_mean: null,
++  baseline_stddev: null,
++  status: 'no_baseline',
++};
++
++const respond = (hours, extra = {}) =>
++  getHourlyAnomalies.mockResolvedValue({
++    status: 'ok',
++    hours,
++    anomalies: hours.filter(h => h.status === 'flagged'),
++    zscore_k: 3.5,
++    min_baseline: 5,
++    ...extra,
++  });
++
++const text = (wrapper, key) => wrapper.find(`[data-test="${key}"]`).text();
++
++describe('AnomalyHourTile', () => {
++  beforeEach(() => {
++    getHourlyAnomalies.mockReset();
++  });
++
++  it('shows the hour total and each channel against its own band', async () => {
++    respond([HOUR, EMAIL]);
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-pill')).toBe('Latest hour');
++    expect(wrapper.text()).toContain('Cases in that hour');
++    expect(text(wrapper, 'anomaly-current')).toBe('34');
++    const rows = wrapper.findAll('[data-test="anomaly-channel"]');
++    // whatsapp: 10 +/- 3.5 * 2 = 3 - 17; email: 5 +/- 3.5 * 1 = 2 - 9 (1.5, 8.5)
++    expect(rows[0].text()).toContain('3 – 17');
++    expect(rows[1].text()).toContain('2 – 9');
++    // No summed band for the whole hour.
++    expect(wrapper.find('[data-test="anomaly-band"]').exists()).toBe(false);
++  });
++
++  it('one flagged channel makes the verdict name it', async () => {
++    respond([HOUR, EMAIL]);
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-verdict')).toBe('Above expected: whatsapp');
++  });
++
++  it('a channel with no baseline is left out of the verdict', async () => {
++    respond([EMAIL, NEW_CHANNEL]);
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-verdict')).toBe('Within expected');
++    const rows = wrapper.findAll('[data-test="anomaly-channel"]');
++    expect(rows[1].text()).toContain('No baseline yet');
++    expect(rows[1].text()).toContain('—');
++  });
++
++  it('says too little traffic when nothing is comparable', async () => {
++    respond([{ ...EMAIL, status: 'insufficient_volume' }]);
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-verdict')).toBe(
++      'Too little traffic to judge'
++    );
++  });
++
++  it('no zone suffix without reporting_timezone', async () => {
++    respond([HOUR]);
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-hour')).toBe('14:00');
++    expect(wrapper.text()).not.toContain('KL');
++  });
++
++  it('shows the zone the backend reports', async () => {
++    respond([HOUR], { reporting_timezone: 'Asia/Kuala_Lumpur' });
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-hour')).toBe('14:00 Asia/Kuala_Lumpur');
++  });
++
++  it('shows when the data was synced, in KL, when the backend says', async () => {
++    respond([HOUR], { synced_at: '2026-12-11T06:05:00Z' });
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-as-of')).toBe(
++      'Data as of 2026-12-11 14:05 KL'
++    );
++  });
++
++  it('tile uses only the latest hour when several are returned', async () => {
++    // The 13:00 row (900 cases) is an earlier hour and must not be added in.
++    respond([{ ...HOUR, hour_of_day: 13, current_volume: 900 }, HOUR, EMAIL]);
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-current')).toBe('34');
++    expect(wrapper.findAll('[data-test="anomaly-channel"]')).toHaveLength(2);
++    expect(text(wrapper, 'anomaly-hour')).toBe('14:00');
++  });
++
++  it('anomaly tile shows a dash with no data', async () => {
++    respond([]);
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-current')).toBe('—');
++    expect(wrapper.find('[data-test="anomaly-channel"]').exists()).toBe(false);
++  });
++
++  it('anomaly tile 404 shows the placeholder', async () => {
++    const err = new Error('Not found');
++    err.status = 404;
++    getHourlyAnomalies.mockImplementation(async () => {
++      throw err;
++    });
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-placeholder')).toContain('not available');
++    expect(wrapper.find('[data-test="anomaly-current"]').exists()).toBe(false);
++  });
++
++  it('shows a placeholder when the hourly view is unavailable', async () => {
++    getHourlyAnomalies.mockResolvedValue({ status: 'unavailable', hours: [] });
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(wrapper.find('[data-test="anomaly-placeholder"]').exists()).toBe(
++      true
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ReportExportButton.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ReportExportButton.spec.js
+new file mode 100644
+index 0000000..3d2c6ac
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ReportExportButton.spec.js
+@@ -0,0 +1,78 @@
++import { mount } from '@vue/test-utils';
++import ReportExportButton from '../ReportExportButton.vue';
++import { downloadCsv } from 'dashboard/helper/csvExport';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++
++vi.mock('dashboard/helper/csvExport', async importOriginal => ({
++  ...(await importOriginal()),
++  downloadCsv: vi.fn(),
++}));
++
++const COLUMNS = [{ header: 'Cases', key: 'cases' }];
++
++const mountButton = props =>
++  mount(ReportExportButton, {
++    props: { slug: 'sla', columns: COLUMNS, ...props },
++  });
++
++describe('ReportExportButton', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    downloadCsv.mockClear();
++  });
++
++  it('filename carries the period', async () => {
++    useReportFilters().state.preset = 'custom';
++    useReportFilters().state.customFrom = '2026-12-01';
++    useReportFilters().state.customTo = '2026-12-05';
++    const wrapper = mountButton({ rows: [{ cases: 1 }] });
++    await wrapper.find('[data-test="export-csv"]').trigger('click');
++    expect(downloadCsv).toHaveBeenCalledTimes(1);
++    expect(downloadCsv.mock.calls[0][0]).toBe('sla_2026-12-01_2026-12-05.csv');
++    expect(downloadCsv.mock.calls[0][1].startsWith('﻿')).toBe(true);
++  });
++
++  it('download is disabled with no rows', async () => {
++    const wrapper = mountButton({ rows: [] });
++    const button = wrapper.find('[data-test="export-csv"]');
++    expect(button.attributes('disabled')).toBeDefined();
++    await button.trigger('click');
++    expect(downloadCsv).not.toHaveBeenCalled();
++  });
++
++  it('download is disabled while loading', () => {
++    const wrapper = mountButton({ rows: [{ cases: 1 }], loading: true });
++    expect(
++      wrapper.find('[data-test="export-csv"]').attributes('disabled')
++    ).toBeDefined();
++  });
++
++  it('an all-time window names the file all-time with a period applied', async () => {
++    useReportFilters().state.preset = 'custom';
++    useReportFilters().state.customFrom = '2026-12-01';
++    useReportFilters().state.customTo = '2026-12-05';
++    const wrapper = mountButton({ rows: [{ cases: 1 }], window: 'all-time' });
++    await wrapper.find('[data-test="export-csv"]').trigger('click');
++    expect(downloadCsv.mock.calls[0][0]).toBe('sla_all-time.csv');
++  });
++
++  it('a wider window names the file by its own dates', async () => {
++    const wrapper = mountButton({
++      rows: [{ cases: 1 }],
++      window: { from: '2026-07-01', to: '2026-12-31' },
++    });
++    await wrapper.find('[data-test="export-csv"]').trigger('click');
++    expect(downloadCsv.mock.calls[0][0]).toBe('sla_2026-07-01_2026-12-31.csv');
++  });
++
++  it('a snapshot names the file for the day it was taken', async () => {
++    const wrapper = mountButton({ rows: [{ cases: 1 }], window: 'snapshot' });
++    await wrapper.find('[data-test="export-csv"]').trigger('click');
++    expect(downloadCsv.mock.calls[0][0]).toMatch(
++      /^sla_as-of_\d{4}-\d{2}-\d{2}\.csv$/
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js b/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js
+index e6f0eec..9aef00a 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js
+@@ -25,6 +25,7 @@ import LiveReports from './LiveReports.vue';
+ import SLAReports from './SLAReports.vue';
+ import ProtonAnomaly from './ProtonAnomaly.vue';
+ import ProtonDepartments from './ProtonDepartments.vue';
++import ProtonByTag from './ProtonByTag.vue';
+ import ProtonCaseLifecycle from './ProtonCaseLifecycle.vue';
+ import ProtonWeeklyReport from './ProtonWeeklyReport.vue';
+ import ProtonMonthlyReport from './ProtonMonthlyReport.vue';
+@@ -185,6 +186,12 @@ export default {
+           meta: { permissions: ['administrator', 'report_manage'] },
+           component: ProtonDepartments,
+         },
++        {
++          path: 'proton_by_tag',
++          name: 'proton_by_tag_reports',
++          meta: { permissions: ['administrator', 'report_manage'] },
++          component: ProtonByTag,
++        },
+         {
+           path: 'proton_case_lifecycle',
+           name: 'proton_case_lifecycle_reports',
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonByTag.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonByTag.spec.js
+new file mode 100644
+index 0000000..5556b8a
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonByTag.spec.js
+@@ -0,0 +1,127 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonByTag from '../ProtonByTag.vue';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++
++vi.mock('dashboard/composables/useProtonConfig', () => ({
++  useProtonConfig: () => ({ backendUrl: 'http://backend', backendKey: 'k' }),
++}));
++vi.mock('dashboard/api/auth', () => ({
++  default: { hasAuthCookie: () => false, getAuthData: () => null },
++}));
++vi.mock('dashboard/api/protonAdmin', () => ({
++  listPics: () => Promise.resolve([]),
++}));
++vi.mock('dashboard/composables/useDealerList', () => ({
++  getDealerList: () => Promise.resolve([]),
++}));
++
++const jsonResponse = body => ({
++  ok: true,
++  text: () => Promise.resolve(JSON.stringify(body)),
++});
++
++// The post-fix backend shape (with `scopes`). A fixture without `scopes` is the
++// shape today's handler sends; the specs below use both.
++const BODY = {
++  by_tag: [
++    { month: '2026-12', tag: 'recall', channel: 'whatsapp', cases: 7 },
++    { month: '2026-12', tag: '=evil', channel: null, cases: 2 },
++  ],
++  scopes: { by_tag: { status: 'ok' } },
++  note: 'A case with three labels is counted three times.',
++};
++
++const mountPage = () =>
++  mount(ProtonByTag, {
++    global: {
++      stubs: {
++        ProtonScopeBadge: true,
++        ReportFilterBar: true,
++        'woot-loading-state': true,
++      },
++    },
++  });
++
++describe('ProtonByTag', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    global.fetch = vi.fn(() => Promise.resolve(jsonResponse(BODY)));
++  });
++
++  it('by-tag page sends only accepted filters', async () => {
++    const { state } = useReportFilters();
++    state.filters.channel = 'whatsapp';
++    state.filters.dealer = 'Acme';
++    state.filters.agent_id = '4';
++    mountPage();
++    await flushPromises();
++    const url = new URL(global.fetch.mock.calls[0][0]);
++    expect(url.pathname).toBe('/metrics/by-tag');
++    expect(url.searchParams.get('granularity')).toBe('week');
++    expect(url.searchParams.has('from')).toBe(true);
++    ['channel', 'dealer', 'agent_id', 'department'].forEach(key => {
++      expect(url.searchParams.has(key)).toBe(false);
++    });
++  });
++
++  it('by tag with an unavailable status shows the placeholder', async () => {
++    global.fetch = vi.fn(() =>
++      Promise.resolve(
++        jsonResponse({ ...BODY, scopes: { by_tag: { status: 'unavailable' } } })
++      )
++    );
++    const wrapper = mountPage();
++    await flushPromises();
++    expect(wrapper.findAll('tbody tr')).toHaveLength(0);
++    expect(wrapper.text()).toContain('Temporarily unavailable');
++  });
++
++  it('by tag without scopes and no rows shows a dash', async () => {
++    global.fetch = vi.fn(() =>
++      Promise.resolve(jsonResponse({ by_tag: [], note: 'n' }))
++    );
++    const wrapper = mountPage();
++    await flushPromises();
++    expect(wrapper.text()).not.toContain('No data for this period');
++    expect(wrapper.text()).toContain('—');
++  });
++
++  it('by tag without scopes still renders the rows it has', async () => {
++    const { scopes, ...noScopes } = BODY;
++    global.fetch = vi.fn(() => Promise.resolve(jsonResponse(noScopes)));
++    const wrapper = mountPage();
++    await flushPromises();
++    expect(wrapper.findAll('tbody tr')).toHaveLength(2);
++  });
++
++  it('by tag sorts by period first, then cases', async () => {
++    global.fetch = vi.fn(() =>
++      Promise.resolve(
++        jsonResponse({
++          by_tag: [
++            { month: '2026-12', tag: 'a', channel: 'x', cases: 9 },
++            { month: '2026-11', tag: 'b', channel: 'x', cases: 1 },
++            { month: '2026-11', tag: 'c', channel: 'x', cases: 5 },
++          ],
++        })
++      )
++    );
++    const wrapper = mountPage();
++    await flushPromises();
++    const tags = wrapper
++      .findAll('tbody tr')
++      .map(r => r.findAll('td')[1].text());
++    expect(tags).toEqual(['c', 'b', 'a']);
++  });
++
++  it('renders one row per tag and channel with the overlap note', async () => {
++    const wrapper = mountPage();
++    await flushPromises();
++    expect(wrapper.findAll('tbody tr')).toHaveLength(2);
++    expect(wrapper.text()).toContain('counted three times');
++    expect(wrapper.find('[data-test="export-csv"]').exists()).toBe(true);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js
+new file mode 100644
+index 0000000..3e3752f
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js
+@@ -0,0 +1,135 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonWipAgingSection from '../components/proton/ProtonWipAgingSection.vue';
++import ProtonDealerEscalationSection from '../components/proton/ProtonDealerEscalationSection.vue';
++import ProtonSlaComplianceSection from '../components/proton/ProtonSlaComplianceSection.vue';
++import ProtonAgentsSection from '../components/proton/ProtonAgentsSection.vue';
++import ProtonDepartments from '../ProtonDepartments.vue';
++import ProtonBotSection from '../components/proton/ProtonBotSection.vue';
++import ProtonCsatSection from '../components/proton/ProtonCsatSection.vue';
++import ProtonCallQueueSection from '../components/proton/ProtonCallQueueSection.vue';
++import { resetReportFilters } from 'dashboard/composables/useReportFilters';
++import {
++  getSlaBuckets,
++  getDealerEscalation,
++  getCaseAging,
++  getCallCentre,
++  getDepartments,
++  getEscalationResponse,
++  getDashboard,
++} from 'dashboard/api/protonMetrics';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/api/protonAdmin', () => ({
++  listDealers: () => Promise.resolve([]),
++}));
++vi.mock('../components/proton/useAgentLabel', () => ({
++  useAgentLabel: () => id => `Agent ${id}`,
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getSlaBuckets: vi.fn(),
++  getDealerEscalation: vi.fn(),
++  getCaseAging: vi.fn(),
++  getCallCentre: vi.fn(),
++  getDepartments: vi.fn(),
++  getEscalationResponse: vi.fn(),
++  getDashboard: vi.fn(),
++}));
++vi.mock('shared/components/charts/DoughnutChart.vue', () => ({
++  default: { name: 'DoughnutChart', props: ['collection'], template: '<i />' },
++}));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: { name: 'BarChart', props: ['collection'], template: '<i />' },
++}));
++
++const mountIt = component =>
++  mount(component, {
++    global: {
++      stubs: {
++        ReportFilterBar: true,
++        ProtonScopeBadge: true,
++        'woot-loading-state': true,
++      },
++    },
++  });
++
++describe('Download CSV control on report sections', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    getSlaBuckets.mockResolvedValue({
++      buckets: [{ case_type: 'Inquiry', bucket_label: '< 1d', cases: 3 }],
++    });
++    getDealerEscalation.mockResolvedValue({
++      by_dealer: [{ dealer: 'Acme', cases_escalated: 2 }],
++      slowest_cases: [],
++    });
++    getCaseAging.mockResolvedValue({
++      cases: [{ conversation_id: 1, case_type: 'Complaint', age_days: 4 }],
++    });
++    getCallCentre.mockResolvedValue({
++      tasks_per_agent: [{ agent_id: 7, cases: 5 }],
++      complaint_types: [],
++    });
++    getDepartments.mockResolvedValue({
++      dept_pic: [{ department: 'Sales', pic: 'Ani', cases: 4 }],
++      reopen: [],
++      category_by_vehicle_model: [],
++    });
++    getEscalationResponse.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++    getDashboard.mockResolvedValue({
++      volume: [{ month: '2026-12', channel: 'whatsapp', volume: 3 }],
++      csat: [{ channel: 'whatsapp', avg_score: 4.5, respondents: 2 }],
++      nps: [],
++    });
++  });
++
++  it('export control appears on at least three different sections', async () => {
++    const sections = [
++      ProtonWipAgingSection,
++      ProtonDealerEscalationSection,
++      ProtonSlaComplianceSection,
++      ProtonAgentsSection,
++      ProtonDepartments,
++    ];
++    const wrappers = sections.map(mountIt);
++    await flushPromises();
++    const found = wrappers.map(w =>
++      w.find('[data-test="export-csv"]').exists()
++    );
++    expect(found.filter(Boolean).length).toBe(sections.length);
++  });
++
++  it('bot, csat and call queue sections carry the control too', async () => {
++    getCallCentre.mockResolvedValue({
++      queue: {
++        ok: true,
++        daily: [{ day: '2026-12-01', offered: 4, answered: 3 }],
++      },
++      tasks_per_agent: [],
++      complaint_types: [],
++    });
++    const wrappers = [
++      ProtonBotSection,
++      ProtonCsatSection,
++      ProtonCallQueueSection,
++    ].map(mountIt);
++    await flushPromises();
++    wrappers.forEach(w =>
++      expect(w.find('[data-test="export-csv"]').exists()).toBe(true)
++    );
++  });
++
++  it('a section with no rows has the control disabled', async () => {
++    getCaseAging.mockResolvedValue({ cases: [] });
++    const wrapper = mountIt(ProtonWipAgingSection);
++    await flushPromises();
++    expect(
++      wrapper.find('[data-test="export-csv"]').attributes('disabled')
++    ).toBeDefined();
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js
+new file mode 100644
+index 0000000..788f0c0
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js
+@@ -0,0 +1,227 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonDepartments from '../ProtonDepartments.vue';
++import ProtonCsatSection from '../components/proton/ProtonCsatSection.vue';
++import ProtonAiPerformanceSection from '../components/proton/ProtonAiPerformanceSection.vue';
++import ProtonCaseLifecycle from '../ProtonCaseLifecycle.vue';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++import { downloadCsv } from 'dashboard/helper/csvExport';
++import {
++  getCallCentre,
++  getDepartments,
++  getDashboard,
++  getAiPerformance,
++  getLifecycleCases,
++} from 'dashboard/api/protonMetrics';
++
++vi.mock('dashboard/helper/csvExport', async importOriginal => ({
++  ...(await importOriginal()),
++  downloadCsv: vi.fn(),
++}));
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/api/protonAdmin', () => ({
++  listDealers: () => Promise.resolve([]),
++}));
++vi.mock('../components/proton/useAgentLabel', () => ({
++  useAgentLabel: () => id => `Agent ${id}`,
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getCallCentre: vi.fn(),
++  getDepartments: vi.fn(),
++  getDashboard: vi.fn(),
++  getAiPerformance: vi.fn(),
++  getLifecycle: vi.fn(() => Promise.resolve({ state_trend: [] })),
++  getLifecycleCases: vi.fn(),
++  getCaseAging: vi.fn(() => Promise.resolve({})),
++}));
++vi.mock('shared/components/charts/DoughnutChart.vue', () => ({
++  default: { name: 'DoughnutChart', props: ['collection'], template: '<i />' },
++}));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: { name: 'BarChart', props: ['collection'], template: '<i />' },
++}));
++vi.mock('shared/components/charts/LineChart.vue', () => ({
++  default: { name: 'LineChart', props: ['collection'], template: '<i />' },
++}));
++
++const mountIt = component =>
++  mount(component, {
++    global: {
++      stubs: {
++        ReportFilterBar: true,
++        ProtonScopeBadge: true,
++        'woot-loading-state': true,
++      },
++    },
++  });
++
++// Click the i-th export button; return [filename, csv] it handed to downloadCsv.
++const clickExport = async (wrapper, i) => {
++  downloadCsv.mockClear();
++  await wrapper.findAll('[data-test="export-csv"]')[i].trigger('click');
++  return downloadCsv.mock.calls[0];
++};
++const dataLines = csv => csv.replace('﻿', '').trim().split('\r\n');
++
++describe('export windows and units', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    useReportFilters().state.preset = 'custom';
++    useReportFilters().state.customFrom = '2026-12-01';
++    useReportFilters().state.customTo = '2026-12-05';
++    getDepartments.mockResolvedValue({
++      dept_pic: [
++        {
++          department: 'Sales',
++          pic: 'Ani',
++          cases: 4,
++          avg_first_response_min: 3,
++          avg_resolution_min: 60,
++          resolution_rate: 0.875,
++        },
++      ],
++      reopen: [
++        {
++          dealer: 'Acme',
++          department: 'Sales',
++          pic: 'Ani',
++          cases: 8,
++          reopened: 1,
++          reopen_rate: 0.125,
++        },
++      ],
++      category_by_vehicle_model: [
++        {
++          category: 'Engine',
++          vehicle_model: 'X50',
++          case_type: 'Complaint',
++          cases: 2,
++        },
++      ],
++    });
++    getCallCentre.mockResolvedValue({
++      complaint_types: [
++        {
++          category: 'Engine',
++          subcategory: 'Noise',
++          division: 'Svc',
++          cases: 5,
++          share_pct: 0.5,
++        },
++      ],
++      nps_by_agent: [],
++    });
++    getDashboard.mockResolvedValue({ volume: [], csat: [], nps: [] });
++  });
++
++  it('an all-time section file says all-time even with a period applied', async () => {
++    const wrapper = mountIt(ProtonDepartments);
++    await flushPromises();
++    const names = [];
++    const count = wrapper.findAll('[data-test="export-csv"]').length;
++    for (let i = 0; i < count; i += 1) {
++      // eslint-disable-next-line no-await-in-loop
++      const call = await clickExport(wrapper, i);
++      names.push(call?.[0]);
++    }
++    expect(names).toContain(
++      'department-pic-performance_2026-12-01_2026-12-05.csv'
++    );
++    expect(names).toContain('complaint-type-ranking_all-time.csv');
++    expect(names).toContain('category-by-model_all-time.csv');
++  });
++
++  it('departments export holds percent, not fractions, and says so in the header', async () => {
++    const wrapper = mountIt(ProtonDepartments);
++    await flushPromises();
++    const [, csv] = await clickExport(wrapper, 0);
++    const lines = dataLines(csv);
++    expect(lines[0]).toBe(
++      'Department,PIC,Cases,Avg First Response (min),Avg Resolution (min),Resolution Rate (%)'
++    );
++    expect(lines[1]).toBe('Sales,Ani,4,3,60,87.5');
++  });
++
++  it('an agent with no respondents exports an empty NPS', async () => {
++    getCallCentre.mockResolvedValue({
++      nps_by_agent: [
++        { agent_id: 7, channel: 'whatsapp', respondents: 0, nps: null },
++        { agent_id: 8, channel: 'whatsapp', respondents: 4, nps: 50 },
++      ],
++    });
++    const wrapper = mountIt(ProtonCsatSection);
++    await flushPromises();
++    const [filename, csv] = await clickExport(wrapper, 1);
++    expect(filename).toBe('agent-nps_2026-12-01_2026-12-05.csv');
++    const lines = dataLines(csv);
++    expect(lines[1]).toBe('Agent 7,0,');
++    expect(lines[2]).toBe('Agent 8,4,50');
++  });
++
++  it('the csat file is named all-time and carries one row per channel', async () => {
++    getDashboard.mockResolvedValue({
++      volume: [],
++      csat: [{ channel: 'whatsapp', avg_score: 4.5, respondents: 2 }],
++      nps: [],
++    });
++    const wrapper = mountIt(ProtonCsatSection);
++    await flushPromises();
++    const [filename, csv] = await clickExport(wrapper, 0);
++    expect(filename).toBe('cross-channel-csat-nps_all-time.csv');
++    expect(csv).toContain('Avg CSAT score,whatsapp,4.5');
++  });
++
++  it('ai performance tables each carry an export', async () => {
++    getAiPerformance.mockResolvedValue({
++      blocks: {
++        resolution: [{ cases: 10, ai_resolved: 4 }],
++        deflection: [{ cases: 10, deflected: 3, human_involved: 7 }],
++        accuracy: [
++          {
++            ai_resolved: 4,
++            ai_resolved_reopened: 1,
++            ai_resolved_not_reopened: 3,
++          },
++        ],
++        ai_vs_human: [{ resolution_path: 'ai_resolved', cases: 4 }],
++        escalation_reasons: [{ handoff_reason: 'angry', cases: 2 }],
++        kb_improvement: [{ topic: 'warranty', unanswered_cases: 3 }],
++      },
++      scopes: {},
++    });
++    const wrapper = mountIt(ProtonAiPerformanceSection);
++    await flushPromises();
++    expect(
++      wrapper.findAll('[data-test="export-csv"]').length
++    ).toBeGreaterThanOrEqual(5);
++  });
++
++  it('case lifecycle distribution blocks export the bands behind the charts', async () => {
++    getLifecycleCases.mockResolvedValue({
++      cases: [
++        {
++          conversation_id: 1,
++          created_at: '2026-12-01T01:00:00Z',
++          resolution_minutes: 20,
++        },
++      ],
++    });
++    const wrapper = mountIt(ProtonCaseLifecycle);
++    await flushPromises();
++    const names = [];
++    const count = wrapper.findAll('[data-test="export-csv"]').length;
++    for (let i = 0; i < count; i += 1) {
++      // eslint-disable-next-line no-await-in-loop
++      const call = await clickExport(wrapper, i);
++      if (call) names.push(call[0]);
++    }
++    expect(names.some(n => n.startsWith('resolution-time-distribution'))).toBe(
++      true
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+index a1f6f50..106191b 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+@@ -13,6 +13,7 @@ import {
+ } from 'dashboard/api/protonMetrics';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+ import { listRsaIncidents } from 'dashboard/api/protonRsa';
++import { downloadCsv } from 'dashboard/helper/csvExport';
+ 
+ vi.mock('vuex', async importOriginal => ({
+   ...(await importOriginal()),
+@@ -40,6 +41,10 @@ vi.mock('dashboard/api/protonMetrics', () => ({
+   protonBackendHeaders: () => ({}),
+ }));
+ vi.mock('dashboard/api/protonRsa', () => ({ listRsaIncidents: vi.fn() }));
++vi.mock('dashboard/helper/csvExport', async importOriginal => ({
++  ...(await importOriginal()),
++  downloadCsv: vi.fn(),
++}));
+ vi.mock('dashboard/api/protonCases', async importOriginal => ({
+   ...(await importOriginal()),
+   fetchAllCases: vi.fn(),
+@@ -132,6 +137,7 @@ function fixtures(tag = 'NEW', n = 222) {
+           target: 100,
+           variance: 20,
+           unit: 'contacts',
++          breakdown: { Service: 90, Parts: 30 },
+           ytd: {
+             status: 'missed',
+             actual: 910,
+@@ -821,4 +827,48 @@ describe('Monthly list and RSA table filter notes', () => {
+       'Channel, agent and dealer filters do not apply to this section'
+     );
+   });
++
++  it('export control appears on the monthly inline blocks', async () => {
++    const wrapper = await mountPage();
++    [
++      'c1-channel-summary',
++      'c1-incoming-calls',
++      'c1-dealer-turnaround',
++      'c1-scorecard',
++    ].forEach(key => {
++      expect(
++        wrapper.find(`[data-test="${key}"] [data-test="export-csv"]`).exists()
++      ).toBe(true);
++    });
++  });
++
++  it('scorecard export has actual, target, status and YTD, no zeros for no data', async () => {
++    downloadCsv.mockReset();
++    const wrapper = await mountPage();
++    await wrapper
++      .find('[data-test="c1-scorecard"] [data-test="export-csv"]')
++      .trigger('click');
++    const [filename, csv] = downloadCsv.mock.calls[0];
++    expect(filename).toBe(
++      'monthly-control-item-scorecard_2026-11-01_2026-11-30.csv'
++    );
++    const lines = csv.replace('\uFEFF', '').trim().split('\r\n');
++    expect(lines[0]).toBe(
++      'Number,Control item,Unit,Target,Actual,Variance,Status,YTD actual,YTD variance,YTD status,Blocking reason'
++    );
++    expect(lines[1]).toBe(
++      '1,NEW-Total incoming contact,contacts,100,120,20,Met,910,-90,Missed,'
++    );
++    // breakdown rows follow their item, value in Actual only
++    expect(lines[2]).toBe(
++      '1,NEW-Total incoming contact — Service,contacts,,90,,,,,,'
++    );
++    expect(lines[3]).toBe(
++      '1,NEW-Total incoming contact — Parts,contacts,,30,,,,,,'
++    );
++    // item 2 has no actual: empty cell, not 0
++    expect(lines[4]).toBe(
++      '2,AHT under 5 min,seconds,300,,,No data,,,,No talk time stored'
++    );
++  });
+ });
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+index 81e5853..6a27fc4 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+@@ -10,12 +10,17 @@ import {
+   getConcernPivot,
+ } from 'dashboard/api/protonMetrics';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
++import { downloadCsv } from 'dashboard/helper/csvExport';
+ import {
+   fourWeekWindow,
+   isoWeekKey,
+   isInquiryType,
+ } from '../components/proton/weeklyC2';
+ 
++vi.mock('dashboard/helper/csvExport', async importOriginal => ({
++  ...(await importOriginal()),
++  downloadCsv: vi.fn(),
++}));
+ vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
+ vi.mock('dashboard/composables/useCustomFeatures', () => ({
+   useCustomFeatures: () => ({ t: key => key }),
+@@ -196,20 +201,20 @@ describe('ProtonWeeklyReport (Appendix C2)', () => {
+     respond();
+   });
+ 
+-    it('weekly and monthly request inquiries and complaints separately', async () => {
+-  getConcernPivot.mockResolvedValue({
+-    rows: [],
+-    scopes: { rows: { status: 'ok' } },
++  it('weekly and monthly request inquiries and complaints separately', async () => {
++    getConcernPivot.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++    await mountPage();
++    const types = getConcernPivot.mock.calls.map(call => call[1]).sort();
++    expect(types).toEqual(['Complaint', 'Inquiry']);
++    getConcernPivot.mock.calls.forEach(call =>
++      expect(call[0].period.granularity).toBeTruthy()
++    );
+   });
+-  await mountPage();
+-  const types = getConcernPivot.mock.calls.map(call => call[1]).sort();
+-  expect(types).toEqual(['Complaint', 'Inquiry']);
+-  getConcernPivot.mock.calls.forEach(call =>
+-    expect(call[0].period.granularity).toBeTruthy()
+-  );
+-});
+ 
+-it('week keys match the backend ISO buckets', () => {
++  it('week keys match the backend ISO buckets', () => {
+     expect([W1, W2, W3, W4]).toEqual([
+       '2026-W47',
+       '2026-W48',
+@@ -421,3 +426,112 @@ describe('Per-Case Detail filter note', () => {
+     useReportFilters().state.filters.department = '';
+   });
+ });
++
++describe('ProtonWeeklyReport Download CSV', () => {
++  beforeEach(() => {
++    [
++      getVolumeByType,
++      getLifecycle,
++      getDepartments,
++      getCallCentre,
++      getCaseAging,
++      fetchAllCases,
++      getConcernPivot,
++      downloadCsv,
++    ].forEach(mock => mock.mockReset());
++    respond();
++    getConcernPivot.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++  });
++
++  it('export control appears on the weekly inline blocks', async () => {
++    const wrapper = await mountPage();
++    const inBlock = key =>
++      wrapper.find(`[data-test="${key}"] [data-test="export-csv"]`).exists();
++    // Blocks with their own data-test marker.
++    expect(inBlock('inquiries-by-channel')).toBe(true);
++    expect(inBlock('inquiries-by-division')).toBe(true);
++    expect(inBlock('aging-by-division')).toBe(true);
++    // Case Volume's channel-mix and by-type tables each carry their own.
++    expect(
++      wrapper
++        .findAll('h4')
++        .filter(h => h.find('[data-test="export-csv"]').exists()).length
++    ).toBeGreaterThanOrEqual(2);
++  });
++
++  it('weekly inquiries by channel exports one column per week', async () => {
++    const wrapper = await mountPage();
++    await wrapper
++      .find('[data-test="inquiries-by-channel"] [data-test="export-csv"]')
++      .trigger('click');
++    const [filename, csv] = downloadCsv.mock.calls[0];
++    expect(filename).toBe(
++      'inquiries-by-channel-4-weeks_2026-11-16_2026-12-13.csv'
++    );
++    const header = csv.replace('\uFEFF', '').split('\r\n')[0];
++    expect(header.startsWith('Channel,')).toBe(true);
++    expect(header).toContain(`${W4} cases`);
++    expect(header).toContain('Share of last week (%)');
++  });
++});
++
++describe('ProtonWeeklyReport per-case export times', () => {
++  beforeEach(() => {
++    [
++      getVolumeByType,
++      getLifecycle,
++      getDepartments,
++      getCallCentre,
++      getCaseAging,
++      fetchAllCases,
++      getConcernPivot,
++      downloadCsv,
++    ].forEach(mock => mock.mockReset());
++    respond();
++    getConcernPivot.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++  });
++
++  it('a case created at 03:00 KL on 1 Dec exports as 2026-12-01 03:00', async () => {
++    fetchAllCases.mockResolvedValue({
++      // 2026-11-30 19:00 UTC is 03:00 on 1 Dec in Kuala Lumpur
++      rows: [
++        {
++          id: 51,
++          status: 'open',
++          createdAt: Date.parse('2026-11-30T19:00:00Z') / 1000,
++          carPlate: 'WXY 123',
++          purchasedFrom: 'Acme Motors',
++        },
++      ],
++      truncated: false,
++      fetchedCount: 1,
++      totalCount: 1,
++    });
++    const wrapper = await mountPage();
++    // the week that contains 1 Dec
++    useReportFilters().state.customFrom = '2026-11-30';
++    useReportFilters().state.customTo = '2026-12-06';
++    await flushPromises();
++    const section = wrapper
++      .findAll('h3')
++      .find(h => h.text().includes('Per-Case Detail'));
++    await section.element.parentElement
++      .querySelector('[data-test="export-csv"]')
++      .click();
++    await flushPromises();
++    const [, csv] = downloadCsv.mock.calls[0];
++    const lines = csv.replace('\uFEFF', '').trim().split('\r\n');
++    expect(lines[0]).toContain('Created (KL)');
++    expect(lines[0]).toContain('Car plate');
++    expect(lines[0]).toContain('Purchased from');
++    expect(lines[1]).toContain('2026-12-01 03:00');
++    expect(lines[1]).toContain('WXY 123');
++    expect(lines[1]).toContain('Acme Motors');
++  });
++});

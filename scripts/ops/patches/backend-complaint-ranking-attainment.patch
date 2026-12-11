@@ -17,7 +17,7 @@ index 0bdb4dc3..d0f5d43d 100644
  
  
 diff --git a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
-index c9014ee7..c7bf53c8 100644
+index c9014ee7..def7948a 100644
 --- a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
 +++ b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
 @@ -13,6 +13,7 @@ day-grain views below for what that means for the period-scoped pages.
@@ -28,7 +28,7 @@ index c9014ee7..c7bf53c8 100644
  import re
  from dataclasses import dataclass
  from typing import Any
-@@ -303,6 +304,88 @@ AI_KB_IMPROVEMENT_BASIS = (
+@@ -303,6 +304,97 @@ AI_KB_IMPROVEMENT_BASIS = (
      "here, so each suggestion needs a human check against the live FAQ list."
  )
  
@@ -57,15 +57,24 @@ index c9014ee7..c7bf53c8 100644
 +    "current, still partial, week."
 +)
 +RESPONSE_ATTAINMENT_BASIS = (
-+    "Attainment is the share of answered cases whose first response came "
-+    "within the channel's first-response target. The targets are the SLA "
-+    "engine's own per-channel ack targets (SLA_ACK_MINUTES_BY_CHANNEL_JSON; "
-+    "Phone is the call target); a channel with no entry has no target and no "
-+    "attainment, never 0. The first response is Chatwoot's first reply, which "
-+    "a bot reply also sets, so on an inbox the bot answers first it measures "
-+    "the bot. Cases with no reply are counted as unanswered, not as misses. "
-+    "The targets in force when the view was last created apply to every past "
-+    "case. Days are Kuala Lumpur days."
++    "Attainment is met / (responded + overdue): of the cases whose first "
++    "response is due, the share answered within the channel's first-response "
++    "target. A case with no reply is overdue, and counts as a miss, once its "
++    "age passes the target: still open past it, or closed without a reply "
++    "after it. A case still open inside its target is in flight and not "
++    "judged yet. Responses are measured on the SLA engine's clock (working "
++    "minutes when SLA_WORKING_HOURS_ENABLED is on), but the age of a case "
++    "with no reply is always wall-clock time, open or closed. On the "
++    "working-hours clock a case can therefore count as overdue out of hours "
++    "before its working-hours target has run out, which makes attainment "
++    "conservative, never flattering. The targets are the SLA engine's own "
++    "per-channel ack targets (SLA_ACK_MINUTES_BY_CHANNEL_JSON; Phone is the "
++    "call target); a channel with no entry has no target, and its met, "
++    "overdue and attainment are empty, never 0. The first response is "
++    "Chatwoot's first reply, which a bot reply also sets, so on an inbox the "
++    "bot answers first it measures the bot. The targets in force when the "
++    "view was last created apply to every past case. Days are Kuala Lumpur "
++    "days."
 +)
 +
 +
@@ -117,7 +126,7 @@ index c9014ee7..c7bf53c8 100644
  
  def kb_coverage_basis(kb_score_floor: float) -> str:
      """What `v_kb_coverage`'s numbers actually measure, as a report column.
-@@ -373,6 +456,11 @@ def view_ddls(
+@@ -373,6 +465,11 @@ def view_ddls(
      anomaly_hourly_min_baseline: int = 5,
      ai_handoff_reason_report_enabled: bool = False,
      ai_draft_accuracy_report_enabled: bool = False,
@@ -129,7 +138,7 @@ index c9014ee7..c7bf53c8 100644
  ) -> dict[str, str]:
      """The CREATE OR REPLACE VIEW statements for the Looker tiles.
  
-@@ -397,6 +485,14 @@ def view_ddls(
+@@ -397,6 +494,14 @@ def view_ddls(
      ``ai_handoff_reason_report_enabled`` / ``ai_draft_accuracy_report_enabled``
      (Task 33) gate `v_ai_handoff_reasons` / `v_ai_draft_accuracy` the same way:
      off, the key set is exactly what it was before.
@@ -144,7 +153,7 @@ index c9014ee7..c7bf53c8 100644
      """
      fq = f"`{project}.{dataset}.{table}`"
      bucket_case = _sla_bucket_case_sql(sla_targets_json)
-@@ -1264,6 +1360,137 @@ def view_ddls(
+@@ -1264,6 +1369,147 @@ def view_ddls(
              f"GROUP BY day, channel, agent_id, draft_outcome, accuracy_basis"
          )
  
@@ -257,9 +266,15 @@ index c9014ee7..c7bf53c8 100644
 +
 +    # RFP 4.65 / C1-S8: per channel and KL day, how many cases, how many were
 +    # answered, and -- only where the channel has a target -- how many were
-+    # answered within it. `met` is NULL, never 0, with no target. The clock is
-+    # the SLA engine's (`SLA_WORKING_HOURS_ENABLED`): working minutes on the
-+    # inbox's hours, else wall-clock minutes.
++    # answered within it (`met`) and how many have no reply and are older
++    # than it (`overdue`: still open past the target, aged to now, or closed
++    # without a reply after it, aged to `resolved_at`). Both are NULL, never
++    # 0, with no target. The response clock is the SLA engine's
++    # (`SLA_WORKING_HOURS_ENABLED`): working minutes on the inbox's hours,
++    # else wall-clock minutes. The age is wall-clock on both clocks (SQL
++    # cannot walk an inbox's working hours), so on the working clock it is an
++    # upper bound: a case can be overdue here before its working-hours target
++    # has run out. Attainment is conservative for those, never flattering.
 +    if response_attainment_enabled:
 +        if response_attainment_working_hours:
 +            response_sql, clock = "first_response_working_minutes", "working"
@@ -271,9 +286,13 @@ index c9014ee7..c7bf53c8 100644
 +            f"SELECT day, channel, dealer, target_minutes, clock, COUNT(*) AS cases, "
 +            f"COUNTIF(response_minutes IS NOT NULL) AS responded, "
 +            f"IF(target_minutes IS NULL, NULL, "
-+            f"COUNTIF(response_minutes <= target_minutes)) AS met "
++            f"COUNTIF(response_minutes <= target_minutes)) AS met, "
++            f"IF(target_minutes IS NULL, NULL, "
++            f"COUNTIF(response_minutes IS NULL AND age_minutes > target_minutes)) AS overdue "
 +            f"FROM (SELECT {kl_day} AS day, channel, dealer, "
 +            f"{response_sql} AS response_minutes, "
++            f"TIMESTAMP_DIFF(COALESCE(resolved_at, CURRENT_TIMESTAMP()), created_at, SECOND) "
++            f"/ 60.0 AS age_minutes, "
 +            f"{_attainment_target_sql(sla_ack_minutes_by_channel_json)} AS target_minutes, "
 +            f"'{clock}' AS clock "
 +            f"FROM {fq} WHERE created_at IS NOT NULL) "
@@ -282,12 +301,17 @@ index c9014ee7..c7bf53c8 100644
      return ddls
  
  
-@@ -1304,6 +1531,13 @@ def view_ddls_for_settings(settings: Any) -> dict[str, str]:
+@@ -1304,6 +1550,18 @@ def view_ddls_for_settings(settings: Any) -> dict[str, str]:
          ai_draft_accuracy_report_enabled=getattr(
              settings, "ai_draft_accuracy_report_enabled", False
          ),
-+        # Task 32. The attainment targets and clock are the SLA engine's own
-+        # settings, so the report measures what the engine alerts on.
++        # Task 32. The attainment targets and response clock are the SLA
++        # engine's own settings. Every case the engine alerts on as
++        # NO_RESPONSE_BREACH (open, no reply, past the target) is a miss here
++        # too. The report also counts a case closed without a reply after its
++        # target, and ages an unanswered case on the wall clock even on the
++        # working-hours clock, so it can count a miss before the engine would
++        # alert: conservative, never flattering.
 +        complaint_ranking_enabled=getattr(settings, "complaint_ranking_enabled", False),
 +        complaint_root_cause_enabled=getattr(settings, "complaint_root_cause_enabled", False),
 +        response_attainment_enabled=getattr(settings, "response_attainment_enabled", False),
@@ -315,7 +339,7 @@ index cba48c7c..7d3a6ac1 100644
  
  
 diff --git a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
-index 25d30572..aa056af8 100644
+index 25d30572..708864c6 100644
 --- a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
 +++ b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
 @@ -100,6 +100,10 @@ CSAT_BY_AGENT_VIEW = "v_csat_by_agent"
@@ -342,7 +366,7 @@ index 25d30572..aa056af8 100644
      # departments/callcenter/sla-buckets each read at least one view with no
      # dealer/department column (and callcenter adds a Firestore abandon-rate
      # block), and ai-cost reads token-usage tables through its own raw
-@@ -337,6 +343,57 @@ def build_metrics_insights_router(
+@@ -337,6 +343,61 @@ def build_metrics_insights_router(
          metrics = await port.fetch_escalation_response(period, filters, case_type)
          return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
  
@@ -379,10 +403,14 @@ index 25d30572..aa056af8 100644
 +        filters: MetricFiltersQuery,
 +        x_api_key: str | None = Header(default=None),
 +    ) -> dict[str, Any]:
-+        """Task 32 (RFP 4.65, C1-S8): per channel, the share of answered cases
-+        whose first response met the channel's target (SLA engine's
-+        SLA_ACK_MINUTES_BY_CHANNEL_JSON). A channel with no target has null
-+        `target_minutes`, `met` and `attainment` -- never 0.
++        """Task 32 (RFP 4.65, C1-S8): per channel, `met / (responded +
++        overdue)` -- of the cases whose first response is due, the share
++        answered within the channel's target (SLA engine's
++        SLA_ACK_MINUTES_BY_CHANNEL_JSON). An unanswered case older than the
++        target (open, or closed without a reply) is `overdue`, a miss; one
++        still inside it is `in_flight`. A channel with no target has null
++        `target_minutes`, `met`, `overdue`, `in_flight` and `attainment` --
++        never 0.
 +
 +        `scoped` (the view carries `dealer`); filterable by `channel` and
 +        `dealer`, any other filter is a 400. A failed read is `unavailable`.
@@ -401,7 +429,7 @@ index 25d30572..aa056af8 100644
      async def csat_by_agent(
          period_query: PeriodQuery,
 diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
-index 870d1878..24103b5e 100644
+index 870d1878..8a3e7277 100644
 --- a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
 +++ b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
 @@ -85,6 +85,8 @@ from chatbot.features.metrics.bigquery_schema import (
@@ -435,7 +463,7 @@ index 870d1878..24103b5e 100644
      SlaAchievementRow,
      SlaBucketMetrics,
      SlaBucketRow,
-@@ -219,6 +229,75 @@ _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granu
+@@ -219,6 +229,84 @@ _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granu
  AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
  AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
  DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
@@ -495,23 +523,32 @@ index 870d1878..24103b5e 100644
 +
 +
 +def _attainment_row(b: ResponseAttainmentBucket) -> ResponseAttainmentRow:
-+    """`met / responded` where the channel has a target and something was
-+    answered; otherwise None, never 0."""
++    """`met / (responded + overdue)` where the channel has a target and
++    something is due; otherwise None, never 0. An overdue case (no reply,
++    older than the target) is a miss; an in-flight one is not judged yet.
++    Without a target every target-derived count is None whatever the row
++    carries, so a stray 0 can never print as 0%."""
 +    cases, responded = int(b.cases or 0), int(b.responded or 0)
-+    met = None if b.target_minutes is None or b.met is None else int(b.met)
++    unanswered = cases - responded
++    targeted = b.target_minutes is not None
++    met = int(b.met) if targeted and b.met is not None else None
++    overdue = int(b.overdue) if targeted and b.overdue is not None else None
++    due = responded + overdue if overdue is not None else 0
 +    return ResponseAttainmentRow(
 +        channel=b.channel,
-+        target_minutes=None if b.target_minutes is None else float(b.target_minutes),
++        target_minutes=float(b.target_minutes) if b.target_minutes is not None else None,
 +        cases=cases,
 +        responded=responded,
-+        unanswered=cases - responded,
++        unanswered=unanswered,
++        overdue=overdue,
++        in_flight=unanswered - overdue if overdue is not None else None,
 +        met=met,
-+        attainment=met / responded if met is not None and responded else None,
++        attainment=met / due if met is not None and due else None,
 +    )
  
  
  def _jsonable_row(row: dict[str, Any]) -> dict[str, Any]:
-@@ -702,11 +781,33 @@ class BigQueryMetricsQuery:
+@@ -702,11 +790,33 @@ class BigQueryMetricsQuery:
          scopes: dict[str, BlockScope] = {}
          for name, (view, row_type) in dated.items():
              rows[name], scopes[name] = self._dated_aggregate_block(view, row_type, period, filters)
@@ -547,7 +584,7 @@ index 870d1878..24103b5e 100644
              scopes["peak_hours"] = _UNFILTERED_SCOPE
              metrics.attach_scopes(scopes)
          return metrics
-@@ -1295,6 +1396,10 @@ class BigQueryMetricsQuery:
+@@ -1295,6 +1405,10 @@ class BigQueryMetricsQuery:
              # Task 33: the AI's own stamped reason, same row shape (plus
              # channel and the raw code), replaces the subcategory proxy.
              views["escalation_reasons"] = AI_HANDOFF_REASONS_VIEW
@@ -558,7 +595,7 @@ index 870d1878..24103b5e 100644
          for key, view in views.items():
              sql = f"SELECT * FROM `{self._prefix}.{view}`"  # noqa: S608
              config = None
-@@ -1366,6 +1471,83 @@ class BigQueryMetricsQuery:
+@@ -1366,6 +1480,86 @@ class BigQueryMetricsQuery:
              status="ok" if ok else "unavailable", period=period, supported_granularity=None
          )
  
@@ -612,7 +649,8 @@ index 870d1878..24103b5e 100644
 +            period,
 +            filters,
 +            "SELECT channel, MAX(target_minutes) AS target_minutes, "
-+            "SUM(cases) AS cases, SUM(responded) AS responded, SUM(met) AS met "
++            "SUM(cases) AS cases, SUM(responded) AS responded, SUM(met) AS met, "
++            "SUM(overdue) AS overdue "
 +            "FROM ({inner}) GROUP BY channel",
 +        )
 +        metrics = ResponseAttainmentMetrics(
@@ -631,22 +669,24 @@ index 870d1878..24103b5e 100644
 +    async def fetch_response_attainment(
 +        self, period: PeriodRange | None = None, filters: Any | None = None
 +    ) -> ResponseAttainmentMetrics:
-+        """Task 32 (RFP 4.65, C1-S8): per channel, the share of answered cases
-+        whose first response met the channel's target. The targets are the SLA
-+        engine's SLA_ACK_MINUTES_BY_CHANNEL_JSON, baked into the view when it
-+        is created; a channel with none has `target_minutes`, `met` and
-+        `attainment` all None. `SUM(met)` over a target-less channel stays
-+        NULL in BigQuery, so "no target" survives the rollup."""
++        """Task 32 (RFP 4.65, C1-S8): per channel, of the cases whose first
++        response is due (answered, or unanswered past the target), the share
++        answered within the channel's target. The targets are the SLA engine's
++        SLA_ACK_MINUTES_BY_CHANNEL_JSON, baked into the view when it is
++        created; a channel with none has `target_minutes`, `met`, `overdue`,
++        `in_flight` and `attainment` all None. `SUM(met)`/`SUM(overdue)` over
++        a target-less channel stay NULL in BigQuery, so "no target" survives
++        the rollup. See RESPONSE_ATTAINMENT_BASIS for the wall-clock age."""
 +        return await asyncio.to_thread(self._fetch_response_attainment_sync, period, filters)
 +
      def _fetch_ai_escalation_reasons_sync(
          self, period: PeriodRange | None = None, filters: Any | None = None
      ) -> AiEscalationReasonsMetrics:
 diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_port.py b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
-index 1e0831c5..47d3f3de 100644
+index 1e0831c5..1a6129b0 100644
 --- a/backend/apps/backend/src/chatbot/features/metrics/query_port.py
 +++ b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
-@@ -854,6 +854,101 @@ class KbGapsMetrics(_ScopedMetrics):
+@@ -854,6 +854,108 @@ class KbGapsMetrics(_ScopedMetrics):
      basis: str
  
  
@@ -715,21 +755,28 @@ index 1e0831c5..47d3f3de 100644
 +    cases: int
 +    responded: int
 +    met: int | None
++    overdue: int | None
 +
 +
 +@dataclass(frozen=True)
 +class ResponseAttainmentRow:
 +    """First-response attainment for one channel (Task 32, RFP 4.65/C1-S8).
 +
-+    `attainment` is `met / responded`, 0-1. None, never 0, when the channel
-+    has no target (`target_minutes` None, `met` None) or nothing was
-+    answered. `unanswered` cases are reported, not counted as misses."""
++    `attainment` is `met / (responded + overdue)`, 0-1: of the cases whose
++    first response is due, the share answered within the target. `overdue`
++    is the unanswered cases older than the target (still open, or closed
++    without a reply) -- misses; `in_flight` is the unanswered cases still
++    inside it, not judged yet; `unanswered` is both. With no target
++    (`target_minutes` None) `met`, `overdue`, `in_flight` and `attainment`
++    are all None, never 0; `attainment` is also None when nothing is due."""
 +
 +    channel: str
 +    target_minutes: float | None
 +    cases: int
 +    responded: int
 +    unanswered: int
++    overdue: int | None
++    in_flight: int | None
 +    met: int | None
 +    attainment: float | None
 +
@@ -748,7 +795,7 @@ index 1e0831c5..47d3f3de 100644
  @dataclass(frozen=True)
  class DepartmentsMetrics(_ScopedMetrics):
      dept_pic: list[DeptPicRow]
-@@ -936,6 +1031,14 @@ class MetricsQueryPort(Protocol):
+@@ -936,6 +1038,14 @@ class MetricsQueryPort(Protocol):
      async def fetch_ai_kb_gaps(
          self, period: PeriodRange | None = None, filters: object | None = None
      ) -> KbGapsMetrics: ...
@@ -763,7 +810,7 @@ index 1e0831c5..47d3f3de 100644
  
  
  _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
-@@ -1354,6 +1457,49 @@ class MockMetricsQuery:
+@@ -1354,6 +1464,49 @@ class MockMetricsQuery:
          metrics.attach_scopes({"rows": self._scope})
          return metrics
  
@@ -800,8 +847,8 @@ index 1e0831c5..47d3f3de 100644
 +            rows=[]
 +            if self._degraded
 +            else [
-+                ResponseAttainmentRow("WhatsApp", 2.0, 40, 38, 2, 30, 30 / 38),
-+                ResponseAttainmentRow("Web", None, 12, 12, 0, None, None),
++                ResponseAttainmentRow("WhatsApp", 2.0, 40, 38, 2, 1, 1, 30, 30 / 39),
++                ResponseAttainmentRow("Web", None, 12, 12, 0, None, None, None, None),
 +            ],
 +            clock="calendar",
 +            timezone="Asia/Kuala_Lumpur",
@@ -813,7 +860,7 @@ index 1e0831c5..47d3f3de 100644
      async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:
          del period  # mock always returns the same canned payload
          metrics = AfterHoursMetrics(
-@@ -1569,6 +1715,26 @@ class EmptyMetricsQuery:
+@@ -1569,6 +1722,26 @@ class EmptyMetricsQuery:
          metrics.attach_scopes({"rows": self._scope})
          return metrics
  
@@ -841,10 +888,10 @@ index 1e0831c5..47d3f3de 100644
          del period
          metrics = AfterHoursMetrics(volume=[], first_response=[])
 diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
-index 53dd15ac..bc5d9d3d 100644
+index 53dd15ac..204a1619 100644
 --- a/backend/apps/backend/src/chatbot/platform/config.py
 +++ b/backend/apps/backend/src/chatbot/platform/config.py
-@@ -421,6 +421,24 @@ class Settings(BaseSettings):
+@@ -421,6 +421,25 @@ class Settings(BaseSettings):
      kb_gap_min_agents: int = 3
      bigquery_kb_search_log_table: str = "kb_search_log"
  
@@ -859,8 +906,9 @@ index 53dd15ac..bc5d9d3d 100644
 +    # ai-performance `root_cause` block reads it instead of v_ai_root_cause.
 +    # Off = no view, ai-performance byte-identical.
 +    complaint_root_cause_enabled: bool = False
-+    # Task 32 (RFP 4.65, C1-S8): creates v_response_attainment (share of
-+    # answered cases whose first response met the channel's target from
++    # Task 32 (RFP 4.65, C1-S8): creates v_response_attainment (of the cases
++    # whose first response is due -- answered, or unanswered past the
++    # target -- the share answered within the channel's target from
 +    # sla_ack_minutes_by_channel_json; a channel with no target has no
 +    # attainment) and mounts GET /metrics/response-attainment.
 +    # Off = no view, 404.

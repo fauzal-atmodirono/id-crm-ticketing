@@ -74,6 +74,24 @@ class CaseRefCounter(Base):
     last: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class CaseRefAssignment(Base):
+    """One row per conversation that has drawn a case reference.
+
+    The primary key is the claim: an insert-or-skip taken before the counter is
+    drawn (same pattern as `processed_deliveries`), with the ref stored in the
+    same transaction, so concurrent or repeated deliveries for one conversation
+    can only ever produce one ref.
+    """
+
+    __tablename__ = "case_ref_assignments"
+
+    conversation_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    ref: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class ConversationLifecycle(Base):
     """Per-conversation lifecycle state for the auto-close / survey flow.
 

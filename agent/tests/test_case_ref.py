@@ -136,6 +136,46 @@ async def test_iso_created_at_is_honoured(monkeypatch):
     assert _sent_ref(post) == "PRT-2603-00001"
 
 
+async def _counter_rows():
+    async with async_session_maker() as s:
+        rows = (await s.execute(text("SELECT period, last FROM case_ref_counters"))).all()
+    return [tuple(r) for r in rows]
+
+
+@respx.mock
+async def test_two_concurrent_deliveries_for_one_conversation_store_one_ref(monkeypatch):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    post = _mock_conversation(40, {})
+    await asyncio.gather(assign_case_ref(_payload(40)), assign_case_ref(_payload(40)))
+    refs = {
+        json.loads(c.request.content)["custom_attributes"]["case_ref"] for c in post.calls
+    }
+    assert refs == {"PRT-2612-00001"}
+    assert await _counter_rows() == [("202612", 1)]
+
+
+@respx.mock
+async def test_a_redelivery_re_uses_the_stored_ref(monkeypatch):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    post = _mock_conversation(41, {})
+    await assign_case_ref(_payload(41))
+    await assign_case_ref(_payload(41))  # Chatwoot write "lost": still no case_ref
+    assert [
+        json.loads(c.request.content)["custom_attributes"]["case_ref"] for c in post.calls
+    ] == ["PRT-2612-00001", "PRT-2612-00001"]
+    assert await _counter_rows() == [("202612", 1)]
+
+
+async def test_an_invalid_case_ref_timezone_falls_back_to_utc_and_logs_once(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(get_settings(), "case_ref_timezone", "Mars/Olympus")
+    monkeypatch.setattr(case_ref, "_warned_zones", set(), raising=False)
+    assert case_ref._zone() is timezone.utc
+    assert case_ref._zone() is timezone.utc
+    assert sum("case_ref_timezone" in r.message for r in caplog.records) == 1
+
+
 @respx.mock
 async def test_a_ref_that_appears_between_draw_and_write_is_not_overwritten(monkeypatch):
     monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)

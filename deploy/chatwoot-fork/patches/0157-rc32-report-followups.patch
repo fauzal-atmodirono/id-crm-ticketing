@@ -1,0 +1,1955 @@
+diff --git a/app/javascript/dashboard/api/protonMetrics.js b/app/javascript/dashboard/api/protonMetrics.js
+index 90417f2..944c3cc 100644
+--- a/app/javascript/dashboard/api/protonMetrics.js
++++ b/app/javascript/dashboard/api/protonMetrics.js
+@@ -217,6 +217,18 @@ export function getCaseStateTrend(query) {
+   );
+ }
+ 
++// GET /metrics/csat-by-agent -> { rows: [{ agent_id, channel, cases,
++// responses, avg_score, satisfied, satisfied_rate, is_rankable,
++// rank_in_channel }], ranking_min_samples, scopes: { rows } } (Task 31).
++// avg_score / satisfied_rate are null with no responses; rank_in_channel is
++// null below ranking_min_samples. 404 when CSAT_BY_AGENT_ENABLED is off, 403
++// for a dealer/department-scoped caller.
++export function getCsatByAgent(query) {
++  return metricsRequest(
++    `/metrics/csat-by-agent${reportQueryString('csat-by-agent', query)}`
++  );
++}
++
+ // GET /metrics/ai-performance -> { blocks: { resolution, ai_vs_human, csat,
+ // escalation_reasons, accuracy, deflection, root_cause, kb_improvement },
+ // scopes } -- the eight RFP 4.56 AI performance reports. Rows keep their own
+diff --git a/app/javascript/dashboard/components-next/escalation/specs/ProtonTempCloseButton.spec.js b/app/javascript/dashboard/components-next/escalation/specs/ProtonTempCloseButton.spec.js
+index 786b6f1..21924c5 100644
+--- a/app/javascript/dashboard/components-next/escalation/specs/ProtonTempCloseButton.spec.js
++++ b/app/javascript/dashboard/components-next/escalation/specs/ProtonTempCloseButton.spec.js
+@@ -131,6 +131,23 @@ describe('ProtonTempCloseButton', () => {
+     expect(closeSpy).toHaveBeenCalled();
+   });
+ 
++  it('a failed refresh probe after a successful temp close keeps the button as it was', async () => {
++    tempCloseCase.mockResolvedValue({});
++    const wrapper = await mountButton();
++    expect(button(wrapper).exists()).toBe(true);
++    // The mount probe answered; the refresh after the temp close fails.
++    getCaseFields.mockRejectedValueOnce(new Error('Network Error'));
++    await type(wrapper, 'Waiting for the part');
++    await confirm(wrapper).trigger('click');
++    await flushPromises();
++    expect(getCaseFields).toHaveBeenCalledTimes(2);
++    expect(useAlert).toHaveBeenCalledWith('Case temp closed.');
++    expect(closeSpy).toHaveBeenCalled();
++    // A refresh failure is not "case fields are off": the last answer stands.
++    expect(button(wrapper).exists()).toBe(true);
++    expect(wrapper.text()).not.toContain('Network Error');
++  });
++
+   it('temp close is hidden without case permission', async () => {
+     perms.value = [];
+     expect(button(await mountButton()).exists()).toBe(false);
+diff --git a/app/javascript/dashboard/helper/reportQuery.js b/app/javascript/dashboard/helper/reportQuery.js
+index 8345202..a26af0b 100644
+--- a/app/javascript/dashboard/helper/reportQuery.js
++++ b/app/javascript/dashboard/helper/reportQuery.js
+@@ -70,6 +70,13 @@ export const ENDPOINT_FILTERS = {
+   // the handler passes the view no MetricFilters. A `channel` sent here would
+   // be silently dropped and look filtered, so period only.
+   'by-tag': [],
++  // CSAT per agent (Task 31). GET /metrics/csat-by-agent does accept
++  // `agent_id` and `channel`, but its only page, the Agents report, shows a
++  // bar for `callcenter`, which takes no filter. The filter state is shared
++  // across report pages, so a channel picked on another page would narrow
++  // this block under a bar that shows no filter. Period only until the
++  // Agents bar offers those filters.
++  'csat-by-agent': [],
+ };
+ 
+ export const PERIOD_PRESETS = [
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+index 6225570..50a44ff 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+@@ -6,6 +6,7 @@ import V4Button from 'dashboard/components-next/button/Button.vue';
+ import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ProtonAgentsSection from './components/proton/ProtonAgentsSection.vue';
+ import ProtonCallQueueSection from './components/proton/ProtonCallQueueSection.vue';
++import ProtonCsatByAgentSection from './components/proton/ProtonCsatByAgentSection.vue';
+ 
+ const summarReportsRef = ref(null);
+ 
+@@ -41,5 +42,7 @@ const onDownloadClick = () => {
+     :endpoints="['callcenter']"
+   />
+   <ProtonAgentsSection />
++  <!-- Hidden on its own when per-agent CSAT is off (404) or not allowed (403). -->
++  <ProtonCsatByAgentSection />
+   <ProtonCallQueueSection />
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+index 10a2f9e..66e204b 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+@@ -13,8 +13,12 @@ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import { fmtPct } from 'dashboard/helper/reportFormat';
+ import { toPercent } from 'dashboard/helper/csvExport';
++import { usePicLabel } from './components/proton/useAgentLabel';
+ 
+ const { t } = useCustomFeatures();
++// A PIC is a pic_<name> label or, with none, the assignee's agent id; an id
++// reads as the agent's name ("Agent #id" when unknown).
++const picName = usePicLabel();
+ 
+ // ── Data ──────────────────────────────────────────────────────────────────────
+ 
+@@ -71,7 +75,7 @@ const fmtNum = (n, decimals = 1) => {
+ 
+ const DEPT_PIC_COLUMNS = [
+   { header: 'Department', key: 'department' },
+-  { header: 'PIC', key: 'pic' },
++  { header: 'PIC', value: r => picName(r.pic) },
+   { header: 'Cases', key: 'cases' },
+   { header: 'Avg First Response (min)', key: 'avg_first_response_min' },
+   { header: 'Avg Resolution (min)', key: 'avg_resolution_min' },
+@@ -83,7 +87,7 @@ const DEPT_PIC_COLUMNS = [
+ const REOPEN_COLUMNS = [
+   { header: t('partner'), key: 'dealer' },
+   { header: 'Department', key: 'department' },
+-  { header: 'PIC', key: 'pic' },
++  { header: 'PIC', value: r => picName(r.pic) },
+   { header: 'Cases', key: 'cases' },
+   { header: 'Reopened', key: 'reopened' },
+   { header: 'Reopen Rate (%)', value: r => toPercent(r.reopen_rate) },
+@@ -262,7 +266,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+                   {{ row.department ?? '—' }}
+                 </td>
+                 <td class="py-3 pr-4 text-n-slate-12">
+-                  {{ row.pic ?? '—' }}
++                  {{ picName(row.pic) }}
+                 </td>
+                 <td class="py-3 pr-4 text-right text-n-slate-12">
+                   {{ fmtNum(row.cases, 0) }}
+@@ -391,7 +395,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+                   {{ row.department ?? '—' }}
+                 </td>
+                 <td class="py-3 pr-4 text-n-slate-12">
+-                  {{ row.pic ?? '—' }}
++                  {{ picName(row.pic) }}
+                 </td>
+                 <td class="py-3 pr-4 text-right text-n-slate-12">
+                   {{ fmtNum(row.cases, 0) }}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+index 51dfb2b..9832d91 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+@@ -12,9 +12,10 @@
+      badge, the metrics client, BarChart, weeklyC2's inquiry helpers and the
+      per-case table's WIP columns. The page defaults to last month.
+ 
+-     A section whose data is not captured anywhere yet says so ("Not captured
+-     yet — see Task N") instead of drawing a zero; a zero would read as "nothing
+-     happened". The scorecard draws whatever rows /metrics/control-items
++     A section whose data is not captured anywhere yet says so ("not shown on
++     this report yet") instead of drawing a zero; a zero would read as "nothing
++     happened". Proton reads this page, so its copy never names an internal
++     task number. The scorecard draws whatever rows /metrics/control-items
+      returns (never a fixed count) and shows YTD only when a row carries it. -->
+ <script setup>
+ import { ref, computed, onMounted, watch } from 'vue';
+@@ -68,6 +69,9 @@ import {
+   dailyCollection,
+   windowRsaIncidents,
+   callKeys,
++  queueStateOf,
++  queueMessageOf,
++  allCallsHint,
+   breakdownLines,
+   wipCases,
+   statusLabel,
+@@ -78,9 +82,6 @@ import {
+ const ALL_TIME = SCOPE_STATUS.UNFILTERED;
+ const IN_PERIOD = SCOPE_STATUS.OK;
+ 
+-// Shown in place of a figure that is not captured anywhere yet.
+-const notCaptured = task => `Not captured yet — see Task ${task}`;
+-
+ // ── Period ───────────────────────────────────────────────────────────────
+ const { state, reportQuery, appliedPeriod: period } = useReportFilters();
+ 
+@@ -322,20 +323,14 @@ const inquiryTypesNote = computed(() =>
+ );
+ 
+ // ── Call queue ───────────────────────────────────────────────────────────
+-const queueState = computed(() => {
+-  const queue = callCentre.value?.queue;
+-  if (!queue) return 'absent';
+-  if (queue.ok === false || !Array.isArray(queue.daily)) return 'failed';
+-  return 'ready';
+-});
++// No call recorded in the month is its own state ('empty'): the three call
++// blocks say so instead of a table of zeros under an "older backend" hint.
++const queueState = computed(() => queueStateOf(callCentre.value?.queue));
+ const daily = computed(() =>
+   queueState.value === 'ready' ? callCentre.value.queue.daily : []
+ );
+-const queueMessage = computed(() =>
+-  queueState.value === 'failed'
+-    ? 'Temporarily unavailable — the call queue could not be read.'
+-    : 'Call queueing is not switched on for this tenant, so no call figures exist.'
+-);
++const queueMessage = computed(() => queueMessageOf(queueState.value));
++const callsHint = computed(() => allCallsHint(queueState.value, daily.value));
+ const calls = computed(() => queueTotals(daily.value));
+ const rsaCalls = computed(() => rsaTotals(daily.value));
+ const careSuffix = computed(() =>
+@@ -552,7 +547,9 @@ const SLOWEST_COLUMNS = [
+     value: r => (r.conversation_id != null ? `#${r.conversation_id}` : null),
+   },
+   { header: 'Days', key: 'turnaround_days' },
+-  { header: 'Reason', value: () => null },
++  // The case's delay reason (v_dealer_escalation_slowest_cases); empty when
++  // none was recorded.
++  { header: 'Reason', key: 'delay_reason' },
+ ];
+ const agingExportRows = computed(() =>
+   seriesRows(agingCollection.value).map(r => ({
+@@ -842,11 +839,11 @@ const scorecardExportRows = computed(() =>
+       <h3 class="text-sm font-semibold text-n-slate-12">Incoming Calls</h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
+       <span
+-        v-if="!calls.careline"
++        v-if="callsHint"
+         data-test="all-calls-hint"
+         class="text-xs text-n-slate-10"
+       >
+-        all calls (older backend)
++        {{ callsHint }}
+       </span>
+       <ReportFilterNote endpoint="callcenter" />
+       <ReportExportButton
+@@ -933,7 +930,7 @@ const scorecardExportRows = computed(() =>
+       </tbody>
+     </table>
+     <p data-test="call-survey" class="mt-4 text-xs text-n-slate-10">
+-      Survey after a human-handled call: {{ notCaptured(31) }}
++      Survey after a human-handled call: not shown on this report yet.
+     </p>
+   </div>
+ 
+@@ -946,11 +943,11 @@ const scorecardExportRows = computed(() =>
+       <h3 class="text-sm font-semibold text-n-slate-12">AQT and AHT Trends</h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
+       <span
+-        v-if="!calls.careline"
++        v-if="callsHint"
+         data-test="all-calls-hint"
+         class="text-xs text-n-slate-10"
+       >
+-        all calls (older backend)
++        {{ callsHint }}
+       </span>
+       <ReportFilterNote endpoint="callcenter" />
+       <ReportExportButton
+@@ -1357,6 +1354,7 @@ const scorecardExportRows = computed(() =>
+           <tr
+             v-for="(c, idx) in slowest"
+             :key="`${c.conversation_id}-${idx}`"
++            data-test="slowest-row"
+             class="border-b border-n-container last:border-0"
+           >
+             <td class="py-2 pr-4 text-n-slate-12">
+@@ -1365,15 +1363,13 @@ const scorecardExportRows = computed(() =>
+             <td class="py-2 pr-4 text-n-slate-12 text-right tabular-nums">
+               {{ fmtDays(c.turnaround_days) }}
+             </td>
+-            <td class="py-2 text-n-slate-10">{{ notCaptured(28) }}</td>
++            <td class="py-2 text-n-slate-12">{{ c.delay_reason || '—' }}</td>
+           </tr>
+         </tbody>
+       </table>
+       <p data-test="turnaround-reasons" class="text-xs text-n-slate-10">
+-        Reason for each slow case: {{ notCaptured(28) }}
+-      </p>
+-      <p data-test="dealer-ranking" class="text-xs text-n-slate-10 mt-1">
+-        Dealer and department response ranking: {{ notCaptured(28) }}
++        Reason is the delay reason recorded on the case; a dash means none was
++        recorded.
+       </p>
+     </template>
+   </div>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index b0b0fa2..52064f6 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -13,9 +13,11 @@
+      compliance, and WIP-aging sections below are patch 0034's
+      ProtonDealerEscalationSection / ProtonSlaComplianceSection /
+      ProtonWipAgingSection, unmodified, embedded as-is (per the Task 4
+-     brief). ProtonCallCentrePlaceholder (also 0034) is reused for the same
+-     reason: it already says, honestly, that telephony metrics (AHT/AQT/
+-     abandoned calls/SLA-within-20s -- gap G2 in the spec) aren't built yet.
++     brief). The call figures (AHT/AQT/abandoned/answered within the target
++     time -- gap G2 in the spec, closed by the call queue's Task 30 keys) are
++     the Monthly page's: monthlyC1's queueTotals over the `queue.daily` of the
++     /metrics/callcenter response this page already loads. The old 0034
++     ProtonCallCentrePlaceholder said they were unbuilt and is gone.
+      ProtonCasesTable + fetchAllCases are Package D's seam (see
+      dashboard/api/protonCases.js's file-header comment), reused here for the
+      per-case detail table rather than re-implementing pagination/row
+@@ -45,7 +47,6 @@ import ConcernModelPivot from './components/proton/ConcernModelPivot.vue';
+ import ProtonDealerEscalationSection from './components/proton/ProtonDealerEscalationSection.vue';
+ import ProtonSlaComplianceSection from './components/proton/ProtonSlaComplianceSection.vue';
+ import ProtonWipAgingSection from './components/proton/ProtonWipAgingSection.vue';
+-import ProtonCallCentrePlaceholder from './components/proton/ProtonCallCentrePlaceholder.vue';
+ import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+ import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
+@@ -72,7 +73,14 @@ import {
+   isInquiry,
+   caseTypesSeen,
+ } from './components/proton/weeklyC2';
+-import { useAgentLabel } from './components/proton/useAgentLabel';
++import {
++  queueTotals,
++  queueStateOf,
++  queueMessageOf,
++  allCallsHint,
++  fmtSeconds,
++} from './components/proton/monthlyC1';
++import { useAgentLabel, usePicLabel } from './components/proton/useAgentLabel';
+ import {
+   SCOPE_STATUS,
+   scopeEmptyMessage,
+@@ -83,6 +91,8 @@ import {
+ const { t } = useCustomFeatures();
+ // Patch 0151: agent ids render as names ("Agent #id" when unknown).
+ const agentName = useAgentLabel();
++// A PIC is a pic_<name> label or, with none, the assignee's agent id.
++const picName = usePicLabel();
+ 
+ const TOP_N = 10;
+ 
+@@ -474,6 +484,56 @@ const complaintTypeRows = computed(() =>
+ );
+ const npsByAgentRows = computed(() => callCentre.value?.nps_by_agent ?? []);
+ 
++// ── Incoming calls: the same response's `queue.daily` (Task 30 keys) ─────
++// The Monthly page's figures and rules (monthlyC1): working-hours rows are
++// careline (RSA and misdials left out) when the backend sends those keys; a
++// zero denominator is a dash; no call recorded says so instead of zeros.
++const callQueueState = computed(() => queueStateOf(callCentre.value?.queue));
++const callDaily = computed(() =>
++  callQueueState.value === 'ready' ? callCentre.value.queue.daily : []
++);
++const calls = computed(() => queueTotals(callDaily.value));
++const callsHint = computed(() =>
++  allCallsHint(callQueueState.value, callDaily.value)
++);
++const callLines = computed(() => {
++  const c = calls.value;
++  const care = c.careline ? ' (careline, excl. RSA)' : '';
++  const pct = c.whWithinPct == null ? '—' : `${c.whWithinPct.toFixed(1)}%`;
++  let aht = '—';
++  if (c.aht != null) {
++    aht = `${fmtSeconds(c.aht)}${c.ahtApproximate ? ' (approximate)' : ''}`;
++  }
++  return [
++    {
++      key: 'offered',
++      label: `Calls offered, working hours${care}`,
++      text: fmtNum(c.whOffered, 0),
++    },
++    {
++      key: 'recorded',
++      label: `All calls recorded (incl. misdials: ${fmtNum(c.misdial, 0)})`,
++      text: fmtNum(c.offered, 0),
++    },
++    {
++      key: 'within',
++      label: `Answered in the target time, working hours${care}`,
++      text: `${fmtNum(c.whWithin, 0)} (${pct})`,
++    },
++    {
++      key: 'abandoned',
++      label: `Abandoned, working hours${care}`,
++      text: fmtNum(c.whAbandoned, 0),
++    },
++    {
++      key: 'aqt',
++      label: 'AQT, working hours (answered calls)',
++      text: fmtSeconds(c.whAqt),
++    },
++    { key: 'aht', label: 'AHT', text: aht },
++  ];
++});
++
+ const allTimeHasAnyRows = computed(
+   () =>
+     deptPicRows.value.length > 0 ||
+@@ -612,7 +672,7 @@ const STATE_TREND_COLUMNS = [
+ ];
+ const DEPT_PIC_COLUMNS = [
+   { header: 'Department', key: 'department' },
+-  { header: 'PIC', key: 'pic' },
++  { header: 'PIC', value: r => picName(r.pic) },
+   { header: 'Cases', key: 'cases' },
+   { header: 'Avg first response (min)', key: 'avg_first_response_min' },
+   { header: 'Resolution rate (%)', value: r => pctOf(r.resolution_rate) },
+@@ -665,6 +725,34 @@ const AGING_COLUMNS = [
+   { header: 'Aging bucket', key: 'bucket' },
+   { header: 'Open cases', key: 'cases' },
+ ];
++const CALL_COLUMNS = [
++  { header: 'Metric', key: 'metric' },
++  { header: 'Value', key: 'value' },
++];
++// Raw numbers (percent in percent, times in seconds); a dash on screen is an
++// empty cell. Nothing when there is no call to report.
++const oneDecimal = v => (v == null ? null : Math.round(v * 10) / 10);
++const callExportRows = computed(() => {
++  if (callQueueState.value !== 'ready') return [];
++  const c = calls.value;
++  const care = c.careline ? ' (careline, excl. RSA)' : '';
++  return [
++    { metric: `Calls offered, working hours${care}`, value: c.whOffered },
++    { metric: 'Misdials', value: c.misdial },
++    { metric: 'All calls recorded (incl. misdials)', value: c.offered },
++    {
++      metric: `Answered in the target time, working hours${care}`,
++      value: c.whWithin,
++    },
++    {
++      metric: 'Answered in the target time (% of offered)',
++      value: oneDecimal(c.whWithinPct),
++    },
++    { metric: `Abandoned, working hours${care}`, value: c.whAbandoned },
++    { metric: 'AQT, working hours (seconds)', value: oneDecimal(c.whAqt) },
++    { metric: 'AHT (seconds)', value: oneDecimal(c.aht) },
++  ];
++});
+ // The stacked chart's series flattened: one row per division x aging bucket.
+ const agingExportRows = computed(() => {
+   const c = agingCollection.value;
+@@ -800,9 +888,7 @@ onMounted(() => {
+         <strong class="text-n-slate-12">Known gaps:</strong> car plate,
+         purchased-from dealer, and delay reason are not yet captured on every
+         case (backfill is manual — see the per-case table below for which fields
+-        are populated); call-centre telephony metrics (average handling time,
+-        average queue time, abandoned calls, SLA-within-20- seconds) are not
+-        built yet — they need call data this CRM does not ingest today.
++        are populated).
+       </li>
+     </ul>
+   </div>
+@@ -1260,7 +1346,11 @@ onMounted(() => {
+           :loading="loadingDepartments"
+         />
+       </h4>
+-      <div v-if="deptPicRows.length" class="overflow-x-auto mb-6">
++      <div
++        v-if="deptPicRows.length"
++        data-test="weekly-dept-pic"
++        class="overflow-x-auto mb-6"
++      >
+         <table class="w-full text-sm text-left">
+           <thead>
+             <tr class="border-b border-n-container">
+@@ -1293,7 +1383,7 @@ onMounted(() => {
+                 {{ row.department ?? '—' }}
+               </td>
+               <td class="py-2 pr-4 text-n-slate-12 whitespace-nowrap">
+-                {{ row.pic ?? '—' }}
++                {{ picName(row.pic) }}
+               </td>
+               <td class="py-2 pr-4 text-n-slate-12 text-right tabular-nums">
+                 {{ fmtNum(row.cases, 0) }}
+@@ -1735,9 +1825,60 @@ onMounted(() => {
+     </template>
+   </div>
+ 
+-  <!-- Telephony gap, honestly stated (reused 0034 component) -->
+-  <div class="mb-6">
+-    <ProtonCallCentrePlaceholder />
++  <!-- Section: Incoming Calls (callcenter queue.daily, the Monthly figures) -->
++  <div
++    data-test="weekly-calls"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">Incoming Calls</h3>
++      <ProtonScopeBadge :status="periodScope" />
++      <span
++        v-if="callsHint"
++        data-test="all-calls-hint"
++        class="text-xs text-n-slate-10"
++      >
++        {{ callsHint }}
++      </span>
++      <ReportFilterNote endpoint="callcenter" />
++      <ReportExportButton
++        slug="weekly-incoming-calls"
++        :columns="CALL_COLUMNS"
++        :rows="callExportRows"
++        :loading="loadingCallCentre"
++      />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">
++      Misdials are left out. Where the backend sends careline figures, the
++      working-hours rows are careline (RSA calls excluded). The percentage
++      answered in the target time is of calls offered. The same figures as the
++      Monthly report's Incoming Calls and AQT and AHT blocks.
++    </p>
++    <woot-loading-state
++      v-if="loadingCallCentre"
++      class="text-xs"
++      message="Loading calls…"
++    />
++    <div v-else-if="erroredCallCentre" class="text-sm text-n-slate-10">
++      {{ erroredCallCentre }}
++    </div>
++    <div v-else-if="callQueueState !== 'ready'" class="text-sm text-n-slate-10">
++      {{ queueMessageOf(callQueueState) }}
++    </div>
++    <table v-else class="w-full text-sm text-left">
++      <tbody>
++        <tr
++          v-for="line in callLines"
++          :key="line.key"
++          class="border-b border-n-container last:border-0"
++        >
++          <td class="py-2 pr-4 text-n-slate-11">{{ line.label }}</td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ line.text }}
++          </td>
++        </tr>
++      </tbody>
++    </table>
+   </div>
+ 
+   <!-- Section: Dealer Escalation Turnaround (All Time, reused 0034) ─────── -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
+index 9f074c1..f7fab6a 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
+@@ -5,8 +5,9 @@
+      with its own request behind useLatestRequest so a slow reply for the
+      previous period never overwrites the current one.
+ 
+-     Three honest non-table outcomes: an older backend (404) keeps today's
+-     "Not captured yet" text; a scope that ran no query (unavailable /
++     Three honest non-table outcomes: an older backend (404) says the report
++     needs a newer backend (no internal task number: Proton reads the Weekly
++     and Monthly pages this sits on); a scope that ran no query (unavailable /
+      unsupported granularity) shows the scope message, never an empty table
+      under an ok badge; an ok scope with no rows says the period is empty. -->
+ <script setup>
+@@ -143,7 +144,7 @@ onMounted(load);
+     </div>
+     <woot-loading-state v-if="loading" class="text-xs" message="Loading…" />
+     <p v-else-if="notCaptured" class="text-sm text-n-slate-10">
+-      Not captured yet — see Task 27
++      Not available yet — this report needs a newer backend
+     </p>
+     <div v-else-if="errored" class="text-sm text-n-slate-10">{{ errored }}</div>
+     <p v-else-if="!pivot || !hasRows" class="text-sm text-n-slate-10">
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
+index e956fa4..3d002b6 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
+@@ -6,10 +6,12 @@ import ReportExportButton from './ReportExportButton.vue';
+ import { SCOPE_STATUS } from './reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getCallCentre } from 'dashboard/api/protonMetrics';
+-import { useAgentLabel } from './useAgentLabel';
++import { useAgentLabel, usePicLabel } from './useAgentLabel';
+ 
+-// Patch 0151: show the agent's name, not the raw id.
++// Patch 0151: show the agent's name, not the raw id. The PIC is a pic_<name>
++// label or, with none, the assignee's agent id, which reads as a name too.
+ const agentName = useAgentLabel();
++const picName = usePicLabel();
+ 
+ // ── State ──────────────────────────────────────────────────────────────────────
+ 
+@@ -50,7 +52,7 @@ const sortedAgents = computed(() =>
+ 
+ const EXPORT_COLUMNS = [
+   { header: 'Agent', value: r => agentName(r.agent_id) },
+-  { header: 'PIC', key: 'pic' },
++  { header: 'PIC', value: r => picName(r.pic) },
+   { header: 'Cases', key: 'cases' },
+   { header: 'Avg First Response (min)', key: 'avg_first_response_min' },
+   { header: 'Avg Resolution (min)', key: 'avg_resolution_min' },
+@@ -147,7 +149,7 @@ function fmtMin(val) {
+               {{ agentName(row.agent_id) }}
+             </td>
+             <td class="py-2 pr-4 text-n-slate-11 whitespace-nowrap">
+-              {{ row.pic ?? '—' }}
++              {{ picName(row.pic) }}
+             </td>
+             <td class="py-2 pr-4 text-n-slate-12 text-right tabular-nums">
+               {{ row.cases ?? 0 }}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallCentrePlaceholder.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallCentrePlaceholder.vue
+deleted file mode 100644
+index 9395129..0000000
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallCentrePlaceholder.vue
++++ /dev/null
+@@ -1,20 +0,0 @@
+-<script setup>
+-// Static placeholder — no data fetch. Call-centre metrics (AQT, response-time
+-// SLA, abandon rate) depend on telephony instrumentation that is not built yet
+-// (Phase 7). This keeps the surface discoverable rather than absent from the UI.
+-</script>
+-
+-<template>
+-  <div
+-    class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+-  >
+-    <h3 class="text-sm font-semibold text-n-slate-12 mb-2">
+-      Call-Centre Metrics
+-    </h3>
+-    <p class="text-sm text-n-slate-10">
+-      Call-centre metrics (AQT, response-time SLA, abandon rate) require
+-      telephony instrumentation not yet built (Phase 7) — check back once that
+-      is implemented.
+-    </p>
+-  </div>
+-</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatByAgentSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatByAgentSection.vue
+new file mode 100644
+index 0000000..09caae5
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatByAgentSection.vue
+@@ -0,0 +1,187 @@
++<!-- ProtonCsatByAgentSection.vue — OUR file (rc32, Task 31 fork part). CSAT per
++     agent per channel on the Agents report, from GET /metrics/csat-by-agent.
++
++     Rows arrive sorted and ranked by the backend (per channel, rankable rows
++     first); this block only renders them. Every average carries its number
++     of responses ("4.3 (12 responses)"), and an agent nobody rated shows
++     "— (0 responses)", never 0. Below `ranking_min_samples` responses an
++     agent is listed but not ranked.
++
++     The block is hidden, not shown as an error, when the report does not
++     exist for this tenant or caller: 404 (CSAT_BY_AGENT_ENABLED off), 403 (a
++     dealer/department-scoped caller) or a read the backend marks
++     `unavailable`. Period only: see 'csat-by-agent' in reportQuery.js. -->
++<script setup>
++import { ref, computed, watch, onMounted } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import { getCsatByAgent } from 'dashboard/api/protonMetrics';
++import { fmtNum } from 'dashboard/helper/reportFormat';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
++import { SCOPE_STATUS } from './reportScope';
++import { useAgentLabel } from './useAgentLabel';
++
++const agentName = useAgentLabel();
++const { reportQuery } = useReportFilters();
++const nextLoad = useLatestRequest();
++
++const loading = ref(true);
++const hidden = ref(false);
++const errored = ref(null);
++const result = ref(null);
++
++const HIDDEN_STATUSES = [403, 404];
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  errored.value = null;
++  try {
++    const response = await getCsatByAgent(reportQuery.value);
++    if (!isLatest()) return;
++    result.value = response;
++    hidden.value = response?.scopes?.rows?.status === SCOPE_STATUS.UNAVAILABLE;
++  } catch (e) {
++    if (!isLatest()) return;
++    result.value = null;
++    hidden.value = HIDDEN_STATUSES.includes(e?.status);
++    if (!hidden.value) {
++      errored.value = e?.message || 'Failed to load CSAT by agent';
++    }
++  } finally {
++    if (isLatest()) loading.value = false;
++  }
++}
++
++onMounted(load);
++watch(reportQuery, load);
++
++const rows = computed(() => result.value?.rows ?? []);
++const minSamples = computed(() => result.value?.ranking_min_samples);
++
++const responsesText = n => `${n} ${n === 1 ? 'response' : 'responses'}`;
++const csatText = row => {
++  const responses = Number(row.responses) || 0;
++  const avg = responses && row.avg_score != null ? fmtNum(row.avg_score) : '—';
++  return `${avg} (${responsesText(responses)})`;
++};
++const isRanked = row => row.rank_in_channel != null;
++const unrankedTip = computed(() =>
++  minSamples.value
++    ? `Fewer than ${minSamples.value} responses in this period, so not ranked`
++    : 'Too few responses in this period to rank'
++);
++
++const oneDecimalPct = rate =>
++  rate == null || Number.isNaN(Number(rate))
++    ? null
++    : Math.round(Number(rate) * 1000) / 10;
++
++// Raw numbers; an empty cell where the screen shows a dash or "Not ranked".
++const EXPORT_COLUMNS = [
++  { header: 'Agent', value: r => agentName(r.agent_id) },
++  { header: 'Channel', key: 'channel' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Responses', key: 'responses' },
++  {
++    header: 'Average CSAT',
++    value: r => (r.responses ? (r.avg_score ?? null) : null),
++  },
++  { header: 'Satisfied (%)', value: r => oneDecimalPct(r.satisfied_rate) },
++  { header: 'Rank in channel', value: r => r.rank_in_channel ?? null },
++];
++</script>
++
++<template>
++  <section>
++    <div
++      v-if="!hidden"
++      data-test="csat-by-agent"
++      class="mt-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++    >
++      <div class="flex flex-wrap items-center gap-2 mb-1">
++        <h3 class="text-sm font-semibold text-n-slate-12">CSAT by Agent</h3>
++        <ProtonScopeBadge
++          v-if="result && !errored"
++          :status="result?.scopes?.rows?.status ?? SCOPE_STATUS.OK"
++        />
++        <ReportFilterNote endpoint="csat-by-agent" />
++        <ReportExportButton
++          slug="csat-by-agent"
++          :columns="EXPORT_COLUMNS"
++          :rows="rows"
++          :loading="loading"
++        />
++      </div>
++      <p class="mb-4 text-xs text-n-slate-10">
++        Average survey score per agent and channel, with the number of responses
++        behind it. Ranked within each channel; an agent with too few responses
++        is listed but not ranked.
++      </p>
++      <woot-loading-state v-if="loading" class="text-xs" message="Loading…" />
++      <div v-else-if="errored" class="text-sm text-n-slate-10">
++        {{ errored }}
++      </div>
++      <p v-else-if="!rows.length" class="text-sm text-n-slate-10">
++        No agent-handled cases in this period.
++      </p>
++      <div v-else class="overflow-x-auto">
++        <table class="w-full text-sm text-left">
++          <thead>
++            <tr class="border-b border-n-container">
++              <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++                Agent
++              </th>
++              <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++                Channel
++              </th>
++              <th
++                class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++              >
++                Cases
++              </th>
++              <th
++                class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++              >
++                Average CSAT
++              </th>
++              <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++                Rank in channel
++              </th>
++            </tr>
++          </thead>
++          <tbody>
++            <tr
++              v-for="row in rows"
++              :key="`${row.channel}:${row.agent_id}`"
++              data-test="csat-agent-row"
++              class="border-b border-n-container last:border-0 text-n-slate-12"
++            >
++              <td class="py-2 pr-4 whitespace-nowrap">
++                {{ agentName(row.agent_id) }}
++              </td>
++              <td class="py-2 pr-4 whitespace-nowrap">
++                {{ row.channel ?? '—' }}
++              </td>
++              <td class="py-2 pr-4 text-right tabular-nums">
++                {{ fmtNum(row.cases, 0) }}
++              </td>
++              <td class="py-2 pr-4 text-right tabular-nums whitespace-nowrap">
++                {{ csatText(row) }}
++              </td>
++              <td
++                class="py-2 text-right tabular-nums"
++                :class="{ 'text-n-slate-10': !isRanked(row) }"
++                :title="isRanked(row) ? undefined : unrankedTip"
++              >
++                {{ isRanked(row) ? row.rank_in_channel : 'Not ranked' }}
++              </td>
++            </tr>
++          </tbody>
++        </table>
++      </div>
++    </div>
++  </section>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
+index ed3f292..225c384 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
+@@ -7,6 +7,11 @@ import { getSlaBuckets } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
+ import ReportExportButton from './ReportExportButton.vue';
+ import ReportFilterNote from './ReportFilterNote.vue';
++import {
++  SCOPE_STATUS,
++  scopeEmptyMessage,
++  scopeHasRenderableRows,
++} from './reportScope';
+ 
+ // `scopeStatus` is optional and unused by every existing embedding of this
+ // component (SLAReports.vue) — default null means "render no badge", so
+@@ -23,6 +28,9 @@ defineProps({
+ // ── State ──────────────────────────────────────────────────────────────────────
+ 
+ const buckets = ref([]);
++// The block's own scope when the backend sends one (`scopes.buckets`); today's
++// /metrics/sla-buckets sends none, so a missing one is read as ok.
++const scope = ref(SCOPE_STATUS.OK);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+@@ -39,6 +47,7 @@ async function load() {
+     const result = await getSlaBuckets(reportQuery.value);
+     if (!isLatest()) return;
+     buckets.value = result.buckets ?? [];
++    scope.value = result.scopes?.buckets?.status ?? SCOPE_STATUS.OK;
+   } catch (e) {
+     if (!isLatest()) return;
+     error.value = e.message || 'Failed to load SLA bucket data';
+@@ -62,15 +71,43 @@ const SERIES_COLORS = [
+   '#a855f7',
+ ];
+ 
+-// buckets: [{ case_type, bucket_label, cases }] — pivot into a grouped bar
++// A row's bucket_label is NULL when its case type has no SLA target in
++// RESOLUTION_SLA_TARGETS_JSON -- no case type at all ("Unknown") or a type
++// other than the configured inquiry / complaint / feedback (the backend's
++// _sla_bucket_case_sql ends in ELSE NULL). Such cases have no bucket, so they
++// are counted in a note under the chart rather than drawn as a "—" column.
++const renderable = computed(() => scopeHasRenderableRows(scope.value));
++const bucketed = computed(() =>
++  renderable.value ? buckets.value.filter(row => row.bucket_label) : []
++);
++const unbucketedCases = computed(() =>
++  renderable.value
++    ? buckets.value
++        .filter(row => !row.bucket_label)
++        .reduce((s, row) => s + (Number(row.cases) || 0), 0)
++    : 0
++);
++const unbucketedNote = computed(() => {
++  const n = unbucketedCases.value;
++  if (!n) return '';
++  const subject = n === 1 ? '1 resolved case is' : `${n} resolved cases are`;
++  return `${subject} not in a bucket: no case type set, or a case type with no SLA target.`;
++});
++const emptyMessage = computed(() =>
++  renderable.value
++    ? 'No resolved inquiry, complaint or feedback cases in this period.'
++    : scopeEmptyMessage(scope.value)
++);
++
++// bucketed: [{ case_type, bucket_label, cases }] — pivot into a grouped bar
+ // chart where each bucket_label is a column and each case_type is a series.
+ const slaBucketCollection = computed(() => {
+-  if (!buckets.value.length) return null;
++  if (!bucketed.value.length) return null;
+ 
+   const bucketLabels = [];
+   const caseTypes = [];
+-  buckets.value.forEach(row => {
+-    const label = row.bucket_label ?? '—';
++  bucketed.value.forEach(row => {
++    const label = row.bucket_label;
+     const caseType = row.case_type ?? '—';
+     if (!bucketLabels.includes(label)) bucketLabels.push(label);
+     if (!caseTypes.includes(caseType)) caseTypes.push(caseType);
+@@ -80,11 +117,10 @@ const slaBucketCollection = computed(() => {
+     label: caseType,
+     backgroundColor: SERIES_COLORS[i % SERIES_COLORS.length],
+     data: bucketLabels.map(label =>
+-      buckets.value
++      bucketed.value
+         .filter(
+           row =>
+-            (row.case_type ?? '—') === caseType &&
+-            (row.bucket_label ?? '—') === label
++            (row.case_type ?? '—') === caseType && row.bucket_label === label
+         )
+         .reduce((s, row) => s + (row.cases ?? 0), 0)
+     ),
+@@ -138,20 +174,29 @@ const barChartOptions = {
+       {{ error }}
+     </div>
+ 
+-    <!-- Empty state -->
+-    <div
+-      v-else-if="!slaBucketCollection"
+-      class="flex items-center justify-center h-24 text-sm text-n-slate-10"
+-    >
+-      No SLA compliance data available
+-    </div>
+-
+-    <!-- Content -->
+-    <div v-else class="h-64">
+-      <BarChart
+-        :collection="slaBucketCollection"
+-        :chart-options="barChartOptions"
+-      />
+-    </div>
++    <template v-else>
++      <!-- Empty state -->
++      <div
++        v-if="!slaBucketCollection"
++        class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++      >
++        {{ emptyMessage }}
++      </div>
++
++      <!-- Content -->
++      <div v-else class="h-64">
++        <BarChart
++          :collection="slaBucketCollection"
++          :chart-options="barChartOptions"
++        />
++      </div>
++      <p
++        v-if="unbucketedNote"
++        data-test="sla-unbucketed"
++        class="mt-2 text-xs text-n-slate-10"
++      >
++        {{ unbucketedNote }}
++      </p>
++    </template>
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/caseStateTrend.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/caseStateTrend.js
+index 9e4ac02..47d55ec 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/caseStateTrend.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/caseStateTrend.js
+@@ -38,8 +38,26 @@ const MONTHS = [
+   'Dec',
+ ];
+ 
++const DAY_MS = 24 * 60 * 60 * 1000;
++
++// The Monday and Sunday of ISO week `week` of ISO year `year` (the backend's
++// "%G-W%V" bucket): week 1 is the week holding 4 January. Pure calendar
++// arithmetic in UTC, so the viewer's zone cannot shift a day.
++function isoWeekDays(year, week) {
++  const jan4 = Date.UTC(year, 0, 4);
++  const jan4Weekday = (new Date(jan4).getUTCDay() + 6) % 7; // Monday = 0
++  const monday = new Date(
++    jan4 - jan4Weekday * DAY_MS + (week - 1) * 7 * DAY_MS
++  );
++  return [monday, new Date(monday.getTime() + 6 * DAY_MS)];
++}
++
++const dayMonth = d => `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
++
+ // "2026-11" -> "Nov 2026", "2026-11-03" -> "3 Nov 2026", "2026-W49" ->
+-// "Week 49, 2026". Anything else is shown as it came.
++// "30 Nov – 6 Dec 2026" (its Monday-Sunday dates: a week number reads as
++// nothing to a client whose own weeks start on a Friday). A week that spans
++// the new year names both years. Anything else is shown as it came.
+ export function bucketLabel(bucket) {
+   const text = String(bucket ?? '');
+   let m = /^(\d{4})-(\d{2})$/.exec(text);
+@@ -49,7 +67,14 @@ export function bucketLabel(bucket) {
+     return `${Number(m[3])} ${MONTHS[Number(m[2]) - 1] ?? m[2]} ${m[1]}`;
+   }
+   m = /^(\d{4})-W(\d{2})$/.exec(text);
+-  if (m) return `Week ${Number(m[2])}, ${m[1]}`;
++  if (m) {
++    const [start, end] = isoWeekDays(Number(m[1]), Number(m[2]));
++    const startYear = start.getUTCFullYear();
++    const endYear = end.getUTCFullYear();
++    return startYear === endYear
++      ? `${dayMonth(start)} – ${dayMonth(end)} ${endYear}`
++      : `${dayMonth(start)} ${startYear} – ${dayMonth(end)} ${endYear}`;
++  }
+   return text;
+ }
+ 
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
+index c9cae9e..cca8ae5 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
+@@ -118,10 +118,34 @@ export function ahtSummary(rows) {
+ 
+ // Careline = working hours, RSA calls and misdials left out: the definition
+ // behind Proton's monthly call figures (scorecard rows 4, 5 and 10). An older
+-// backend sends none of the `careline_*` keys.
++// backend sends none of the `careline_*` keys. The Task 30 backend puts them
++// on EVERY day row (call_queue.py daily_stats), so no rows at all is "no
++// calls recorded", never "older backend".
+ export const hasCareline = daily =>
+   (daily ?? []).some(r => r?.careline_offered != null);
+ 
++// /metrics/callcenter's optional `queue` block -> what the call blocks show:
++// 'absent' (call queueing off: no `queue` key), 'failed' (`ok: false`),
++// 'empty' (read fine, no call recorded in the period) or 'ready'.
++export function queueStateOf(queue) {
++  if (!queue) return 'absent';
++  if (queue.ok === false || !Array.isArray(queue.daily)) return 'failed';
++  return queue.daily.length ? 'ready' : 'empty';
++}
++
++const QUEUE_MESSAGES = {
++  absent:
++    'Call queueing is not switched on for this tenant, so no call figures exist.',
++  failed: 'Temporarily unavailable — the call queue could not be read.',
++  empty: 'No calls recorded in this period.',
++};
++export const queueMessageOf = state => QUEUE_MESSAGES[state] ?? '';
++
++// "all calls (older backend)" only when there ARE rows and none carries the
++// careline keys; nothing for an empty, absent or failed queue.
++export const allCallsHint = (state, daily) =>
++  state === 'ready' && !hasCareline(daily) ? 'all calls (older backend)' : '';
++
+ // Per-day readers for the two call modes, so totals and charts agree.
+ export const callKeys = careline =>
+   careline
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js
+index 47ae104..e3e15fc 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js
+@@ -121,3 +121,13 @@ export function agentLabel(id, agents) {
+   const found = (agents ?? []).find(a => String(a.id) === String(id));
+   return found?.name || `Agent #${id}`;
+ }
++
++// Display name for a PIC as /metrics/* sends it: the case's pic_<name> label,
++// else the assignee's agent id (backend mapping.py `pic = pic label or
++// agent_id`), else "Unassigned". An all-digits value is the agent id and reads
++// as the agent's name ("Agent #12" when unknown); anything else is a label and
++// is shown as sent.
++export function picLabel(pic, agents) {
++  if (pic == null || pic === '') return '—';
++  return /^\d+$/.test(String(pic)) ? agentLabel(pic, agents) : String(pic);
++}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ConcernModelPivot.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ConcernModelPivot.spec.js
+index 424c80e..a9d1192 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ConcernModelPivot.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ConcernModelPivot.spec.js
+@@ -99,12 +99,15 @@ describe('ConcernModelPivot', () => {
+     expect(cells(wrapper.find('thead tr'))).toContain('Unspecified');
+   });
+ 
+-  it('404 keeps the Not captured yet text', async () => {
++  it('404 says an older backend lacks it, with no task number', async () => {
+     getConcernPivot.mockRejectedValue(
+       Object.assign(new Error('not found'), { status: 404 })
+     );
+     const wrapper = await mountPivot();
+-    expect(wrapper.text()).toContain('Not captured yet — see Task 27');
++    expect(wrapper.text()).toContain(
++      'Not available yet — this report needs a newer backend'
++    );
++    expect(wrapper.text()).not.toMatch(/Task \d/);
+     expect(wrapper.find('table').exists()).toBe(false);
+   });
+ 
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonCsatByAgentSection.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonCsatByAgentSection.spec.js
+new file mode 100644
+index 0000000..97619cd
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonCsatByAgentSection.spec.js
+@@ -0,0 +1,163 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonCsatByAgentSection from '../ProtonCsatByAgentSection.vue';
++import { getCsatByAgent } from 'dashboard/api/protonMetrics';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++import { reportQueryString } from 'dashboard/helper/reportQuery';
++import { resetAgentFetchGuard } from '../useAgentLabel';
++
++vi.mock('dashboard/api/protonMetrics', () => ({ getCsatByAgent: vi.fn() }));
++
++// GET /metrics/csat-by-agent as the backend sends it (CsatByAgentMetrics +
++// _with_scopes): rows already sorted per channel, rankable first; avg_score
++// and satisfied_rate null with no responses; rank_in_channel null below
++// ranking_min_samples.
++const row = (agentId, channel, responses, avg, rank, extra = {}) => ({
++  agent_id: String(agentId),
++  channel,
++  cases: responses + 3,
++  responses,
++  avg_score: avg,
++  satisfied: responses ? responses - 1 : 0,
++  satisfied_rate: responses ? (responses - 1) / responses : null,
++  is_rankable: rank != null,
++  rank_in_channel: rank,
++  ...extra,
++});
++const ok = rows => ({
++  rows,
++  ranking_min_samples: 10,
++  scopes: { rows: { status: 'ok' } },
++});
++const httpError = status =>
++  Object.assign(new Error(`HTTP ${status}`), { status });
++
++const store = {
++  getters: { 'agents/getAgents': [{ id: 7, name: 'Siti Rahma' }] },
++};
++const mountSection = async () => {
++  const wrapper = mount(ProtonCsatByAgentSection, {
++    global: {
++      provide: { store },
++      stubs: { 'woot-loading-state': true, ProtonScopeBadge: true },
++    },
++  });
++  await flushPromises();
++  return wrapper;
++};
++const cells = wrapper =>
++  wrapper
++    .findAll('[data-test="csat-agent-row"]')
++    .map(tr => tr.findAll('td').map(td => td.text()));
++
++describe('ProtonCsatByAgentSection', () => {
++  beforeEach(() => {
++    getCsatByAgent.mockReset();
++    resetReportFilters();
++    resetAgentFetchGuard();
++  });
++
++  it('every average carries its respondent count; nobody responded is a dash', async () => {
++    getCsatByAgent.mockResolvedValue(
++      ok([
++        row(7, 'WhatsApp', 12, 4.25, 1),
++        row(9, 'WhatsApp', 1, 5, null),
++        row(11, 'WhatsApp', 0, null, null),
++      ])
++    );
++    const wrapper = await mountSection();
++    expect(wrapper.find('[data-test="csat-by-agent"]').exists()).toBe(true);
++    expect(cells(wrapper)).toEqual([
++      ['Siti Rahma', 'WhatsApp', '15', '4.3 (12 responses)', '1'],
++      ['Agent #9', 'WhatsApp', '4', '5.0 (1 response)', 'Not ranked'],
++      ['Agent #11', 'WhatsApp', '3', '— (0 responses)', 'Not ranked'],
++    ]);
++  });
++
++  it('an unranked row says why, from ranking_min_samples', async () => {
++    getCsatByAgent.mockResolvedValue(ok([row(9, 'Phone', 2, 4, null)]));
++    const wrapper = await mountSection();
++    const rank = wrapper.find('[data-test="csat-agent-row"] td:last-child');
++    expect(rank.attributes('title')).toBe(
++      'Fewer than 10 responses in this period, so not ranked'
++    );
++  });
++
++  it.each([
++    ['404 (per-agent CSAT switched off)', httpError(404)],
++    ['403 (a scoped caller)', httpError(403)],
++  ])('is hidden on %s', async (_, error) => {
++    getCsatByAgent.mockRejectedValue(error);
++    const wrapper = await mountSection();
++    expect(wrapper.find('[data-test="csat-by-agent"]').exists()).toBe(false);
++    expect(wrapper.text()).toBe('');
++  });
++
++  it('is hidden when the read was unavailable', async () => {
++    getCsatByAgent.mockResolvedValue({
++      rows: [],
++      ranking_min_samples: 10,
++      scopes: { rows: { status: 'unavailable' } },
++    });
++    const wrapper = await mountSection();
++    expect(wrapper.find('[data-test="csat-by-agent"]').exists()).toBe(false);
++  });
++
++  it('no agent rows says so', async () => {
++    getCsatByAgent.mockResolvedValue(ok([]));
++    const wrapper = await mountSection();
++    expect(wrapper.text()).toContain('No agent-handled cases in this period.');
++  });
++
++  it('the CSV keeps blanks for no average and no rank', async () => {
++    getCsatByAgent.mockResolvedValue(
++      ok([row(7, 'WhatsApp', 12, 4.25, 1), row(11, 'Phone', 0, null, null)])
++    );
++    const wrapper = await mountSection();
++    const button = wrapper.findComponent({ name: 'ReportExportButton' });
++    const columns = button.props('columns');
++    const line = r => columns.map(c => (c.value ? c.value(r) : r[c.key]));
++    expect(columns.map(c => c.header)).toEqual([
++      'Agent',
++      'Channel',
++      'Cases',
++      'Responses',
++      'Average CSAT',
++      'Satisfied (%)',
++      'Rank in channel',
++    ]);
++    const [measured, none] = button.props('rows');
++    expect(line(measured)).toEqual([
++      'Siti Rahma',
++      'WhatsApp',
++      15,
++      12,
++      4.25,
++      91.7,
++      1,
++    ]);
++    expect(line(none)).toEqual(['Agent #11', 'Phone', 3, 0, null, null, null]);
++  });
++
++  it('sends the period and no bar filter', async () => {
++    getCsatByAgent.mockResolvedValue(ok([]));
++    const wrapper = await mountSection();
++    const { state } = useReportFilters();
++    state.filters.channel = 'WhatsApp';
++    state.filters.agent_id = '7';
++    await flushPromises();
++    const query = getCsatByAgent.mock.calls.at(-1)[0];
++    expect(query.period).toBeTruthy();
++    expect(reportQueryString('csat-by-agent', query)).toMatch(/from=.*to=/);
++    expect(reportQueryString('csat-by-agent', query)).not.toMatch(
++      /channel|agent_id/
++    );
++    // An active bar filter that does not narrow this block is named.
++    expect(wrapper.find('[data-test="filter-note"]').text()).toBe(
++      'Channel and agent filters do not apply to this section'
++    );
++    wrapper.unmount();
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonSlaComplianceSection.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonSlaComplianceSection.spec.js
+new file mode 100644
+index 0000000..4ce1513
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonSlaComplianceSection.spec.js
+@@ -0,0 +1,92 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonSlaComplianceSection from '../ProtonSlaComplianceSection.vue';
++import { getSlaBuckets } from 'dashboard/api/protonMetrics';
++import { resetReportFilters } from 'dashboard/composables/useReportFilters';
++
++vi.mock('dashboard/api/protonMetrics', () => ({ getSlaBuckets: vi.fn() }));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: {
++    name: 'BarChart',
++    props: ['collection', 'chartOptions'],
++    template:
++      '<pre data-test="bar-chart">{{ JSON.stringify(collection) }}</pre>',
++  },
++}));
++
++// The /metrics/sla-buckets row shape (SlaBucketRow): one row per
++// (case_type, bucket_label). bucket_label is NULL for a case type with no SLA
++// target in RESOLUTION_SLA_TARGETS_JSON -- "Unknown" (no case type set) among
++// them (bigquery_schema.py _sla_bucket_case_sql: ELSE NULL).
++const row = (caseType, bucket, cases) => ({
++  case_type: caseType,
++  bucket_label: bucket,
++  cases,
++});
++
++const mountSection = async () => {
++  const wrapper = mount(ProtonSlaComplianceSection, {
++    props: { scopeStatus: 'ok' },
++    global: { stubs: { 'woot-loading-state': true, ProtonScopeBadge: true } },
++  });
++  await flushPromises();
++  return wrapper;
++};
++
++const chart = wrapper =>
++  JSON.parse(wrapper.find('[data-test="bar-chart"]').text());
++
++describe('ProtonSlaComplianceSection', () => {
++  beforeEach(() => {
++    getSlaBuckets.mockReset();
++    resetReportFilters();
++  });
++
++  it('no resolved case in the period says so, not an empty chart', async () => {
++    getSlaBuckets.mockResolvedValue({ buckets: [] });
++    const wrapper = await mountSection();
++    expect(wrapper.text()).toContain(
++      'No resolved inquiry, complaint or feedback cases in this period.'
++    );
++    expect(wrapper.find('[data-test="bar-chart"]').exists()).toBe(false);
++  });
++
++  it('cases with no SLA target are counted in a note, not drawn as a dash bucket', async () => {
++    getSlaBuckets.mockResolvedValue({
++      buckets: [
++        row('Complaint', '<24wh', 3),
++        row('Complaint', '24-48wh', 1),
++        row('Unknown', null, 40),
++        row('Enquiry', null, 2),
++      ],
++    });
++    const wrapper = await mountSection();
++    const data = chart(wrapper);
++    expect(data.labels).toEqual(['<24wh', '24-48wh']);
++    expect(data.datasets.map(d => d.label)).toEqual(['Complaint']);
++    expect(wrapper.find('[data-test="sla-unbucketed"]').text()).toContain(
++      '42 resolved cases are not in a bucket'
++    );
++  });
++
++  it('only cases with no SLA target: the no-cases message plus the note', async () => {
++    getSlaBuckets.mockResolvedValue({ buckets: [row('Unknown', null, 1)] });
++    const wrapper = await mountSection();
++    expect(wrapper.find('[data-test="bar-chart"]').exists()).toBe(false);
++    expect(wrapper.text()).toContain(
++      'No resolved inquiry, complaint or feedback cases in this period.'
++    );
++    expect(wrapper.find('[data-test="sla-unbucketed"]').text()).toContain(
++      '1 resolved case is not in a bucket'
++    );
++  });
++
++  it('an unavailable scope says so when the backend sends one', async () => {
++    getSlaBuckets.mockResolvedValue({
++      buckets: [],
++      scopes: { buckets: { status: 'unavailable' } },
++    });
++    const wrapper = await mountSection();
++    expect(wrapper.text()).toContain('Temporarily unavailable');
++    expect(wrapper.text()).not.toContain('No resolved inquiry');
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/useAgentLabel.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/useAgentLabel.js
+index 42d7064..5eed422 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/useAgentLabel.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/useAgentLabel.js
+@@ -3,7 +3,7 @@
+ // same source ReportFilterBar uses). No report page loads that list itself, so
+ // when it is empty (direct navigation) it is fetched once.
+ import { useStore } from 'vuex';
+-import { agentLabel } from './reportBands';
++import { agentLabel, picLabel } from './reportBands';
+ 
+ // Module-level guard: one fetch however many rows or sections ask.
+ let requested = false;
+@@ -12,7 +12,7 @@ export function resetAgentFetchGuard() {
+   requested = false;
+ }
+ 
+-export function useAgentLabel() {
++function useAgentList() {
+   const store = useStore();
+   const list = () => store?.getters?.['agents/getAgents'] || [];
+   if (store?.dispatch && !list().length && !requested) {
+@@ -21,5 +21,16 @@ export function useAgentLabel() {
+       requested = false;
+     });
+   }
++  return list;
++}
++
++export function useAgentLabel() {
++  const list = useAgentList();
+   return id => agentLabel(id, list());
+ }
++
++// A report PIC (pic_<name> label or the assignee's agent id) as a name.
++export function usePicLabel() {
++  const list = useAgentList();
++  return pic => picLabel(pic, list());
++}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
+index 9b4392d..0017948 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
+@@ -122,3 +122,55 @@ describe('ProtonDepartments Top Departments export', () => {
+     ]);
+   });
+ });
++
++describe('ProtonDepartments PIC names', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    getCallCentre.mockResolvedValue({ complaint_types: [] });
++    getEscalationResponse.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++  });
++
++  it('a PIC that is an agent id shows the agent name in both tables and CSVs', async () => {
++    // `pic` is a pic_<name> label, else the assignee's agent id (mapping.py).
++    getDepartments.mockResolvedValue({
++      dept_pic: [
++        { department: 'Service', pic: '12', cases: 5 },
++        { department: 'Sales', pic: 'ali', cases: 3 },
++      ],
++      reopen: [{ dealer: 'Acme', department: 'Service', pic: '6', cases: 4 }],
++      category_by_vehicle_model: [],
++    });
++    const wrapper = mount(ProtonDepartments, {
++      global: {
++        provide: {
++          store: {
++            getters: { 'agents/getAgents': [{ id: 12, name: 'Siti Rahma' }] },
++          },
++        },
++        stubs: {
++          ReportFilterBar: true,
++          ProtonScopeBadge: true,
++          'woot-loading-state': true,
++        },
++      },
++    });
++    await flushPromises();
++    const text = wrapper.text();
++    expect(text).toContain('Siti Rahma');
++    expect(text).toContain('ali');
++    expect(text).toContain('Agent #6');
++    const picColumn = slug =>
++      wrapper
++        .findAllComponents({ name: 'ReportExportButton' })
++        .find(b => b.props('slug') === slug)
++        .props('columns')
++        .find(c => c.header === 'PIC');
++    const deptPic = picColumn('department-pic-performance');
++    expect(deptPic.value({ pic: '12' })).toBe('Siti Rahma');
++    expect(deptPic.value({ pic: 'ali' })).toBe('ali');
++    expect(picColumn('reopen-rate').value({ pic: '6' })).toBe('Agent #6');
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js
+index 3e3752f..8248f81 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js
+@@ -27,6 +27,7 @@ vi.mock('dashboard/api/protonAdmin', () => ({
+ }));
+ vi.mock('../components/proton/useAgentLabel', () => ({
+   useAgentLabel: () => id => `Agent ${id}`,
++  usePicLabel: () => pic => pic ?? '—',
+ }));
+ vi.mock('dashboard/api/protonMetrics', () => ({
+   getSlaBuckets: vi.fn(),
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js
+index 788f0c0..1f643cf 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js
+@@ -29,6 +29,7 @@ vi.mock('dashboard/api/protonAdmin', () => ({
+ }));
+ vi.mock('../components/proton/useAgentLabel', () => ({
+   useAgentLabel: () => id => `Agent ${id}`,
++  usePicLabel: () => pic => pic ?? '—',
+ }));
+ vi.mock('dashboard/api/protonMetrics', () => ({
+   getCallCentre: vi.fn(),
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+index b73809f..e2d025a 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+@@ -398,18 +398,75 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+     expect(wrapper.findAll('[data-test="scorecard-row"]')).toHaveLength(15);
+   });
+ 
+-  it('uncaptured sections say Not captured yet', async () => {
++  it('no copy on the page names an internal task number', async () => {
++    // Every placeholder showing at once: the older-backend ones included.
++    const notFound = () =>
++      Promise.reject(Object.assign(new Error('Not Found'), { status: 404 }));
++    getConcernPivot.mockImplementation(notFound);
++    getEscalationResponse.mockImplementation(notFound);
++    getCaseStateTrend.mockImplementation(notFound);
+     const wrapper = await mountPage();
+-    const expectNot = (selector, task) => {
+-      const el = wrapper.find(selector);
+-      expect(el.exists(), selector).toBe(true);
+-      expect(el.text(), selector).toContain(
+-        `Not captured yet — see Task ${task}`
+-      );
+-    };
+-    expectNot('[data-test="turnaround-reasons"]', 28);
+-    expectNot('[data-test="dealer-ranking"]', 28);
+-    expectNot('[data-test="call-survey"]', 31);
++    expect(wrapper.text()).not.toMatch(/Task \d/);
++  });
++
++  it('the dealer ranking placeholder is gone: the ranking block is on the page', async () => {
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="dealer-ranking"]').exists()).toBe(false);
++    expect(wrapper.find('[data-test="c1-escalation-response"]').exists()).toBe(
++      true
++    );
++    expect(
++      wrapper.find('[data-test="c1-dealer-turnaround"]').text()
++    ).not.toContain('Not captured');
++  });
++
++  it('slowest cases show the delay reason the endpoint sends, a dash when none', async () => {
++    getDealerEscalation.mockResolvedValue({
++      ...fixtures().dealer,
++      // The v_dealer_escalation_slowest_cases row shape.
++      slowest_cases: [
++        {
++          conversation_id: '9',
++          dealer: 'Acme',
++          turnaround_days: 8,
++          case_type: 'Complaint',
++          delay_reason: 'Waiting for parts',
++        },
++        {
++          conversation_id: '10',
++          dealer: 'Acme',
++          turnaround_days: 6,
++          case_type: 'Complaint',
++          delay_reason: null,
++        },
++      ],
++    });
++    const wrapper = await mountPage();
++    const block = wrapper.find('[data-test="c1-dealer-turnaround"]');
++    const rows = block.findAll('[data-test="slowest-row"]');
++    expect(rows).toHaveLength(2);
++    expect(rows[0].findAll('td')[2].text()).toBe('Waiting for parts');
++    expect(rows[1].findAll('td')[2].text()).toBe('—');
++    const button = block
++      .findAllComponents({ name: 'ReportExportButton' })
++      .find(b => b.props('slug') === 'monthly-slowest-cases');
++    const lines = buildCsv(button.props('columns'), button.props('rows'))
++      .replace('﻿', '')
++      .trim()
++      .split('\r\n');
++    expect(lines).toEqual([
++      'Case,Days,Reason',
++      '#9,8,Waiting for parts',
++      '#10,6,',
++    ]);
++  });
++
++  it('the call survey line says it is not on this report, with no task number', async () => {
++    const wrapper = await mountPage();
++    const survey = wrapper.find('[data-test="call-survey"]').text();
++    expect(survey).toContain('Survey after a human-handled call');
++    expect(survey).toContain('not shown on this report yet');
++    expect(survey).not.toMatch(/Task \d/);
+   });
+ 
+   it('escalated-to rows sum across divisions', async () => {
+@@ -489,7 +546,25 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+     const labels = wrapper
+       .findAll('[data-test="temp-close-row"]')
+       .map(r => r.findAll('td')[0].text());
+-    expect(labels).toEqual(['Nov 2026', '3 Nov 2026', 'Week 49, 2026']);
++    // An ISO week reads as its Monday-Sunday dates, not a week number.
++    expect(labels).toEqual(['Nov 2026', '3 Nov 2026', '30 Nov – 6 Dec 2026']);
++  });
++
++  it('a week across the new year shows both years', async () => {
++    getCaseStateTrend.mockResolvedValue(
++      trendResponse(
++        ['2026-W53', '2027-W01'].map(bucket => ({
++          ...trendRow('temp_closed', 'none', 'Sales', 2),
++          bucket,
++          month: bucket,
++        }))
++      )
++    );
++    const wrapper = await mountPage();
++    const labels = wrapper
++      .findAll('[data-test="temp-close-row"]')
++      .map(r => r.findAll('td')[0].text());
++    expect(labels).toEqual(['28 Dec 2026 – 3 Jan 2027', '4 Jan – 10 Jan 2027']);
+   });
+ 
+   it('C1-8 and C1-12 CSV carry the endpoint rows, empty when no data', async () => {
+@@ -745,6 +820,100 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+     );
+   });
+ 
++  // One day exactly as the Task 30 backend sends it (call_queue.py
++  // daily_stats): every row carries the careline_* keys, even a day whose
++  // careline count is 0.
++  const task30Row = (day, over = {}) => ({
++    day,
++    offered: 6,
++    answered: 4,
++    answered_within_target: 3,
++    abandoned: 1,
++    voicemail: 0,
++    avg_queue_seconds: 12.0,
++    max_queue_seconds: 30.0,
++    misdial: 1,
++    aht_seconds: 200.0,
++    aht_calls: 3,
++    wh_offered: 4,
++    wh_answered: 3,
++    wh_answered_within_target: 2,
++    wh_answered_within_target_pct: 50.0,
++    wh_abandoned: 1,
++    wh_avg_queue_seconds: 10.0,
++    wh_max_queue_seconds: 25.0,
++    careline_offered: 3,
++    careline_answered: 2,
++    careline_answered_within_target: 2,
++    careline_abandoned: 1,
++    careline_avg_queue_seconds: 8.0,
++    careline_aht_seconds: 150.0,
++    careline_aht_calls: 2,
++    rsa: {
++      offered: 1,
++      answered: 1,
++      answered_within_target: 0,
++      answered_within_target_pct: 0.0,
++      abandoned: 0,
++      avg_queue_seconds: 20.0,
++      max_queue_seconds: 20.0,
++      aht_seconds: 300.0,
++      aht_calls: 1,
++      within_10min: 1,
++      wh_offered: 1,
++      wh_answered: 1,
++      wh_answered_within_target: 0,
++      wh_answered_within_target_pct: 0.0,
++      wh_abandoned: 0,
++      wh_avg_queue_seconds: 20.0,
++      wh_max_queue_seconds: 20.0,
++    },
++    ...over,
++  });
++
++  it('a Task 30 queue row reads as careline, never older backend', async () => {
++    withDaily([
++      task30Row('2026-11-02'),
++      task30Row('2026-11-03', {
++        careline_offered: 0,
++        careline_answered: 0,
++        careline_answered_within_target: 0,
++        careline_abandoned: 0,
++        careline_avg_queue_seconds: 0.0,
++        careline_aht_seconds: 0.0,
++        careline_aht_calls: 0,
++      }),
++    ]);
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="all-calls-hint"]').exists()).toBe(false);
++    expect(callsText(wrapper)).toMatch(
++      /Calls offered, working hours \(careline, excl\. RSA\)\s*3(?!\d)/
++    );
++  });
++
++  it('no calls in the period says so instead of older backend or zeros', async () => {
++    // The Task 30 backend with the queue on and nothing recorded that month.
++    withDaily([]);
++    const wrapper = await mountPage();
++    ['c1-incoming-calls', 'c1-aqt-aht', 'c1-rsa-calls'].forEach(id => {
++      const text = wrapper.find(`[data-test="${id}"]`).text();
++      expect(text, id).toContain('No calls recorded in this period.');
++      expect(text, id).not.toContain('older backend');
++    });
++    expect(wrapper.find('[data-test="all-calls-hint"]').exists()).toBe(false);
++    const button = wrapper
++      .find('[data-test="c1-incoming-calls"]')
++      .findComponent({ name: 'ReportExportButton' });
++    expect(button.props('rows')).toEqual([]);
++  });
++
++  it('call queueing switched off shows no older-backend hint', async () => {
++    getCallCentre.mockResolvedValue({ sla: [] });
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="all-calls-hint"]').exists()).toBe(false);
++    expect(callsText(wrapper)).toContain('Call queueing is not switched on');
++  });
++
+   it('careline rows reconcile with the RSA row and outside hours to all non-misdial calls', async () => {
+     // 30 recorded, 2 misdials: 28 real calls = 10 careline + 2 RSA in
+     // working hours + 16 outside working hours.
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonReportBands.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonReportBands.spec.js
+index ef5895b..ec01518 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonReportBands.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonReportBands.spec.js
+@@ -48,6 +48,7 @@ const stubs = {
+   V4Button: true,
+   ProtonWipAgingSection: true,
+   ProtonCallQueueSection: true,
++  ProtonCsatByAgentSection: true,
+   ProtonScopeBadge: true,
+   'woot-loading-state': true,
+ };
+@@ -268,6 +269,28 @@ describe('agent names instead of ids', () => {
+     expect(wrapper.text()).toContain('Agent #99');
+   });
+ 
++  it('a PIC that is an agent id renders as the name, a pic label as-is', async () => {
++    // v_tasks_per_agent `pic`: the pic_<name> label, else the assignee id.
++    getCallCentre.mockResolvedValue({
++      tasks_per_agent: [
++        { agent_id: '7', pic: '7', cases: 3 },
++        { agent_id: '8', pic: 'ali', cases: 2 },
++      ],
++    });
++    const wrapper = mountWith(ProtonAgentsSection);
++    await flushPromises();
++    const pics = wrapper
++      .findAll('tbody tr')
++      .map(tr => tr.findAll('td')[1].text());
++    expect(pics).toEqual(['Siti Rahma', 'ali']);
++    const pic = wrapper
++      .findComponent({ name: 'ReportExportButton' })
++      .props('columns')
++      .find(c => c.header === 'PIC');
++    expect(pic.value({ pic: '7' })).toBe('Siti Rahma');
++    expect(pic.value({ pic: 'Unassigned' })).toBe('Unassigned');
++  });
++
+   it('agent list is fetched once when empty', async () => {
+     getCallCentre.mockResolvedValue({
+       tasks_per_agent: [
+@@ -312,4 +335,17 @@ describe('Agents page', () => {
+     expect(wrapper.text()).not.toContain('Call-Centre Metrics');
+     expect(wrapper.text()).not.toContain('not yet built');
+   });
++
++  it('agents page carries the CSAT by agent block after tasks per agent', async () => {
++    getCallCentre.mockResolvedValue({ tasks_per_agent: [] });
++    const wrapper = mountWith(AgentReportsIndex);
++    await flushPromises();
++    const html = wrapper.html();
++    expect(
++      wrapper.findComponent({ name: 'ProtonCsatByAgentSection' }).exists()
++    ).toBe(true);
++    expect(html.indexOf('proton-csat-by-agent-section-stub')).toBeGreaterThan(
++      html.indexOf('Tasks per Agent')
++    );
++  });
+ });
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+index 6a27fc4..7958c42 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+@@ -10,7 +10,7 @@ import {
+   getConcernPivot,
+ } from 'dashboard/api/protonMetrics';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+-import { downloadCsv } from 'dashboard/helper/csvExport';
++import { downloadCsv, buildCsv } from 'dashboard/helper/csvExport';
+ import {
+   fourWeekWindow,
+   isoWeekKey,
+@@ -162,13 +162,14 @@ function respond() {
+   });
+ }
+ 
+-const mountPage = async () => {
++const mountPage = async ({ store } = {}) => {
+   const { state } = useReportFilters();
+   state.preset = 'custom';
+   state.customFrom = PERIOD.from;
+   state.customTo = PERIOD.to;
+   const wrapper = mount(ProtonWeeklyReport, {
+     global: {
++      ...(store ? { provide: { store } } : {}),
+       mocks: { $route: { params: { accountId: 1 } } },
+       stubs: {
+         ReportHeader: true,
+@@ -177,7 +178,6 @@ const mountPage = async () => {
+         ProtonDealerEscalationSection: true,
+         ProtonSlaComplianceSection: true,
+         ProtonWipAgingSection: true,
+-        ProtonCallCentrePlaceholder: true,
+         'woot-loading-state': true,
+         'router-link': { template: '<a><slot /></a>' },
+       },
+@@ -398,6 +398,168 @@ describe('ProtonWeeklyReport (Appendix C2)', () => {
+   });
+ });
+ 
++// One day exactly as the Task 30 backend sends it in /metrics/callcenter's
++// `queue.daily` (call_queue.py daily_stats), trimmed to the keys read here.
++const task30Day = (day, over = {}) => ({
++  day,
++  offered: 14,
++  answered: 11,
++  misdial: 2,
++  aht_seconds: 200.0,
++  aht_calls: 9,
++  wh_offered: 10,
++  wh_answered: 8,
++  wh_answered_within_target: 6,
++  wh_abandoned: 2,
++  wh_avg_queue_seconds: 12.0,
++  careline_offered: 8,
++  careline_answered: 6,
++  careline_answered_within_target: 5,
++  careline_abandoned: 2,
++  careline_avg_queue_seconds: 15.0,
++  careline_aht_seconds: 125.0,
++  careline_aht_calls: 6,
++  rsa: { offered: 2, answered: 2, abandoned: 0, aht_seconds: 300.0 },
++  ...over,
++});
++
++describe('ProtonWeeklyReport call-centre figures', () => {
++  beforeEach(() => {
++    [
++      getVolumeByType,
++      getLifecycle,
++      getDepartments,
++      getCallCentre,
++      getCaseAging,
++      fetchAllCases,
++      getConcernPivot,
++    ].forEach(mock => mock.mockReset());
++    respond();
++  });
++
++  const callsBlock = wrapper => wrapper.find('[data-test="weekly-calls"]');
++
++  it('shows the period call figures from the queue, not the old telephony placeholder', async () => {
++    getCallCentre.mockResolvedValue({
++      queue: { ok: true, daily: [task30Day('2026-12-08')] },
++    });
++    const wrapper = await mountPage();
++    const text = callsBlock(wrapper).text();
++    expect(text).toMatch(
++      /Calls offered, working hours \(careline, excl\. RSA\)\s*8(?!\d)/
++    );
++    expect(text).toMatch(
++      /All calls recorded \(incl\. misdials: 2\)\s*14(?!\d)/
++    );
++    expect(text).toContain('5 (62.5%)');
++    expect(text).toMatch(
++      /Abandoned, working hours \(careline, excl\. RSA\)\s*2(?!\d)/
++    );
++    // AQT 15 s and AHT 125 s, the careline figures.
++    expect(text).toContain('0m 15s');
++    expect(text).toContain('2m 05s');
++    expect(text).not.toContain('older backend');
++    expect(wrapper.text()).not.toContain('Phase 7');
++    expect(wrapper.text()).not.toContain('not yet built');
++  });
++
++  it('no calls in the period says so, never a row of zeros', async () => {
++    getCallCentre.mockResolvedValue({ queue: { ok: true, daily: [] } });
++    const wrapper = await mountPage();
++    expect(callsBlock(wrapper).text()).toContain(
++      'No calls recorded in this period.'
++    );
++    expect(callsBlock(wrapper).find('table').exists()).toBe(false);
++  });
++
++  it('call queueing switched off says so', async () => {
++    getCallCentre.mockResolvedValue({});
++    const wrapper = await mountPage();
++    expect(callsBlock(wrapper).text()).toContain(
++      'Call queueing is not switched on'
++    );
++  });
++
++  it('definitions no longer call the telephony metrics unbuilt', async () => {
++    const wrapper = await mountPage();
++    const definitions = wrapper
++      .findAll('h3')
++      .find(h => h.text() === 'Definitions')
++      .element.parentElement.textContent.replace(/\s+/g, ' ');
++    expect(definitions).not.toContain('not built yet');
++    expect(definitions).not.toContain('does not ingest');
++    expect(definitions).toContain('car plate');
++  });
++
++  it('no copy on the page names an internal task number', async () => {
++    getConcernPivot.mockRejectedValue(
++      Object.assign(new Error('Not Found'), { status: 404 })
++    );
++    const wrapper = await mountPage();
++    expect(wrapper.text()).not.toMatch(/Task \d/);
++  });
++});
++
++describe('ProtonWeeklyReport Departments & PIC names', () => {
++  beforeEach(() => {
++    [
++      getVolumeByType,
++      getLifecycle,
++      getDepartments,
++      getCallCentre,
++      getCaseAging,
++      fetchAllCases,
++      getConcernPivot,
++    ].forEach(mock => mock.mockReset());
++    respond();
++    // /metrics/departments dept_pic rows as the backend sends them: `pic` is a
++    // pic_<name> label when the case has one, else the assignee's agent id
++    // (mapping.py), "Unassigned" when neither; department "Unknown" when the
++    // case has no dept_* label.
++    getDepartments.mockResolvedValue({
++      dept_pic: [
++        { department: 'Unknown', pic: '12', cases: 9, resolution_rate: 0.5 },
++        { department: 'Unknown', pic: '6', cases: 7, resolution_rate: 0.4 },
++        { department: 'Service', pic: 'ali', cases: 3, resolution_rate: 1 },
++        { department: 'Unknown', pic: 'Unassigned', cases: 1 },
++      ],
++      reopen: [],
++      category_by_vehicle_model: [],
++    });
++  });
++
++  const agentsStore = {
++    getters: { 'agents/getAgents': [{ id: 12, name: 'Siti Rahma' }] },
++  };
++
++  it('a PIC that is an agent id shows the agent name, Agent #id when unknown', async () => {
++    const wrapper = await mountPage({ store: agentsStore });
++    const pics = wrapper
++      .findAll('[data-test="weekly-dept-pic"] tbody tr')
++      .map(tr => tr.findAll('td')[1].text());
++    expect(pics).toEqual(['Siti Rahma', 'Agent #6', 'ali', 'Unassigned']);
++  });
++
++  it('the department & PIC CSV carries the same names', async () => {
++    const wrapper = await mountPage({ store: agentsStore });
++    const button = wrapper
++      .findAllComponents({ name: 'ReportExportButton' })
++      .find(b => b.props('slug') === 'weekly-department-pic');
++    const lines = buildCsv(button.props('columns'), button.props('rows'))
++      .replace('﻿', '')
++      .trim()
++      .split('\r\n')
++      .map(line => line.split(',')[1]);
++    expect(lines).toEqual([
++      'PIC',
++      'Siti Rahma',
++      'Agent #6',
++      'ali',
++      'Unassigned',
++    ]);
++  });
++});
++
+ describe('Per-Case Detail filter note', () => {
+   beforeEach(() => {
+     [

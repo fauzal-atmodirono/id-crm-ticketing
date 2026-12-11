@@ -751,7 +751,7 @@ async def test_careline_keys_are_working_hours_excluding_rsa_and_misdials(
     [row] = await store.daily_stats(date(2026, 11, 10), date(2026, 11, 10), now=T0)
     assert row["careline_offered"] == 3
     assert row["careline_answered"] == 2
-    assert row["careline_answered_within_20s"] == 1
+    assert row["careline_answered_within_target"] == 1
     assert row["careline_abandoned"] == 1
     assert row["careline_avg_queue_seconds"] == 20.0
     assert row["careline_aht_seconds"] == 150.0

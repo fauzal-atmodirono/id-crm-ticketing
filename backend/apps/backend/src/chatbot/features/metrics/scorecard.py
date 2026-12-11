@@ -66,5 +66,7 @@ async def build_scorecard(
         if (detail := month.get(f"breakdown:{item.number}")) is not None:
             row["breakdown"] = detail
             row["ytd"]["breakdown"] = ytd.get(f"breakdown:{item.number}")
+        if (gap := month.get(f"breakdown_unmeasured:{item.number}")) is not None:
+            row["breakdown_unmeasured"] = gap
         rows.append(row)
     return rows

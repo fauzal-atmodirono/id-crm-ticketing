@@ -67,8 +67,8 @@ CONTROL_ITEMS: list[ControlItemSpec] = [
     ),
     _gap(
         6, "Response time (WhatsApp)",
-        "The human first reply on WhatsApp is not separated from the bot's reply yet, "
-        "so it is not measured; Task 32 (per-channel response attainment) will supply it.",
+        "The human first reply on WhatsApp is not separated from the bot's reply yet; "
+        "capturing the first human reply is not built yet, so this is not measured.",
     ),
     ControlItemSpec(
         7, "Complaint Resolution Time / (No. of Cases)", "v_resolution_sla_buckets", "cases", None,
@@ -79,7 +79,7 @@ CONTROL_ITEMS: list[ControlItemSpec] = [
         "so it is not measured; Task 32 (percentages from data we hold) will supply it.",
     ),
     ControlItemSpec(
-        9, "Number of WIP cases (Cut off date: end of period)", "v_case_aging", "cases", None,
+        9, "Number of WIP cases (as of report date)", "v_case_aging", "cases", None,
     ),
     ControlItemSpec(
         10, "Abandon call during working hour", "daily_stats", "careline_abandoned",

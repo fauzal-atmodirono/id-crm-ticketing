@@ -112,14 +112,17 @@ class TargetsStore:
                 return scoped
         return await self.get(key, "")
 
-    async def set(self, target: Target) -> None:
+    async def set(self, target: Target) -> bool:
+        """Store `target`. False when the write failed (logged, never raised)."""
         target.validate()
         try:
             await asyncio.to_thread(
                 self._doc(target.key, target.scope).set, asdict(target)
             )
+            return True
         except Exception as e:
             _log.error("targets_store_set_failed", key=target.key, error=str(e))
+            return False
 
     async def list_all(self) -> list[Target]:
         try:
@@ -207,8 +210,16 @@ class TargetsStore:
             if not isinstance(spec, dict):
                 continue
             try:
-                if await self.get(str(key), "") is not None:
-                    continue  # stored document beats the seed
+                # Read directly: `get` fails open to None, and a read failure
+                # here is "unknown", not "absent" -- writing would risk
+                # overwriting a stored target. Skip; the next boot retries.
+                snap = await asyncio.to_thread(self._doc(str(key), "").get)
+            except Exception as e:
+                _log.error("control_item_targets_seed_read_failed", key=str(key), error=str(e))
+                continue
+            if snap.exists:
+                continue  # stored document beats the seed
+            try:
                 target = Target(
                     key=str(key),
                     comparator=str(spec["comparator"]),
@@ -218,8 +229,8 @@ class TargetsStore:
                         float(spec["attainment_pct"]) if spec.get("attainment_pct") is not None else None
                     ),
                 ).validate()
-                await self.set(target)
-                created += 1
+                if await self.set(target):
+                    created += 1
             except (InvalidTarget, KeyError, TypeError, ValueError):
                 _log.warning("control_item_targets_seed_skipped_entry", key=str(key))
         return created

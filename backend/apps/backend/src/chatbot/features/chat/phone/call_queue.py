@@ -57,11 +57,12 @@ QueueOutcome = Literal["answered", "abandoned", "voicemail", "timeout"]
 
 # Twilio redelivers a callback within seconds; a real retry round is >= the
 # hold length (default 20 s), so 5 s cleanly separates the two.
-# C1 slide 48 row 12: an RSA call counts as on target under 10 minutes handling.
-_RSA_AHT_LIMIT_SECONDS = 600
 _ATTEMPT_DEBOUNCE_SECONDS = 5
 # Grace past the max wait before an open visit is treated as abandoned.
 _STALE_GRACE_SECONDS = 120
+
+# C1 slide 48 row 12: an RSA call counts as on target under 10 minutes handling.
+_RSA_AHT_LIMIT_SECONDS = 600
 
 
 class Base(DeclarativeBase):
@@ -499,7 +500,7 @@ class CallQueueStore:
             care_waits = [v.answered_after_seconds or 0.0 for v, o in care if o == "answered"]
             row["careline_offered"] = len(care)
             row["careline_answered"] = len(care_waits)
-            row["careline_answered_within_20s"] = sum(1 for w in care_waits if w <= self._target)
+            row["careline_answered_within_target"] = sum(1 for w in care_waits if w <= self._target)
             row["careline_abandoned"] = sum(1 for _v, o in care if o == "abandoned")
             row["careline_avg_queue_seconds"] = (
                 round(sum(care_waits) / len(care_waits), 1) if care_waits else 0.0

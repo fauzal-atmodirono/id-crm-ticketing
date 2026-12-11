@@ -452,10 +452,10 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
         # Create-only and fail-open: an empty env does nothing, and a Firestore
         # hiccup must never stop the backend booting.
         try:
+            import structlog as _sl
+
             created = await targets_store.seed_control_item_targets()
             if created:
-                import structlog as _sl
-
                 _sl.get_logger(__name__).info("control_item_targets_seeded", created=created)
         except Exception as exc:
             import structlog as _sl

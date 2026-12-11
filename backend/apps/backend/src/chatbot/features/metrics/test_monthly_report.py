@@ -1,4 +1,4 @@
-"""Task 25 backend: C1's 15-row scorecard (month + YTD), the monthly bundle and cron.
+"""Task 25 backend: C1's 14-row scorecard (month + YTD), the monthly bundle and cron.
 
 No test here sends mail: the email port is always `MockEmailReport`.
 """
@@ -44,7 +44,7 @@ C1_LABELS = [
     "Response time (WhatsApp)",
     "Complaint Resolution Time / (No. of Cases)",
     "Case Resolution",
-    "Number of WIP cases (Cut off date: end of period)",
+    "Number of WIP cases (as of report date)",
     "Abandon call during working hour",
     "RSA arrival time <60 min",
     "RSA AHT call <10mins",
@@ -161,9 +161,14 @@ def test_unmeasured_rows_carry_a_true_reason():
     by_number = {i.number: i.blocking_reason for i in UNMEASURABLE_ITEMS}
     assert by_number[3].startswith("QA scoring form — not built yet")
     assert "Task 31" not in by_number[3]  # Task 31 is the NPS survey, not QA scoring
-    for number in (6, 8, 13, 14):
+    for number in (8, 13, 14):
         assert "Task 32" in by_number[number]
-    for number in (3, 11):
+    # Task 32 works from data we hold; nothing captures the first human reply.
+    assert by_number[6].endswith(
+        "not separated from the bot's reply yet; capturing the first human reply "
+        "is not built yet, so this is not measured."
+    )
+    for number in (3, 6, 11):
         assert "Task" not in by_number[number]  # no task supplies these: say so
     rows = _app(None).get("/metrics/control-items", headers=HEADERS).json()["items"]
     for r in rows:
@@ -206,6 +211,44 @@ async def test_channel_and_bucket_breakdowns_ride_along():
     rows = await build_scorecard(PERIOD, "", _Targets(), provider)
     assert rows[1]["breakdown"] == {"WhatsApp": 12.0, "Call": 3.0}
     assert rows[1]["ytd"]["breakdown"] == {"WhatsApp": 12.0, "Call": 3.0}
+
+
+async def test_row_2_names_the_channel_it_cannot_measure():
+    actuals = await build_actuals_provider(_Port(), lambda: None)(PERIOD, "")
+    rows = await build_scorecard(PERIOD, "", _Targets(), build_actuals_provider(_Port(), lambda: None))
+    assert actuals["breakdown_unmeasured:2"] == ["HQ"]
+    assert rows[1]["breakdown_unmeasured"] == ["HQ"]
+    assert "breakdown_unmeasured" not in rows[0]
+
+
+async def test_a_null_channel_or_bucket_is_unspecified_not_a_none_key():
+    class _Nulls(_Port):
+        async def fetch_volume_by_type_division(self, period: Any = None) -> Any:
+            rows = [SimpleNamespace(channel=None, volume=4), SimpleNamespace(channel="Call", volume=1)]
+            return _with_scopes(SimpleNamespace(volume=rows), volume=OK)
+
+        async def fetch_sla_buckets(self, period: Any = None, filters: Any = None) -> Any:
+            b = [SimpleNamespace(case_type="complaint", bucket_label=None, cases=2)]
+            return _with_scopes(SimpleNamespace(buckets=b), buckets=OK)
+
+    actuals = await build_actuals_provider(_Nulls(), lambda: None)(PERIOD, "")
+    assert actuals["breakdown:2"] == {"Unspecified": 4.0, "Call": 1.0}
+    assert actuals["breakdown:7"] == {"Unspecified": 2.0}
+
+
+async def test_the_emailed_scorecard_lists_breakdown_sub_lines_for_rows_2_and_7():
+    rows = await build_scorecard(
+        PERIOD, "", _Targets(), build_actuals_provider(_Port(), lambda: None)
+    )
+    report = await fetch_monthly_report(MockMetricsQuery(), PERIOD, rows)
+    wb = load_workbook(io.BytesIO(render_monthly_xlsx(report)))
+    values = [[c.value for c in r] for r in wb["scorecard"].iter_rows()]
+    labels = [str(r[1]) for r in values if len(r) > 1 and r[1] is not None]
+    assert any(label.strip() == "WhatsApp" for label in labels)
+    assert any(label.strip() == "<24wh" for label in labels)
+    whatsapp = next(r for r in values if str(r[1]).strip() == "WhatsApp")
+    assert whatsapp[4] == 12.0  # the month actual, one sub-line per key
+    assert any(str(r[1]).strip() == "HQ" and r[3] == "not measured" for r in values)
 
 
 async def test_aht_over_a_month_is_weighted_by_aht_calls_and_a_day_with_no_talk_time_is_ignored():

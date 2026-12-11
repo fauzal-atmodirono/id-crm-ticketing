@@ -70,7 +70,8 @@ def _scope_ok(metrics: Any, block: str) -> bool:
 def _sum_by(rows: list[Any], key: str, value: str) -> dict[str, float]:
     out: dict[str, float] = {}
     for r in rows:
-        label = str(getattr(r, key))
+        raw = getattr(r, key)
+        label = "Unspecified" if raw is None else str(raw)
         out[label] = out.get(label, 0.0) + float(getattr(r, value))
     return out
 
@@ -96,6 +97,9 @@ def build_actuals_provider(port: Any, queue_getter: Callable[[], Any]) -> Any:
                 by_channel = _sum_by(vol.volume, "channel", "volume")
                 out[1] = out[2] = float(sum(by_channel.values()))
                 out["breakdown:2"] = by_channel
+                # The deck lists an HQ channel; nothing here models it. Say so
+                # rather than leaving it silently out of the breakdown.
+                out["breakdown_unmeasured:2"] = ["HQ"]
         except Exception as exc:
             _log.warning("scorecard_volume_failed", error=str(exc))
         try:

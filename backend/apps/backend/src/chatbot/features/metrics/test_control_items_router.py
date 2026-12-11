@@ -77,7 +77,7 @@ def test_an_unmeasured_row_reports_no_data_and_not_zero():
     assert whatsapp["actual"] is None
     assert whatsapp["actual"] != 0
     assert whatsapp["status"] != "missed"
-    assert "Task 32" in whatsapp["blocking_reason"]
+    assert "capturing the first human reply is not built yet" in whatsapp["blocking_reason"]
 
 
 def test_each_no_data_row_carries_a_human_readable_blocking_reason():

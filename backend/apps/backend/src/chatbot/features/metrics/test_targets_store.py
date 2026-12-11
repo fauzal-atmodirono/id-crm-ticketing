@@ -213,6 +213,57 @@ async def test_an_empty_control_item_env_seeds_nothing_and_no_default_exists():
         assert await store.resolve("call_response") is None
 
 
+class _ReadFailsFor(_FakeFirestoreClient):
+    """A Firestore whose reads of one key raise (an outage mid-seed)."""
+
+    def __init__(self, bad_key: str) -> None:
+        super().__init__()
+        self._bad = bad_key
+
+    def collection(self, name: str):
+        col = super().collection(name)
+        real_document = col.document
+        bad = self._bad
+
+        def document(key: str):
+            doc = real_document(key)
+            if key == bad:
+                def boom():
+                    raise RuntimeError("firestore read failed")
+
+                doc.get = boom  # type: ignore[method-assign]
+            return doc
+
+        col.document = document  # type: ignore[method-assign]
+        return col
+
+
+@pytest.mark.asyncio
+async def test_a_read_failure_during_the_seed_leaves_that_key_unwritten():
+    """Unknown is not absent: a stored target might exist, so never write over it."""
+    client = _ReadFailsFor("call_response")
+    with patch("chatbot.features.metrics.targets_store.firestore.Client", autospec=True) as C:
+        C.return_value = client
+        store = _store(control_item_targets_json=_C1_SEED)
+        assert await store.seed_control_item_targets() == 1  # only rsa_aht_pct was written
+        assert "call_response" not in client._collections.get("report_targets", {})
+        assert "rsa_aht_pct" in client._collections["report_targets"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_is_not_counted_as_created():
+    with patch("chatbot.features.metrics.targets_store.firestore.Client", autospec=True) as C:
+        client = _FakeFirestoreClient()
+        C.return_value = client
+        store = _store(control_item_targets_json=_C1_SEED)
+
+        async def failing_set(target):  # a swallowed Firestore write failure
+            return False
+
+        store.set = failing_set  # type: ignore[method-assign]
+        assert await store.seed_control_item_targets() == 0
+
+
 @pytest.mark.asyncio
 async def test_a_malformed_control_item_seed_creates_nothing_and_does_not_raise():
     with patch("chatbot.features.metrics.targets_store.firestore.Client", autospec=True) as C:

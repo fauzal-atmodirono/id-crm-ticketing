@@ -76,6 +76,12 @@ def render_monthly_xlsx(report: MonthlyReport, *, tz_name: str = "UTC") -> bytes
                 spreadsheet_safe(r.get("blocking_reason")),
             ]
         )
+        # One sub-line per channel / bucket (rows 2 and 7), month then YTD.
+        ytd_detail = ytd.get("breakdown") or {}
+        for key, value in (r.get("breakdown") or {}).items():
+            ws.append(["", f"  {spreadsheet_safe(key)}", "", "", value, "", "", "", ytd_detail.get(key)])
+        for key in r.get("breakdown_unmeasured") or []:
+            ws.append(["", f"  {spreadsheet_safe(key)}", "", "not measured"])
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()

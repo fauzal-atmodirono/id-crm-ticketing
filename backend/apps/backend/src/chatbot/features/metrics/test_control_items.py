@@ -1,9 +1,10 @@
 """P5 task 3 — the control-item declaration.
 
-`test_abandon_rate_reports_no_data_and_not_zero_percent` is the one to write
+`test_an_unmeasured_row_reports_no_data_and_not_zero` is the one to write
 first and never delete. It is the specific false claim this package exists to
-prevent: a 0% abandon rate is excellent performance, and we cannot measure
-abandonment at all.
+prevent: a row we cannot measure (WhatsApp response) must read no_data, never
+a 0 that looks like excellent performance. (The abandon row is measured now,
+from the call queue; its no-calls case is tested in test_monthly_report.py.)
 """
 
 from __future__ import annotations
@@ -49,8 +50,9 @@ def test_an_unmeasured_row_reports_no_data_and_not_zero():
     assert whatsapp.source_view is None
     assert evaluate(None, None).status in ("no_data", "no_target")
     assert evaluate(None, object()).status == "no_target"
-    assert "is not separated from the bot's reply yet" in whatsapp.blocking_reason
-    assert "so it is not measured" in whatsapp.blocking_reason
+    assert "not separated from the bot's reply yet" in whatsapp.blocking_reason
+    assert "capturing the first human reply is not built yet" in whatsapp.blocking_reason
+    assert "so this is not measured" in whatsapp.blocking_reason
 
 
 def test_the_abandon_row_is_measured_from_daily_stats_in_working_hours():

@@ -27,6 +27,10 @@ from fastapi import Depends, HTTPException, Query
 from chatbot.features.metrics.bigquery_schema import (
     AI_DRAFT_ACCURACY_VIEW,
     AI_HANDOFF_REASONS_VIEW,
+    COMPLAINT_PEAK_HOURS_VIEW,
+    COMPLAINT_RANKING_VIEW,
+    CSAT_BY_AGENT_VIEW,
+    RESPONSE_ATTAINMENT_VIEW,
 )
 from chatbot.features.metrics.kb_search_log import KB_SEARCH_GAPS_VIEW
 
@@ -88,7 +92,7 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # Task 31: per-agent CSAT is grouped by day, agent and channel only. No
     # dealer or department column, so those filters are a 400 here (and the
     # endpoint refuses a dealer/department-scoped caller outright).
-    "v_csat_by_agent": frozenset({"agent_id", "channel"}),
+    CSAT_BY_AGENT_VIEW: frozenset({"agent_id", "channel"}),
     # Task 33: AI handoffs by stamped reason are grouped by day and channel
     # only -- an AI handoff has no assignee yet at handoff time, so agent_id is
     # not offered. Draft accuracy carries the case assignee as well.
@@ -101,9 +105,9 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # attainment carry the case channel and dealer only. No agent_id (ranking
     # complaints or a channel's target by assignee is a different question)
     # and no department column.
-    "v_complaint_ranking": frozenset({"channel", "dealer"}),
-    "v_complaint_peak_hours": frozenset({"channel", "dealer"}),
-    "v_response_attainment": frozenset({"channel", "dealer"}),
+    COMPLAINT_RANKING_VIEW: frozenset({"channel", "dealer"}),
+    COMPLAINT_PEAK_HOURS_VIEW: frozenset({"channel", "dealer"}),
+    RESPONSE_ATTAINMENT_VIEW: frozenset({"channel", "dealer"}),
 }
 
 

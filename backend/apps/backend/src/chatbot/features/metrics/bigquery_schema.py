@@ -235,6 +235,14 @@ AI_HANDOFF_REASON_BASIS = (
 # agent service stamps. Defined here, with their DDL; every reader imports them.
 AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
 AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
+# Tasks 31 and 32: the flag-gated CSAT-by-agent and complaint/attainment views.
+# Defined here, with their DDL; the router, adapter, filter map and scope map
+# import them rather than repeating the literal.
+CSAT_BY_AGENT_VIEW = "v_csat_by_agent"
+COMPLAINT_RANKING_VIEW = "v_complaint_ranking"
+COMPLAINT_PEAK_HOURS_VIEW = "v_complaint_peak_hours"
+COMPLAINT_ROOT_CAUSE_VIEW = "v_complaint_root_cause"
+RESPONSE_ATTAINMENT_VIEW = "v_response_attainment"
 AI_DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
 
 # Task 33 (RFP 4.56-4): the AI's OWN handoff reason, stamped by the agent
@@ -1227,8 +1235,8 @@ def view_ddls(
     # reading 1, 3, 7.
     if csat_by_agent_enabled:
         floor = int(csat_ranking_min_samples)
-        ddls["v_csat_by_agent"] = (
-            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_csat_by_agent` AS "
+        ddls[CSAT_BY_AGENT_VIEW] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.{CSAT_BY_AGENT_VIEW}` AS "
             f"WITH per_agent AS (SELECT {d_created} AS day, "
             f"COALESCE(agent_id, 'Unassigned') AS agent_id, channel, "
             f"COUNT(*) AS cases, "
@@ -1429,8 +1437,8 @@ def _task32_view_ddls(
     # exactly like `v_complaint_type_ranking`, whose block this replaces on
     # /metrics/callcenter, so the Departments page reads the same labels.
     if complaint_ranking_enabled:
-        ddls["v_complaint_ranking"] = (
-            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_complaint_ranking` AS "
+        ddls[COMPLAINT_RANKING_VIEW] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.{COMPLAINT_RANKING_VIEW}` AS "
             f"SELECT {kl_day} AS day, channel, dealer, "
             f"COALESCE(NULLIF(TRIM(division), ''), 'Unknown') AS division, "
             f"COALESCE(NULLIF(TRIM(category), ''), 'Unknown') AS category, "
@@ -1441,8 +1449,8 @@ def _task32_view_ddls(
         )
         # RFP 4.70: complaint volume by KL day of week (BigQuery's DAYOFWEEK,
         # 1 = Sunday) and hour, with the KL day so a period can be applied.
-        ddls["v_complaint_peak_hours"] = (
-            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_complaint_peak_hours` AS "
+        ddls[COMPLAINT_PEAK_HOURS_VIEW] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.{COMPLAINT_PEAK_HOURS_VIEW}` AS "
             f"SELECT {kl_day} AS day, "
             f"EXTRACT(DAYOFWEEK FROM created_at{kl_at}) AS day_of_week, "
             f"EXTRACT(HOUR FROM created_at{kl_at}) AS hour_of_day, "
@@ -1457,8 +1465,8 @@ def _task32_view_ddls(
     # first, and `case_detail_recorded` so a thin breakdown reads as thin. A
     # NULL array (no detail recorded) reaches the client as an empty list.
     if complaint_root_cause_enabled:
-        ddls["v_complaint_root_cause"] = (
-            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_complaint_root_cause` AS "
+        ddls[COMPLAINT_ROOT_CAUSE_VIEW] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.{COMPLAINT_ROOT_CAUSE_VIEW}` AS "
             f"WITH c AS (SELECT DATE_TRUNC({kl_day}, WEEK(MONDAY)) AS day, "
             f"COALESCE(NULLIF(TRIM(category), ''), 'not_classified') AS category, "
             f"COALESCE(NULLIF(TRIM(subcategory), ''), 'not_classified') AS subcategory, "
@@ -1513,8 +1521,8 @@ def _task32_view_ddls(
         else:
             response_sql = "TIMESTAMP_DIFF(first_response_at, created_at, SECOND) / 60.0"
             clock = "calendar"
-        ddls["v_response_attainment"] = (
-            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_response_attainment` AS "
+        ddls[RESPONSE_ATTAINMENT_VIEW] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.{RESPONSE_ATTAINMENT_VIEW}` AS "
             f"SELECT day, channel, dealer, target_minutes, clock, COUNT(*) AS cases, "
             f"COUNTIF(response_minutes IS NOT NULL) AS responded, "
             f"IF(target_minutes IS NULL, NULL, "

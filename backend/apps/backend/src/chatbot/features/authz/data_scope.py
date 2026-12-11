@@ -77,6 +77,12 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from fastapi import Depends, Header, HTTPException, Request
 
+from chatbot.features.metrics.bigquery_schema import (
+    COMPLAINT_PEAK_HOURS_VIEW,
+    COMPLAINT_RANKING_VIEW,
+    RESPONSE_ATTAINMENT_VIEW,
+)
+
 if TYPE_CHECKING:
     from chatbot.features.authz.identity import TokenValidator
     from chatbot.features.authz.repository import AuthzRepository
@@ -356,9 +362,9 @@ SCOPABLE_VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # /metrics/response-attainment's one block are read through the
     # scope-aware helpers; each view carries `dealer` and no department, so a
     # department-scoped caller gets a 403.
-    "v_complaint_ranking": frozenset({"dealer"}),
-    "v_complaint_peak_hours": frozenset({"dealer"}),
-    "v_response_attainment": frozenset({"dealer"}),
+    COMPLAINT_RANKING_VIEW: frozenset({"dealer"}),
+    COMPLAINT_PEAK_HOURS_VIEW: frozenset({"dealer"}),
+    RESPONSE_ATTAINMENT_VIEW: frozenset({"dealer"}),
 }
 
 

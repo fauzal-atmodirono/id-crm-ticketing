@@ -78,6 +78,9 @@ from chatbot.features.metrics.ai_cost import (
 from chatbot.features.metrics.bigquery_schema import (
     AI_DRAFT_ACCURACY_VIEW,
     AI_HANDOFF_REASONS_VIEW,
+    COMPLAINT_RANKING_VIEW,
+    CSAT_BY_AGENT_VIEW,
+    RESPONSE_ATTAINMENT_VIEW,
 )
 from chatbot.features.metrics.filter_query import MetricFiltersQuery
 from chatbot.features.metrics.freshness import batch_freshness, stamp_freshness
@@ -97,13 +100,6 @@ if TYPE_CHECKING:
     from chatbot.features.metrics.query_port import MetricsQueryPort
     from chatbot.platform.config import Settings
 
-# Task 31: the view /metrics/csat-by-agent reads (its filters are validated
-# against it even when the port is a canned one).
-CSAT_BY_AGENT_VIEW = "v_csat_by_agent"
-# Task 32: the views /metrics/complaint-ranking and /metrics/response-attainment
-# read (both complaint views carry the same filter columns).
-COMPLAINT_RANKING_VIEW = "v_complaint_ranking"
-RESPONSE_ATTAINMENT_VIEW = "v_response_attainment"
 
 
 async def _ai_cost_payload(

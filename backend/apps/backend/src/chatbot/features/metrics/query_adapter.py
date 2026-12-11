@@ -87,9 +87,14 @@ from chatbot.features.metrics.bigquery_schema import (
     AI_DRAFT_OUTCOMES,
     AI_HANDOFF_REASON_STAMPED_BASIS,
     AI_HANDOFF_REASONS_VIEW,
+    COMPLAINT_PEAK_HOURS_VIEW,
+    COMPLAINT_RANKING_VIEW,
+    COMPLAINT_ROOT_CAUSE_VIEW,
+    CSAT_BY_AGENT_VIEW,
     DATED_AGGREGATE_VIEWS,
     KL_TIMEZONE,
     RESPONSE_ATTAINMENT_BASIS,
+    RESPONSE_ATTAINMENT_VIEW,
     EXTRA_DIMENSION_VIEWS,
     EXTRA_FILTER_DIMENSIONS,
     view_ddls_for_settings,
@@ -239,11 +244,6 @@ def _all_time_scope(ok: bool) -> BlockScope:
     return _UNFILTERED_SCOPE if ok else _UNAVAILABLE_ALL_TIME_SCOPE
 
 
-# Task 32 views (flag-gated in bigquery_schema.view_ddls).
-COMPLAINT_RANKING_VIEW = "v_complaint_ranking"
-COMPLAINT_PEAK_HOURS_VIEW = "v_complaint_peak_hours"
-COMPLAINT_ROOT_CAUSE_VIEW = "v_complaint_root_cause"
-RESPONSE_ATTAINMENT_VIEW = "v_response_attainment"
 # BigQuery's DAYOFWEEK: 1 = Sunday ... 7 = Saturday.
 _DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 
@@ -1175,7 +1175,7 @@ class BigQueryMetricsQuery:
     def _fetch_csat_by_agent_sync(
         self, period: PeriodRange | None = None, filters: Any | None = None
     ) -> CsatByAgentMetrics:
-        view = "v_csat_by_agent"
+        view = CSAT_BY_AGENT_VIEW
         # The view is one row per (day, agent, channel). Its additive counts
         # sum across days; its daily average does not, so it is re-weighted by
         # that day's respondents into a score sum. Its own per-day rank is

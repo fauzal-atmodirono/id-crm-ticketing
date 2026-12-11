@@ -329,6 +329,10 @@ Sections, in C1 order: channel summary + channel × type matrix; incoming calls 
 **Files:** fork patch 0145 on `ProtonWeeklyReport.vue`, `protonCases.js` row fields, `ProtonCasesTable` full layout.
 - [ ] Failing specs: `inquiries by channel shows 4 weeks with week-over-week %`; `inquiries by division shows per-division change`; `WIP list has channel, customer, model, delay reason, action taken, next action`; `outstanding by aging × division chart`. Implement; PASS.
 
+### Task 26b: Agents can fill the WIP fields (C1-11, C2-11) — added from the T26 review
+**Files:** backend boot step (same pattern as master/child's `master_case_id` definition): ensure Chatwoot conversation custom-attribute definitions `delay_reason` (list, values from `case_fields.py`), `wip_action_taken` (text), `wip_next_action` (text) exist, behind `WIP_FIELDS_DEFINITIONS_ENABLED=false`; tests beside it.
+- [ ] Failing tests: `missing definitions are created once`; `existing definitions are left alone`; `flag off creates nothing`. Implement; PASS; agents then fill the fields in Chatwoot's own conversation sidebar and the Weekly/Monthly WIP columns stop showing "—".
+
 ### Task 27: Concern × vehicle-model pivot (C1-6/7, C2-3/8)
 **Files:** `bigquery_schema.py` new view `v_concern_model_pivot` (day, case_type, division, category, subcategory, vehicle_model, count), endpoint `/metrics/concern-pivot?from&to&case_type`, query adapter keeps `case_detail`; fork table on Monthly and Weekly.
 - [ ] Failing tests: `pivot groups by division, category and model`; `case_type filter returns complaints only`. Implement; PASS.

@@ -78,6 +78,8 @@ CONVERSATIONS_SCHEMA: list[bigquery.SchemaField] = [
     bigquery.SchemaField("escalation_notified_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("escalation_replied_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("escalation_notified_targets", "STRING", mode="NULLABLE"),
+    # Fix 1: which notified target answered (JSON), stamped by the agent.
+    bigquery.SchemaField("escalation_replied_targets", "STRING", mode="NULLABLE"),
     # One record per notified target; `replied_on_time` is decided in Python at
     # mapping time against the inbox's working hours (BigQuery SQL cannot walk
     # a per-inbox working-hours calendar).
@@ -89,6 +91,7 @@ CONVERSATIONS_SCHEMA: list[bigquery.SchemaField] = [
             bigquery.SchemaField("target_type", "STRING"),
             bigquery.SchemaField("target", "STRING"),
             bigquery.SchemaField("notified_at", "TIMESTAMP"),
+            bigquery.SchemaField("replied_at", "TIMESTAMP"),
             bigquery.SchemaField("reply_working_minutes", "INT64"),
             bigquery.SchemaField("replied_on_time", "BOOLEAN"),
         ],
@@ -719,7 +722,10 @@ def view_ddls(
         # department, day grain (by the day the target was notified) so any
         # week/month window sums from it. One row per escalation_targets entry.
         # `replied_on_time` was decided at mapping time (2 working hours, the
-        # inbox calendar). Resolution time is calendar hours notified -> resolved,
+        # inbox calendar). `replied_on_time` is NULL when the outcome is not
+        # known (window still open, reply tracking off, label-only target), so
+        # `reply_measured` -- the targets with a decided outcome -- is the
+        # denominator of the on-time rate, not `notified`. Resolution time is calendar hours notified -> resolved,
         # as v_dealer_escalation does. `dealer` is the target's own slug for a
         # dealer row (so a dealer scope can never see another dealer's row), and
         # the case's dealer label for a department row.
@@ -727,6 +733,7 @@ def view_ddls(
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_escalation_response` AS "
             f"SELECT day, case_type, channel, dealer, target_type, target, "
             f"COUNT(*) AS notified, "
+            f"COUNTIF(on_time IS NOT NULL) AS reply_measured, "
             f"COUNTIF(on_time) AS replied_on_time, "
             f"COUNTIF(resolved_at IS NOT NULL) AS resolved, "
             f"COALESCE(SUM(IF(resolved_at >= notified_at, "

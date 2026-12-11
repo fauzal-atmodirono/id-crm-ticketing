@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chatbot.features.chat.escalation_targets import target_key
+
 if TYPE_CHECKING:
     from chatbot.features.chat.escalation_content import _CWRequest
     from chatbot.features.chat.pic_store import DealerStore, PicStore
@@ -22,18 +24,32 @@ _log = structlog.get_logger(__name__)
 
 async def scan_contacts(
     pic_store: PicStore | None, dealer_store: DealerStore | None
-) -> tuple[list[dict[str, str]], bool]:
-    """(contacts, degraded): ``{"email","name","kind"}`` rows, first entry per address wins."""
-    degraded = False
-    seen: set[str] = set()
-    out: list[dict[str, str]] = []
+) -> tuple[list[dict[str, Any]], bool]:
+    """(contacts, degraded): ``{"email","name","kind","target","targets"}`` rows,
+    first entry per address wins for name and kind.
 
-    def _add(email: str | None, name: str, kind: str) -> None:
+    ``targets`` lists every escalation target (``dept:<department>`` /
+    ``dealer:<slug>``, the key format of ``escalation_notified_targets``) the
+    address is a contact of; ``target`` is that key when it is exactly one and
+    None otherwise (Task 28: the agent credits a reply to a target only when
+    the sender belongs to exactly one of the case's notified targets).
+    """
+    degraded = False
+    seen: dict[str, dict[str, Any]] = {}
+    out: list[dict[str, Any]] = []
+
+    def _add(email: str | None, name: str, kind: str, target: str) -> None:
         key = (email or "").strip().lower()
-        if not key or key in seen:
+        if not key:
             return
-        seen.add(key)
-        out.append({"email": key, "name": name, "kind": kind})
+        row = seen.get(key)
+        if row is None:
+            row = {"email": key, "name": name, "kind": kind, "target": None, "targets": []}
+            seen[key] = row
+            out.append(row)
+        if target not in row["targets"]:
+            row["targets"].append(target)
+            row["target"] = target if len(row["targets"]) == 1 else None
 
     if pic_store is not None:
         try:
@@ -43,9 +59,10 @@ async def scan_contacts(
             degraded = True
             pics = []
         for rec in pics:
-            _add(rec.pic_email, rec.pic_name, "pic")
+            dept = target_key("dept", rec.department.strip().lower())
+            _add(rec.pic_email, rec.pic_name, "pic", dept)
             for cc in rec.cc_emails:
-                _add(cc, f"{rec.pic_name} (CC)", "pic")
+                _add(cc, f"{rec.pic_name} (CC)", "pic", dept)
 
     if dealer_store is not None:
         try:
@@ -55,18 +72,19 @@ async def scan_contacts(
             degraded = True
             dealers = []
         for rec in dealers:
+            dealer = target_key("dealer", rec.dealer.strip().lower())
             for member in rec.emails:
-                _add(member, rec.dealer, "dealer")
+                _add(member, rec.dealer, "dealer", dealer)
             # The ladder's named roles. Steps 3 and 4 mail a Dealer Principal
             # and a Dealer Owner who may appear NOWHERE in the flat group
             # above -- that is the whole point of the roles. Leaving them off
             # means their replies are refused as unknown senders, so the
             # ladder never learns the dealer engaged and climbs anyway.
             for role, address in (rec.contacts or {}).items():
-                _add(address, f"{rec.dealer} ({role.replace('_', ' ')})", "dealer")
+                _add(address, f"{rec.dealer} ({role.replace('_', ' ')})", "dealer", dealer)
             # A CC'd manager who hits reply-all is answering the escalation too.
             for cc in rec.cc_emails:
-                _add(cc, f"{rec.dealer} (CC)", "dealer")
+                _add(cc, f"{rec.dealer} (CC)", "dealer", dealer)
 
     return out, degraded
 
@@ -82,14 +100,22 @@ async def read_agents(chatwoot_request: _CWRequest) -> list[dict[str, Any]]:
     return [a for a in rows if isinstance(a, dict)] if isinstance(rows, list) else []
 
 
-def staff_contacts(agents: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """CRM staff with an email, as contact rows of kind ``staff``."""
-    out: list[dict[str, str]] = []
+def staff_contacts(agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """CRM staff with an email, as contact rows of kind ``staff`` (no target)."""
+    out: list[dict[str, Any]] = []
     for agent in agents:
         email = str(agent.get("email") or "").strip().lower()
         if not email:
             continue
-        out.append({"email": email, "name": str(agent.get("name") or email), "kind": "staff"})
+        out.append(
+            {
+                "email": email,
+                "name": str(agent.get("name") or email),
+                "kind": "staff",
+                "target": None,
+                "targets": [],
+            }
+        )
     return out
 
 

@@ -453,7 +453,15 @@ def run_sync(
         native = csat_ratings.get(conv["id"]) if isinstance(conv.get("id"), int) else None
         if row.csat_score is None and native is not None:
             row = replace(row, csat_score=native)
-        rows.append(apply_working_hours(row, inbox))
+        rows.append(
+            apply_working_hours(
+                row,
+                inbox,
+                reply_tracking=bool(
+                    getattr(settings, "escalation_reply_linking_enabled", False)
+                ),
+            )
+        )
 
     (load or load_conversations)(settings, rows)
     _log.info("metrics_sync_done", conversations=len(conversations), rows=len(rows))

@@ -100,6 +100,11 @@ class Settings(BaseSettings):
     # breach alerts on a production tenant, so the dark path is load-bearing.
     # Per-inbox override: SlaPolicyRepository.resolve().working_hours_enabled.
     sla_working_hours_enabled: bool = False
+    # The SAME env var the agent reads (both services load the tenant env file,
+    # deploy/docker-compose.tenant.yml). The metrics sync reads it to know
+    # whether a missing per-target reply stamp means "did not answer" (agent
+    # stamps replies) or "nobody is recording replies" (Task 28 fix 1).
+    escalation_reply_linking_enabled: bool = False
     # Let an explicit ACKNOWLEDGED audit transition (recorded by the escalation
     # reply linker via POST /escalation/acknowledge) satisfy the first-response
     # SLA, so "acknowledge the customer" and "update the customer" are two

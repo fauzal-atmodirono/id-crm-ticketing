@@ -201,7 +201,7 @@ class ContactsCache:
 
     def __init__(self, ttl: float = CONTACTS_CACHE_TTL_SECONDS) -> None:
         self._ttl = ttl
-        self._entry: tuple[float, dict[str, list[dict[str, str]]]] | None = None
+        self._entry: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
         self._generation = 0
         self.lock = asyncio.Lock()
 
@@ -209,12 +209,12 @@ class ContactsCache:
     def generation(self) -> int:
         return self._generation
 
-    def get(self) -> dict[str, list[dict[str, str]]] | None:
+    def get(self) -> dict[str, list[dict[str, Any]]] | None:
         if self._entry is None or time.monotonic() - self._entry[0] >= self._ttl:
             return None
         return self._entry[1]
 
-    def put(self, value: dict[str, list[dict[str, str]]], generation: int) -> None:
+    def put(self, value: dict[str, list[dict[str, Any]]], generation: int) -> None:
         if generation == self._generation:
             self._entry = (time.monotonic(), value)
 
@@ -559,7 +559,7 @@ def build_escalation_router(
             return {"status": "ok", "recorded": True} if recorded else {"status": "ok"}
 
     @router.get("/escalation/contacts", dependencies=[Depends(auth)])
-    async def contacts() -> dict[str, list[dict[str, str]]]:
+    async def contacts() -> dict[str, list[dict[str, Any]]]:
         """Every address the escalation mail can reach, for the agent
         service's reply-sender allowlist -- see this module's docstring for
         why the allowlist exists at all.
@@ -587,7 +587,7 @@ def build_escalation_router(
                 cache.put(result, generation)
             return result
 
-    async def _scan_contacts() -> tuple[dict[str, list[dict[str, str]]], bool]:
+    async def _scan_contacts() -> tuple[dict[str, list[dict[str, Any]]], bool]:
         contacts, degraded = await scan_contacts(pic_store, dealer_store)
         if settings.team_reply_enabled:
             # A staff recipient who replies all is linked like a dealer.

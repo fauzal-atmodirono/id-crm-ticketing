@@ -881,6 +881,7 @@ class BigQueryMetricsQuery:
         group = ("case_type", "target_type", "target")
         measures = (
             "notified",
+            "reply_measured",
             "replied_on_time",
             "resolved",
             "resolution_hours_sum",
@@ -921,12 +922,13 @@ class BigQueryMetricsQuery:
         for r in rows:
             if wanted is not None and not (r.case_type or "").lower().startswith(wanted):
                 continue
-            acc = sums.setdefault((r.target_type, r.target), [0, 0, 0, 0.0, 0])
+            acc = sums.setdefault((r.target_type, r.target), [0, 0, 0, 0, 0.0, 0])
             acc[0] += int(r.notified)
-            acc[1] += int(r.replied_on_time)
-            acc[2] += int(r.resolved)
-            acc[3] += float(r.resolution_hours_sum or 0.0)
-            acc[4] += int(r.resolution_timed)
+            acc[1] += int(r.reply_measured)
+            acc[2] += int(r.replied_on_time)
+            acc[3] += int(r.resolved)
+            acc[4] += float(r.resolution_hours_sum or 0.0)
+            acc[5] += int(r.resolution_timed)
 
         def _rate(num: float, den: float) -> float | None:
             # Never 0 for "no denominator": 0 would read as "answered nobody".
@@ -938,22 +940,33 @@ class BigQueryMetricsQuery:
                 target,
                 int(n),
                 int(on_time),
-                _rate(on_time, n),
+                # The on-time rate is over the targets whose outcome is known.
+                _rate(on_time, measured),
                 int(resolved),
                 _rate(resolved, n),
                 _rate(hours, timed),
+                int(measured),
             )
-            for (ttype, target), (n, on_time, resolved, hours, timed) in sums.items()
+            for (ttype, target), (n, measured, on_time, resolved, hours, timed) in sums.items()
         ]
         # Rate descending, then volume descending; a null rate goes last.
         built.sort(key=lambda b: (b[0], b[4] is None, -(b[4] or 0.0), -b[2], b[1]))
         ranks: dict[str, int] = {}
         out: list[EscalationResponseRow] = []
-        for ttype, target, n, on_time, rate, resolved, res_rate, avg_hours in built:
+        for ttype, target, n, on_time, rate, resolved, res_rate, avg_hours, measured in built:
             ranks[ttype] = ranks.get(ttype, 0) + 1
             out.append(
                 EscalationResponseRow(
-                    ttype, target, n, on_time, rate, resolved, res_rate, avg_hours, ranks[ttype]
+                    ttype,
+                    target,
+                    n,
+                    on_time,
+                    rate,
+                    resolved,
+                    res_rate,
+                    avg_hours,
+                    ranks[ttype],
+                    measured,
                 )
             )
         metrics = EscalationResponseMetrics(rows=out)
@@ -968,6 +981,15 @@ class BigQueryMetricsQuery:
     ) -> EscalationResponseMetrics:
         """Dealers and departments ranked by how often they answered an
         escalation within 2 working hours (RFP 4.59, C1-9/10).
+
+        `on_time_rate` is `replied_on_time / reply_measured`: only targets whose
+        outcome is known count (a window still open, a tenant with reply
+        tracking off and a label-only target are unmeasured, not misses). The
+        reply is attributed per target (`escalation_replied_targets`, stamped by
+        the agent when the verified sender belongs to exactly one notified
+        target). Re-arming an escalation (the `escalate` label removed) clears
+        its notified stamp and targets record, and every sync is a full reload,
+        so a re-armed case drops out of past periods on the next sync.
 
         Ranking: `on_time_rate` descending, then `notified` descending, null
         rates last; `rank` is 1-based within each `target_type` and ties are

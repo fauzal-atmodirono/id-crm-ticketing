@@ -197,7 +197,15 @@ def test_contacts_include_staff_only_with_team_reply() -> None:
     assert all(c["kind"] != "staff" for c in off)
     on = _contacts(team_reply_enabled=True)
     staff = [c for c in on if c["kind"] == "staff"]
-    assert staff == [{"email": "yuda@proton.example", "name": "Yuda", "kind": "staff"}]
+    assert staff == [
+        {
+            "email": "yuda@proton.example",
+            "name": "Yuda",
+            "kind": "staff",
+            "target": None,
+            "targets": [],
+        }
+    ]
     # An address that is already a PIC keeps its first kind.
     assert [c["kind"] for c in on if c["email"] == "pic@test"] == ["pic"]
     assert [c for c in on if c["kind"] != "staff"] == off
@@ -212,3 +220,30 @@ def test_team_reply_forward_setting_default_off_and_documented() -> None:
     assert "TEAM_REPLY_FORWARD_ENABLED=false" in (
         root / "deploy" / "tenants" / "example.env"
     ).read_text()
+
+
+def test_each_contact_carries_the_target_it_belongs_to() -> None:
+    res = _client(pic_store=_PicStore(), dealer_store=_DealerStore()).get(
+        "/escalation/contacts", headers={"x-api-key": "secret"}
+    )
+    by_email = {c["email"]: c for c in res.json()["contacts"]}
+    assert by_email["pic@test"]["target"] == "dept:sales"
+    assert by_email["cc@test"]["targets"] == ["dept:sales"]
+    assert by_email["a@test"]["target"] == "dealer:komang"
+
+
+def test_an_address_on_two_targets_lists_both_and_has_no_single_target() -> None:
+    class _TwoDealers:
+        async def list_all(self) -> list[DealerRecord]:
+            return [
+                DealerRecord(dealer="komang", emails=["shared@test"]),
+                DealerRecord(dealer="penang", emails=["shared@test"]),
+            ]
+
+    res = _client(pic_store=_PicStore(), dealer_store=_TwoDealers()).get(
+        "/escalation/contacts", headers={"x-api-key": "secret"}
+    )
+    rows = [c for c in res.json()["contacts"] if c["email"] == "shared@test"]
+    assert len(rows) == 1  # one row per address, as before
+    assert rows[0]["target"] is None
+    assert rows[0]["targets"] == ["dealer:komang", "dealer:penang"]

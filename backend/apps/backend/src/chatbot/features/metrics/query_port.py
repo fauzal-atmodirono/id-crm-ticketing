@@ -677,6 +677,7 @@ class EscalationResponseBucket:
     target_type: str
     target: str
     notified: int
+    reply_measured: int
     replied_on_time: int
     resolved: int
     resolution_hours_sum: float
@@ -699,6 +700,11 @@ class EscalationResponseRow:
     resolution_rate: float | None
     avg_resolution_hours: float | None
     rank: int
+    # Targets whose reply outcome is KNOWN (not a window still open, not a case
+    # with reply tracking off). `on_time_rate` is replied_on_time / this, so a
+    # row can read "notified 10, measured 4". Added last: every other key of
+    # the response is unchanged.
+    reply_measured: int = 0
 
 
 @dataclass(frozen=True)

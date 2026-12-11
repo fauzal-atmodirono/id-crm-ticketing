@@ -17,6 +17,7 @@ import structlog
 
 from chatbot.features.chat.case_fields import InvalidCaseField
 from chatbot.features.chat.case_fields import validate as validate_case_field
+from chatbot.features.chat.escalation_targets import notified_targets, parse_targets
 from chatbot.features.metrics.business_hours import working_minutes_between
 
 _log = structlog.get_logger(__name__)
@@ -132,6 +133,11 @@ class ConversationRow:
     # target (slug), notified_at (ISO), and -- filled by apply_working_hours --
     # reply_working_minutes and replied_on_time. Loaded as a REPEATED RECORD.
     escalation_targets: list[dict[str, Any]] = field(default_factory=list)
+    # Task 28 fix 1: which notified target answered, as JSON text
+    # ({"dealer:kl": "<iso>"}), written by agent/app/services/escalation_replies.py
+    # on every real reply from a sender who belongs to exactly one notified
+    # target. Absent on a case nobody has answered since that agent shipped.
+    escalation_replied_targets: str | None = None
 
 
 def channel_from_external_id(external_id: str | None) -> str:
@@ -494,43 +500,61 @@ def _iso_attr(value: object) -> str | None:
 
 
 _TARGET_KINDS = {"dept": "department", "dealer": "dealer"}
+_KEY_KIND = {"department": "dept", "dealer": "dealer"}
+
+
+def _loads(raw: object) -> object:
+    if not isinstance(raw, str):
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def _replied_targets(raw: object) -> dict[str, str]:
+    """`escalation_replied_targets` as {key: normalised ISO}; malformed -> {}."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, stamp in raw.items():
+        kind, _, slug = str(key).strip().lower().partition(":")
+        iso = _iso_attr(stamp)
+        if kind in _TARGET_KINDS and slug.strip() and iso:
+            out[f"{kind}:{slug.strip()}"] = iso
+    return out
 
 
 def _escalation_targets(
-    raw_targets: object, notified_at: str | None, labels: list[str]
+    attrs: dict[str, Any], notified_at: str | None, labels: list[str]
 ) -> list[dict[str, Any]]:
     """The targets notified for a case, each with its own notified-at.
 
-    Source order: the `escalation_notified_targets` record; else, for a case
-    escalated before the record existed, its `dealer_`/`dept_` labels stamped
-    with the case-level `escalation_notified_at` (the same legacy rule
-    escalation_targets.notified_targets applies). A case with neither has no
-    targets -- nothing is invented.
+    Reuses `escalation_targets.notified_targets` (the one definition of "who
+    counts as notified": the per-target record, else the `dept_`/`dealer_`
+    labels of a case that carries the stamp or the `escalate` label), so the
+    keys are normalised and an empty `{}` record reads exactly as it does in the
+    escalation flow. A target without any notified time is dropped: nothing is
+    invented. Whether a target came from the record or only from a label is not
+    kept here -- `apply_working_hours` re-derives it from the raw record, and a
+    label-only target is never measured.
     """
-    found: dict[tuple[str, str], str | None] = {}
-    if isinstance(raw_targets, dict):
-        for key, stamp in raw_targets.items():
-            kind, _, slug = str(key).partition(":")
-            slug = slug.strip().lower()
-            if kind in _TARGET_KINDS and slug:
-                found[(_TARGET_KINDS[kind], slug)] = _iso_attr(stamp) or notified_at
-    elif notified_at:
-        for label in labels:
-            for prefix, kind in (("dealer_", "dealer"), ("dept_", "department")):
-                slug = label[len(prefix) :].strip().lower() if label.startswith(prefix) else ""
-                if slug:
-                    found[(kind, slug)] = notified_at
-    return [
-        {
-            "target_type": kind,
-            "target": slug,
-            "notified_at": stamp,
-            "reply_working_minutes": None,
-            "replied_on_time": None,
-        }
-        for (kind, slug), stamp in sorted(found.items())
-        if stamp
-    ]
+    out: list[dict[str, Any]] = []
+    for key, stamp in sorted(notified_targets(attrs, labels).items()):
+        kind, _, slug = key.partition(":")
+        notified = _iso_attr(stamp) or notified_at
+        if kind in _TARGET_KINDS and slug and notified:
+            out.append(
+                {
+                    "target_type": _TARGET_KINDS[kind],
+                    "target": slug,
+                    "notified_at": notified,
+                    "replied_at": None,
+                    "reply_working_minutes": None,
+                    "replied_on_time": None,
+                }
+            )
+    return out
 
 
 def _escalated_to(dealer: str | None, targets: list[dict[str, Any]]) -> str:
@@ -606,7 +630,9 @@ def map_chatwoot_conversation_to_row(
     esc_notified = _iso_attr(custom_attrs.get("escalation_notified_at"))
     esc_replied = _iso_attr(custom_attrs.get("escalation_replied_at"))
     raw_targets = custom_attrs.get("escalation_notified_targets")
-    esc_targets = _escalation_targets(raw_targets, esc_notified, labels)
+    raw_replied = custom_attrs.get("escalation_replied_targets")
+    esc_targets = _escalation_targets(custom_attrs, esc_notified, labels)
+    replied_targets = _replied_targets(raw_replied)
 
     # Timings we can derive from the Chatwoot conversation itself:
     #  - resolved_at  ← last_activity_at when the conversation is resolved
@@ -668,10 +694,102 @@ def map_chatwoot_conversation_to_row(
             json.dumps(raw_targets, sort_keys=True) if isinstance(raw_targets, dict) else None
         ),
         escalation_targets=esc_targets,
+        escalation_replied_targets=json.dumps(replied_targets, sort_keys=True)
+        if replied_targets
+        else None,
     )
 
 
-def apply_working_hours(row: ConversationRow, inbox: dict[str, object] | None) -> ConversationRow:
+def _measure_escalation_targets(
+    row: ConversationRow,
+    minutes: Any,
+    reply_tracking: bool,
+    now: datetime | None,
+) -> list[dict[str, Any]]:
+    """Decide `replied_on_time` per notified target (Task 28, RFP 4.59).
+
+    True/False only when the outcome is KNOWN; otherwise None, and None is not
+    counted in the ranking's denominator (`reply_measured`):
+
+    * the target has its own reply stamp (`escalation_replied_targets`): on time
+      iff the working minutes from ITS notified time to ITS reply are <= 120. A
+      stamp from before the target was notified is ignored (None);
+    * no stamp and the 120 working minutes since it was notified have passed
+      (measured to sync time): a miss, False -- but only when the case has a
+      per-target record and reply tracking is on (the agent that stamps replies
+      is enabled by ESCALATION_REPLY_LINKING_ENABLED, so without it a missing
+      stamp says nothing);
+    * no stamp and the window is still open: None, not a miss;
+    * a case with no per-target record, whose targets are only its labels:
+      None (a label is not proof anyone was emailed);
+    * a case answered before per-target stamps existed (a case-level
+      `escalation_replied_at`, no `escalation_replied_targets`): the stamp is
+      credited only when exactly ONE target had been notified by then; with
+      several, nobody can be credited and all are None.
+    """
+    if not row.escalation_targets:
+        return []
+    record = parse_targets(_loads(row.escalation_notified_targets))
+    if not reply_tracking or not record:
+        return list(row.escalation_targets)
+
+    sync_time = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
+    per_target = _replied_targets(_loads(row.escalation_replied_targets))
+    case_stamp = row.escalation_replied_at
+    case_stamp_dt = datetime.fromisoformat(case_stamp) if case_stamp else None
+
+    def _key(t: dict[str, Any]) -> str:
+        return f"{_KEY_KIND[t['target_type']]}:{t['target']}"
+
+    legacy_pick: str | None = None
+    if not per_target and case_stamp_dt is not None:
+        before = [
+            _key(t)
+            for t in row.escalation_targets
+            if datetime.fromisoformat(t["notified_at"]) <= case_stamp_dt
+        ]
+        legacy_pick = before[0] if len(before) == 1 else None
+
+    out: list[dict[str, Any]] = []
+    for t in row.escalation_targets:
+        key = _key(t)
+        notified_dt = datetime.fromisoformat(t["notified_at"])
+        replied_at: str | None = None
+        if key in per_target:
+            replied_at = per_target[key]
+        elif legacy_pick == key:
+            replied_at = case_stamp
+        if replied_at is not None:
+            if datetime.fromisoformat(replied_at) < notified_dt:
+                out.append(dict(t))  # a stamp from before it was notified: unmeasurable
+                continue
+            mins = minutes(t["notified_at"], replied_at)
+            out.append(
+                {
+                    **t,
+                    "replied_at": replied_at,
+                    "reply_working_minutes": mins,
+                    "replied_on_time": mins is not None
+                    and mins <= ESCALATION_ON_TIME_WORKING_MINUTES,
+                }
+            )
+            continue
+        if not per_target and case_stamp_dt is not None:
+            out.append(dict(t))  # legacy case with several candidates: unmeasurable
+            continue
+        waited = minutes(t["notified_at"], sync_time)
+        closed = waited is not None and waited >= ESCALATION_ON_TIME_WORKING_MINUTES
+        out.append({**t, "replied_on_time": False if closed else None})
+    return out
+
+
+def apply_working_hours(
+    row: ConversationRow,
+    inbox: dict[str, object] | None,
+    *,
+    reply_tracking: bool = False,
+    now: datetime | None = None,
+) -> ConversationRow:
     """Return a copy of row with first_response_working_minutes/
     resolution_working_minutes computed. inbox=None (hours fetch failed or
     inbox has no hours configured) -> plain calendar-time minutes, per this
@@ -687,24 +805,7 @@ def apply_working_hours(row: ConversationRow, inbox: dict[str, object] | None) -
             return max(0, int((end - start).total_seconds() // 60))
         return working_minutes_between(start, end, inbox)
 
-    # Task 28: the reply clock runs from when THAT target was notified. The
-    # reply stamp is case-level (the first real answer from any dealer/PIC), so
-    # it counts for a target only if it came after the target was notified.
-    targets: list[dict[str, Any]] = []
-    for target in row.escalation_targets:
-        minutes: int | None = None
-        if row.escalation_replied_at and datetime.fromisoformat(
-            row.escalation_replied_at
-        ) >= datetime.fromisoformat(target["notified_at"]):
-            minutes = _minutes(target["notified_at"], row.escalation_replied_at)
-        targets.append(
-            {
-                **target,
-                "reply_working_minutes": minutes,
-                "replied_on_time": minutes is not None
-                and minutes <= ESCALATION_ON_TIME_WORKING_MINUTES,
-            }
-        )
+    targets = _measure_escalation_targets(row, _minutes, reply_tracking, now)
 
     return replace(
         row,

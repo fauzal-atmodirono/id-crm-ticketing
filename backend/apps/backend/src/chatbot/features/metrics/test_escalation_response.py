@@ -67,12 +67,6 @@ def _conv(labels=None, **custom: Any) -> dict[str, Any]:
     }
 
 
-def _mapped(inbox, labels=None, **custom):
-    row = map_chatwoot_conversation_to_row(_conv(labels, **custom))
-    assert row is not None
-    return apply_working_hours(row, inbox)
-
-
 def _targets(row) -> dict[str, dict[str, Any]]:
     return {f"{t['target_type']}:{t['target']}": t for t in row.escalation_targets}
 
@@ -83,6 +77,15 @@ def _iso(*args: int) -> str:
 
 # --- the 2 working hour rule ---------------------------------------------------
 
+# Tuesday 8 Dec 12:00 UTC: the sync time the windows are measured against.
+_NOW = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+
+
+def _mapped(inbox, labels=None, *, tracking=True, now=_NOW, **custom):
+    row = map_chatwoot_conversation_to_row(_conv(labels, **custom))
+    assert row is not None
+    return apply_working_hours(row, inbox, reply_tracking=tracking, now=now)
+
 
 def test_reply_within_2_working_hours_counts_as_on_time():
     # Friday 16:30 notified: 90 working minutes left that day (close 18:00), the
@@ -92,7 +95,7 @@ def test_reply_within_2_working_hours_counts_as_on_time():
         _INBOX,
         escalation_notified_at=notified,
         escalation_notified_targets={"dealer:kl": notified},
-        escalation_replied_at=_iso(2026, 12, 7, 9, 30),  # 90 + 30 = exactly 120
+        escalation_replied_targets={"dealer:kl": _iso(2026, 12, 7, 9, 30)},  # 90 + 30 = 120
     )
     t = _targets(on_time)["dealer:kl"]
     assert t["reply_working_minutes"] == 120
@@ -102,38 +105,119 @@ def test_reply_within_2_working_hours_counts_as_on_time():
         _INBOX,
         escalation_notified_at=notified,
         escalation_notified_targets={"dealer:kl": notified},
-        escalation_replied_at=_iso(2026, 12, 7, 9, 31),
+        escalation_replied_targets={"dealer:kl": _iso(2026, 12, 7, 9, 31)},
     )
     t = _targets(late)["dealer:kl"]
     assert t["reply_working_minutes"] == 121
     assert t["replied_on_time"] is False
 
 
-def test_a_case_nobody_replied_to_is_not_on_time_and_nothing_is_invented():
+def test_a_department_reply_does_not_credit_the_dealer():
     notified = _iso(2026, 12, 7, 10, 0)
     row = _mapped(
         _INBOX,
         escalation_notified_at=notified,
-        escalation_notified_targets={"dept:aftersales": notified},
+        escalation_notified_targets={"dealer:kl": notified, "dept:fakedept": notified},
+        escalation_replied_at=_iso(2026, 12, 7, 10, 20),  # the case-level first reply
+        escalation_replied_targets={"dept:fakedept": _iso(2026, 12, 7, 10, 20)},
     )
-    t = _targets(row)["department:aftersales"]
-    assert t["replied_on_time"] is False
-    assert t["reply_working_minutes"] is None
-    assert row.escalation_replied_at is None
+    got = _targets(row)
+    assert got["department:fakedept"]["replied_on_time"] is True
+    # The dealer never answered and its window closed (Mon 10:00 -> Tue 12:00).
+    assert got["dealer:kl"]["replied_on_time"] is False
+    assert got["dealer:kl"]["reply_working_minutes"] is None
 
 
-def test_a_reply_before_a_target_was_notified_does_not_count_for_that_target():
+def test_a_target_added_after_the_first_reply_is_measured_on_its_own_reply():
     first = _iso(2026, 12, 7, 10, 0)
     second = _iso(2026, 12, 7, 15, 0)
     row = _mapped(
         _INBOX,
         escalation_notified_at=first,
-        escalation_notified_targets={"dealer:kl": first, "dept:aftersales": second},
+        escalation_notified_targets={"dealer:kl": first, "dept:fakedept": second},
         escalation_replied_at=_iso(2026, 12, 7, 10, 30),
+        escalation_replied_targets={
+            "dealer:kl": _iso(2026, 12, 7, 10, 30),
+            "dept:fakedept": _iso(2026, 12, 7, 16, 0),
+        },
     )
     got = _targets(row)
     assert got["dealer:kl"]["replied_on_time"] is True
-    assert got["department:aftersales"]["replied_on_time"] is False
+    assert got["department:fakedept"]["replied_on_time"] is True
+    assert got["department:fakedept"]["reply_working_minutes"] == 60
+
+
+def test_an_open_window_is_not_a_miss():
+    notified = _iso(2026, 12, 8, 11, 0)  # an hour before the sync
+    row = _mapped(
+        _INBOX,
+        escalation_notified_at=notified,
+        escalation_notified_targets={"dept:fakedept": notified},
+    )
+    t = _targets(row)["department:fakedept"]
+    assert t["replied_on_time"] is None
+    assert t["reply_working_minutes"] is None
+
+
+def test_a_closed_window_with_no_reply_is_a_miss_and_nothing_is_invented():
+    notified = _iso(2026, 12, 7, 10, 0)
+    row = _mapped(
+        _INBOX,
+        escalation_notified_at=notified,
+        escalation_notified_targets={"dept:fakedept": notified},
+    )
+    t = _targets(row)["department:fakedept"]
+    assert t["replied_on_time"] is False
+    assert t["reply_working_minutes"] is None
+    assert row.escalation_replied_at is None
+
+
+def test_reply_tracking_off_gives_a_null_rate():
+    # Without ESCALATION_REPLY_LINKING_ENABLED nothing is ever stamped, so an
+    # unanswered-looking target says nothing about the dealer.
+    notified = _iso(2026, 12, 7, 10, 0)
+    row = _mapped(
+        _INBOX,
+        tracking=False,
+        escalation_notified_at=notified,
+        escalation_notified_targets={"dealer:kl": notified},
+    )
+    assert _targets(row)["dealer:kl"]["replied_on_time"] is None
+
+
+def test_label_fallback_targets_are_not_measured():
+    row = _mapped(
+        _INBOX,
+        labels=["escalate", "dealer_kl", "dept_fakedept", "category_sales"],
+        escalation_notified_at=_iso(2026, 12, 7, 10, 0),
+    )
+    got = _targets(row)
+    assert set(got) == {"dealer:kl", "department:fakedept"}
+    assert all(t["replied_on_time"] is None for t in got.values())
+
+
+def test_legacy_stamp_attributed_only_with_a_single_prior_target():
+    first = _iso(2026, 12, 7, 10, 0)
+    later = _iso(2026, 12, 7, 15, 0)
+    stamp = _iso(2026, 12, 7, 10, 30)
+    # One target notified before the stamp: it answered.
+    one = _mapped(
+        _INBOX,
+        escalation_notified_at=first,
+        escalation_notified_targets={"dealer:kl": first, "dept:fakedept": later},
+        escalation_replied_at=stamp,
+    )
+    got = _targets(one)
+    assert got["dealer:kl"]["replied_on_time"] is True
+    assert got["department:fakedept"]["replied_on_time"] is None
+    # Two targets notified before the stamp: nobody can be credited.
+    two = _mapped(
+        _INBOX,
+        escalation_notified_at=first,
+        escalation_notified_targets={"dealer:kl": first, "dept:fakedept": first},
+        escalation_replied_at=stamp,
+    )
+    assert all(t["replied_on_time"] is None for t in _targets(two).values())
 
 
 def test_an_inbox_with_no_hours_falls_back_to_calendar_minutes():
@@ -142,18 +226,20 @@ def test_an_inbox_with_no_hours_falls_back_to_calendar_minutes():
         None,
         escalation_notified_at=notified,
         escalation_notified_targets={"dealer:kl": notified},
-        escalation_replied_at=_iso(2026, 12, 7, 2, 59),
+        escalation_replied_targets={"dealer:kl": _iso(2026, 12, 7, 2, 59)},
     )
     assert _targets(row)["dealer:kl"]["reply_working_minutes"] == 119
 
 
-def test_a_case_without_a_target_record_uses_its_dealer_and_department_labels():
+def test_a_reply_stamped_before_the_target_was_notified_is_ignored_for_it():
+    notified = _iso(2026, 12, 7, 15, 0)
     row = _mapped(
         _INBOX,
-        labels=["escalate", "dealer_kl", "dept_aftersales", "category_sales"],
-        escalation_notified_at=_iso(2026, 12, 7, 10, 0),
+        escalation_notified_at=notified,
+        escalation_notified_targets={"dealer:kl": notified},
+        escalation_replied_targets={"dealer:kl": _iso(2026, 12, 7, 10, 0)},
     )
-    assert set(_targets(row)) == {"dealer:kl", "department:aftersales"}
+    assert _targets(row)["dealer:kl"]["replied_on_time"] is None
 
 
 def test_a_case_never_escalated_has_no_targets():
@@ -162,12 +248,25 @@ def test_a_case_never_escalated_has_no_targets():
     assert row.escalation_notified_at is None
 
 
+def test_target_keys_are_normalised_and_an_empty_record_reads_as_none():
+    notified = _iso(2026, 12, 7, 10, 0)
+    row = _mapped(
+        _INBOX,
+        escalation_notified_at=notified,
+        escalation_notified_targets={"Dealer:KL": notified, "bogus": notified},
+    )
+    assert set(_targets(row)) == {"dealer:kl"}
+    empty = _mapped(_INBOX, escalation_notified_at=notified, escalation_notified_targets={})
+    assert empty.escalation_targets == []  # no labels either: nothing invented
+
+
 def test_malformed_attributes_are_dropped_not_raised():
     row = _mapped(
         _INBOX,
         escalation_notified_at="not a date",
         escalation_notified_targets="garbage",
         escalation_replied_at=12,
+        escalation_replied_targets="garbage",
     )
     assert row.escalation_targets == []
     assert row.escalation_notified_at is None
@@ -176,7 +275,12 @@ def test_malformed_attributes_are_dropped_not_raised():
 
 def test_the_new_columns_are_additive_and_nullable():
     by_name = {f.name: f for f in CONVERSATIONS_SCHEMA}
-    for name in ("escalation_notified_at", "escalation_replied_at", "escalation_notified_targets"):
+    for name in (
+        "escalation_notified_at",
+        "escalation_replied_at",
+        "escalation_notified_targets",
+        "escalation_replied_targets",
+    ):
         assert by_name[name].mode == "NULLABLE"
     assert by_name["escalation_targets"].mode == "REPEATED"
     assert by_name["escalation_targets"].field_type == "RECORD"
@@ -184,6 +288,7 @@ def test_the_new_columns_are_additive_and_nullable():
         "target_type",
         "target",
         "notified_at",
+        "replied_at",
         "reply_working_minutes",
         "replied_on_time",
     }
@@ -203,6 +308,7 @@ def test_view_is_day_grain_and_carries_channel_and_dealer():
         "target_type",
         "target",
         "notified",
+        "reply_measured",
         "replied_on_time",
         "resolved",
         "resolution_hours_sum",
@@ -255,6 +361,7 @@ def _vrow(
     timed=0,
     case_type="Complaint",
     month="2026-12",
+    measured=None,
 ):
     return {
         "month": month,
@@ -262,6 +369,7 @@ def _vrow(
         "target_type": target_type,
         "target": target,
         "notified": notified,
+        "reply_measured": notified if measured is None else measured,
         "replied_on_time": on_time,
         "resolved": resolved,
         "resolution_hours_sum": hours,
@@ -295,6 +403,28 @@ async def test_ranking_orders_by_rate_then_volume():
     assert _VIEW in client.queries[0]
 
 
+async def test_on_time_rate_uses_reply_measured():
+    # 10 notified, only 4 have a decided outcome: 3 of those 4 were on time.
+    client = _Client(
+        [
+            _vrow("dealer", "kl", 10, 3, measured=4),
+            _vrow("dealer", "pj", 4, 2, measured=4),  # 0.5 over 4
+        ]
+    )
+    rows = {r.target: r for r in (await _adapter(client).fetch_escalation_response(_PERIOD)).rows}
+    assert rows["kl"].on_time_rate == 0.75
+    assert (rows["kl"].notified, rows["kl"].reply_measured) == (10, 4)
+    assert rows["kl"].rank == 1 and rows["pj"].rank == 2  # ranked on the measured rate
+
+
+async def test_nothing_measured_gives_a_null_rate_not_zero():
+    client = _Client([_vrow("dealer", "kl", 5, 0, measured=0), _vrow("dealer", "pj", 2, 1)])
+    rows = {r.target: r for r in (await _adapter(client).fetch_escalation_response(_PERIOD)).rows}
+    assert rows["kl"].on_time_rate is None
+    assert rows["kl"].reply_measured == 0
+    assert rows["kl"].rank == 2  # null rates go last, whatever the volume
+
+
 async def test_rows_sum_across_buckets_and_resolution_is_derived():
     client = _Client(
         [
@@ -304,6 +434,7 @@ async def test_rows_sum_across_buckets_and_resolution_is_derived():
     )
     (row,) = (await _adapter(client).fetch_escalation_response(_PERIOD)).rows
     assert (row.notified, row.replied_on_time, row.resolved) == (10, 5, 5)
+    assert row.reply_measured == 10
     assert row.on_time_rate == 0.5
     assert row.resolution_rate == 0.5
     assert row.avg_resolution_hours == 24.0  # 120 hours over 5 timed cases
@@ -406,7 +537,7 @@ def test_endpoint_needs_the_key_and_serialises_the_pinned_shape():
         async def fetch_escalation_response(self, period=None, filters=None, case_type=None):
             self.seen = case_type
             metrics = EscalationResponseMetrics(
-                rows=[EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1)]
+                rows=[EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1, 4)]
             )
             metrics.attach_scopes(
                 {"rows": BlockScope(status="ok", period=period, supported_granularity=None)}
@@ -431,6 +562,7 @@ def test_endpoint_needs_the_key_and_serialises_the_pinned_shape():
             "resolution_rate": 0.5,
             "avg_resolution_hours": 12.5,
             "rank": 1,
+            "reply_measured": 4,
         }
     ]
     assert r.json()["scopes"]["rows"]["status"] == "ok"

@@ -839,7 +839,7 @@ async def test_escalation_response_is_filtered_by_dealer_scope(tmp_path) -> None
     repo = await _repo_with_scoped_user(tmp_path, Scope.build(dealer_slugs=["kl"]))
     row = {
         "case_type": "Complaint", "target_type": "dealer", "notified": 4,
-        "replied_on_time": 3, "resolved": 2, "resolution_hours_sum": 20.0,
+        "reply_measured": 4, "replied_on_time": 3, "resolved": 2, "resolution_hours_sum": 20.0,
         "resolution_timed": 2,
     }
     class _Rolled(_ScopeHonouringClient):
@@ -886,3 +886,48 @@ async def test_escalation_response_refuses_a_department_scoped_caller(tmp_path) 
         "/metrics/escalation-response", headers={"x-api-key": METRICS_KEY, **session("scoped")}
     )
     assert res.status_code == 403
+
+
+async def test_escalation_response_period_path_is_filtered_by_dealer_scope(tmp_path) -> None:
+    """The period (day-grain) read must carry the same scope as the all-time
+    rollup: bound `scope_dealer_*` parameters, and only the caller's rows."""
+    repo = await _repo_with_scoped_user(tmp_path, Scope.build(dealer_slugs=["kl"]))
+    row = {
+        "month": "2026-12", "case_type": "Complaint", "target_type": "dealer",
+        "notified": 4, "reply_measured": 4, "replied_on_time": 3, "resolved": 2,
+        "resolution_hours_sum": 20.0, "resolution_timed": 2,
+    }
+    class _Bucketed(_ScopeHonouringClient):
+        """The period read selects only bucket, group and measure columns, so
+        BigQuery's rows carry no `dealer`; filter on it, then drop it."""
+
+        def query(self, sql, job_config=None):
+            job = super().query(sql, job_config)
+            rows = [{k: v for k, v in r.items() if k != "dealer"} for r in job.result()]
+
+            class _J:
+                def result(self_inner):
+                    return rows
+
+            return _J()
+
+    fake = _Bucketed(
+        {
+            "v_escalation_response": [
+                {**row, "target": "kl", "dealer": "kl"},
+                {**row, "target": "penang", "dealer": "penang", "notified": 9},
+            ]
+        }
+    )
+    settings = scoped_settings(metrics_api_key=METRICS_KEY, metrics_provider="bigquery")
+    client = _report_client(repo, BigQueryMetricsQuery(settings, client=fake), settings)
+    period = {"from": "2026-12-01", "to": "2026-12-31", "granularity": "month"}
+    res = client.get(
+        "/metrics/escalation-response",
+        params=period,
+        headers={"x-api-key": METRICS_KEY, **session("scoped")},
+    )
+    assert res.status_code == 200, res.text
+    assert [(r["target"], r["notified"]) for r in res.json()["rows"]] == [("kl", 4)]
+    assert "@scope_dealer_0" in fake.queries[-1]
+    assert "BETWEEN @start AND @end" in fake.queries[-1]

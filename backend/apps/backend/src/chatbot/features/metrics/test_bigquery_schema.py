@@ -38,6 +38,7 @@ def test_schema_has_expected_fields() -> None:
         "escalation_notified_at",  # Task 28
         "escalation_replied_at",
         "escalation_notified_targets",
+        "escalation_replied_targets",  # Task 28 fix 1
         "escalation_targets",
         "case_detail",
         "case_state",

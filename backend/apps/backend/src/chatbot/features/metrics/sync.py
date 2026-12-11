@@ -25,6 +25,7 @@ from chatbot.features.metrics.bigquery_schema import (
     view_ddls_for_settings,
 )
 from chatbot.features.metrics.faq_schema import FAQ_FEEDBACK_SCHEMA
+from chatbot.features.metrics.kb_search_log import ensure_kb_search_log
 from chatbot.features.metrics.mapping import (
     ConversationRow,
     apply_working_hours,
@@ -338,6 +339,9 @@ def ensure_views(settings: Settings) -> None:
         except Exception as e:
             _log.warning("ai_cost_views_failed", error=str(e))
     _ensure_quality_and_feedback(client, settings)
+    # Task 33: the agent KB search log and its gap view (KB_SEARCH_LOG_ENABLED
+    # only; best-effort, never fails the sync job).
+    ensure_kb_search_log(client, settings)
     if failed_views:
         raise RuntimeError(
             f"ensure_views: {len(failed_views)} view(s) failed: {', '.join(failed_views)}"

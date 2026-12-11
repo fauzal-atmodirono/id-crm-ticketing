@@ -401,6 +401,26 @@ class Settings(BaseSettings):
     # Bot-metrics Phase 5 (FAQ feedback recording)
     bigquery_faq_feedback_table: str = "faq_feedback"
 
+    # Task 33 (RFP 4.56-4): creates v_ai_handoff_reasons (AI handoffs grouped
+    # by the reason the agent service stamps, AI_HANDOFF_REASON_STAMP_ENABLED)
+    # and mounts GET /metrics/ai-escalation-reasons; the ai-performance
+    # `escalation_reasons` block then reads it instead of the case
+    # subcategory. Off = no view, 404, ai-performance byte-identical.
+    ai_handoff_reason_report_enabled: bool = False
+    # Task 33 (RFP 4.56-5): creates v_ai_draft_accuracy (suggest-mode drafts by
+    # outcome, stamped by the agent's AI_DRAFT_OUTCOME_ENABLED) and mounts GET
+    # /metrics/ai-draft-accuracy. Off = no view, 404.
+    ai_draft_accuracy_report_enabled: bool = False
+    # Task 33 (RFP 4.56-8): log agent KB searches (GET /kb/suggest with the
+    # agent's Chatwoot session) to BigQuery `bigquery_kb_search_log_table`,
+    # masked, and mount GET /metrics/ai-kb-gaps over v_kb_search_gaps. Needs
+    # metrics_provider=bigquery. Off = nothing logged, no table, no view, 404.
+    kb_search_log_enabled: bool = False
+    # A query is a KB gap when at least this many DISTINCT agents searched it
+    # in the period and none of those searches found an FAQ above the floor.
+    kb_gap_min_agents: int = 3
+    bigquery_kb_search_log_table: str = "kb_search_log"
+
     # Bot-metrics export: SMTP settings for emailing scheduled reports
     smtp_host: str = ""
     smtp_port: int = 587
@@ -1488,25 +1508,6 @@ class Settings(BaseSettings):
     # silently produce n=1 "rankings". Inert while csat_by_agent_enabled is
     # off.
     csat_ranking_min_samples: int = 10
-    # Task 33 (RFP 4.56-4): creates v_ai_handoff_reasons (AI handoffs grouped
-    # by the reason the agent service stamps, AI_HANDOFF_REASON_STAMP_ENABLED)
-    # and mounts GET /metrics/ai-escalation-reasons; the ai-performance
-    # `escalation_reasons` block then reads it instead of the case
-    # subcategory. Off = no view, 404, ai-performance byte-identical.
-    ai_handoff_reason_report_enabled: bool = False
-    # Task 33 (RFP 4.56-5): creates v_ai_draft_accuracy (suggest-mode drafts by
-    # outcome, stamped by the agent's AI_DRAFT_OUTCOME_ENABLED) and mounts GET
-    # /metrics/ai-draft-accuracy. Off = no view, 404.
-    ai_draft_accuracy_report_enabled: bool = False
-    # Task 33 (RFP 4.56-8): log agent KB searches (GET /kb/suggest with the
-    # agent's Chatwoot session) to BigQuery `bigquery_kb_search_log_table`,
-    # masked, and mount GET /metrics/ai-kb-gaps over v_kb_search_gaps. Needs
-    # metrics_provider=bigquery. Off = nothing logged, no table, no view, 404.
-    kb_search_log_enabled: bool = False
-    # A query is a KB gap when at least this many DISTINCT agents searched it
-    # in the period and none of those searches found an FAQ above the floor.
-    kb_gap_min_agents: int = 3
-    bigquery_kb_search_log_table: str = "kb_search_log"
     # Task 7: adds a `channel` dimension to QA records and, for calls, the
     # five-criterion rubric (greeting, identification, resolution, closing,
     # compliance) scored as a percentage against P5's targets-store 85%

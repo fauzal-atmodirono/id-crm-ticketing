@@ -823,6 +823,38 @@ class AiDraftAccuracyMetrics(_ScopedMetrics):
 
 
 @dataclass(frozen=True)
+class KbGapBucket:
+    """`v_kb_search_gaps` rolled up per query over the window, as read."""
+
+    query: str
+    agents: int
+    searches: int
+    faq_hits: int
+    faq_checked: int
+    best_score: float | None
+
+
+@dataclass(frozen=True)
+class KbGapRow:
+    """One KB gap (Task 33, RFP 4.56-8): a masked, normalised agent search made
+    by `agents` different agents in the window with no live FAQ above the
+    floor. `best_score` is the closest FAQ match seen (below the floor), None
+    when only non-FAQ sources answered."""
+
+    query: str
+    agents: int
+    searches: int
+    best_score: float | None
+
+
+@dataclass(frozen=True)
+class KbGapsMetrics(_ScopedMetrics):
+    rows: list[KbGapRow]
+    min_agents: int
+    basis: str
+
+
+@dataclass(frozen=True)
 class DepartmentsMetrics(_ScopedMetrics):
     dept_pic: list[DeptPicRow]
     reopen: list[ReopenRow]
@@ -901,6 +933,9 @@ class MetricsQueryPort(Protocol):
     async def fetch_ai_draft_accuracy(
         self, period: PeriodRange | None = None, filters: object | None = None
     ) -> AiDraftAccuracyMetrics: ...
+    async def fetch_ai_kb_gaps(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> KbGapsMetrics: ...
 
 
 _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
@@ -1305,6 +1340,20 @@ class MockMetricsQuery:
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 
+    async def fetch_ai_kb_gaps(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> KbGapsMetrics:
+        del period, filters
+        metrics = KbGapsMetrics(
+            rows=[]
+            if self._degraded
+            else [KbGapRow("towing cost outside klang valley", 4, 9, 0.41)],
+            min_agents=3,
+            basis="canned dev fixture",
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:
         del period  # mock always returns the same canned payload
         metrics = AfterHoursMetrics(
@@ -1509,6 +1558,14 @@ class EmptyMetricsQuery:
     ) -> AiDraftAccuracyMetrics:
         del period, filters
         metrics = AiDraftAccuracyMetrics(rows=[], drafts=0, basis="")
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_ai_kb_gaps(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> KbGapsMetrics:
+        del period, filters
+        metrics = KbGapsMetrics(rows=[], min_agents=0, basis="")
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 

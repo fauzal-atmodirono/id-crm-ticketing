@@ -91,6 +91,10 @@ from chatbot.features.metrics.bigquery_schema import (
     windowed_aggregate_sql,
 )
 from chatbot.features.metrics.filter_query import FILTER_COLUMNS
+from chatbot.features.metrics.kb_search_log import (
+    KB_SEARCH_GAPS_BASIS_TEMPLATE,
+    KB_SEARCH_GAPS_VIEW,
+)
 from chatbot.features.metrics.query_port import (
     AI_PERFORMANCE_VIEWS,
     AfterHoursFirstResponseRow,
@@ -134,6 +138,9 @@ from chatbot.features.metrics.query_port import (
     FallbackRow,
     FirstResponseRow,
     HourlyAnomalyRow,
+    KbGapBucket,
+    KbGapRow,
+    KbGapsMetrics,
     LifecycleMetrics,
     MockMetricsQuery,
     NpsByAgentRow,
@@ -1447,6 +1454,78 @@ class BigQueryMetricsQuery:
         all drafts, how many of those cases were not reopened, and the average
         similarity. Filterable by agent and channel; not scopable."""
         return await asyncio.to_thread(self._fetch_ai_draft_accuracy_sync, period, filters)
+
+    def _fetch_ai_kb_gaps_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> KbGapsMetrics:
+        min_agents = max(1, int(getattr(self._settings, "kb_gap_min_agents", 3)))
+        # The view is one row per (day, query, agent); DISTINCT agents are only
+        # countable over the window, so the gap rule is applied here, once,
+        # with the minimum bound -- and re-checked on the rows below so a
+        # drifted view can never widen what counts as a gap.
+        rollup = (
+            "SELECT query, COUNT(DISTINCT agent_id) AS agents, SUM(searches) AS searches, "
+            "SUM(faq_hits) AS faq_hits, SUM(faq_checked) AS faq_checked, "
+            "MAX(best_score) AS best_score FROM ({inner}) GROUP BY query "
+            "HAVING COUNT(DISTINCT agent_id) >= @min_agents AND SUM(faq_hits) = 0 "
+            "AND SUM(faq_checked) > 0 "
+            "ORDER BY agents DESC, searches DESC, query LIMIT 200"
+        )
+        floor_param = bigquery.ScalarQueryParameter("min_agents", "INT64", min_agents)
+        if period is None:
+            buckets, ok = self._query_block(
+                KB_SEARCH_GAPS_VIEW, KbGapBucket, filters, bound=[floor_param], rollup=rollup
+            )
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            buckets, ok = self._query_block(
+                KB_SEARCH_GAPS_VIEW,
+                KbGapBucket,
+                filters,
+                source=(
+                    f"(SELECT * FROM `{self._prefix}.{KB_SEARCH_GAPS_VIEW}` "  # noqa: S608
+                    "WHERE day BETWEEN @start AND @end)"
+                ),
+                bound=[*self._range_job_config(period).query_parameters, floor_param],
+                rollup=rollup,
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        rows = [
+            KbGapRow(
+                query=str(b.query),
+                agents=int(b.agents or 0),
+                searches=int(b.searches or 0),
+                best_score=float(b.best_score) if b.best_score is not None else None,
+            )
+            for b in buckets
+            if int(b.agents or 0) >= min_agents
+            and int(b.faq_hits or 0) == 0
+            and int(b.faq_checked or 0) > 0
+        ]
+        rows.sort(key=lambda r: (-r.agents, -r.searches, r.query))
+        metrics = KbGapsMetrics(
+            rows=rows,
+            min_agents=min_agents,
+            basis=KB_SEARCH_GAPS_BASIS_TEMPLATE.format(min_agents=min_agents),
+        )
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_ai_kb_gaps(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> KbGapsMetrics:
+        """Agent KB searches no FAQ answers (Task 33, RFP 4.56-8), from
+        `v_kb_search_gaps` (flag `kb_search_log_enabled`): queries searched by
+        at least `kb_gap_min_agents` distinct agents in the window where no
+        search found a live FAQ above the floor. No filter applies (the log
+        has no channel, dealer or department) and it cannot be scoped."""
+        return await asyncio.to_thread(self._fetch_ai_kb_gaps_sync, period, filters)
 
 
 def build_metrics_query_port(settings: Settings) -> MetricsQueryPort:

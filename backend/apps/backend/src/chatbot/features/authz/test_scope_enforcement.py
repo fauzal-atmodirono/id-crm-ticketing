@@ -481,6 +481,13 @@ async def test_csat_by_agent_refuses_a_scoped_caller_and_serves_an_unrestricted_
              "scored": 2, "similarity_sum": 2.0},
             "draft_outcome",
         ),
+        (
+            "/metrics/ai-kb-gaps",
+            "v_kb_search_gaps",
+            {"query": "towing cost", "agents": 3, "searches": 5, "faq_hits": 0,
+             "faq_checked": 5, "best_score": 0.4},
+            "query",
+        ),
     ],
 )
 async def test_the_task33_ai_reports_refuse_a_scoped_caller_and_serve_an_unrestricted_one(
@@ -494,6 +501,7 @@ async def test_the_task33_ai_reports_refuse_a_scoped_caller_and_serve_an_unrestr
         metrics_provider="bigquery",
         ai_handoff_reason_report_enabled=True,
         ai_draft_accuracy_report_enabled=True,
+        kb_search_log_enabled=True,
     )
     fake = _ScopeHonouringClient({view: [row]})
     client = _report_client(repo, BigQueryMetricsQuery(settings, client=fake), settings)

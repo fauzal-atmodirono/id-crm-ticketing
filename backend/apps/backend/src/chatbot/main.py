@@ -321,6 +321,7 @@ def _wire_agent_assist(
     assignment_store: object,
     timing_store: object,
     validator: object | None = None,
+    session_validator: object | None = None,
 ) -> None:
     """Wire the agent-assist FAQ routers: kb-suggest (Vertex Search + live FAQ
     semantic merge), faq-feedback, and the real-time FAQ admin CRUD.
@@ -333,7 +334,27 @@ def _wire_agent_assist(
         else None
     )
 
-    app.include_router(build_kb_suggest_router(knowledge_port, live_faq_store, embedder))
+    if settings.kb_search_log_enabled:
+        # Task 33 (RFP 4.56-8): log identified agent searches for the KB-gaps
+        # report. Off (the default) = the router is built exactly as before.
+        from chatbot.features.metrics.kb_search_log import (  # noqa: PLC0415
+            build_kb_search_log_port,
+        )
+
+        app.include_router(
+            build_kb_suggest_router(
+                knowledge_port,
+                live_faq_store,
+                embedder,
+                search_log=build_kb_search_log_port(settings),
+                # The app's one session validator (RBAC's, else the fallback),
+                # never a second instance: its profile cache is per instance.
+                validator=session_validator,
+                score_floor=settings.kb_score_floor,
+            )
+        )
+    else:
+        app.include_router(build_kb_suggest_router(knowledge_port, live_faq_store, embedder))
     faq_rating_store = build_faq_rating_store(settings)
     app.include_router(build_faq_admin_router(live_faq_store, settings, faq_rating_store))
     app.include_router(build_kb_documents_router(settings))
@@ -1109,6 +1130,12 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         from chatbot.features.authz.identity import TokenValidator as _SharedTokenValidator  # noqa: PLC0415
 
         shared_token_validator = _SharedTokenValidator(settings)
+    # The consumers that need a session identity with RBAC off as well (the
+    # custom-features switchboard, Task 33's KB search log) share ONE
+    # instance: RBAC's when it built one, else this single fallback.
+    from chatbot.features.authz.identity import TokenValidator as _FallbackTokenValidator
+
+    session_validator = shared_token_validator or _FallbackTokenValidator(settings)
 
     # --- Agent-assist FAQ ---
     _wire_agent_assist(
@@ -1122,6 +1149,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         assignment_store=_shared_assignment_store,
         timing_store=_shared_timing_store,
         validator=shared_token_validator,  # type: ignore[arg-type]
+        session_validator=session_validator,
     )
 
     # Merge CRM-authored live-FAQ into the KB that /assist + Copilot ground on,
@@ -1927,7 +1955,6 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     # Mounted unconditionally, unlike the RBAC admin routers: the switchboard
     # is a platform-level authority that exists whether or not a tenant has
     # opted into RBAC, and the SPA reads it on every page load.
-    from chatbot.features.authz.identity import TokenValidator as _CustomFeaturesTokenValidator
     from chatbot.features.tenant_config.custom_features_router import (
         build_custom_features_router,
     )
@@ -1935,7 +1962,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     app.include_router(
         build_custom_features_router(
             custom_feature_store,
-            shared_token_validator or _CustomFeaturesTokenValidator(settings),
+            session_validator,
             settings,
         )
     )

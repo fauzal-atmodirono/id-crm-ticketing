@@ -1,6 +1,6 @@
 """GET /metrics/{departments,callcenter,lifecycle,dealer-escalation,sla-buckets,
 case-aging,volume-by-type,ai-cost,csat-by-agent,ai-escalation-reasons,
-ai-draft-accuracy} — gated report reads.
+ai-draft-accuracy,ai-kb-gaps} — gated report reads.
 
 Agent/PIC-level aggregates, so x-api-key gated (unlike /metrics/dashboard).
 
@@ -99,6 +99,7 @@ CSAT_BY_AGENT_VIEW = "v_csat_by_agent"
 # read, for the same up-front filter validation.
 AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
 AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
+KB_SEARCH_GAPS_VIEW = "v_kb_search_gaps"
 
 
 async def _ai_cost_payload(
@@ -491,6 +492,27 @@ def build_metrics_insights_router(
         period = parse_period_or_400(period_query)
         filters.predicates_for(AI_DRAFT_ACCURACY_VIEW)
         metrics = await port.fetch_ai_draft_accuracy(period, filters)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+
+    @router.get("/metrics/ai-kb-gaps", dependencies=unscoped_only)
+    async def ai_kb_gaps(
+        period_query: PeriodQuery,
+        filters: MetricFiltersQuery,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Task 33 (RFP 4.56-8): agent KB searches no FAQ answers, from the
+        agent search log (`v_kb_search_gaps`): each masked, normalised query
+        searched by at least `min_agents` different agents in the window with
+        no live FAQ above the score floor -- a candidate for a new FAQ.
+
+        `unscoped_only`; takes no filter (any is a 400). A failed read is
+        `unavailable`. 404 without `kb_search_log_enabled`."""
+        _require_key(x_api_key)
+        if not getattr(settings, "kb_search_log_enabled", False):
+            raise HTTPException(status_code=404, detail="The KB search log is not enabled")
+        period = parse_period_or_400(period_query)
+        filters.predicates_for(KB_SEARCH_GAPS_VIEW)
+        metrics = await port.fetch_ai_kb_gaps(period, filters)
         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
     @router.get("/metrics/ai-cost", dependencies=unscoped_only)

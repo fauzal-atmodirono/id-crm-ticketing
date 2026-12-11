@@ -88,6 +88,9 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # not offered. Draft accuracy carries the case assignee as well.
     "v_ai_handoff_reasons": frozenset({"channel"}),
     "v_ai_draft_accuracy": frozenset({"agent_id", "channel"}),
+    # The KB search log has no channel, dealer or department, and a gap is
+    # "many different agents" -- an agent filter would defeat it. No filters.
+    "v_kb_search_gaps": frozenset(),
 }
 
 

@@ -92,7 +92,7 @@ async function makeCases(api: Api, data: TestData, label: string, n: number, opt
       await api.cw('conversations', { method: 'POST', body: { source_id: sourceId, inbox_id: INBOX.api, contact_id: contact.id, status: 'open', ...(opts.assignTo !== undefined ? { assignee_id: opts.assignTo } : {}) } }),
       'create [TEST] conversation',
     );
-    // assignee_id is in the create body, so inbox auto-assignment never runs for this case.
+    // assignee_id is in the create body; noteAutoAssignment has already ruled out auto-assignment overriding it.
     data.createdConversations.add(Number(conv.id));
     await data.incoming(Number(conv.id), opts.message ?? `${TEST_PREFIX} ${label} message ${i + 1}: my part has not arrived yet`);
     Api.must(await api.cw(`conversations/${conv.id}/labels`, { method: 'POST', body: { labels: [AUDIT_LABEL] } }), 'label [TEST] conversation');
@@ -119,11 +119,28 @@ async function dispose(api: Api, cases: Case[]): Promise<void> {
   }
 }
 
-/** Read inbox 1 before creating an assigned [TEST] case; its auto-assignment setting goes into the evidence. */
+/**
+ * Before creating an assigned [TEST] case: Chatwoot still runs inbox auto-assignment at create when the
+ * inbox has it on and the given assignee is NOT a member of the inbox, which could hand the case to a real
+ * agent. So hand off unless auto-assignment is off or the signed-in user is a member of inbox 1.
+ */
 async function noteAutoAssignment(api: Api, ev: Evidence): Promise<void> {
   const r = await api.cw(`inboxes/${INBOX.api}`);
   if (!r.ok) ev.handOff(`cannot read inbox ${INBOX.api} (HTTP ${r.status}), so auto-assignment of the [TEST] case cannot be ruled out`);
-  ev.add(`inbox ${INBOX.api} auto-assignment ${r.data?.enable_auto_assignment ? 'on (the [TEST] case is created already assigned to the signed-in user, so it never runs)' : 'off'}`);
+  if (r.data?.enable_auto_assignment !== true) {
+    ev.add(`inbox ${INBOX.api} auto-assignment is off`);
+    return;
+  }
+  const me = await api.me();
+  const m = await api.cw(`inbox_members/${INBOX.api}`);
+  if (!m.ok) {
+    ev.handOff(`inbox ${INBOX.api} has auto-assignment on and its members cannot be read (HTTP ${m.status}): make ${me.name} (user ${me.id}) a member of inbox ${INBOX.api}, or turn its auto-assignment off`);
+  }
+  const members = ((m.data?.payload ?? []) as any[]).map(x => Number(x.id));
+  if (!members.includes(me.id)) {
+    ev.handOff(`inbox ${INBOX.api} has auto-assignment on and ${me.name} (user ${me.id}) is not a member, so Chatwoot could assign the [TEST] case to a real agent: make ${me.name} a member of inbox ${INBOX.api}, or turn its auto-assignment off`);
+  }
+  ev.add(`inbox ${INBOX.api} auto-assignment is on, but the signed-in user is a member, so the case created assigned to them stays theirs`);
 }
 
 async function assigneeOf(api: Api, convId: number): Promise<number | null> {

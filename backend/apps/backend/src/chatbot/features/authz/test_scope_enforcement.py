@@ -446,7 +446,11 @@ def test_only_provably_filtered_report_routes_take_the_scoped_dependency() -> No
     ]
     assert not unmarked, f"routes without a data-scope stance: {unmarked}"
     scoped = set(re.findall(r'@router\.get\("/metrics/([a-z-]+)", dependencies=scoped\)', src))
-    assert scoped == {"dealer-escalation", "case-aging"}
+    # Task 24b: concern-pivot joined -- its only block reads v_concern_model_pivot
+    # through the scope-aware `_query_block` / `_day_grain_block_for_period`, and
+    # that view carries `dealer`. departments / sla-buckets / lifecycle stay
+    # unscoped_only (see the comment above `scoped` in insights_router.py).
+    assert scoped == {"dealer-escalation", "case-aging", "concern-pivot"}
 
 
 async def test_case_aging_is_filtered_by_scope(tmp_path) -> None:
@@ -771,3 +775,55 @@ async def test_dealer_scoped_caller_sees_only_own_dealer_dms_rows(tmp_path) -> N
 
     plain = client.get("/admin/customer360/dms?conversation_id=1", headers=session("plain")).json()
     assert len(plain["dms"]["vehicles"]) == 2
+
+
+async def test_concern_pivot_is_filtered_by_dealer_scope(tmp_path) -> None:
+    repo = await _repo_with_scoped_user(tmp_path, Scope.build(dealer_slugs=["kl"]))
+    cell = {
+        "case_type": "Inquiry", "division": "Sales", "category": "c",
+        "subcategory": "s", "vehicle_model": "X70", "count": 3,
+    }
+    class _Rolled(_ScopeHonouringClient):
+        """The adapter's rollup selects only the group columns, so the rows
+        BigQuery returns carry no `dealer`; filter on it, then drop it."""
+
+        def query(self, sql, job_config=None):
+            job = super().query(sql, job_config)
+            rows = [{k: v for k, v in r.items() if k != "dealer"} for r in job.result()]
+
+            class _J:
+                def result(self_inner):
+                    return rows
+
+            return _J()
+
+    fake = _Rolled(
+        {
+            "v_concern_model_pivot": [
+                {**cell, "dealer": "kl"},
+                {**cell, "dealer": "penang", "count": 9},
+            ]
+        }
+    )
+    settings = scoped_settings(metrics_api_key=METRICS_KEY, metrics_provider="bigquery")
+    client = _report_client(repo, BigQueryMetricsQuery(settings, client=fake), settings)
+    headers = {"x-api-key": METRICS_KEY}
+    scoped = client.get("/metrics/concern-pivot", headers={**headers, **session("scoped")})
+    assert scoped.status_code == 200, scoped.text
+    assert [r["count"] for r in scoped.json()["rows"]] == [3]
+    admin = client.get("/metrics/concern-pivot", headers={**headers, **session("admin")})
+    assert [r["count"] for r in admin.json()["rows"]] == [12]  # both dealers, summed per cell
+
+
+async def test_concern_pivot_refuses_a_department_scoped_caller(tmp_path) -> None:
+    """The pivot has no department column, so a department scope cannot be
+    applied: 403, never served unfiltered."""
+    repo = await _repo_with_scoped_user(tmp_path, Scope.build(departments=["sales"]))
+    settings = scoped_settings(metrics_api_key=METRICS_KEY, metrics_provider="bigquery")
+    client = _report_client(
+        repo, BigQueryMetricsQuery(settings, client=_ScopeHonouringClient({})), settings
+    )
+    res = client.get(
+        "/metrics/concern-pivot", headers={"x-api-key": METRICS_KEY, **session("scoped")}
+    )
+    assert res.status_code == 403

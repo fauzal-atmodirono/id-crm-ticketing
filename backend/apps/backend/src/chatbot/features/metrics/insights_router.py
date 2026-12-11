@@ -194,7 +194,8 @@ def build_metrics_insights_router(
     # read goes through the adapter's scope-aware `_query_block` /
     # `_day_grain_block_for_period` on views listed in SCOPABLE_VIEW_COLUMNS:
     # /metrics/dealer-escalation (v_dealer_escalation[_slowest_cases]) and
-    # /metrics/case-aging (v_case_aging). Everything else is `unscoped_only`:
+    # /metrics/case-aging (v_case_aging) and (Task 24b) /metrics/concern-pivot
+    # (v_concern_model_pivot, a single block). Everything else is `unscoped_only`:
     # departments/callcenter/sla-buckets each read at least one view with no
     # dealer/department column (and callcenter adds a Firestore abandon-rate
     # block), and ai-cost reads token-usage tables through its own raw
@@ -287,7 +288,7 @@ def build_metrics_insights_router(
         metrics = await port.fetch_dealer_escalation(period, filters)
         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
-    @router.get("/metrics/concern-pivot", dependencies=unscoped_only)
+    @router.get("/metrics/concern-pivot", dependencies=scoped)
     async def concern_pivot(
         period_query: PeriodQuery,
         filters: MetricFiltersQuery,

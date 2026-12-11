@@ -82,9 +82,12 @@ from chatbot.features.authz.data_scope import (
 )
 from chatbot.features.metrics.bigquery_schema import (
     DATED_AGGREGATE_VIEWS,
+    EXTRA_DIMENSION_VIEWS,
+    EXTRA_FILTER_DIMENSIONS,
     view_ddls_for_settings,
     windowed_aggregate_sql,
 )
+from chatbot.features.metrics.filter_query import FILTER_COLUMNS
 from chatbot.features.metrics.query_port import (
     AI_PERFORMANCE_VIEWS,
     AfterHoursFirstResponseRow,
@@ -240,6 +243,7 @@ class BigQueryMetricsQuery:
         source: str | None = None,
         bound: Sequence[bigquery.ScalarQueryParameter] = (),
         rollup: str | None = None,
+        exclude: Sequence[str] = (),
     ) -> tuple[list[_T], bool]:
         """SELECT a view into `row_type` rows, unfiltered. Returns `(rows, ok)`.
 
@@ -253,6 +257,11 @@ class BigQueryMetricsQuery:
         always apply to the view-shaped relation, before any rollup, because
         their columns are the view's columns. With none of the three given the
         SQL is exactly what it always was.
+
+        `exclude` names columns the relation carries only so a filter has
+        something to narrow on (Task 24b: `channel`, `agent_id`); they are
+        dropped from each row before `row_type` sees it, so a block's payload
+        is the same with and without them.
 
         `ok=False` only on a genuine query failure (drifted view, a column
         the live view doesn't have yet, a BigQuery outage) -- `rows == []`
@@ -313,7 +322,11 @@ class BigQueryMetricsQuery:
                     ]
                 )
             job = self._client.query(sql, job_config=job_config)
-            return [row_type(**dict(r)) for r in job.result()], True
+            skip = frozenset(exclude)
+            return [
+                row_type(**{k: v for k, v in dict(r).items() if k not in skip})
+                for r in job.result()
+            ], True
         except HTTPException:
             raise
         except (
@@ -327,9 +340,11 @@ class BigQueryMetricsQuery:
         view: str,
         row_type: Callable[..., _T],
         filters: Any | None = None,
+        *,
+        exclude: Sequence[str] = (),
     ) -> list[_T]:
         """Rows only, for callers that don't need the ok/failed distinction."""
-        rows, _ok = self._query_block(view, row_type, filters)
+        rows, _ok = self._query_block(view, row_type, filters, exclude=exclude)
         return rows
 
     def _day_grain_block_for_period(
@@ -509,10 +524,29 @@ class BigQueryMetricsQuery:
         weekly report, the scheduled email, the exports) wants the window's
         figure.
         """
-        derived = windowed_aggregate_sql(self._view_ddl(view), window=period is not None)
+        # Task 24b: the four case-grain aggregates carry `channel`/`agent_id` as
+        # extra grouped columns. Keep only the ones this request filters on, so
+        # an unfiltered request reads exactly the pre-24b aggregate and a
+        # filtered one computes its averages/quantiles over the filtered cases.
+        strip: tuple[str, ...] = ()
+        kept: tuple[str, ...] = ()
+        if view in EXTRA_DIMENSION_VIEWS:
+            wanted = {
+                FILTER_COLUMNS[name] for name in (filters.active if filters is not None else {})
+            }
+            strip = tuple(d for d in EXTRA_FILTER_DIMENSIONS if d not in wanted)
+            kept = tuple(d for d in EXTRA_FILTER_DIMENSIONS if d in wanted)
+        derived = windowed_aggregate_sql(
+            self._view_ddl(view), window=period is not None, strip=strip
+        )
         bound = self._range_job_config(period).query_parameters if period is not None else ()
         rows, ok = self._query_block(
-            view, row_type, filters, source=f"(/* {view} */ {derived})", bound=bound
+            view,
+            row_type,
+            filters,
+            source=f"(/* {view} */ {derived})",
+            bound=bound,
+            exclude=kept,
         )
         if period is None:
             return rows, _UNFILTERED_SCOPE
@@ -812,7 +846,11 @@ class BigQueryMetricsQuery:
     ) -> CaseAgingMetrics:
         # Row-per-case, not an aggregate: filtered by date directly rather
         # than re-bucketed, since there is nothing to re-aggregate.
-        rows = self._block("v_case_aging", CaseAgingRow, filters)
+        # `channel`/`agent_id` ride on the view only for the filter bar (Task 24b);
+        # the payload keeps its pre-24b shape.
+        rows = self._block(
+            "v_case_aging", CaseAgingRow, filters, exclude=tuple(EXTRA_FILTER_DIMENSIONS)
+        )
         scope = _UNFILTERED_SCOPE
         if period is not None:
             rows = [r for r in rows if _in_period(getattr(r, "day", None), period)]

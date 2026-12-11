@@ -341,6 +341,10 @@ SCOPABLE_VIEW_COLUMNS: dict[str, frozenset[str]] = {
     "v_dealer_escalation_slowest_cases": frozenset({"dealer"}),
     "v_case_aging": frozenset({"dealer"}),
     "v_first_response_by_dealer": frozenset({"dealer"}),
+    # Task 24b: the concern pivot's only block is read through the scope-aware
+    # helpers; it has a dealer column (no department, so a department-scoped
+    # caller is refused with a 403).
+    "v_concern_model_pivot": frozenset({"dealer"}),
 }
 
 

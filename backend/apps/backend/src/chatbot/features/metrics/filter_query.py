@@ -37,10 +37,17 @@ FILTER_COLUMNS: dict[str, str] = {
 }
 
 VIEW_COLUMNS: dict[str, frozenset[str]] = {
-    "v_dept_pic_performance": frozenset({"department", "pic"}),
-    "v_dealer_escalation": frozenset({"dealer"}),
-    "v_resolution_sla_buckets": frozenset({"case_type"}),
-    "v_case_aging": frozenset({"case_type", "division", "dealer", "pic", "status"}),
+    # Task 24b (RFP 4.51): `channel` and `agent_id` (the assignee) were added to
+    # the four case-grain aggregates and the row-per-case aging view, because
+    # the base `conversations` rows carry both. Not added to `v_case_lifecycle`
+    # or the state-trend views: the lifecycle endpoint takes no filters and
+    # its month-grain state trend cannot take a dimension without a grain change.
+    "v_dept_pic_performance": frozenset({"department", "pic", "channel", "agent_id"}),
+    "v_dealer_escalation": frozenset({"dealer", "channel", "agent_id"}),
+    "v_resolution_sla_buckets": frozenset({"case_type", "channel", "agent_id"}),
+    "v_case_aging": frozenset(
+        {"case_type", "division", "dealer", "pic", "status", "channel", "agent_id"}
+    ),
     "v_sla_achievement": frozenset({"channel", "division"}),
     "v_tasks_per_agent": frozenset({"agent_id", "pic"}),
     "v_first_response_by_channel": frozenset({"channel"}),
@@ -48,7 +55,7 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     "v_nps_by_agent": frozenset({"agent_id", "channel"}),
     "v_first_response_by_dealer": frozenset({"dealer"}),
     "v_volume_by_tag": frozenset({"tag", "channel"}),
-    "v_reopen_rate": frozenset({"dealer", "department", "pic"}),
+    "v_reopen_rate": frozenset({"dealer", "department", "pic", "channel", "agent_id"}),
     # P8 task 4: the cost views are dimensioned by service/surface/model and
     # carry NONE of the case dimensions -- a Gemini call knows which product
     # surface made it, not which agent or dealer the conversation belonged to.
@@ -56,9 +63,14 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # five standard filters a loud 400 here instead of a filter placeholder
     # against a column the view does not have.
     "v_ai_cost": frozenset(),
-    # Task 27: the concern x vehicle-model pivot carries channel and dealer
-    # (and division, case_type -- not offered as filters here).
-    "v_concern_model_pivot": frozenset({"channel", "dealer", "division"}),
+    # Task 27: the concern x vehicle-model pivot is filterable by channel and
+    # dealer only. It also has `division` and `case_type` columns, but neither
+    # is registered: `FILTER_COLUMNS` has no `division` request param (the
+    # report bar sends `department` only, which maps to the `department`
+    # column this view does not have), and `case_type` is a separate
+    # `?case_type=` prefix match, not a filter. A column listed here with no
+    # request param that reaches it would be a dead registration.
+    "v_concern_model_pivot": frozenset({"channel", "dealer"}),
 }
 
 

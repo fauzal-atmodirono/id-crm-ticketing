@@ -398,13 +398,13 @@ def view_ddls(
         ),
         "v_dept_pic_performance": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_dept_pic_performance` AS "
-            f"SELECT {d_created} AS day, "
+            f"SELECT {d_created} AS day, {_EXTRA_DIMS_SQL}"
             f"COALESCE(department, 'Unknown') AS department, "
             f"COALESCE(pic, 'Unassigned') AS pic, COUNT(*) AS cases, "
             f"AVG(TIMESTAMP_DIFF(first_response_at, created_at, MINUTE)) AS avg_first_response_min, "
             f"AVG(TIMESTAMP_DIFF(resolved_at, created_at, MINUTE)) AS avg_resolution_min, "
             f"SAFE_DIVIDE(COUNTIF(resolved_at IS NOT NULL), COUNT(*)) AS resolution_rate "
-            f"FROM {fq} GROUP BY day, department, pic ORDER BY cases DESC"
+            f"FROM {fq} GROUP BY day, channel, agent_id, department, pic ORDER BY cases DESC"
         ),
         "v_sla_achievement": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_sla_achievement` AS "
@@ -417,12 +417,13 @@ def view_ddls(
         ),
         "v_reopen_rate": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_reopen_rate` AS "
-            f"SELECT {d_created} AS day, COALESCE(dealer, 'Unknown') AS dealer, "
+            f"SELECT {d_created} AS day, {_EXTRA_DIMS_SQL}"
+            f"COALESCE(dealer, 'Unknown') AS dealer, "
             f"COALESCE(department, 'Unknown') AS department, "
             f"COALESCE(pic, 'Unassigned') AS pic, COUNT(*) AS cases, "
             f"COUNTIF(reopen_count > 0) AS reopened, "
             f"SAFE_DIVIDE(COUNTIF(reopen_count > 0), COUNT(*)) AS reopen_rate "
-            f"FROM {fq} GROUP BY day, dealer, department, pic"
+            f"FROM {fq} GROUP BY day, channel, agent_id, dealer, department, pic"
         ),
         "v_resolution_time": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_resolution_time` AS "
@@ -600,12 +601,12 @@ def view_ddls(
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_resolution_sla_buckets` AS "
             # P4: keyed on resolved_at. Grouping by creation date would put a
             # January case resolved in March into January's attainment figure.
-            f"SELECT {d_resolved} AS day, "
+            f"SELECT {d_resolved} AS day, {_EXTRA_DIMS_SQL}"
             f"COALESCE(case_type, 'Unknown') AS case_type, "
             f"{bucket_case} AS bucket_label, "
             f"COUNT(*) AS cases "
             f"FROM {fq} WHERE resolution_working_minutes IS NOT NULL "
-            f"GROUP BY day, case_type, bucket_label"
+            f"GROUP BY day, channel, agent_id, case_type, bucket_label"
         ),
         "v_dealer_escalation": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_dealer_escalation` AS "
@@ -614,7 +615,7 @@ def view_ddls(
             # case created in May and escalated in June belongs to June's
             # rows -- which is why this view's monthly total does not sum to
             # that month's case count.
-            f"SELECT {d_escalated} AS day, "
+            f"SELECT {d_escalated} AS day, {_EXTRA_DIMS_SQL}"
             f"COALESCE(dealer, 'Unknown') AS dealer, "
             f"COUNT(*) AS cases_escalated, "
             f"AVG(TIMESTAMP_DIFF(resolved_at, dealer_escalated_at, HOUR)) / 24.0 AS avg_turnaround_days, "
@@ -622,7 +623,7 @@ def view_ddls(
             f"/ 24.0 AS p50_turnaround_days, "
             f"APPROX_QUANTILES(TIMESTAMP_DIFF(resolved_at, dealer_escalated_at, HOUR), 100)[OFFSET(90)] "
             f"/ 24.0 AS p90_turnaround_days "
-            f"FROM {fq} WHERE dealer_escalated_at IS NOT NULL GROUP BY day, dealer"
+            f"FROM {fq} WHERE dealer_escalated_at IS NOT NULL GROUP BY day, channel, agent_id, dealer"
         ),
         "v_dealer_escalation_slowest_cases": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_dealer_escalation_slowest_cases` AS "
@@ -636,6 +637,7 @@ def view_ddls(
             f"SELECT conversation_id, COALESCE(case_type, 'Unknown') AS case_type, "
             f"COALESCE(division, 'Unknown') AS division, COALESCE(dealer, 'Unknown') AS dealer, "
             f"COALESCE(pic, 'Unassigned') AS pic, status, "
+            f"channel, COALESCE(agent_id, 'Unassigned') AS agent_id, "
             f"COALESCE(case_state, 'unknown') AS case_state, created_at, "
             f"{d_created} AS day, "
             f"TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), created_at, HOUR) / 24.0 AS age_days, "
@@ -1141,12 +1143,38 @@ DATED_AGGREGATE_VIEWS: tuple[str, ...] = (
     "v_dealer_escalation",
 )
 
+# Task 24b (RFP 4.51): the report filter bar offers `channel` and `agent_id`.
+# Four aggregate views gained both as grouped columns so a filter has a column
+# to narrow on -- but a rate, average or quantile cannot be re-summed across
+# channels or agents, so an endpoint answering WITHOUT such a filter must not
+# read the finer grain. `windowed_aggregate_sql(strip=...)` removes the
+# dimensions from the derived query (select list and GROUP BY), which gives
+# back exactly the pre-24b aggregate; a filtered request keeps just the
+# dimension it filters on, so the average/quantile is computed over that
+# channel's (or agent's) cases and is true, not an average of averages.
+# Insertion order is the order in the DDLs above.
+EXTRA_FILTER_DIMENSIONS: dict[str, str] = {
+    "channel": "channel",
+    "agent_id": "COALESCE(agent_id, 'Unassigned') AS agent_id",
+}
+_EXTRA_DIMS_SQL = "".join(f"{expr}, " for expr in EXTRA_FILTER_DIMENSIONS.values())
+
+# The day-keyed views that carry the extra dimensions (a subset of
+# DATED_AGGREGATE_VIEWS; the others already had channel/agent_id as real
+# dimensions of their own and keep them).
+EXTRA_DIMENSION_VIEWS: tuple[str, ...] = (
+    "v_dept_pic_performance",
+    "v_reopen_rate",
+    "v_dealer_escalation",
+    "v_resolution_sla_buckets",
+)
+
 _DAY_SELECT = re.compile(
     r"^CREATE OR REPLACE VIEW `[^`]+` AS SELECT (?P<day>DATE\([^()]*\)) AS day, "
 )
 
 
-def windowed_aggregate_sql(ddl: str, *, window: bool) -> str:
+def windowed_aggregate_sql(ddl: str, *, window: bool, strip: tuple[str, ...] = ()) -> str:
     """A day-keyed view's aggregate, without the day grain.
 
     `window=False` is the all-time aggregate: the view as it was before P4.
@@ -1155,6 +1183,8 @@ def windowed_aggregate_sql(ddl: str, *, window: bool) -> str:
     has. The date expression is the view's own, so a view keyed on
     `resolved_at` or `dealer_escalated_at`, and the reporting time zone, carry
     over unchanged.
+
+    `strip` removes `EXTRA_FILTER_DIMENSIONS` (Task 24b) from the result.
 
     Raises ValueError for a DDL that is not of the shape
     `SELECT DATE(...) AS day, ... GROUP BY day, ...`: guessing at another
@@ -1166,6 +1196,16 @@ def windowed_aggregate_sql(ddl: str, *, window: bool) -> str:
     day_expr = head.group("day")
     sql = "SELECT " + ddl[head.end() :]
     sql = sql.replace(" GROUP BY day, ", " GROUP BY ")
+    for dim in strip:
+        # `strip` names `EXTRA_FILTER_DIMENSIONS` keys (Task 24b): drop the
+        # dimension from the select list and from the GROUP BY.
+        expr = EXTRA_FILTER_DIMENSIONS[dim]
+        select_part, sep, group_part = sql.partition(" GROUP BY ")
+        if not sep or select_part.count(f"{expr}, ") != 1:
+            raise ValueError(f"dimension {dim!r} is not carried by this DDL")
+        select_part = select_part.replace(f"{expr}, ", "", 1)
+        group_part = re.sub(rf"^((?:\w+, )*?){dim}, ", r"\1", group_part, count=1)
+        sql = select_part + sep + group_part
     if window:
         predicate = f"{day_expr} BETWEEN @start AND @end"
         if " WHERE " in sql:

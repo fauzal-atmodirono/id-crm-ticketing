@@ -52,7 +52,8 @@ def test_a_case_created_in_may_and_escalated_in_june_appears_in_junes_dealer_row
     """The same decision, named as the behaviour it produces."""
     sql = _ddls()["v_dealer_escalation"]
     assert "dealer_escalated_at" in sql
-    assert "GROUP BY day, dealer" in sql or "GROUP BY dealer, day" in sql
+    # Task 24b added channel and agent_id to the grain between day and dealer.
+    assert "GROUP BY day, channel, agent_id, dealer" in sql
 
 
 def test_v_resolution_sla_buckets_keys_on_resolved_at():

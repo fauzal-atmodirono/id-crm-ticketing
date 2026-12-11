@@ -50,6 +50,41 @@ _reported_bad_config: set[str] = set()
 class TemplateMessage:
     content_sid: str
     variables: dict[str, str] = field(default_factory=dict)
+    # Which alert this is and which case it is about. Real sends ignore both; the
+    # mock sender (whatsapp_mock.py) uses them to render the draft body and to pick
+    # the case that gets the private note. Empty conv_id = an account-wide alert.
+    key: str = ""
+    conv_id: str = ""
+
+
+# Draft bodies, one per key, for the mock sender and for the Meta submission once
+# Proton's account is connected. pic_alert and ladder_reminder are the approved
+# wording; the others are drafts. Variables are {{1}}.. in the order each builder
+# below documents.
+DRAFT_BODIES: dict[str, str] = {
+    "pic_alert": (
+        "Proton CRM: case #{{1}} ({{2}}) has been escalated to you. Dealer: {{3}}. "
+        "Open the case here: {{4}} and reply to the escalation email when done."
+    ),
+    "dealer_alert": (
+        "Proton CRM: case #{{1}} ({{2}}) has been escalated to you. Dealer: {{3}}. "
+        "Open the case here: {{4}} and reply to the escalation email when done."
+    ),
+    "sla_alert": "Proton CRM: SLA alert on case #{{1}}. State: {{2}}. {{3}}",
+    "agent_unavailable_alert": "Proton CRM: {{1}}",
+    "ladder_reminder": (
+        "Proton CRM reminder, stage {{1}}: case #{{2}} (dealer {{3}}) has been waiting "
+        "{{4}} working hours for a reply. Open it here: {{5}} and reply to the escalation email."
+    ),
+}
+
+
+def render(key: str, variables: dict[str, str]) -> str:
+    """The draft body for `key` with {{n}} replaced from `variables`."""
+    text = DRAFT_BODIES.get(key, "")
+    for name, value in variables.items():
+        text = text.replace("{{" + name + "}}", value)
+    return text
 
 
 def clean_variable(value: object) -> str:
@@ -80,6 +115,9 @@ def _parse_sids(raw: str) -> dict[str, str] | None:
 
 def resolve(settings: Any, key: str) -> str | None:
     """The content SID for `key`, or None when unconfigured or config is bad."""
+    if getattr(settings, "whatsapp_alerts_mock_enabled", False) is True and key in TEMPLATE_KEYS:
+        # Mock mode needs no Twilio SID: the sender never calls Twilio.
+        return f"MOCK_{key}"
     sids = _parse_sids(getattr(settings, "whatsapp_template_sids_json", "") or "")
     if not sids:
         return None
@@ -87,7 +125,9 @@ def resolve(settings: Any, key: str) -> str | None:
     return sid or None
 
 
-def build(settings: Any, key: str, values: list[object]) -> TemplateMessage | None:
+def build(
+    settings: Any, key: str, values: list[object], conv_id: str = ""
+) -> TemplateMessage | None:
     """A TemplateMessage for `key` with `values` as {{1}}, {{2}}, ... or None.
 
     None means "send today's free text instead"; the miss is logged (key only).
@@ -99,6 +139,8 @@ def build(settings: Any, key: str, values: list[object]) -> TemplateMessage | No
     return TemplateMessage(
         content_sid=sid,
         variables={str(i): clean_variable(v) for i, v in enumerate(values, start=1)},
+        key=key,
+        conv_id=conv_id,
     )
 
 
@@ -119,6 +161,7 @@ def pic_alert(
         settings,
         "pic_alert",
         [conv_id, category or "-", dealer or "-", crm_case_link(settings, conv_id)],
+        conv_id=conv_id,
     )
 
 
@@ -130,12 +173,13 @@ def dealer_alert(
         settings,
         "dealer_alert",
         [conv_id, category or "-", dealer or "-", crm_case_link(settings, conv_id)],
+        conv_id=conv_id,
     )
 
 
 def sla_alert(settings: Any, *, conv_id: str, state: str, remark: str) -> TemplateMessage | None:
     """{{1}} case, {{2}} SLA state, {{3}} remark."""
-    return build(settings, "sla_alert", [conv_id, state, remark])
+    return build(settings, "sla_alert", [conv_id, state, remark], conv_id=conv_id)
 
 
 def agent_unavailable_alert(settings: Any, *, text: str) -> TemplateMessage | None:
@@ -161,4 +205,5 @@ def ladder_reminder(
             f"{elapsed_working_hours:.1f}",
             crm_case_link(settings, conv_id),
         ],
+        conv_id=conv_id,
     )

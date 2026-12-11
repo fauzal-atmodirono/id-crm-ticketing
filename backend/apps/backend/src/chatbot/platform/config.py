@@ -1253,6 +1253,11 @@ class Settings(BaseSettings):
     # pic_alert / dealer_alert / sla_alert / agent_unavailable_alert. Empty (or
     # malformed) keeps today's free-text alerts. See deploy/twilio/whatsapp-templates.md.
     whatsapp_template_sids_json: str = ""
+    # Mock mode for STAFF WhatsApp alerts (pic/dealer/SLA/agent-unavailable/ladder):
+    # nothing goes to Twilio; each alert becomes a private note on the case showing
+    # what would be sent. For use until Proton's own Meta Business account is
+    # connected. Customer-facing WhatsApp is never affected.
+    whatsapp_alerts_mock_enabled: bool = False
     # Public https base of the CRM, used for the case link in WhatsApp alerts.
     crm_public_url: str = ""
     escalation_level2_whatsapp: str = ""  # E.164, e.g. "+60112345678"

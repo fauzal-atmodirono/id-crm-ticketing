@@ -33,6 +33,7 @@ from chatbot.features.chat.adapters.zendesk import ZendeskAdapter
 from chatbot.features.chat.dms_client import DmsClient, MockDmsClient
 from chatbot.features.chat.dms_config_store import DmsConfigStore
 from chatbot.features.chat.escalation_attachments import ChatwootAttachmentFetcher
+from chatbot.features.chat.whatsapp_mock import build_staff_whatsapp_sender
 from chatbot.features.chat.escalation_notifier import EscalationNotifier, build_dealer_email_map
 from chatbot.features.chat.escalation_router import build_escalation_router
 from chatbot.features.chat.faq_admin_router import build_faq_admin_router
@@ -660,6 +661,16 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     if settings.twilio_account_sid and settings.twilio_auth_token:
         twilio_adapter = TwilioChannelAdapter(settings)
 
+    # STAFF WhatsApp alerts (PIC, dealer, SLA, ladder) go through ONE seam. With
+    # WHATSAPP_ALERTS_MOCK_ENABLED the real sender is swapped for the mock, which
+    # posts a private note on the case instead of calling Twilio. Customer-facing
+    # WhatsApp (chat router replies, CSAT, lifecycle) keeps `twilio_adapter`.
+    staff_whatsapp_sender = build_staff_whatsapp_sender(
+        settings,
+        twilio_adapter,
+        note_poster=chatwoot_client.add_private_note if chatwoot_client is not None else None,
+    )
+
     # --- Audit log (case state transition trail) ---
     # Built before the escalation router because POST /escalation/acknowledge
     # writes to it (P1 task 6).
@@ -673,7 +684,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             settings=settings,
             pic_registry=pic_registry,
             email_sender=email_sender,
-            twilio_adapter=twilio_adapter,
+            twilio_adapter=staff_whatsapp_sender,
             # Package C Task 5 review fix (Critical 1, round 2): inject the
             # merge-safe writer, not the raw request method -- a bare POST
             # to /custom_attributes REPLACES the whole object, and
@@ -1876,7 +1887,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     sla_scheduler = start_sla_scheduler(
         settings,
         audit_log,
-        twilio_adapter=twilio_adapter,
+        twilio_adapter=staff_whatsapp_sender,
         policy_repo=sla_policy_repo,
         pic_registry=pic_registry,
         email_sender=email_sender,

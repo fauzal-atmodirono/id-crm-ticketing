@@ -245,7 +245,9 @@ def normalise_kb_query(text: str) -> str:
     """Masked, lower-cased, punctuation-free, whitespace-collapsed, <= 200."""
     words: list[str] = []
     for token in mask_pii_text(_separate(text or "")).split():
-        if _MASKED_SHAPE.search(token):
+        # Backstop: the e-mail masker could not parse this address ("ali!@x.com"),
+        # and the strip below would glue the pieces back together and leak them.
+        if "@" in token or _MASKED_SHAPE.search(token):
             words.append(_MASKED)
         else:
             word = _NON_WORD.sub("", token.lower())

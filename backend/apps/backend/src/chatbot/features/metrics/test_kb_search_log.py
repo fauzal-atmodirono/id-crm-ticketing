@@ -117,6 +117,10 @@ _LEAKED_BEFORE_FIX1 = [
     ("no.WXY1234", ["wxy", "1234"]),
     ("plate-WXY1234", ["wxy", "1234"]),
     ("vba_1234", ["vba", "1234"]),
+    # An address the e-mail masker cannot parse must not be glued back together
+    # by the strip ("ali!@x.com" -> "alixcom").
+    ("ali!@x.com", ["ali", "alixcom"]),
+    ("ali(b)@x.com", ["ali", "alibxcom"]),
 ]
 _MASKED_BEFORE_FIX1 = [
     ("customer 0123456789 towing", ["0123456789", "6789"]),

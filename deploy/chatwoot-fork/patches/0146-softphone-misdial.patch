@@ -1,0 +1,498 @@
+diff --git a/app/javascript/dashboard/api/protonVoice.js b/app/javascript/dashboard/api/protonVoice.js
+index ef80d08..cf06c6c 100644
+--- a/app/javascript/dashboard/api/protonVoice.js
++++ b/app/javascript/dashboard/api/protonVoice.js
+@@ -120,3 +120,10 @@ export const escalateCallback = (callSid, target, reason) => {
+ // `held` | `in_room`, who is ringing, and the last transfer's outcome.
+ export const fetchCallState = callSid =>
+   voiceCallRequest('/voice/agent/call/state', { call_sid: callSid });
++
++// 0146 (Task 30): the agent's "Misdial" end-of-call choice. Body is the
++// agent's own call leg SID; the backend proves the leg is theirs and marks
++// only the queue visit row. `{ marked: false }` is normal (a transferred-in
++// leg, or a call that never went through the queue).
++export const markMisdial = callSid =>
++  voiceCallRequest('/voice/agent/call/misdial', { call_sid: callSid });
+diff --git a/app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue b/app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue
+index b95c99f..05a43e0 100644
+--- a/app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue
++++ b/app/javascript/dashboard/components-next/softphone/ProtonSoftphonePanel.vue
+@@ -16,6 +16,7 @@ import { computed, onMounted } from 'vue';
+ import { useRouter } from 'vue-router';
+ import { useProtonSoftphone } from 'dashboard/composables/useProtonSoftphone';
+ import { ref } from 'vue';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
+ import { useProtonSoftphoneCallControls } from 'dashboard/composables/useProtonSoftphone';
+ 
+ const router = useRouter();
+@@ -41,7 +42,30 @@ const {
+   ringingLabel,
+   notice: callNotice,
+   escalateCallback,
++  // 0146: Misdial.
++  callConnected,
++  misdialSid,
++  misdialOpen,
++  misdialState,
++  markMisdial,
+ } = useProtonSoftphoneCallControls();
++
++// Same gate as the panel's mount in Sidebar.vue (`voice.answer`), kept here
++// too so the button can never show without it.
++const { hasPermission } = useProtonPermissions();
++const showMisdial = computed(
++  () =>
++    !!misdialSid.value && misdialOpen.value && hasPermission('voice.answer')
++);
++const misdialMessage = computed(() => {
++  if (misdialState.value === 'done') return 'Marked as misdial';
++  if (misdialState.value === 'neutral') return "Can't mark this call";
++  if (misdialState.value === 'error') return "Couldn't mark the call. Try again.";
++  return '';
++});
++const misdialDisabled = computed(() =>
++  ['busy', 'done', 'neutral'].includes(misdialState.value)
++);
+ const transferOpen = ref(false);
+ const transferTarget = ref('');
+ const warmTransfer = ref(false);
+@@ -105,8 +129,11 @@ function openTranscript() {
+ 
+ onMounted(register);
+ 
+-const visible = computed(() =>
+-  ['ringing', 'in-call', 'ended'].includes(status.value)
++const visible = computed(
++  () =>
++    ['ringing', 'in-call', 'ended'].includes(status.value) ||
++    callConnected.value ||
++    showMisdial.value
+ );
+ 
+ const elapsedLabel = computed(() => {
+@@ -162,9 +189,9 @@ function onPanelClickCapture(event) {
+           {{
+             status === 'ringing'
+               ? 'Incoming call'
+-              : status === 'ended'
+-                ? 'Call ended'
+-                : 'On call'
++              : callConnected
++                ? 'On call'
++                : 'Call ended'
+           }}
+         </span>
+         <span v-if="status === 'in-call'" class="font-mono text-sm text-n-slate-11">
+@@ -221,7 +248,7 @@ function onPanelClickCapture(event) {
+       <p v-else-if="status === 'ended'" class="text-sm text-n-slate-11">
+         This call is no longer ringing.
+       </p>
+-      <div v-else class="flex gap-2">
++      <div v-else-if="callConnected" class="flex gap-2">
+         <button
+           type="button"
+           class="flex-1 px-3 py-2 text-sm font-medium border rounded-lg border-n-weak text-n-slate-12 hover:bg-n-alpha-black1"
+@@ -412,6 +439,27 @@ function onPanelClickCapture(event) {
+         <p v-if="callNotice" class="text-sm text-n-slate-12">{{ callNotice }}</p>
+         <p v-if="callError" class="text-sm text-n-ruby-9">{{ callError }}</p>
+       </div>
++      <div v-if="showMisdial" class="flex flex-col gap-1">
++        <button
++          type="button"
++          data-proton-misdial
++          class="px-3 py-1 text-xs font-medium border rounded-lg border-n-weak text-n-slate-11 hover:bg-n-alpha-black1"
++          :disabled="misdialDisabled"
++          @click="markMisdial"
++        >
++          Misdial
++        </button>
++        <p
++          v-if="misdialMessage"
++          data-misdial-message
++          class="text-xs"
++          :class="
++            misdialState === 'error' ? 'text-n-ruby-9' : 'text-n-slate-11'
++          "
++        >
++          {{ misdialMessage }}
++        </p>
++      </div>
+       <p v-if="status === 'ended' && transferredAway" class="text-sm text-n-slate-11">
+         Call transferred.
+       </p>
+diff --git a/app/javascript/dashboard/components-next/softphone/spec/ProtonSoftphonePanel.misdial.spec.js b/app/javascript/dashboard/components-next/softphone/spec/ProtonSoftphonePanel.misdial.spec.js
+new file mode 100644
+index 0000000..efdea2e
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/softphone/spec/ProtonSoftphonePanel.misdial.spec.js
+@@ -0,0 +1,232 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonSoftphonePanel from '../ProtonSoftphonePanel.vue';
++
++// The Twilio Device is faked: `h.device.handlers.incoming(call)` rings a call.
++const h = vi.hoisted(() => ({ device: null, allowed: true }));
++vi.mock('@twilio/voice-sdk', () => ({
++  Device: class {
++    constructor() {
++      this.handlers = {};
++      h.device = this;
++    }
++
++    on(name, fn) {
++      this.handlers[name] = fn;
++    }
++
++    // eslint-disable-next-line class-methods-use-this
++    register() {
++      return Promise.resolve();
++    }
++
++    // eslint-disable-next-line class-methods-use-this
++    destroy() {}
++  },
++}));
++vi.mock('dashboard/api/protonVoice', () => ({
++  fetchAgentVoiceToken: vi.fn(() => Promise.resolve({ token: 't' })),
++  sendSoftphoneHeartbeat: vi.fn(() => Promise.resolve({})),
++  unregisterSoftphone: vi.fn(() => Promise.resolve({})),
++  fetchCallCapabilities: vi.fn(() => Promise.resolve({ hold_transfer: true })),
++  holdCall: vi.fn(),
++  resumeCall: vi.fn(),
++  fetchTransferTargets: vi.fn(),
++  transferCall: vi.fn(),
++  escalateCallback: vi.fn(),
++  fetchCallState: vi.fn(() => Promise.resolve({ state: 'in_room' })),
++  markMisdial: vi.fn(),
++}));
++vi.mock('dashboard/helper/protonCustomerPopCard', () => ({
++  showCustomerPopCard: vi.fn(),
++}));
++vi.mock('dashboard/composables/useProtonPermissions', () => ({
++  useProtonPermissions: () => ({ hasPermission: () => h.allowed }),
++}));
++vi.mock('vue-router', () => ({
++  useRouter: () => ({
++    push: vi.fn(),
++    resolve: vi.fn(),
++    currentRoute: { value: { params: {} } },
++  }),
++}));
++
++import { markMisdial } from 'dashboard/api/protonVoice';
++
++function fakeCall(sid) {
++  const handlers = {};
++  return {
++    parameters: { CallSid: sid, From: '+60123' },
++    customParameters: new Map(),
++    on: (n, fn) => {
++      handlers[n] = fn;
++    },
++    accept: vi.fn(() => handlers.accept?.()),
++    disconnect: vi.fn(() => handlers.disconnect?.()),
++    mute: vi.fn(),
++    reject: vi.fn(),
++    fire: n => handlers[n]?.(),
++  };
++}
++
++async function mountPanel() {
++  const wrapper = mount(ProtonSoftphonePanel, {
++    global: { stubs: { Teleport: true } },
++  });
++  await flushPromises();
++  return wrapper;
++}
++
++const misdialButton = w =>
++  w.findAll('button').find(b => b.text().includes('Misdial'));
++
++async function answered(sid = 'CA_agent_leg') {
++  const call = fakeCall(sid);
++  h.device.handlers.incoming(call);
++  call.accept();
++  await flushPromises();
++  return call;
++}
++
++describe('Softphone Misdial', () => {
++  beforeEach(() => {
++    vi.useFakeTimers();
++    markMisdial.mockReset();
++    h.allowed = true;
++  });
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++
++  it('misdial shows during a call and for 60 s after', async () => {
++    const wrapper = await mountPanel();
++    expect(misdialButton(wrapper)).toBeUndefined();
++    const call = await answered();
++    expect(misdialButton(wrapper)).toBeDefined();
++
++    call.fire('disconnect');
++    await flushPromises();
++    vi.advanceTimersByTime(59000);
++    await flushPromises();
++    expect(misdialButton(wrapper)).toBeDefined();
++
++    vi.advanceTimersByTime(2000);
++    await flushPromises();
++    expect(misdialButton(wrapper)).toBeUndefined();
++  });
++
++  it('misdial posts the agent leg sid once', async () => {
++    markMisdial.mockResolvedValue({ marked: true });
++    const wrapper = await mountPanel();
++    await answered('CA_leg_1');
++    const button = misdialButton(wrapper);
++    await button.trigger('click');
++    await button.trigger('click');
++    await flushPromises();
++    expect(markMisdial).toHaveBeenCalledTimes(1);
++    expect(markMisdial).toHaveBeenCalledWith('CA_leg_1');
++    expect(wrapper.text()).toContain('Marked as misdial');
++    expect(misdialButton(wrapper).attributes('disabled')).toBeDefined();
++  });
++
++  it('marked false shows a neutral message', async () => {
++    markMisdial.mockResolvedValue({ marked: false });
++    const wrapper = await mountPanel();
++    await answered();
++    await misdialButton(wrapper).trigger('click');
++    await flushPromises();
++    const msg = wrapper.find('[data-misdial-message]');
++    expect(msg.text()).toBe("Can't mark this call");
++    expect(msg.classes().join(' ')).not.toContain('ruby');
++  });
++
++  it('an HTTP error re-enables the button with a retry message', async () => {
++    markMisdial.mockRejectedValue(new Error('500'));
++    const wrapper = await mountPanel();
++    await answered();
++    await misdialButton(wrapper).trigger('click');
++    await flushPromises();
++    expect(wrapper.text()).toContain("Couldn't mark the call. Try again.");
++    expect(misdialButton(wrapper).attributes('disabled')).toBeUndefined();
++  });
++
++  it('misdial never ends the call', async () => {
++    markMisdial.mockResolvedValue({ marked: true });
++    const wrapper = await mountPanel();
++    const call = await answered();
++    await misdialButton(wrapper).trigger('click');
++    await flushPromises();
++    expect(call.disconnect).not.toHaveBeenCalled();
++    expect(call.mute).not.toHaveBeenCalled();
++    expect(wrapper.text()).toContain('On call');
++  });
++
++  it('no leg sid, no button', async () => {
++    const wrapper = await mountPanel();
++    const call = await answered('');
++    expect(misdialButton(wrapper)).toBeUndefined();
++    call.fire('disconnect');
++    await flushPromises();
++    expect(misdialButton(wrapper)).toBeUndefined();
++  });
++
++  it('header says Call ended through the misdial window', async () => {
++    const wrapper = await mountPanel();
++    const call = await answered();
++    expect(wrapper.text()).toContain('On call');
++    call.fire('disconnect');
++    await flushPromises();
++    vi.advanceTimersByTime(5000);
++    await flushPromises();
++    expect(wrapper.text()).toContain('Call ended');
++    expect(wrapper.text()).not.toContain('On call');
++    vi.advanceTimersByTime(54000);
++    await flushPromises();
++    expect(misdialButton(wrapper)).toBeDefined();
++    expect(wrapper.text()).toContain('Call ended');
++    expect(wrapper.text()).not.toContain('On call');
++  });
++
++  it('a new call inside the window gets its own sid', async () => {
++    markMisdial.mockResolvedValue({ marked: true });
++    const wrapper = await mountPanel();
++    const first = await answered('CA_old');
++    first.fire('disconnect');
++    await flushPromises();
++    vi.advanceTimersByTime(10000);
++    await flushPromises();
++    // The second call rings: the old button is gone.
++    const second = fakeCall('CA_new');
++    h.device.handlers.incoming(second);
++    await flushPromises();
++    expect(wrapper.text()).toContain('Incoming call');
++    expect(misdialButton(wrapper)).toBeUndefined();
++    second.accept();
++    await flushPromises();
++    await misdialButton(wrapper).trigger('click');
++    await flushPromises();
++    expect(markMisdial).toHaveBeenCalledTimes(1);
++    expect(markMisdial).toHaveBeenCalledWith('CA_new');
++    // The old window's timer must not close the new call's button.
++    vi.advanceTimersByTime(60000);
++    await flushPromises();
++    expect(misdialButton(wrapper)).toBeDefined();
++  });
++
++  it('no voice.answer, no button', async () => {
++    h.allowed = false;
++    const wrapper = await mountPanel();
++    await answered();
++    expect(misdialButton(wrapper)).toBeUndefined();
++  });
++
++  it('a device error mid-call keeps Hang up', async () => {
++    const wrapper = await mountPanel();
++    await answered();
++    h.device.handlers.error();
++    await flushPromises();
++    const labels = wrapper.findAll('button').map(b => b.text());
++    expect(labels).toContain('Hang up');
++    expect(labels).toContain('Mute');
++    expect(wrapper.text()).toContain('On call');
++  });
++});
+diff --git a/app/javascript/dashboard/composables/useProtonSoftphone.js b/app/javascript/dashboard/composables/useProtonSoftphone.js
+index 2f14286..3fc0a31 100644
+--- a/app/javascript/dashboard/composables/useProtonSoftphone.js
++++ b/app/javascript/dashboard/composables/useProtonSoftphone.js
+@@ -26,7 +26,11 @@ import {
+   transferCall,
+ } from 'dashboard/api/protonVoice';
+ // 0106: L2 team transfer -- escalate for callback and the live call state.
+-import { escalateCallback, fetchCallState } from 'dashboard/api/protonVoice';
++import {
++  escalateCallback,
++  fetchCallState,
++  markMisdial,
++} from 'dashboard/api/protonVoice';
+ import { showCustomerPopCard } from 'dashboard/helper/protonCustomerPopCard';
+ 
+ const callExtras = {
+@@ -43,6 +47,18 @@ const callExtras = {
+   teams: ref([]),
+   ringingLabel: ref(''),
+   notice: ref(''),
++  // 0146 (Task 30): "Misdial". `misdialSid` is the agent's own leg SID,
++  // captured at accept; `misdialOpen` is true during the call and for
++  // MISDIAL_WINDOW_MS after it. Deliberately NOT cleared by resetCallExtras
++  // (the call ending is exactly when this is still wanted). State: idle |
++  // busy | done | neutral | error. It only ever POSTs; it never touches the call.
++  // True from accept to endWith: the controls and header follow this, not
++  // `status`, which a device error can overwrite mid-call.
++  callConnected: ref(false),
++  misdialSid: ref(''),
++  misdialOpen: ref(false),
++  misdialState: ref('idle'),
++  markMisdial: async () => {},
+   hold: async () => {},
+   resume: async () => {},
+   loadTargets: async () => {},
+@@ -69,6 +85,16 @@ export function useProtonSoftphoneCallControls() {
+ }
+ 
+ const HEARTBEAT_MS = 30000;
++const MISDIAL_WINDOW_MS = 60000;
++let misdialTimer = null;
++
++function closeMisdial() {
++  if (misdialTimer) window.clearTimeout(misdialTimer);
++  misdialTimer = null;
++  callExtras.misdialSid.value = '';
++  callExtras.misdialOpen.value = false;
++  callExtras.misdialState.value = 'idle';
++}
+ 
+ // 0106: while a transfer rings or the caller is held, ask the backend what
+ // happened every 2 s (no push channel). Never polls with team transfer off.
+@@ -137,6 +163,7 @@ export function useProtonSoftphone() {
+ 
+   function onIncoming(incomingCall) {
+     call = incomingCall;
++    closeMisdial();
+     // Context travels as <Parameter> children on the <Client> noun -- the
+     // agent decides whether to accept before they can see the CRM.
+     const params = incomingCall.customParameters || new Map();
+@@ -167,6 +194,13 @@ export function useProtonSoftphone() {
+     status.value = 'ringing';
+ 
+     incomingCall.on('accept', () => {
++      // The agent's own leg SID (the same one hold/transfer send). Empty
++      // means no button: there is nothing the backend could prove.
++      const legSid = incomingCall.parameters?.CallSid || '';
++      callExtras.misdialSid.value = legSid;
++      callExtras.misdialOpen.value = !!legSid;
++      callExtras.misdialState.value = 'idle';
++      callExtras.callConnected.value = true;
+       status.value = 'in-call';
+       startElapsed();
+     });
+@@ -196,11 +230,23 @@ export function useProtonSoftphone() {
+     muted.value = false;
+     resetCallExtras();
+     call = null;
++    callExtras.callConnected.value = false;
+     status.value = finalStatus;
++    // 0146: an answered call keeps its Misdial choice for 60 s; a call that
++    // was never answered (or an explicit reject) has no leg to mark.
++    if (finalStatus === 'ended' && callExtras.misdialOpen.value) {
++      if (misdialTimer) window.clearTimeout(misdialTimer);
++      misdialTimer = window.setTimeout(() => {
++        closeMisdial();
++        if (!call && status.value !== 'ended') incoming.value = null;
++      }, MISDIAL_WINDOW_MS);
++    } else {
++      closeMisdial();
++    }
+     if (finalStatus === 'ended') {
+       window.setTimeout(() => {
+         if (status.value === 'ended') {
+-          incoming.value = null;
++          if (!callExtras.misdialOpen.value) incoming.value = null;
+           status.value = device ? 'ready' : 'idle';
+         }
+       }, 3000);
+@@ -299,6 +345,24 @@ export function useProtonSoftphone() {
+     }
+   }
+ 
++  callExtras.markMisdial = async () => {
++    const sid = callExtras.misdialSid.value;
++    const state = callExtras.misdialState.value;
++    if (!sid || state === 'busy' || state === 'done' || state === 'neutral') {
++      return;
++    }
++    callExtras.misdialState.value = 'busy';
++    try {
++      const res = await markMisdial(sid);
++      // Only touch the state if it is still this call's window.
++      if (callExtras.misdialSid.value !== sid) return;
++      callExtras.misdialState.value = res?.marked === true ? 'done' : 'neutral';
++    } catch {
++      if (callExtras.misdialSid.value === sid) {
++        callExtras.misdialState.value = 'error';
++      }
++    }
++  };
+   callExtras.hold = async () => {
+     if (await runCallAction(holdCall)) {
+       callExtras.held.value = true;
+@@ -496,7 +560,11 @@ export function useProtonSoftphone() {
+     applyCallState(res);
+   }
+ 
+-  onBeforeUnmount(stopStatePoll);
++  onBeforeUnmount(() => {
++    stopStatePoll();
++    if (misdialTimer) window.clearTimeout(misdialTimer);
++    misdialTimer = null;
++  });
+ 
+   onBeforeUnmount(() => {
+     if (heartbeatTimer) window.clearInterval(heartbeatTimer);

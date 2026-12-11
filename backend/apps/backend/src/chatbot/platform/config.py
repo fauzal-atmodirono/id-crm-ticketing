@@ -432,8 +432,9 @@ class Settings(BaseSettings):
     # ai-performance `root_cause` block reads it instead of v_ai_root_cause.
     # Off = no view, ai-performance byte-identical.
     complaint_root_cause_enabled: bool = False
-    # Task 32 (RFP 4.65, C1-S8): creates v_response_attainment (share of
-    # answered cases whose first response met the channel's target from
+    # Task 32 (RFP 4.65, C1-S8): creates v_response_attainment (of the cases
+    # whose first response is due -- answered, or unanswered past the
+    # target -- the share answered within the channel's target from
     # sla_ack_minutes_by_channel_json; a channel with no target has no
     # attainment) and mounts GET /metrics/response-attainment.
     # Off = no view, 404.

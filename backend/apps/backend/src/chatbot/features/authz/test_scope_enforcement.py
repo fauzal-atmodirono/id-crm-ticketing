@@ -1160,6 +1160,7 @@ async def test_response_attainment_is_filtered_by_dealer_scope(tmp_path, params)
                     "cases": 4,
                     "responded": 4,
                     "met": 3,
+                    "overdue": 0,
                     "dealer": "kl",
                 },
                 {
@@ -1168,6 +1169,7 @@ async def test_response_attainment_is_filtered_by_dealer_scope(tmp_path, params)
                     "cases": 9,
                     "responded": 9,
                     "met": None,
+                    "overdue": None,
                     "dealer": "penang",
                 },
             ]

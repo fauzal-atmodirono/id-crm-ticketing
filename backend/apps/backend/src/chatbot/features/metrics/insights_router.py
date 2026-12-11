@@ -377,10 +377,14 @@ def build_metrics_insights_router(
         filters: MetricFiltersQuery,
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Task 32 (RFP 4.65, C1-S8): per channel, the share of answered cases
-        whose first response met the channel's target (SLA engine's
-        SLA_ACK_MINUTES_BY_CHANNEL_JSON). A channel with no target has null
-        `target_minutes`, `met` and `attainment` -- never 0.
+        """Task 32 (RFP 4.65, C1-S8): per channel, `met / (responded +
+        overdue)` -- of the cases whose first response is due, the share
+        answered within the channel's target (SLA engine's
+        SLA_ACK_MINUTES_BY_CHANNEL_JSON). An unanswered case older than the
+        target (open, or closed without a reply) is `overdue`, a miss; one
+        still inside it is `in_flight`. A channel with no target has null
+        `target_minutes`, `met`, `overdue`, `in_flight` and `attainment` --
+        never 0.
 
         `scoped` (the view carries `dealer`); filterable by `channel` and
         `dealer`, any other filter is a 400. A failed read is `unavailable`.

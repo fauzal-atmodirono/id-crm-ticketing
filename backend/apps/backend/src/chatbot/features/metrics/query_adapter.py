@@ -295,18 +295,27 @@ def _peak_hour_rows(buckets: list[ComplaintPeakHourBucket]) -> list[ComplaintPea
 
 
 def _attainment_row(b: ResponseAttainmentBucket) -> ResponseAttainmentRow:
-    """`met / responded` where the channel has a target and something was
-    answered; otherwise None, never 0."""
+    """`met / (responded + overdue)` where the channel has a target and
+    something is due; otherwise None, never 0. An overdue case (no reply,
+    older than the target) is a miss; an in-flight one is not judged yet.
+    Without a target every target-derived count is None whatever the row
+    carries, so a stray 0 can never print as 0%."""
     cases, responded = int(b.cases or 0), int(b.responded or 0)
-    met = None if b.target_minutes is None or b.met is None else int(b.met)
+    unanswered = cases - responded
+    targeted = b.target_minutes is not None
+    met = int(b.met) if targeted and b.met is not None else None
+    overdue = int(b.overdue) if targeted and b.overdue is not None else None
+    due = responded + overdue if overdue is not None else 0
     return ResponseAttainmentRow(
         channel=b.channel,
-        target_minutes=None if b.target_minutes is None else float(b.target_minutes),
+        target_minutes=float(b.target_minutes) if b.target_minutes is not None else None,
         cases=cases,
         responded=responded,
-        unanswered=cases - responded,
+        unanswered=unanswered,
+        overdue=overdue,
+        in_flight=unanswered - overdue if overdue is not None else None,
         met=met,
-        attainment=met / responded if met is not None and responded else None,
+        attainment=met / due if met is not None and due else None,
     )
 
 
@@ -1535,7 +1544,8 @@ class BigQueryMetricsQuery:
             period,
             filters,
             "SELECT channel, MAX(target_minutes) AS target_minutes, "
-            "SUM(cases) AS cases, SUM(responded) AS responded, SUM(met) AS met "
+            "SUM(cases) AS cases, SUM(responded) AS responded, SUM(met) AS met, "
+            "SUM(overdue) AS overdue "
             "FROM ({inner}) GROUP BY channel",
         )
         metrics = ResponseAttainmentMetrics(
@@ -1554,12 +1564,14 @@ class BigQueryMetricsQuery:
     async def fetch_response_attainment(
         self, period: PeriodRange | None = None, filters: Any | None = None
     ) -> ResponseAttainmentMetrics:
-        """Task 32 (RFP 4.65, C1-S8): per channel, the share of answered cases
-        whose first response met the channel's target. The targets are the SLA
-        engine's SLA_ACK_MINUTES_BY_CHANNEL_JSON, baked into the view when it
-        is created; a channel with none has `target_minutes`, `met` and
-        `attainment` all None. `SUM(met)` over a target-less channel stays
-        NULL in BigQuery, so "no target" survives the rollup."""
+        """Task 32 (RFP 4.65, C1-S8): per channel, of the cases whose first
+        response is due (answered, or unanswered past the target), the share
+        answered within the channel's target. The targets are the SLA engine's
+        SLA_ACK_MINUTES_BY_CHANNEL_JSON, baked into the view when it is
+        created; a channel with none has `target_minutes`, `met`, `overdue`,
+        `in_flight` and `attainment` all None. `SUM(met)`/`SUM(overdue)` over
+        a target-less channel stay NULL in BigQuery, so "no target" survives
+        the rollup. See RESPONSE_ATTAINMENT_BASIS for the wall-clock age."""
         return await asyncio.to_thread(self._fetch_response_attainment_sync, period, filters)
 
     def _fetch_ai_escalation_reasons_sync(

@@ -919,21 +919,28 @@ class ResponseAttainmentBucket:
     cases: int
     responded: int
     met: int | None
+    overdue: int | None
 
 
 @dataclass(frozen=True)
 class ResponseAttainmentRow:
     """First-response attainment for one channel (Task 32, RFP 4.65/C1-S8).
 
-    `attainment` is `met / responded`, 0-1. None, never 0, when the channel
-    has no target (`target_minutes` None, `met` None) or nothing was
-    answered. `unanswered` cases are reported, not counted as misses."""
+    `attainment` is `met / (responded + overdue)`, 0-1: of the cases whose
+    first response is due, the share answered within the target. `overdue`
+    is the unanswered cases older than the target (still open, or closed
+    without a reply) -- misses; `in_flight` is the unanswered cases still
+    inside it, not judged yet; `unanswered` is both. With no target
+    (`target_minutes` None) `met`, `overdue`, `in_flight` and `attainment`
+    are all None, never 0; `attainment` is also None when nothing is due."""
 
     channel: str
     target_minutes: float | None
     cases: int
     responded: int
     unanswered: int
+    overdue: int | None
+    in_flight: int | None
     met: int | None
     attainment: float | None
 
@@ -1490,8 +1497,8 @@ class MockMetricsQuery:
             rows=[]
             if self._degraded
             else [
-                ResponseAttainmentRow("WhatsApp", 2.0, 40, 38, 2, 30, 30 / 38),
-                ResponseAttainmentRow("Web", None, 12, 12, 0, None, None),
+                ResponseAttainmentRow("WhatsApp", 2.0, 40, 38, 2, 1, 1, 30, 30 / 39),
+                ResponseAttainmentRow("Web", None, 12, 12, 0, None, None, None, None),
             ],
             clock="calendar",
             timezone="Asia/Kuala_Lumpur",

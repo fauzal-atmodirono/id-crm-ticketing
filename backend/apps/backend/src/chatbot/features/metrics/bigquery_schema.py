@@ -336,15 +336,24 @@ COMPLAINT_ROOT_CAUSE_BASIS = (
     "current, still partial, week."
 )
 RESPONSE_ATTAINMENT_BASIS = (
-    "Attainment is the share of answered cases whose first response came "
-    "within the channel's first-response target. The targets are the SLA "
-    "engine's own per-channel ack targets (SLA_ACK_MINUTES_BY_CHANNEL_JSON; "
-    "Phone is the call target); a channel with no entry has no target and no "
-    "attainment, never 0. The first response is Chatwoot's first reply, which "
-    "a bot reply also sets, so on an inbox the bot answers first it measures "
-    "the bot. Cases with no reply are counted as unanswered, not as misses. "
-    "The targets in force when the view was last created apply to every past "
-    "case. Days are Kuala Lumpur days."
+    "Attainment is met / (responded + overdue): of the cases whose first "
+    "response is due, the share answered within the channel's first-response "
+    "target. A case with no reply is overdue, and counts as a miss, once its "
+    "age passes the target: still open past it, or closed without a reply "
+    "after it. A case still open inside its target is in flight and not "
+    "judged yet. Responses are measured on the SLA engine's clock (working "
+    "minutes when SLA_WORKING_HOURS_ENABLED is on), but the age of a case "
+    "with no reply is always wall-clock time, open or closed. On the "
+    "working-hours clock a case can therefore count as overdue out of hours "
+    "before its working-hours target has run out, which makes attainment "
+    "conservative, never flattering. The targets are the SLA engine's own "
+    "per-channel ack targets (SLA_ACK_MINUTES_BY_CHANNEL_JSON; Phone is the "
+    "call target); a channel with no entry has no target, and its met, "
+    "overdue and attainment are empty, never 0. The first response is "
+    "Chatwoot's first reply, which a bot reply also sets, so on an inbox the "
+    "bot answers first it measures the bot. The targets in force when the "
+    "view was last created apply to every past case. Days are Kuala Lumpur "
+    "days."
 )
 
 
@@ -1477,9 +1486,15 @@ def _task32_view_ddls(
 
     # RFP 4.65 / C1-S8: per channel and KL day, how many cases, how many were
     # answered, and -- only where the channel has a target -- how many were
-    # answered within it. `met` is NULL, never 0, with no target. The clock is
-    # the SLA engine's (`SLA_WORKING_HOURS_ENABLED`): working minutes on the
-    # inbox's hours, else wall-clock minutes.
+    # answered within it (`met`) and how many have no reply and are older
+    # than it (`overdue`: still open past the target, aged to now, or closed
+    # without a reply after it, aged to `resolved_at`). Both are NULL, never
+    # 0, with no target. The response clock is the SLA engine's
+    # (`SLA_WORKING_HOURS_ENABLED`): working minutes on the inbox's hours,
+    # else wall-clock minutes. The age is wall-clock on both clocks (SQL
+    # cannot walk an inbox's working hours), so on the working clock it is an
+    # upper bound: a case can be overdue here before its working-hours target
+    # has run out. Attainment is conservative for those, never flattering.
     if response_attainment_enabled:
         if response_attainment_working_hours:
             response_sql, clock = "first_response_working_minutes", "working"
@@ -1491,9 +1506,13 @@ def _task32_view_ddls(
             f"SELECT day, channel, dealer, target_minutes, clock, COUNT(*) AS cases, "
             f"COUNTIF(response_minutes IS NOT NULL) AS responded, "
             f"IF(target_minutes IS NULL, NULL, "
-            f"COUNTIF(response_minutes <= target_minutes)) AS met "
+            f"COUNTIF(response_minutes <= target_minutes)) AS met, "
+            f"IF(target_minutes IS NULL, NULL, "
+            f"COUNTIF(response_minutes IS NULL AND age_minutes > target_minutes)) AS overdue "
             f"FROM (SELECT {kl_day} AS day, channel, dealer, "
             f"{response_sql} AS response_minutes, "
+            f"TIMESTAMP_DIFF(COALESCE(resolved_at, CURRENT_TIMESTAMP()), created_at, SECOND) "
+            f"/ 60.0 AS age_minutes, "
             f"{_attainment_target_sql(sla_ack_minutes_by_channel_json)} AS target_minutes, "
             f"'{clock}' AS clock "
             f"FROM {fq} WHERE created_at IS NOT NULL) "
@@ -1539,8 +1558,13 @@ def view_ddls_for_settings(settings: Any) -> dict[str, str]:
         ai_draft_accuracy_report_enabled=getattr(
             settings, "ai_draft_accuracy_report_enabled", False
         ),
-        # Task 32. The attainment targets and clock are the SLA engine's own
-        # settings, so the report measures what the engine alerts on.
+        # Task 32. The attainment targets and response clock are the SLA
+        # engine's own settings. Every case the engine alerts on as
+        # NO_RESPONSE_BREACH (open, no reply, past the target) is a miss here
+        # too. The report also counts a case closed without a reply after its
+        # target, and ages an unanswered case on the wall clock even on the
+        # working-hours clock, so it can count a miss before the engine would
+        # alert: conservative, never flattering.
         complaint_ranking_enabled=getattr(settings, "complaint_ranking_enabled", False),
         complaint_root_cause_enabled=getattr(settings, "complaint_root_cause_enabled", False),
         response_attainment_enabled=getattr(settings, "response_attainment_enabled", False),

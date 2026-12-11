@@ -1,10 +1,11 @@
 """Task 32 (RFP 4.65, C1-S8): per-channel first-response attainment.
 
 `v_sla_achievement` measures RESOLUTION against the case deadline; nothing
-measured the first response against a target. This is the share of answered
-cases whose first response came within the channel's first-response target --
-the SLA engine's own per-channel targets (SLA_ACK_MINUTES_BY_CHANNEL_JSON), never
-a new one. A channel with no target has no attainment: null, never 0.
+measured the first response against a target. This is, of the cases whose
+first response is due (answered, or unanswered past the target), the share
+answered within the channel's first-response target -- the SLA engine's own
+per-channel targets (SLA_ACK_MINUTES_BY_CHANNEL_JSON), never a new one. A
+channel with no target has no attainment: null, never 0.
 
 BigQuery is never reached (decision D2): the SQL is asserted structurally and a
 recording fake client returns canned rows. Scope enforcement over the real RBAC
@@ -73,14 +74,22 @@ def _adapter(client: _Client, **settings: Any) -> BigQueryMetricsQuery:
 
 
 def _bucket(
-    channel: str, target: float | None, cases: int, responded: int, met: int | None
+    channel: str,
+    target: float | None,
+    cases: int,
+    responded: int,
+    met: int | None,
+    overdue: int | None = None,
 ) -> dict[str, Any]:
+    """A row as the window rollup returns it. `overdue` defaults to what the
+    view gives: 0 where there is a target, NULL where there is none."""
     return {
         "channel": channel,
         "target_minutes": target,
         "cases": cases,
         "responded": responded,
         "met": met,
+        "overdue": overdue if overdue is not None or target is None else 0,
     }
 
 
@@ -128,6 +137,46 @@ def test_met_is_null_where_there_is_no_target() -> None:
     assert "GROUP BY day, channel, dealer, target_minutes, clock" in sql
 
 
+_AGE = "TIMESTAMP_DIFF(COALESCE(resolved_at, CURRENT_TIMESTAMP()), created_at, SECOND) / 60.0"
+_OVERDUE = (
+    "IF(target_minutes IS NULL, NULL, "
+    "COUNTIF(response_minutes IS NULL AND age_minutes > target_minutes)) AS overdue"
+)
+
+
+def test_overdue_unanswered_cases_count_as_misses_in_the_view() -> None:
+    """An unanswered case older than its target is a miss, open or not: its
+    age runs to now while it is open, to its resolution once closed."""
+    sql = _ddl(sla_ack_minutes_by_channel_json='{"whatsapp": 2}')
+    assert f"{_AGE} AS age_minutes" in sql
+    assert _OVERDUE in sql
+
+
+def test_a_case_closed_without_a_reply_after_its_target_is_a_miss() -> None:
+    """The overdue test is on age alone, never on status: a case resolved with
+    no reply is aged to its `resolved_at`, so one closed after the target is
+    overdue and one closed inside it is not."""
+    sql = _ddl(sla_ack_minutes_by_channel_json='{"whatsapp": 2}')
+    assert "COALESCE(resolved_at, CURRENT_TIMESTAMP())" in sql
+    overdue = sql.split(" AS overdue")[0].rsplit("IF(target_minutes IS NULL", 1)[1]
+    assert "status" not in overdue
+
+
+def test_overdue_is_null_without_a_target() -> None:
+    sql = _ddl()  # no targets configured at all
+    assert "CAST(NULL AS FLOAT64) AS target_minutes" in sql
+    assert _OVERDUE in sql  # IF(target IS NULL, NULL, ...): NULL, never 0
+
+
+def test_the_age_is_wall_clock_on_both_clocks() -> None:
+    """Responses follow the SLA engine's clock; an unanswered case's age is
+    always calendar time, so on the working clock it is an upper bound (and
+    the basis says so)."""
+    for working in (False, True):
+        sql = _ddl(response_attainment_working_hours=working)
+        assert f"{_AGE} AS age_minutes" in sql, working
+
+
 def test_the_clock_follows_the_sla_engines_working_hours_switch() -> None:
     calendar = _ddl()
     assert "TIMESTAMP_DIFF(first_response_at, created_at, SECOND) / 60.0 AS response_minutes" in (
@@ -173,6 +222,7 @@ async def test_attainment_is_null_where_a_channel_has_no_target() -> None:
     web = by_channel["Web"]
     assert web.target_minutes is None
     assert web.met is None
+    assert web.overdue is None
     assert web.attainment is None  # not 0: there is nothing to attain
     assert (web.cases, web.responded, web.unanswered) == (5, 5, 0)
     whatsapp = by_channel["WhatsApp"]
@@ -180,11 +230,48 @@ async def test_attainment_is_null_where_a_channel_has_no_target() -> None:
     assert (whatsapp.met, whatsapp.unanswered) == (8, 2)
 
 
-async def test_no_answered_case_is_a_null_attainment() -> None:
-    client = _Client([_bucket("Email", 960.0, cases=3, responded=0, met=0)])
+async def test_nothing_due_is_a_null_attainment() -> None:
+    """No case answered and none overdue (all still inside the target): there
+    is nothing to attain yet."""
+    client = _Client([_bucket("Email", 960.0, cases=3, responded=0, met=0, overdue=0)])
     (row,) = (await _adapter(client).fetch_response_attainment(_PERIOD)).rows
     assert row.attainment is None
-    assert row.unanswered == 3
+    assert (row.unanswered, row.overdue, row.in_flight) == (3, 0, 3)
+
+
+async def test_overdue_unanswered_cases_count_as_misses() -> None:
+    """One case answered in time, one open past its target with no reply, one
+    open inside its target: 1 of the 2 that are due, 50%. The in-flight case
+    is not judged yet."""
+    client = _Client([_bucket("WhatsApp", 2.0, cases=3, responded=1, met=1, overdue=1)])
+    (row,) = (await _adapter(client).fetch_response_attainment(_PERIOD)).rows
+    assert row.attainment == 0.5
+    assert (row.responded, row.met, row.unanswered, row.overdue, row.in_flight) == (
+        1,
+        1,
+        2,
+        1,
+        1,
+    )
+
+
+async def test_a_channel_that_ignores_overdue_cases_cannot_show_full_marks() -> None:
+    """Every answered case in time, as many left unanswered past the target:
+    50%, not the 100% an answered-only denominator would print."""
+    client = _Client([_bucket("Email", 240.0, cases=4, responded=2, met=2, overdue=2)])
+    (row,) = (await _adapter(client).fetch_response_attainment(_PERIOD)).rows
+    assert row.attainment == 0.5
+
+
+async def test_a_target_less_row_is_null_whatever_counts_it_carries() -> None:
+    """Reviewer minor 7: even a target-less row that arrives with met=0 and
+    overdue=0 (rather than the view's NULLs) has no attainment, no met and no
+    overdue -- never 0%."""
+    client = _Client([_bucket("Web", None, cases=4, responded=2, met=0, overdue=0)])
+    (row,) = (await _adapter(client).fetch_response_attainment(_PERIOD)).rows
+    assert row.target_minutes is None
+    assert (row.met, row.overdue, row.in_flight, row.attainment) == (None, None, None, None)
+    assert row.unanswered == 2
 
 
 async def test_the_period_read_is_bounded_and_sums_the_day_grain_view() -> None:
@@ -195,6 +282,7 @@ async def test_the_period_read_is_bounded_and_sums_the_day_grain_view() -> None:
     assert "day BETWEEN @start AND @end" in sql
     assert "MAX(target_minutes) AS target_minutes" in sql
     assert "SUM(met) AS met" in sql
+    assert "SUM(overdue) AS overdue" in sql
     assert "GROUP BY channel" in sql
     params = {p.name: p.value for p in client.configs[0].query_parameters}
     assert (params["start"], params["end"]) == (date(2026, 12, 1), date(2026, 12, 31))
@@ -311,8 +399,8 @@ def test_the_endpoint_serialises_the_pinned_shape() -> None:
             self.seen = (period, filters.active if filters is not None else None)
             metrics = ResponseAttainmentMetrics(
                 rows=[
-                    ResponseAttainmentRow("WhatsApp", 4.0, 12, 10, 2, 8, 0.8),
-                    ResponseAttainmentRow("Web", None, 5, 5, 0, None, None),
+                    ResponseAttainmentRow("WhatsApp", 4.0, 12, 10, 2, 2, 0, 9, 0.75),
+                    ResponseAttainmentRow("Web", None, 5, 5, 0, None, None, None, None),
                 ],
                 clock="calendar",
                 timezone="Asia/Kuala_Lumpur",
@@ -334,8 +422,10 @@ def test_the_endpoint_serialises_the_pinned_shape() -> None:
             "cases": 12,
             "responded": 10,
             "unanswered": 2,
-            "met": 8,
-            "attainment": 0.8,
+            "overdue": 2,
+            "in_flight": 0,
+            "met": 9,
+            "attainment": 0.75,
         },
         {
             "channel": "Web",
@@ -343,6 +433,8 @@ def test_the_endpoint_serialises_the_pinned_shape() -> None:
             "cases": 5,
             "responded": 5,
             "unanswered": 0,
+            "overdue": None,
+            "in_flight": None,
             "met": None,
             "attainment": None,
         },

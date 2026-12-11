@@ -1,0 +1,173 @@
+diff --git a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
+index 9fb3561..6b3c782 100644
+--- a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
++++ b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
+@@ -70,6 +70,9 @@ const FAQ_SUGGESTION_CONFIDENCE_THRESHOLD = 0.65;
+ // M3 (MOM 10 Dec #38): live FAQ suggestions while the agent types a reply.
+ const FAQ_TYPING_DEBOUNCE_MS = 600;
+ const FAQ_TYPING_MIN_CHARS = 12;
++// 0142: ordinary agent wording scores 0.57-0.61 against the right FAQ, so the
++// typing path uses a lower bar than the customer-message strip (0.65).
++const FAQ_TYPING_SCORE_THRESHOLD = 0.58;
+ 
+ export default {
+   name: 'ReplyTopPanel',
+@@ -399,7 +402,7 @@ export default {
+     // --- 0118 typing suggestions (MOM 10 Dec #38) ---
+     // Debounce draft typing (600 ms, >= 12 characters of the draft WITHOUT the
+     // signature, never in private-note mode) and query /kb/suggest?q=&limit=3
+-    // for suggestions scoring >= 0.65, shown in the existing 0056 strip.
++    // for suggestions scoring >= 0.58, shown in the existing 0056 strip.
+     // Whitespace-normalised text equal to the last query is not asked again.
+     const fetchDraftFaqSuggestion = async draftText => {
+       if (
+@@ -425,7 +428,7 @@ export default {
+         const top = (data.suggestions || []).find(
+           item =>
+             typeof item?.score === 'number' &&
+-            item.score >= FAQ_SUGGESTION_CONFIDENCE_THRESHOLD &&
++            item.score >= FAQ_TYPING_SCORE_THRESHOLD &&
+             !isFaqDismissed(item.id)
+         );
+         if (top) {
+@@ -453,7 +456,16 @@ export default {
+         const draft = String(content || '')
+           .replace(/\s+/g, ' ')
+           .trim();
+-        if (draft.length < FAQ_TYPING_MIN_CHARS) return;
++        if (draft.length < FAQ_TYPING_MIN_CHARS) {
++          // 0142: a cleared/short draft must not leave its chip behind. Only
++          // a chip that came from typing is dropped (messageId `draft:N`);
++          // the customer-message strip is unrelated to the draft.
++          typingSuggestSeq += 1; // orphan any in-flight request
++          lastQueriedDraft = null;
++          const shownFor = String(faqSuggestion.value?.messageId || '');
++          if (shownFor.startsWith('draft:')) faqSuggestion.value = null;
++          return;
++        }
+         if (draft === lastQueriedDraft) return;
+         typingSuggestTimer = setTimeout(() => {
+           typingSuggestTimer = null;
+@@ -749,7 +761,10 @@ export default {
+       class="flex items-center gap-2 px-2 py-1 rounded-lg bg-n-alpha-2 border border-n-weak"
+     >
+       <span class="i-lucide-lightbulb text-n-slate-11" />
+-      <span class="text-xs text-n-slate-11 truncate max-w-xs">
++      <span
++        class="faq-chip-title text-xs text-n-slate-11 line-clamp-2 max-w-xs"
++        :title="faqSuggestion.title"
++      >
+         {{ faqSuggestion.title }}
+       </span>
+       <NextButton size="xs" variant="ghost" @click="applyFaqSuggestion">
+diff --git a/app/javascript/dashboard/components/widgets/WootWriter/specs/ReplyTopPanelFaqTyping.spec.js b/app/javascript/dashboard/components/widgets/WootWriter/specs/ReplyTopPanelFaqTyping.spec.js
+new file mode 100644
+index 0000000..a1c584e
+--- /dev/null
++++ b/app/javascript/dashboard/components/widgets/WootWriter/specs/ReplyTopPanelFaqTyping.spec.js
+@@ -0,0 +1,105 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ReplyTopPanel from '../ReplyTopPanel.vue';
++
++vi.mock('dashboard/composables/useKeyboardEvents', () => ({
++  useKeyboardEvents: () => {},
++}));
++vi.mock('dashboard/composables/useCaptain', () => ({
++  useCaptain: () => ({ captainTasksEnabled: { value: false } }),
++}));
++vi.mock('dashboard/composables', () => ({
++  useTrack: () => {},
++  useAlert: () => {},
++}));
++vi.mock('dashboard/api/auth', () => ({ default: {} }));
++vi.mock('dashboard/api/protonAssist', () => ({ callAssist: vi.fn() }));
++vi.mock('dashboard/composables/useProtonConfig', () => ({
++  useProtonConfig: () => ({ backendUrl: 'http://backend.test' }),
++}));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ hasFeature: () => true }),
++}));
++vi.mock('dashboard/composables/useUISettings', () => ({
++  useUISettings: () => ({ updateUISettings: () => {} }),
++}));
++vi.mock('dashboard/composables/useProtonTeamReply', () => ({
++  useProtonTeamReply: () => ({
++    load: () => {},
++    activate: () => {},
++    deactivate: () => {},
++    state: { available: false, active: false },
++  }),
++}));
++vi.mock('dashboard/composables/store', () => ({
++  useStore: () => ({
++    getters: { getSelectedChat: { id: 7, messages: [] } },
++    dispatch: vi.fn(),
++  }),
++}));
++
++const QUESTION =
++  'How fast is public DC fast charging for a Proton e.MAS? (long long long)';
++const DRAFT = 'how long does charging take for an EV';
++
++const stubFetch = score => {
++  global.fetch = vi.fn().mockResolvedValue({
++    ok: true,
++    json: async () => ({
++      suggestions: [{ id: 'faq-1', title: QUESTION, answer: 'A', score }],
++    }),
++  });
++};
++
++const mountPanel = () =>
++  mount(ReplyTopPanel, {
++    props: { editorContent: '', mode: 'reply' },
++    global: { stubs: { NextButton: true } },
++  });
++
++const typeDraft = async (wrapper, text) => {
++  await wrapper.setProps({ editorContent: text });
++  vi.advanceTimersByTime(700);
++  await flushPromises();
++};
++
++describe('ReplyTopPanel FAQ typing suggestions', () => {
++  beforeEach(() => {
++    vi.useFakeTimers();
++  });
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++
++  it('shows a suggestion scoring 0.59', async () => {
++    stubFetch(0.59);
++    const wrapper = mountPanel();
++    await typeDraft(wrapper, DRAFT);
++    expect(wrapper.find('.faq-chip-title').exists()).toBe(true);
++  });
++
++  it('hides a suggestion scoring 0.57', async () => {
++    stubFetch(0.57);
++    const wrapper = mountPanel();
++    await typeDraft(wrapper, DRAFT);
++    expect(global.fetch).toHaveBeenCalled();
++    expect(wrapper.find('.faq-chip-title').exists()).toBe(false);
++  });
++
++  it('clears the chip when the draft drops below 12 characters', async () => {
++    stubFetch(0.7);
++    const wrapper = mountPanel();
++    await typeDraft(wrapper, DRAFT);
++    expect(wrapper.find('.faq-chip-title').exists()).toBe(true);
++    await typeDraft(wrapper, 'how long');
++    expect(wrapper.find('.faq-chip-title').exists()).toBe(false);
++  });
++
++  it('chip shows the full question in its title attribute', async () => {
++    stubFetch(0.7);
++    const wrapper = mountPanel();
++    await typeDraft(wrapper, DRAFT);
++    const chip = wrapper.find('.faq-chip-title');
++    expect(chip.attributes('title')).toBe(QUESTION);
++    expect(chip.classes()).toContain('line-clamp-2');
++  });
++});

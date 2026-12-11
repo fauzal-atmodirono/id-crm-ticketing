@@ -121,6 +121,20 @@ async def _ai_cost_payload(
     )
 
 
+def _with_scopes(payload: dict[str, Any], metrics: Any) -> dict[str, Any]:
+    """Add a flat top-level `scopes` ({block: BlockScope}) next to the blocks.
+
+    `_ScopedMetrics._scopes` is deliberately not a dataclass field, so a bare
+    `asdict()` drops it and a failed read (`unavailable`) reached the page as
+    an empty block under an ok badge. Existing keys are untouched; the key is
+    only added when the adapter attached scopes.
+    """
+    scopes = getattr(metrics, "scopes", None)
+    if scopes:
+        payload["scopes"] = {name: asdict(scope) for name, scope in scopes.items()}
+    return payload
+
+
 def _stamp_batch_freshness(payload: dict[str, Any], settings: Settings) -> dict[str, Any]:
     """P9 task 5: every response here says what it is as-of and where it is from.
 
@@ -218,9 +232,8 @@ def build_metrics_insights_router(
     ) -> dict[str, Any]:
         _require_key(x_api_key)
         period = parse_period_or_400(period_query)
-        payload = _stamp_batch_freshness(
-            asdict(await port.fetch_callcenter(period, filters)), settings
-        )
+        metrics = await port.fetch_callcenter(period, filters)
+        payload = _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
         if abandon_reader is not None:
             # FIX-16: abandoned-call rate per day. Fail-open: a store problem
             # must not take the rest of the call-centre report down.
@@ -271,9 +284,8 @@ def build_metrics_insights_router(
     ) -> dict[str, Any]:
         _require_key(x_api_key)
         period = parse_period_or_400(period_query)
-        return _stamp_batch_freshness(
-            asdict(await port.fetch_dealer_escalation(period, filters)), settings
-        )
+        metrics = await port.fetch_dealer_escalation(period, filters)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
     @router.get("/metrics/sla-buckets", dependencies=unscoped_only)
     async def sla_buckets(

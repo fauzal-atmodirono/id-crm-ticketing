@@ -22,12 +22,12 @@ _CASE = f"{CHATWOOT}/api/v1/accounts/1/conversations/42"
 _NOTIFIED = {"dealer:kl": "2026-12-07T01:00:00+00:00", "dept:fakedept": "2026-12-07T01:00:00+00:00"}
 
 
-def _payload(sender):
+def _payload(sender, content="Sorted."):
     return {
         "event": "message_created",
         "id": 900,
         "message_type": "incoming",
-        "content": "Sorted.",
+        "content": content,
         "conversation": {"id": 777},
         "inbox": {"id": 4},
         "sender": {"email": sender, "name": "Someone"},
@@ -94,6 +94,7 @@ _CONTACTS = [
     _contact("pic@proton.test", "pic", "dept:fakedept"),
     _contact("both@proton.test", "pic", "dealer:kl", "dept:fakedept"),
     _contact("staff@proton.test", "staff"),
+    _contact("elsewhere@proton.test", "dealer", "dealer:penang"),  # never notified here
 ]
 
 
@@ -127,7 +128,7 @@ async def test_a_staff_reply_stamps_no_target(monkeypatch):
 
     await escalation_replies.maybe_link_escalation_reply(_payload("staff@proton.test"))
 
-    assert _replied_targets(written) is None
+    assert _replied_targets(written) == {}
     get_proton_config_client.cache_clear()
 
 
@@ -138,7 +139,7 @@ async def test_an_ambiguous_sender_stamps_no_target(monkeypatch):
 
     await escalation_replies.maybe_link_escalation_reply(_payload("both@proton.test"))
 
-    assert _replied_targets(written) is None
+    assert _replied_targets(written) == {}
     # the case-level behaviour is untouched
     assert any("escalation_replied_at" in w for w in _attr_writes(written))
     get_proton_config_client.cache_clear()
@@ -225,5 +226,89 @@ async def test_an_old_backend_without_targets_stamps_nothing_and_does_not_raise(
 
     await escalation_replies.maybe_link_escalation_reply(_payload("owner@proton.test"))
 
-    assert _replied_targets(written) is None
+    assert _replied_targets(written) == {}
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_an_unattributed_linked_reply_writes_an_empty_record(monkeypatch):
+    # A contact of a target that was never notified on this case: linked, but
+    # nobody is credited. The empty record marks the case as post-fix, so the
+    # backend measures it by window instead of the legacy single-target rule.
+    _enable(monkeypatch)
+    written = _stub(attrs={"escalation_notified_targets": _NOTIFIED}, contacts=_CONTACTS)
+
+    await escalation_replied_link("elsewhere@proton.test")
+
+    assert _replied_targets(written) == {}
+    get_proton_config_client.cache_clear()
+
+
+async def escalation_replied_link(sender, content="Sorted."):
+    await escalation_replies.maybe_link_escalation_reply(_payload(sender, content))
+
+
+@respx.mock
+async def test_an_existing_record_is_not_rewritten_by_an_unattributed_reply(monkeypatch):
+    _enable(monkeypatch, team=True)
+    written = _stub(
+        attrs={
+            "escalation_notified_targets": _NOTIFIED,
+            "escalation_replied_at": "2026-12-07T01:10:00+00:00",
+            "escalation_replied_targets": {"dealer:kl": "2026-12-07T01:10:00+00:00"},
+        },
+        contacts=_CONTACTS,
+    )
+
+    await escalation_replied_link("staff@proton.test")
+
+    assert _replied_targets(written) is None  # nothing new: no write
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_an_echoed_forward_copy_stamps_no_target(monkeypatch):
+    _enable(monkeypatch)
+    written = _stub(attrs={"escalation_notified_targets": _NOTIFIED}, contacts=_CONTACTS)
+
+    await escalation_replied_link("owner@proton.test", f"{escalation_replies.FORWARD_BANNER}\n\nhi")
+
+    assert _replied_targets(written) == {}  # linked, but credited to nobody
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_a_reply_write_preserves_a_notified_targets_record_changed_after_the_handler_started(
+    monkeypatch,
+):
+    # The handler reads {dealer:kl}; a dialog round then adds dept:fakedept. The
+    # write must be built from a fresh read, so the later record is not rolled
+    # back (and its department not emailed a second time).
+    _enable(monkeypatch)
+    stale = {"escalation_notified_targets": {"dealer:kl": "2026-12-07T01:00:00+00:00"}}
+    fresh = {"escalation_notified_targets": _NOTIFIED}
+    written = _stub(attrs=stale, contacts=_CONTACTS)
+    calls = {"n": 0}
+
+    def _conversation(request):
+        calls["n"] += 1
+        attrs = stale if calls["n"] == 1 else fresh
+        return httpx.Response(
+            200,
+            json={
+                "id": 42,
+                "custom_attributes": attrs,
+                "meta": {"sender": {"email": "customer@proton.test"}},
+            },
+        )
+
+    respx.get(_CASE).mock(side_effect=_conversation)
+
+    await escalation_replied_link("owner@proton.test")
+
+    posted = _attr_writes(written)
+    assert posted, "nothing was written"
+    for write in posted:
+        assert set(write["escalation_notified_targets"]) == set(_NOTIFIED)
+    assert list(_replied_targets(written)) == ["dealer:kl"]
     get_proton_config_client.cache_clear()

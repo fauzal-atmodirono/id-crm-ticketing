@@ -304,7 +304,7 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
                 # No second note, but a different target's answer is still its
                 # own on-time reply: record it (never raises).
                 if not is_auto_reply(payload):
-                    await _record_reply_target(case_id, existing, sender_email)
+                    await _record_reply_target(case_id, sender_email, payload, first_reply)
                 return
 
             proton = get_proton_config_client()
@@ -449,8 +449,6 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
                     f"Reply from {sender_name} <{sender_email}>:\n\n{text}",
                     private=True,
                 )
-            await _record_reply_target(case_id, existing, sender_email)
-
             # Everything below is first-reply semantics: a later reply (linked
             # only under TEAM_REPLY_ENABLED) is just a note.
             if first_reply:
@@ -475,6 +473,8 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
                 if settings.escalation_reply_draft_enabled:
                     await _post_draft(case_id, text)
 
+            # After the case-level stamp, so that write stays the first one.
+            await _record_reply_target(case_id, sender_email, payload, first_reply)
             await _maybe_forward(case_id, payload, sender_email, text)
 
         # Tidy away the throwaway conversation the reply landed in -- but only
@@ -497,51 +497,84 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
         )
 
 
-async def _record_reply_target(case_id: int, existing: dict, sender_email: str) -> None:
-    """Stamp the notified target this verified sender answers for. Never raises.
+async def _credited_target(
+    case_id: int, notified: set[str], sender_email: str, payload: dict
+) -> str | None:
+    """The single notified target this verified sender answers for, or None.
 
-    A reply is credited only when the sender is a contact of exactly ONE of the
-    case's notified targets: CRM staff belong to none, and a sender who belongs
-    to several notified targets (one mailbox on a PIC and a dealer) is
-    ambiguous, so crediting either would be a guess. First write wins per key.
-    A case with no targets record gets no stamp: the backend then attributes
-    the case-level stamp only when a single target was notified.
+    None for CRM staff, a sender who belongs to no notified target, an
+    ambiguous sender (several notified targets: logged), an echoed forward
+    copy (the banner: the text is ours, not the sender's), an old backend with
+    no `targets`, or a failed lookup.
+    """
+    if not notified or FORWARD_BANNER in str(payload.get("content") or ""):
+        return None
+    proton = get_proton_config_client()
+    if proton is None:
+        return None
+    by_email = await proton.get_escalation_contact_targets()
+    if not by_email:
+        return None
+    matches = [t for t in by_email.get(sender_email, []) if t in notified]
+    if len(matches) > 1:
+        logger.info(
+            "escalation_replies: sender %s belongs to %d notified targets on conversation "
+            "%s; reply not attributed to any",
+            sender_email,
+            len(matches),
+            case_id,
+        )
+    return matches[0] if len(matches) == 1 else None
+
+
+async def _record_reply_target(
+    case_id: int, sender_email: str, payload: dict, first_reply: bool
+) -> None:
+    """Record which notified target a linked internal reply answers. Never raises.
+
+    Runs on EVERY linked dealer/PIC/staff reply, attributed or not. A reply is
+    credited only to the one notified target the verified sender belongs to
+    (see `_credited_target`); first write wins per key. When nobody can be
+    credited the attribute is still created as `{}` if it is absent: its
+    PRESENCE is what tells the backend this is a post-fix case, so a missing
+    stamp means "did not answer" (measured by window) and not "answered before
+    stamps existed" (the legacy single-target rule). The empty marker is only
+    created on the case's FIRST linked reply (`first_reply`): a later
+    unattributed reply on a case that already carries the case-level stamp but
+    no attribute is a pre-fix case, and marking it post-fix would discard the
+    legacy attribution of the answer it already had.
+
+    The write is built from a FRESH read taken right before it, and only
+    `escalation_replied_targets` is merged into the fresh attributes -- never
+    the handler-start copy. A reply is processed seconds after an Escalate
+    dialog round may have added targets, and re-posting stale attributes would
+    roll back that round's `escalation_notified_targets` record and get its
+    people emailed again (ruling R30). The backend's per-conversation round
+    lock is not reachable from this service, so the fresh read-merge is the
+    protection; `set_custom_attributes` itself re-reads and posts the union.
     """
     try:
-        raw = existing.get(_TARGETS_ATTR)
+        chatwoot = get_chatwoot_client()
+        conversation = await chatwoot.get_conversation(case_id)
+        attrs = (conversation or {}).get("custom_attributes") or {}
+        raw = attrs.get(_TARGETS_ATTR)
         notified = (
             {str(k).strip().lower() for k in raw if isinstance(k, str)}
             if isinstance(raw, dict)
             else set()
         )
-        if not notified:
-            return
-        proton = get_proton_config_client()
-        if proton is None:
-            return
-        by_email = await proton.get_escalation_contact_targets()
-        if not by_email:
-            return
-        matches = [t for t in by_email.get(sender_email, []) if t in notified]
-        if not matches:
-            return
-        if len(matches) > 1:
-            logger.info(
-                "escalation_replies: sender %s belongs to %d notified targets on conversation "
-                "%s; reply not attributed to any",
-                sender_email,
-                len(matches),
-                case_id,
-            )
-            return
-        current = existing.get(_REPLIED_TARGETS_ATTR)
-        current = dict(current) if isinstance(current, dict) else {}
-        if current.get(matches[0]):
-            return
-        current[matches[0]] = datetime.now(timezone.utc).isoformat()
-        await get_chatwoot_client().set_custom_attributes(
-            case_id, {_REPLIED_TARGETS_ATTR: current}
-        )
+        credited = await _credited_target(case_id, notified, sender_email, payload)
+
+        # Fresh again, immediately before the write.
+        fresh = await chatwoot.get_conversation(case_id)
+        fresh_attrs = (fresh or {}).get("custom_attributes") or {}
+        stored = fresh_attrs.get(_REPLIED_TARGETS_ATTR)
+        current = dict(stored) if isinstance(stored, dict) else {}
+        if credited and not current.get(credited):
+            current[credited] = datetime.now(timezone.utc).isoformat()
+        elif isinstance(stored, dict) or not first_reply:
+            return  # nothing new to write, or a pre-fix case (see above)
+        await chatwoot.set_custom_attributes(case_id, {_REPLIED_TARGETS_ATTR: current})
     except Exception:
         logger.exception(
             "escalation_replies: failed to record the replying target on conversation %s",

@@ -674,6 +674,23 @@ def view_ddls(
             f"COALESCE(division, 'Unknown') AS division, COUNT(*) AS volume "
             f"FROM {fq} GROUP BY day, channel, case_type, division"
         ),
+        # Task 27 (C1-6/7, C2-3/8): concern x vehicle-model pivot at day grain,
+        # so any week/month window can be summed from it. `vehicle_model` is the
+        # `vehicle_model` conversation custom attribute (mapping.py). `channel`
+        # and `dealer` ride along so the report filter bar can narrow it.
+        # division/category/subcategory/vehicle_model stay NULL when unset: the
+        # fork renders null as "Unspecified" and the totals keep agreeing with
+        # the headline case count. `case_type` is COALESCEd like its siblings.
+        "v_concern_model_pivot": (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_concern_model_pivot` AS "
+            f"SELECT {d_created} AS day, "
+            f"COALESCE(case_type, 'Unknown') AS case_type, "
+            f"channel, dealer, division, category, subcategory, vehicle_model, "
+            f"COUNT(*) AS count "
+            f"FROM {fq} WHERE created_at IS NOT NULL "
+            f"GROUP BY day, case_type, channel, dealer, division, category, subcategory, "
+            f"vehicle_model"
+        ),
         "v_category_by_vehicle_model": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_category_by_vehicle_model` AS "
             f"SELECT COALESCE(category, 'Unknown') AS category, "

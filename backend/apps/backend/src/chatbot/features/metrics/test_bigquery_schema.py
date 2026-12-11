@@ -87,6 +87,8 @@ def test_view_ddls_keys_and_targets() -> None:
         # are separate views rather than widening the month-grain ones.
         "v_state_trend_daily",
         "v_volume_by_type_division_daily",
+        # Task 27: day-grain concern x vehicle-model pivot
+        "v_concern_model_pivot",
         # P1: the after-hours split
         "v_first_response_by_hours_split",
         "v_volume_after_hours",

@@ -287,6 +287,18 @@ def build_metrics_insights_router(
         metrics = await port.fetch_dealer_escalation(period, filters)
         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
+    @router.get("/metrics/concern-pivot", dependencies=unscoped_only)
+    async def concern_pivot(
+        period_query: PeriodQuery,
+        filters: MetricFiltersQuery,
+        case_type: str | None = None,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_key(x_api_key)
+        period = parse_period_or_400(period_query)
+        metrics = await port.fetch_concern_pivot(period, filters, case_type)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+
     @router.get("/metrics/sla-buckets", dependencies=unscoped_only)
     async def sla_buckets(
         period_query: PeriodQuery,

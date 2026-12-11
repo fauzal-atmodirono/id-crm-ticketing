@@ -99,6 +99,9 @@ from chatbot.features.metrics.query_port import (
     CaseAgingRow,
     CaseLifecycleRow,
     CategoryByVehicleModelRow,
+    ConcernModelRow,
+    ConcernPivotMetrics,
+    ConcernPivotRow,
     ComplaintTypeRow,
     CsatRow,
     DashboardMetrics,
@@ -142,10 +145,23 @@ _log = structlog.get_logger(__name__)
 
 _T = TypeVar("_T")
 
+
 # BigQuery FORMAT_DATE elements, keyed by PeriodRange.granularity. Not a
 # query parameter -- these are a fixed, code-controlled allowlist (falls
 # back to "%Y-%m" for anything unrecognised), never interpolated user input;
 # only the range bounds themselves go in as named parameters.
+def _case_type_prefixes(case_type: str | None) -> tuple[str, ...] | str | None:
+    """Lower-cased `startswith` prefix(es) for a `case_type` filter, or None."""
+    if case_type is None or not case_type.strip():
+        return None
+    value = case_type.strip().lower()
+    if value.startswith(("inquir", "enquir")):
+        return ("inquir", "enquir")
+    if value.startswith("complain"):
+        return "complain"
+    return value
+
+
 _BUCKET_FORMAT = {
     "day": "%Y-%m-%d",
     "week": "%G-W%V",  # ISO year + ISO week, matches period.bucket_key
@@ -711,6 +727,66 @@ class BigQueryMetricsQuery:
     ) -> DealerEscalationMetrics:
         return await asyncio.to_thread(self._fetch_dealer_escalation_sync, period, filters)
 
+    def _fetch_concern_pivot_sync(
+        self,
+        period: PeriodRange | None = None,
+        filters: Any | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics:
+        group = ("case_type", "division", "category", "subcategory", "vehicle_model")
+        if period is None:
+            # All-time: the day-keyed view summed over every day.
+            rows, ok = self._query_block(
+                "v_concern_model_pivot",
+                ConcernModelRow,
+                filters,
+                rollup=(
+                    f"SELECT {', '.join(group)}, SUM(count) AS count "
+                    f"FROM ({{inner}}) GROUP BY {', '.join(group)}"
+                ),
+            )
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            rows, ok = self._day_grain_block_for_period(
+                "v_concern_model_pivot", ConcernModelRow, period, group, "count", filters
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        # One cell per (division, category, subcategory, vehicle_model): the
+        # period read returns one row per bucket (and per case type), so sum.
+        wanted = _case_type_prefixes(case_type)
+        cells: dict[tuple[Any, ...], int] = {}
+        for r in rows:
+            if wanted is not None and not (r.case_type or "").lower().startswith(wanted):
+                continue
+            key = (r.division, r.category, r.subcategory, r.vehicle_model)
+            cells[key] = cells.get(key, 0) + int(r.count)
+        metrics = ConcernPivotMetrics(rows=[ConcernPivotRow(*k, count=v) for k, v in cells.items()])
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_concern_pivot(
+        self,
+        period: PeriodRange | None = None,
+        filters: Any | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics:
+        """Case counts by division > category > subcategory x vehicle model.
+
+        `case_type` matches case-insensitively by prefix, because the taxonomy
+        emits "Inquiry", "Complaint" and "Compliment & Feedback" and the fork's
+        `isInquiryType` is tolerant of spelling: `inquir`/`enquir` is Inquiry,
+        `complain` is Complaint. An unrecognised value matches by its own
+        lower-cased prefix. `vehicle_model` is the conversation's
+        `vehicle_model` custom attribute (mapping.py).
+        """
+        return await asyncio.to_thread(self._fetch_concern_pivot_sync, period, filters, case_type)
+
     def _fetch_sla_buckets_sync(
         self, period: PeriodRange | None = None, filters: Any | None = None
     ) -> SlaBucketMetrics:
@@ -865,7 +941,10 @@ class BigQueryMetricsQuery:
                     sql += " WHERE day BETWEEN @start AND @end"
                 config = self._range_job_config(period)
             try:
-                rows = [_jsonable_row(dict(r)) for r in self._client.query(sql, job_config=config).result()]
+                rows = [
+                    _jsonable_row(dict(r))
+                    for r in self._client.query(sql, job_config=config).result()
+                ]
                 scopes[key] = (
                     _UNFILTERED_SCOPE
                     if period is None
@@ -884,9 +963,7 @@ class BigQueryMetricsQuery:
         metrics.attach_scopes(scopes)
         return metrics
 
-    async def fetch_ai_performance(
-        self, period: PeriodRange | None = None
-    ) -> AiPerformanceMetrics:
+    async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
         return await asyncio.to_thread(self._fetch_ai_performance_sync, period)
 
 

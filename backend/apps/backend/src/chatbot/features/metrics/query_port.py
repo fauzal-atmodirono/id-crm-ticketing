@@ -605,6 +605,39 @@ class CategoryByVehicleModelRow:
 
 
 @dataclass(frozen=True)
+class ConcernModelRow:
+    """One bucket of `v_concern_model_pivot` as read from BigQuery. The
+    adapter sums these across buckets into `ConcernPivotRow`s."""
+
+    case_type: str
+    division: str | None
+    category: str | None
+    subcategory: str | None
+    vehicle_model: str | None
+    count: int
+    # The period read selects the bucket key as `month` (see
+    # `_day_grain_block_for_period`); the pivot sums buckets away.
+    month: str | None = None
+    bucket: str | None = field(default=None, metadata={"period_only": True})
+
+
+@dataclass(frozen=True)
+class ConcernPivotRow:
+    """One cell of the concern x vehicle-model pivot over the whole period."""
+
+    division: str | None
+    category: str | None
+    subcategory: str | None
+    vehicle_model: str | None
+    count: int
+
+
+@dataclass(frozen=True)
+class ConcernPivotMetrics(_ScopedMetrics):
+    rows: list[ConcernPivotRow]
+
+
+@dataclass(frozen=True)
 class DepartmentsMetrics(_ScopedMetrics):
     dept_pic: list[DeptPicRow]
     reopen: list[ReopenRow]
@@ -650,6 +683,12 @@ class MetricsQueryPort(Protocol):
     async def fetch_volume_by_type_division(
         self, period: PeriodRange | None = None
     ) -> VolumeByTypeDivisionMetrics: ...
+    async def fetch_concern_pivot(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics: ...
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics: ...
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
@@ -938,6 +977,19 @@ class MockMetricsQuery:
         metrics.attach_scopes({"volume": self._scope})
         return metrics
 
+    async def fetch_concern_pivot(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics:
+        del period, filters, case_type
+        metrics = ConcernPivotMetrics(
+            rows=[] if self._degraded else [ConcernPivotRow("Sales", "Pricing", "Quote", "X70", 5)]
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
     ) -> TagVolumeMetrics:
@@ -952,9 +1004,7 @@ class MockMetricsQuery:
         metrics.attach_scopes({"by_tag": self._scope})
         return metrics
 
-    async def fetch_ai_performance(
-        self, period: PeriodRange | None = None
-    ) -> AiPerformanceMetrics:
+    async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
         del period
         blocks: dict[str, list[dict]] = {key: [] for key in AI_PERFORMANCE_VIEWS}
         if not self._degraded:
@@ -1112,6 +1162,17 @@ class EmptyMetricsQuery:
         metrics.attach_scopes({"volume": self._scope})
         return metrics
 
+    async def fetch_concern_pivot(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics:
+        del period, filters, case_type
+        metrics = ConcernPivotMetrics(rows=[])
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
     ) -> TagVolumeMetrics:
@@ -1120,9 +1181,7 @@ class EmptyMetricsQuery:
         metrics.attach_scopes({"by_tag": self._scope})
         return metrics
 
-    async def fetch_ai_performance(
-        self, period: PeriodRange | None = None
-    ) -> AiPerformanceMetrics:
+    async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
         del period
         metrics = AiPerformanceMetrics(blocks={key: [] for key in AI_PERFORMANCE_VIEWS})
         metrics.attach_scopes({key: self._scope for key in AI_PERFORMANCE_VIEWS})

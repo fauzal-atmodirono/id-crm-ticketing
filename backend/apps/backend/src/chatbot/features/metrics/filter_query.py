@@ -56,6 +56,9 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # five standard filters a loud 400 here instead of a filter placeholder
     # against a column the view does not have.
     "v_ai_cost": frozenset(),
+    # Task 27: the concern x vehicle-model pivot carries channel and dealer
+    # (and division, case_type -- not offered as filters here).
+    "v_concern_model_pivot": frozenset({"channel", "dealer", "division"}),
 }
 
 

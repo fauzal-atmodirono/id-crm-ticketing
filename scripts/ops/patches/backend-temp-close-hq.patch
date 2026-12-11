@@ -1,0 +1,413 @@
+diff --git a/backend/apps/backend/src/chatbot/features/authz/data_scope.py b/backend/apps/backend/src/chatbot/features/authz/data_scope.py
+index 25f23bef..0bdb4dc3 100644
+--- a/backend/apps/backend/src/chatbot/features/authz/data_scope.py
++++ b/backend/apps/backend/src/chatbot/features/authz/data_scope.py
+@@ -349,6 +349,9 @@ SCOPABLE_VIEW_COLUMNS: dict[str, frozenset[str]] = {
+     # `dealer` is the dealer target's own slug (case dealer label on department
+     # rows). No department column -> a department-scoped caller gets a 403.
+     "v_escalation_response": frozenset({"dealer"}),
++    # Task 29: its only block (rows) is read through the scope-aware helpers
++    # and the view carries `dealer`; a department-scoped caller gets a 403.
++    "v_case_state_trend": frozenset({"dealer"}),
+ }
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/chat/case_fields.py b/backend/apps/backend/src/chatbot/features/chat/case_fields.py
+index fdfa3027..23d36418 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/case_fields.py
++++ b/backend/apps/backend/src/chatbot/features/chat/case_fields.py
+@@ -64,12 +64,27 @@ def _slug(value: str) -> str:
+     return value.strip().lower()
+ 
+ 
++# Canonical audit states (chat/case_state.py::CaseState). A value that spells
++# one of them in any case / with spaces or hyphens is stored canonically, so
++# the fork's "Temp close" action and a hand-typed "temp closed" report as one
++# series. Anything else stays free text (existing behaviour).
++_CASE_STATES = frozenset({"NEW", "OPEN", "WIP", "PENDING", "TEMP_CLOSED", "SOLVED"})
++
++
++def _case_state(value: str) -> str:
++    text = _text(value)
++    canonical = text.upper().replace("-", "_").replace(" ", "_")
++    return canonical if canonical in _CASE_STATES else text
++
++
+ CASE_FIELDS: dict[str, FieldSpec] = {
+     "case_detail": FieldSpec("case_detail", "string", _text),
+-    "case_state": FieldSpec("case_state", "string", _text),
+-    # `hq` is deliberately absent -- see validate().
++    "case_state": FieldSpec("case_state", "string", _case_state),
++    # Task 29: free-text reason recorded with a TEMP_CLOSED case_state.
++    "temp_close_reason": FieldSpec("temp_close_reason", "string", _text),
++    # `hq` = an internal department was notified and no dealer was (Task 29).
+     "escalated_to": FieldSpec(
+-        "escalated_to", "enum", _slug, choices=("dealer", "none")
++        "escalated_to", "enum", _slug, choices=("dealer", "hq", "none")
+     ),
+     "vehicle_plate": FieldSpec("vehicle_plate", "string", _upper_alnum),
+     "vehicle_chassis": FieldSpec("vehicle_chassis", "string", _upper_alnum),
+@@ -110,15 +125,6 @@ def validate(name: str, value: Any) -> str | None:
+         )
+ 
+     if spec.choices and normalised not in spec.choices:
+-        if name == "escalated_to" and normalised == "hq":
+-            # Deliberate and temporary. Nothing in this system can yet tell an
+-            # HQ escalation from any other, so accepting the value would put a
+-            # plausible wrong number on a client slide.
+-            raise InvalidCaseField(
+-                "escalated_to='hq' is not available yet: what counts as an HQ "
+-                "escalation is client question Q5, still unanswered. Use "
+-                "'dealer' or 'none'."
+-            )
+         raise InvalidCaseField(
+             f"{name} must be one of {', '.join(spec.choices)}; got '{normalised}'."
+         )
+diff --git a/backend/apps/backend/src/chatbot/features/chat/case_fields_router.py b/backend/apps/backend/src/chatbot/features/chat/case_fields_router.py
+index 27017b3e..3fe58cfc 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/case_fields_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/case_fields_router.py
+@@ -156,6 +156,23 @@ def build_case_fields_router(
+                 # shown to the operator who has to fix it.
+                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+ 
++        # Task 29: a temp close must say why. The reason may arrive in the same
++        # write or already be on the case; a blank/cleared one does not count.
++        if updates.get("case_state") == "TEMP_CLOSED":
++            reason = updates["temp_close_reason"] if "temp_close_reason" in updates else None
++            if "temp_close_reason" not in updates:
++                if current is None:
++                    try:
++                        current = await chatwoot_read(conv_id)
++                    except Exception:
++                        _log.warning("case_fields_read_failed", conv_id=conv_id)
++                reason = ((current or {}).get("custom_attributes") or {}).get("temp_close_reason")
++            if not (reason or "").strip():
++                raise HTTPException(
++                    status_code=400,
++                    detail="A temp close needs a reason: set temp_close_reason.",
++                )
++
+         # Wave 2 Task 28: a dealer-scoped caller may not re-attribute a case
+         # to a dealer outside their scope (nor clear it, which would also
+         # move it out of their scope). Same rule as RSA's purchased_from.
+diff --git a/backend/apps/backend/src/chatbot/features/chat/router.py b/backend/apps/backend/src/chatbot/features/chat/router.py
+index 6490ae9a..60c510e1 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/router.py
+@@ -1001,12 +1001,33 @@ class ChatRouter:
+         try:
+             ticketing = self.orchestrator._ticketing_port
+             if hasattr(ticketing, "_merge_custom_attributes"):
++                # Task 29: parking a case (snooze) after the agent recorded a
++                # TEMP_CLOSED must not turn it back into WIP. Open / pending /
++                # resolved still supersede it.
++                if (
++                    to_state is CaseState.WIP
++                    and (payload.conversation.status or "").lower() == "snoozed"
++                    and await self._case_state_attr(ticketing, conv_id)
++                    == CaseState.TEMP_CLOSED.value
++                ):
++                    return
+                 await ticketing._merge_custom_attributes(
+                     conv_id, {CHATWOOT_CASE_STATE_ATTR: to_state.value}
+                 )
+         except Exception as exc:
+             _log.warning("case_state_attr_write_failed", conv_id=conv_id, error=str(exc))
+ 
++    @staticmethod
++    async def _case_state_attr(ticketing: Any, conv_id: str) -> str | None:
++        """The conversation's current `case_state` attribute, or None (fail-open)."""
++        try:
++            res = await ticketing._request("GET", f"/conversations/{conv_id}")
++            attrs = res.get("custom_attributes") if isinstance(res, dict) else None
++            value = (attrs or {}).get(CHATWOOT_CASE_STATE_ATTR)
++            return str(value) if value else None
++        except Exception:
++            return None
++
+     async def _record_first_response(self, conv_id: str) -> None:
+         """Record a FIRST_RESPONSE audit marker on the first agent reply (deduped)."""
+         if self._audit_log is None:
+diff --git a/backend/apps/backend/src/chatbot/features/chat/wip_fields.py b/backend/apps/backend/src/chatbot/features/chat/wip_fields.py
+index 5b59726a..e3275576 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/wip_fields.py
++++ b/backend/apps/backend/src/chatbot/features/chat/wip_fields.py
+@@ -46,6 +46,8 @@ WIP_ATTRIBUTES: dict[str, str] = {
+     "delay_reason": "Delay reason",
+     "wip_action_taken": "Action taken",
+     "wip_next_action": "Next action",
++    # Task 29: free-text reason the fork's "Temp close" action writes.
++    "temp_close_reason": "Temp close reason",
+ }
+ 
+ STARTUP_TIMEOUT_SECONDS = 20.0
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+index fc9bb673..4316d5c4 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+@@ -67,6 +67,7 @@ CONVERSATIONS_SCHEMA: list[bigquery.SchemaField] = [
+     bigquery.SchemaField("wip_issue", "STRING", mode="NULLABLE"),
+     bigquery.SchemaField("wip_action_taken", "STRING", mode="NULLABLE"),
+     bigquery.SchemaField("wip_next_action", "STRING", mode="NULLABLE"),
++    bigquery.SchemaField("temp_close_reason", "STRING", mode="NULLABLE"),
+     # P4 task 8: REPEATED, not a joined string -- a comma-joined value cannot
+     # be UNNESTed, and splitting it in SQL would break on any label containing
+     # a comma. Every dimension derived from labels (dept, dealer, category) is
+@@ -808,6 +809,10 @@ def view_ddls(
+             f"FROM {fq} "
+             f"GROUP BY ROLLUP(month, division, concern_level_1, concern_level_2)"
+         ),
++        # Task 29: day grain (any week/month window sums from it) and carries
++        # `division` -- the series are per (state, escalated_to, division), so a
++        # consumer must SUM across divisions, never overwrite one with another.
++        # `escalated_to` is dealer | hq | none; `temp_closed` is its own state.
+         # P3: the four series the client's status slide asks for, from the
+         # real case_state -- not inferred from Chatwoot's `status`, which
+         # cannot distinguish WIP from temp-closed. `v_state_trend` above still
+@@ -818,16 +823,17 @@ def view_ddls(
+         # them a state would invent a trend.
+         "v_case_state_trend": (
+             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_case_state_trend` AS "
+-            f"SELECT FORMAT_DATE('%Y-%m', {d_created}) AS month, "
+-            f"{d_created} AS day, "
++            f"SELECT {d_created} AS day, "
+             f"CASE WHEN case_state IS NULL OR TRIM(case_state) = '' THEN 'unknown' "
+             f"WHEN UPPER(case_state) = 'WIP' THEN 'wip' "
+             f"WHEN UPPER(case_state) = 'TEMP_CLOSED' THEN 'temp_closed' "
+             f"WHEN UPPER(case_state) IN ('SOLVED', 'CLOSED') THEN 'closed' "
+             f"ELSE LOWER(case_state) END AS case_state, "
+             f"COALESCE(escalated_to, 'none') AS escalated_to, "
++            f"COALESCE(division, 'Unknown') AS division, channel, dealer, "
+             f"COUNT(*) AS cases "
+-            f"FROM {fq} GROUP BY month, day, case_state, escalated_to"
++            f"FROM {fq} WHERE created_at IS NOT NULL "
++            f"GROUP BY day, case_state, escalated_to, division, channel, dealer"
+         ),
+         # ── P8 task 8: the four AI performance reports (§4.56 ①-④ plus the
+         # satisfaction split). See `_HUMAN_TOUCH_SQL` above for why none of
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/filter_query.py b/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
+index f671e38e..b291d674 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
+@@ -76,6 +76,9 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
+     # department row). No agent_id: ranking dealers/departments by the case
+     # assignee would be a different question.
+     "v_escalation_response": frozenset({"channel", "dealer"}),
++    # Task 29: the case-state trend carries channel and dealer (and division,
++    # which is a series dimension in the payload, not a filter).
++    "v_case_state_trend": frozenset({"channel", "dealer"}),
+ }
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+index ace2edfc..deb49b7b 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+@@ -302,6 +302,17 @@ def build_metrics_insights_router(
+         metrics = await port.fetch_concern_pivot(period, filters, case_type)
+         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+ 
++    @router.get("/metrics/case-state-trend", dependencies=scoped)
++    async def case_state_trend(
++        period_query: PeriodQuery,
++        filters: MetricFiltersQuery,
++        x_api_key: str | None = Header(default=None),
++    ) -> dict[str, Any]:
++        _require_key(x_api_key)
++        period = parse_period_or_400(period_query)
++        metrics = await port.fetch_case_state_trend(period, filters)
++        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
++
+     @router.get("/metrics/escalation-response", dependencies=scoped)
+     async def escalation_response(
+         period_query: PeriodQuery,
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/mapping.py b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+index 3b8de58f..7d1b3365 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/mapping.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+@@ -113,6 +113,7 @@ class ConversationRow:
+     wip_issue: str | None = None
+     wip_action_taken: str | None = None
+     wip_next_action: str | None = None
++    temp_close_reason: str | None = None
+     # P4 task 8: the raw label list, for the tag breakdown. Every dimension
+     # derived from labels already has its own column; this is the unreduced
+     # source.
+@@ -532,6 +533,21 @@ def _escalation_targets(
+     ]
+ 
+ 
++def _escalated_to(dealer: str | None, targets: list[dict[str, Any]]) -> str:
++    """`dealer` when a dealer was involved, `hq` when only an internal
++    department was notified (Task 29), else `none`.
++
++    A bare `dept_` label is NOT an escalation (routing stamps it too); only a
++    notified department target -- the escalation record, or labels plus the
++    case-level notified-at stamp -- counts.
++    """
++    if dealer or any(t["target_type"] == "dealer" for t in targets):
++        return "dealer"
++    if any(t["target_type"] == "department" for t in targets):
++        return "hq"
++    return "none"
++
++
+ def map_chatwoot_conversation_to_row(
+     conv: dict[str, object], inbox: dict[str, object] | None = None
+ ) -> ConversationRow | None:
+@@ -636,7 +652,7 @@ def map_chatwoot_conversation_to_row(
+         # Derived from the label, not read from an attribute: the dealer label
+         # is what actually routed the escalation, so it cannot disagree with
+         # itself. "hq" is unreachable by construction until Q5 is answered.
+-        escalated_to="dealer" if dealer else "none",
++        escalated_to=_escalated_to(dealer, esc_targets),
+         vehicle_plate=_case_field(custom_attrs, "vehicle_plate"),
+         vehicle_chassis=_case_field(custom_attrs, "vehicle_chassis"),
+         purchased_from_dealer=_case_field(custom_attrs, "purchased_from_dealer"),
+@@ -644,6 +660,7 @@ def map_chatwoot_conversation_to_row(
+         wip_issue=_case_field(custom_attrs, "wip_issue"),
+         wip_action_taken=_case_field(custom_attrs, "wip_action_taken"),
+         wip_next_action=_case_field(custom_attrs, "wip_next_action"),
++        temp_close_reason=_case_field(custom_attrs, "temp_close_reason"),
+         labels=list(labels),
+         escalation_notified_at=esc_notified,
+         escalation_replied_at=esc_replied,
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+index 429ae550..7de794cf 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+@@ -101,6 +101,8 @@ from chatbot.features.metrics.query_port import (
+     CaseAgingMetrics,
+     CaseAgingRow,
+     CaseLifecycleRow,
++    CaseStateTrendMetrics,
++    CaseStateTrendRow,
+     CategoryByVehicleModelRow,
+     ConcernModelRow,
+     ConcernPivotMetrics,
+@@ -830,6 +832,46 @@ class BigQueryMetricsQuery:
+         """
+         return await asyncio.to_thread(self._fetch_concern_pivot_sync, period, filters, case_type)
+ 
++    def _fetch_case_state_trend_sync(
++        self, period: PeriodRange | None = None, filters: Any | None = None
++    ) -> CaseStateTrendMetrics:
++        group = ("case_state", "escalated_to", "division")
++        if period is None:
++            # All-time: bucketed by calendar month from the day-grain view.
++            rows, ok = self._query_block(
++                "v_case_state_trend",
++                CaseStateTrendRow,
++                filters,
++                rollup=(
++                    f"SELECT FORMAT_DATE('%Y-%m', day) AS month, {', '.join(group)}, "
++                    f"SUM(cases) AS cases FROM ({{inner}}) "
++                    f"GROUP BY month, {', '.join(group)}"
++                ),
++            )
++            scope = (
++                _UNFILTERED_SCOPE
++                if ok
++                else BlockScope(status="unavailable", period=None, supported_granularity=None)
++            )
++        else:
++            rows, ok = self._day_grain_block_for_period(
++                "v_case_state_trend", CaseStateTrendRow, period, group, "cases", filters
++            )
++            scope = BlockScope(
++                status="ok" if ok else "unavailable", period=period, supported_granularity=None
++            )
++        metrics = CaseStateTrendMetrics(rows=rows)
++        metrics.attach_scopes({"rows": scope})
++        return metrics
++
++    async def fetch_case_state_trend(
++        self, period: PeriodRange | None = None, filters: Any | None = None
++    ) -> CaseStateTrendMetrics:
++        """Cases per bucket by state (incl. `temp_closed`), escalated_to
++        (dealer | hq | none) and division. One row per (bucket, state,
++        escalated_to, division): every division is kept."""
++        return await asyncio.to_thread(self._fetch_case_state_trend_sync, period, filters)
++
+     def _fetch_escalation_response_sync(
+         self,
+         period: PeriodRange | None = None,
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_port.py b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+index 795f215e..b5ef64d3 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_port.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+@@ -645,6 +645,29 @@ class ConcernPivotMetrics(_ScopedMetrics):
+     rows: list[ConcernPivotRow]
+ 
+ 
++@dataclass(frozen=True)
++class CaseStateTrendRow:
++    """One (bucket, state, escalated_to, division) cell of `v_case_state_trend`.
++
++    `month` is the bucket key the read selects (an ISO week for a week period,
++    "YYYY-MM" otherwise); `bucket` repeats it for period consumers. Several rows
++    share a bucket and state -- one per division and escalated_to -- and a
++    consumer must SUM them, not overwrite.
++    """
++
++    month: str
++    case_state: str
++    escalated_to: str
++    division: str
++    cases: int
++    bucket: str | None = None
++
++
++@dataclass(frozen=True)
++class CaseStateTrendMetrics(_ScopedMetrics):
++    rows: list[CaseStateTrendRow]
++
++
+ @dataclass(frozen=True)
+ class EscalationResponseBucket:
+     """One bucket of `v_escalation_response` as read from BigQuery; the
+@@ -735,6 +758,9 @@ class MetricsQueryPort(Protocol):
+         filters: object | None = None,
+         case_type: str | None = None,
+     ) -> ConcernPivotMetrics: ...
++    async def fetch_case_state_trend(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> CaseStateTrendMetrics: ...
+     async def fetch_escalation_response(
+         self,
+         period: PeriodRange | None = None,
+@@ -1042,6 +1068,18 @@ class MockMetricsQuery:
+         metrics.attach_scopes({"rows": self._scope})
+         return metrics
+ 
++    async def fetch_case_state_trend(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> CaseStateTrendMetrics:
++        del period, filters
++        metrics = CaseStateTrendMetrics(
++            rows=[]
++            if self._degraded
++            else [CaseStateTrendRow("2026-11", "temp_closed", "hq", "Sales", 2, "2026-11")]
++        )
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
+     async def fetch_escalation_response(
+         self,
+         period: PeriodRange | None = None,
+@@ -1240,6 +1278,14 @@ class EmptyMetricsQuery:
+         metrics.attach_scopes({"rows": self._scope})
+         return metrics
+ 
++    async def fetch_case_state_trend(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> CaseStateTrendMetrics:
++        del period, filters
++        metrics = CaseStateTrendMetrics(rows=[])
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
+     async def fetch_escalation_response(
+         self,
+         period: PeriodRange | None = None,

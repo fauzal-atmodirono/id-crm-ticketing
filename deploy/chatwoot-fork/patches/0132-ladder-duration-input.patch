@@ -1,0 +1,220 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] Ladder step timers accept a duration (30m, 1h 30m, DD:HH:MM)
+
+MOM #18: the ladder's step fields took hours only, so 30 minutes had to be
+typed as 0.5. Proton suggested a duration format. The fields now take plain
+hours (still valid), unit forms such as 30m / 1h 30m / 1d 4h (Malay jam,
+minit and hari too) and HH:MM or DD:HH:MM. A day is 24 working hours, and
+each field shows the hours it will save.
+
+- ladderDuration.js (new): parseDuration() -> hours, null for blank, or
+  'invalid'; formatHours() for showing stored values ("1h 30m").
+- LadderTab.vue: text fields instead of number spinners; a field the parser
+  can't read is marked and blocks the save, instead of being sent as null.
+
+The PUT body and its keys are unchanged (stepN_hours, in hours), so the
+backend, the stored values and the ladder itself are untouched.
+
+---
+diff --git a/app/javascript/dashboard/views/escalationRouting/LadderTab.vue b/app/javascript/dashboard/views/escalationRouting/LadderTab.vue
+index 340a7ba..b13b7b8 100644
+--- a/app/javascript/dashboard/views/escalationRouting/LadderTab.vue
++++ b/app/javascript/dashboard/views/escalationRouting/LadderTab.vue
+@@ -4,10 +4,15 @@
+ // (modeToFlags); blank hours are sent as null ("use the deployment's value"),
+ // never 0 -- a 0-hour reminder would email principals at once. Same PUT and
+ // body as the pre-0101 saveLadder.
++// Patch 0132 (MOM #18): the step fields take a duration ("30m", "1h 30m",
++// "DD:HH:MM") as well as plain hours, via ./ladderDuration. They still save
++// hours, and a field the parser can't read blocks the save rather than being
++// sent as null (which would silently mean "use the deployment's value").
+ import { computed, ref, watch } from 'vue';
+ import { useAlert } from 'dashboard/composables';
+ import { adminRequest } from 'dashboard/api/protonAdmin';
+ import LadderStatusBanner from './LadderStatusBanner.vue';
++import { formatHours, parseDuration } from './ladderDuration';
+ import { LADDER_PATH, ladderMode, modeToFlags, numOrNull, skippingDealers } from './routingHelpers';
+ 
+ const props = defineProps({
+@@ -18,6 +23,7 @@ const props = defineProps({
+ });
+ const emit = defineEmits(['saved']);
+ 
++const STEP_KEYS = ['step2_hours', 'step3_hours', 'step4_hours', 'step5_hours'];
+ const local = ref({});
+ const mode = ref('off');
+ const saving = ref(false);
+@@ -26,6 +32,9 @@ watch(
+   () => props.form,
+   f => {
+     local.value = { ...f };
++    STEP_KEYS.forEach(key => {
++      local.value[key] = formatHours(f[key]);
++    });
+     mode.value = ladderMode(f);
+   },
+   { immediate: true, deep: true }
+@@ -58,7 +67,25 @@ const steps = computed(() => [
+   { no: 6, title: 'Step 6 · 48 h unresolved alert', when: '48 h', fixed: true, to: owner.value, cc: `${principal.value}, Area/Regional Manager, HOD`, body: 'Fires even if the dealer replied; only resolving the case stops it.' },
+ ]);
+ 
++const parsed = computed(() =>
++  Object.fromEntries(STEP_KEYS.map(key => [key, parseDuration(local.value[key])]))
++);
++const invalidSteps = computed(() => STEP_KEYS.filter(key => parsed.value[key] === 'invalid'));
++const hoursFor = key => parsed.value[key];
++
++function preview(key) {
++  const value = parsed.value[key];
++  if (value === 'invalid') return 'Not understood';
++  if (value === null) return 'Default';
++  const hours = Math.round(value * 100) / 100;
++  return `= ${hours} working ${hours === 1 ? 'hour' : 'hours'}`;
++}
++
+ async function save() {
++  if (invalidSteps.value.length) {
++    useAlert('Some step times are not understood. Use e.g. 30m, 1h 30m, 4h or DD:HH:MM.');
++    return;
++  }
+   saving.value = true;
+   const flags = modeToFlags(mode.value);
+   try {
+@@ -68,10 +95,10 @@ async function save() {
+         enabled: flags.enabled,
+         dry_run: flags.dry_run,
+         scan_interval_seconds: numOrNull(local.value.scan_interval_seconds),
+-        step2_hours: numOrNull(local.value.step2_hours),
+-        step3_hours: numOrNull(local.value.step3_hours),
+-        step4_hours: numOrNull(local.value.step4_hours),
+-        step5_hours: numOrNull(local.value.step5_hours),
++        step2_hours: hoursFor('step2_hours'),
++        step3_hours: hoursFor('step3_hours'),
++        step4_hours: hoursFor('step4_hours'),
++        step5_hours: hoursFor('step5_hours'),
+       },
+     });
+     useAlert(
+@@ -88,7 +115,7 @@ async function save() {
+ }
+ 
+ const hoursInput =
+-  'w-16 h-9 px-2 !mb-0 text-sm font-semibold text-right border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12';
++  'w-24 h-9 px-2 !mb-0 text-sm font-semibold text-right border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12';
+ </script>
+ 
+ <template>
+@@ -138,8 +165,18 @@ const hoursInput =
+       <li v-for="(s, i) in steps" :key="s.no" class="grid gap-x-4 grid-cols-[96px_28px_minmax(0,1fr)]">
+         <div class="flex flex-col items-end gap-1 pt-3">
+           <template v-if="s.key">
+-            <input v-model="local[s.key]" type="number" min="0" step="0.5" :aria-label="`Step ${s.no} hours`" :class="hoursInput" />
+-            <span class="text-xs text-n-slate-11">hours</span>
++            <input
++              v-model="local[s.key]"
++              type="text"
++              inputmode="text"
++              placeholder="e.g. 30m"
++              :aria-label="`Step ${s.no} duration`"
++              :aria-invalid="parsed[s.key] === 'invalid'"
++              :class="[hoursInput, parsed[s.key] === 'invalid' ? '!border-n-ruby-8' : '']"
++            />
++            <span class="text-xs text-right" :class="parsed[s.key] === 'invalid' ? 'text-n-ruby-11' : 'text-n-slate-11'">
++              {{ preview(s.key) }}
++            </span>
+           </template>
+           <template v-else>
+             <span class="pt-1.5 text-sm font-semibold text-n-slate-12">{{ s.when }}</span>
+@@ -195,7 +232,9 @@ const hoursInput =
+       >
+         {{ saving ? 'Saving…' : 'Save ladder' }}
+       </button>
+-      <span class="text-xs text-n-slate-11">Blank hours use the deployment's value.</span>
++      <span class="text-xs text-n-slate-11">
++        Times take 30m, 1h 30m, 4h, 1d (24 working hours) or DD:HH:MM. Blank uses the deployment's value.
++      </span>
+     </div>
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/views/escalationRouting/ladderDuration.js b/app/javascript/dashboard/views/escalationRouting/ladderDuration.js
+new file mode 100644
+index 0000000..f122124
+--- /dev/null
++++ b/app/javascript/dashboard/views/escalationRouting/ladderDuration.js
+@@ -0,0 +1,76 @@
++// ladderDuration.js -- OUR file (patch 0132, MOM #18).
++//
++// The ladder stores every step timer as hours (a float), and 30 minutes had to
++// be typed as 0.5. Proton asked for a duration format instead. The fields now
++// accept any of:
++//   4 / 0.5 / 1,5        plain hours (the old input, still valid)
++//   30m, 1h 30m, 2 days   units: d/day(s)/hari, h/hr(s)/hour(s)/jam,
++//                         m/min(s)/minute(s)/minit -- each unit at most once
++//   01:30 / 1:04:30       HH:MM or DD:HH:MM
++// A day is 24 hours. Timers count working hours, so "1d" means 24 working
++// hours; the page shows the hours it will save so nobody has to guess.
++// The result is rounded to whole minutes and returned as hours, so the API,
++// the backend and every stored value are unchanged.
++
++const UNITS = [
++  { key: 'd', minutes: 24 * 60, words: ['d', 'day', 'days', 'hari'] },
++  { key: 'h', minutes: 60, words: ['h', 'hr', 'hrs', 'hour', 'hours', 'jam'] },
++  { key: 'm', minutes: 1, words: ['m', 'min', 'mins', 'minute', 'minutes', 'minit'] },
++];
++
++const NUMBER = /^\d+(?:[.,]\d+)?$/;
++const TOKEN = /(\d+(?:[.,]\d+)?)\s*([a-z]+)/gy;
++
++function toNumber(text) {
++  return Number(text.replace(',', '.'));
++}
++
++function fromMinutes(total) {
++  return Math.round(total) / 60;
++}
++
++// Returns hours (a number), null for a blank field ("use the deployment's
++// value"), or the string 'invalid'.
++export function parseDuration(raw) {
++  const text = String(raw ?? '').trim().toLowerCase();
++  if (!text) return null;
++
++  if (NUMBER.test(text)) return fromMinutes(toNumber(text) * 60);
++
++  if (/^\d+(?::\d+){1,2}$/.test(text)) {
++    const parts = text.split(':').map(Number);
++    const [days, hours, minutes] = parts.length === 3 ? parts : [0, ...parts];
++    if (minutes > 59 || (parts.length === 3 && hours > 23)) return 'invalid';
++    return fromMinutes(days * 24 * 60 + hours * 60 + minutes);
++  }
++
++  const compact = text.replace(/\s+/g, ' ');
++  const seen = new Set();
++  let total = 0;
++  let consumed = 0;
++  TOKEN.lastIndex = 0;
++  for (;;) {
++    while (compact[TOKEN.lastIndex] === ' ') TOKEN.lastIndex += 1;
++    if (TOKEN.lastIndex >= compact.length) break;
++    const start = TOKEN.lastIndex;
++    const match = TOKEN.exec(compact);
++    if (!match || match.index !== start) return 'invalid';
++    const unit = UNITS.find(u => u.words.includes(match[2]));
++    if (!unit || seen.has(unit.key)) return 'invalid';
++    seen.add(unit.key);
++    total += toNumber(match[1]) * unit.minutes;
++    consumed += 1;
++  }
++  return consumed ? fromMinutes(total) : 'invalid';
++}
++
++// Hours -> the short form the field shows ("1h 30m", "30m", "28h").
++export function formatHours(value) {
++  if (value === null || value === undefined || value === '') return '';
++  const total = Math.round(Number(value) * 60);
++  if (!Number.isFinite(total)) return '';
++  const hours = Math.floor(total / 60);
++  const minutes = total % 60;
++  if (!hours) return `${minutes}m`;
++  return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
++}

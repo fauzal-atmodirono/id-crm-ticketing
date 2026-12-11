@@ -1,5 +1,5 @@
 diff --git a/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py b/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py
-index d749d2c5..9047278a 100644
+index d749d2c5..23e563b5 100644
 --- a/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py
 +++ b/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py
 @@ -6,11 +6,13 @@ Gated behind the `escalation.manage` permission via Phase 1's
@@ -83,7 +83,7 @@ index d749d2c5..9047278a 100644
  def _as_dict(rec: Any) -> dict[str, Any] | None:
      if rec is None:
          return None
-@@ -347,6 +408,144 @@ def build_pic_admin_router(
+@@ -347,6 +408,158 @@ def build_pic_admin_router(
          await _audit(actor, "dealer", dealer, before, {}, "deleted")
          return {"dealer": dealer, "status": "ok"}
  
@@ -103,7 +103,10 @@ index d749d2c5..9047278a 100644
 +        whatsapp_numbers,cc_emails,tier2_email` (lists `;`-separated).
 +
 +        UPSERT: a slug that exists is overwritten by the row, a new slug is
-+        created. Departments absent from the CSV are NOT deleted. All-or-nothing
++        created. Departments absent from the CSV are NOT deleted. An empty
++        optional cell (`whatsapp_numbers`, `cc_emails`, `tier2_email`) keeps the
++        current value: a row never deletes a contact. Fields with no column
++        (`escalation_manager_whatsapp`) are preserved. All-or-nothing
 +        by default (422 listing every bad row number); `?partial=true` imports
 +        the valid rows and reports the rest. `tier2_email` maps to
 +        `escalation_manager_email`.
@@ -149,7 +152,18 @@ index d749d2c5..9047278a 100644
 +            )
 +        for slug, fields in valid:
 +            before = await _current(pic_store, slug)
-+            await pic_store.set(slug, **fields)
++            kept = before or {}
++            # An empty cell keeps the stored value (a row never deletes a
++            # contact), and PicStore.set rewrites the whole document, so every
++            # field the CSV has no column for is carried over explicitly.
++            for key in ("pic_whatsapp", "cc_emails", "escalation_manager_email"):
++                if not fields[key]:
++                    fields[key] = kept.get(key) or fields[key]
++            await pic_store.set(
++                slug,
++                escalation_manager_whatsapp=kept.get("escalation_manager_whatsapp") or "",
++                **fields,
++            )
 +            await _audit(
 +                actor, "pic", slug, before, await _current(pic_store, slug), "imported"
 +            )

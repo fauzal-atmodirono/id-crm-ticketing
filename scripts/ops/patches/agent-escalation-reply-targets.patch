@@ -1,0 +1,138 @@
+diff --git a/agent/app/clients/proton.py b/agent/app/clients/proton.py
+index 586cc0af..c6860958 100644
+--- a/agent/app/clients/proton.py
++++ b/agent/app/clients/proton.py
+@@ -509,6 +509,36 @@ class ProtonConfigClient:
+             logger.debug("proton_config: get_escalation_contacts failed", exc_info=True)
+             return None
+ 
++    async def get_escalation_contact_targets(self) -> dict[str, list[str]] | None:
++        """Lower-cased email -> the escalation targets that address belongs to
++        (`dealer:<slug>` / `dept:<slug>`, the key format of the
++        `escalation_notified_targets` record). CRM staff map to []. An older
++        backend without the `targets` field maps every address to [], which the
++        caller reads as "cannot attribute". None on any failure; never raises.
++        """
++        try:
++            response = await self._client.get("/escalation/contacts")
++            response.raise_for_status()
++            data = response.json()
++            contacts = (data or {}).get("contacts") if isinstance(data, dict) else None
++            if not isinstance(contacts, list):
++                return None
++            out: dict[str, list[str]] = {}
++            for entry in contacts:
++                if not isinstance(entry, dict):
++                    continue
++                email = str(entry.get("email") or "").strip().lower()
++                if not email:
++                    continue
++                raw = entry.get("targets")
++                if not isinstance(raw, list):
++                    raw = [entry.get("target")] if entry.get("target") else []
++                out[email] = [str(t).strip().lower() for t in raw if t]
++            return out
++        except Exception:
++            logger.debug("proton_config: get_escalation_contact_targets failed", exc_info=True)
++            return None
++
+     async def forward_reply(
+         self,
+         conversation_id: int,
+diff --git a/agent/app/services/escalation_replies.py b/agent/app/services/escalation_replies.py
+index 43c6cb13..59859cdf 100644
+--- a/agent/app/services/escalation_replies.py
++++ b/agent/app/services/escalation_replies.py
+@@ -37,6 +37,13 @@ logger = logging.getLogger(__name__)
+ # dealer. Both silently corrupt the dealer turnaround-time reporting, so the
+ # marker stays outside that namespace. The attribute is named to match.
+ _REPLIED_ATTR = "escalation_replied_at"
++# Task 28: which notified target answered, `{"dealer:kl": "<iso>", "dept:cs":
++# "<iso>"}` (the key format of `escalation_notified_targets`). Recorded on every
++# real reply, not only the first, so the response ranking can credit each
++# dealer/department for its OWN answer. The case-level stamp above stays the
++# first reply from anyone, because the ladder and the acknowledgement read it.
++_REPLIED_TARGETS_ATTR = "escalation_replied_targets"
++_TARGETS_ATTR = "escalation_notified_targets"
+ _REPLIED_LABEL = "escalation_replied"
+ _ORPHAN_LABEL = "escalation_reply"
+ 
+@@ -294,6 +301,10 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
+                     "escalation_replies: conversation %s already linked a reply, skipping",
+                     case_id,
+                 )
++                # No second note, but a different target's answer is still its
++                # own on-time reply: record it (never raises).
++                if not is_auto_reply(payload):
++                    await _record_reply_target(case_id, existing, sender_email)
+                 return
+ 
+             proton = get_proton_config_client()
+@@ -438,6 +449,8 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
+                     f"Reply from {sender_name} <{sender_email}>:\n\n{text}",
+                     private=True,
+                 )
++            await _record_reply_target(case_id, existing, sender_email)
++
+             # Everything below is first-reply semantics: a later reply (linked
+             # only under TEAM_REPLY_ENABLED) is just a note.
+             if first_reply:
+@@ -484,6 +497,58 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
+         )
+ 
+ 
++async def _record_reply_target(case_id: int, existing: dict, sender_email: str) -> None:
++    """Stamp the notified target this verified sender answers for. Never raises.
++
++    A reply is credited only when the sender is a contact of exactly ONE of the
++    case's notified targets: CRM staff belong to none, and a sender who belongs
++    to several notified targets (one mailbox on a PIC and a dealer) is
++    ambiguous, so crediting either would be a guess. First write wins per key.
++    A case with no targets record gets no stamp: the backend then attributes
++    the case-level stamp only when a single target was notified.
++    """
++    try:
++        raw = existing.get(_TARGETS_ATTR)
++        notified = (
++            {str(k).strip().lower() for k in raw if isinstance(k, str)}
++            if isinstance(raw, dict)
++            else set()
++        )
++        if not notified:
++            return
++        proton = get_proton_config_client()
++        if proton is None:
++            return
++        by_email = await proton.get_escalation_contact_targets()
++        if not by_email:
++            return
++        matches = [t for t in by_email.get(sender_email, []) if t in notified]
++        if not matches:
++            return
++        if len(matches) > 1:
++            logger.info(
++                "escalation_replies: sender %s belongs to %d notified targets on conversation "
++                "%s; reply not attributed to any",
++                sender_email,
++                len(matches),
++                case_id,
++            )
++            return
++        current = existing.get(_REPLIED_TARGETS_ATTR)
++        current = dict(current) if isinstance(current, dict) else {}
++        if current.get(matches[0]):
++            return
++        current[matches[0]] = datetime.now(timezone.utc).isoformat()
++        await get_chatwoot_client().set_custom_attributes(
++            case_id, {_REPLIED_TARGETS_ATTR: current}
++        )
++    except Exception:
++        logger.exception(
++            "escalation_replies: failed to record the replying target on conversation %s",
++            case_id,
++        )
++
++
+ def _addresses(value: object) -> list[str]:
+     """The lowercased addresses of a To/Cc value (one string or a list)."""
+     items = [value] if isinstance(value, str) else value if isinstance(value, list) else []

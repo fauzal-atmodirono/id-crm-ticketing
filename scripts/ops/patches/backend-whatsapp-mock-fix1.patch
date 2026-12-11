@@ -1,0 +1,242 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_ladder.py b/backend/apps/backend/src/chatbot/features/chat/escalation_ladder.py
+index 2de64d0b..e0425af3 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_ladder.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_ladder.py
+@@ -502,12 +502,13 @@ async def _send_whatsapp_leg(
+             customer_phone=_customer_phone(conv),
+             dry_run=False,
+         )
+-        if wa_result.status == "sent":
++        if wa_result.status in ("sent", "mock"):
+             if not wa_result.numbers:
+                 return "failed"  # every send raised: nothing was delivered, nothing to audit
+             await _audit_step(
+                 audit, ticket_id, step, dealer, wa_result.numbers, [], elapsed_hours,
+-                transport="whatsapp", delivery_status="delivered",
++                transport="whatsapp",
++                delivery_status="mocked" if wa_result.status == "mock" else "delivered",
+             )
+         return str(wa_result.status)
+     except Exception as exc:  # WhatsApp must never break the ladder
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py b/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
+index e54d354c..07746f0b 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_notifier.py
+@@ -58,6 +58,9 @@ from chatbot.features.metrics.email_sender import blocked_recipients
+ # stamps `escalation_bounced_at`; this module only knows about the send itself.
+ ESCALATION_DELIVERED = "delivered"
+ ESCALATION_FAILED = "failed"
++# A WhatsApp alert the mock sender (WHATSAPP_ALERTS_MOCK_ENABLED) noted on the case
++# instead of sending. Never "delivered".
++ESCALATION_MOCKED = "mocked"
+ 
+ # Conversation custom attribute stamped (ISO UTC, once) when an escalation leg
+ # could not be sent at all. Its sibling `escalation_bounced_at` is stamped by
+@@ -289,6 +292,7 @@ class EscalationNotifier:
+         transport: str,
+         ok: bool,
+         error: str = "",
++        mocked: bool = False,
+         actor_name: str | None = None,
+         actor_user_id: int | None = None,
+         sla_status: str | None = None,
+@@ -302,7 +306,10 @@ class EscalationNotifier:
+         that reached the dealer but was not logged is a reporting gap; one that
+         never left is the failure this package exists to prevent.
+         """
+-        status = ESCALATION_DELIVERED if ok else ESCALATION_FAILED
++        if mocked:
++            status = ESCALATION_MOCKED  # not a delivery and not a failure
++        else:
++            status = ESCALATION_DELIVERED if ok else ESCALATION_FAILED
+         # record_event never raises: a dead audit store must not stop a leg.
+         await record_event(
+             self._audit,
+@@ -324,10 +331,10 @@ class EscalationNotifier:
+             delivery_status=status,
+         )
+ 
+-        if not ok:
++        if not ok and not mocked:
+             await self._stamp_send_failed(conv_id)
+ 
+-        if ok or not getattr(self._settings, "escalation_failure_note_enabled", False):
++        if ok or mocked or not getattr(self._settings, "escalation_failure_note_enabled", False):
+             return
+         if self._post_message is None:
+             return
+@@ -890,7 +897,17 @@ class EscalationNotifier:
+                 customer_phone=content.customer_phone,
+                 dry_run=bool(getattr(self._settings, "escalation_policy_dry_run", False)),
+             )
+-            if result.status == "sent" and result.numbers:
++            if result.status == "mock" and result.numbers:
++                await self._record_delivery(
++                    conv_id,
++                    leg="pic_whatsapp",
++                    recipients=result.numbers,
++                    transport="whatsapp",
++                    ok=False,
++                    mocked=True,
++                    **ctx,
++                )
++            elif result.status == "sent" and result.numbers:
+                 await self._record_delivery(
+                     conv_id,
+                     leg="pic_whatsapp",
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_whatsapp.py b/backend/apps/backend/src/chatbot/features/chat/escalation_whatsapp.py
+index 9396ea8d..57e41e6c 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_whatsapp.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_whatsapp.py
+@@ -28,6 +28,7 @@ _log = structlog.get_logger(__name__)
+ @dataclass(frozen=True)
+ class WhatsAppResult:
+     # "disabled" | "no_recipients" | "dry_run" | "no_template" | "no_twilio" | "sent"
++    # | "mock" (the mock sender took it: nothing was sent, never audit it as delivered)
+     status: str
+     numbers: list[str]  # E.164 numbers sent to, or that would be in a dry run
+     dropped: int  # invalid entries + the customer's own number
+@@ -54,7 +55,7 @@ async def send_escalation_whatsapp(
+         customer = normalize_e164(customer_phone) if customer_phone else None
+         targets = [n for n in valid if n != customer]
+         dropped = len(invalid_numbers(raw)) + (len(valid) - len(targets))
+-    except Exception:  # noqa: BLE001 - malformed input must not reach the email leg
++    except Exception:
+         _log.warning("escalation_whatsapp_bad_input", conv_id=conv_id, leg=leg)
+         return WhatsAppResult("no_recipients", [], 0)
+ 
+@@ -95,7 +96,7 @@ async def send_escalation_whatsapp(
+                     to=mask_recipient(number),
+                     error="rejected",
+                 )
+-        except Exception as exc:  # noqa: BLE001 - one number must not cost the rest
++        except Exception as exc:
+             _log.warning(
+                 "escalation_whatsapp_send_failed",
+                 conv_id=conv_id,
+@@ -103,4 +104,6 @@ async def send_escalation_whatsapp(
+                 to=mask_recipient(number),
+                 error=type(exc).__name__,
+             )
++    if getattr(twilio, "mocked", False) is True:
++        return WhatsAppResult("mock", sent, dropped)
+     return WhatsAppResult("sent", sent, dropped)
+diff --git a/backend/apps/backend/src/chatbot/features/chat/router.py b/backend/apps/backend/src/chatbot/features/chat/router.py
+index f445c967..6490ae9a 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/router.py
+@@ -598,6 +598,7 @@ class ChatRouter:
+         caller_context_service: CallerContextService | None = None,
+         call_queue: CallQueueStore | None = None,
+         phone_knowledge_port: Any | None = None,
++        staff_whatsapp_sender: Any | None = None,
+     ) -> None:
+         self.orchestrator = orchestrator
+         self._phone_knowledge_port_override = phone_knowledge_port
+@@ -615,6 +616,10 @@ class ChatRouter:
+         self._handoff_bridge = handoff_bridge
+         self._human_agent_bridge = human_agent_bridge
+         self._twilio_adapter = twilio_adapter
++        # The ONE staff-facing send this router makes (the SLA webhook's PIC alert)
++        # goes through the staff sender, so WHATSAPP_ALERTS_MOCK_ENABLED covers it.
++        # Customer sends keep `twilio_adapter`. Unset = the real adapter, as before.
++        self._staff_whatsapp_sender = staff_whatsapp_sender or twilio_adapter
+         self._live_session_factory: _LiveFactory = live_session_factory or connect_live
+         self._audit_log = audit_log
+         # P6 task 5: None-defaulted so every existing caller (main.py,
+@@ -1478,8 +1483,8 @@ class ChatRouter:
+             at=datetime.now(UTC).isoformat(),
+             remark=payload.remark or f"SLA {payload.level}",
+         )
+-        if payload.pic_whatsapp and self._twilio_adapter is not None:
+-            await self._twilio_adapter.send_message(
++        if payload.pic_whatsapp and self._staff_whatsapp_sender is not None:
++            await self._staff_whatsapp_sender.send_message(
+                 conversation_id="whatsapp:" + payload.pic_whatsapp.removeprefix("whatsapp:"),
+                 text=f"⚠️ SLA {payload.level} on case {payload.ticket_id}. Please action.",
+             )
+@@ -3801,6 +3806,7 @@ def build_chat_router(
+     caller_context_service: CallerContextService | None = None,
+     call_queue: CallQueueStore | None = None,
+     phone_knowledge_port: Any | None = None,
++    staff_whatsapp_sender: Any | None = None,
+ ) -> APIRouter:
+     """Builds and returns the configured FastAPI router instance."""
+     return ChatRouter(
+@@ -3808,6 +3814,7 @@ def build_chat_router(
+         handoff_bridge=handoff_bridge,
+         human_agent_bridge=human_agent_bridge,
+         twilio_adapter=twilio_adapter,
++        staff_whatsapp_sender=staff_whatsapp_sender,
+         live_session_factory=live_session_factory,
+         audit_log=audit_log,
+         acw_controller=acw_controller,
+diff --git a/backend/apps/backend/src/chatbot/features/chat/whatsapp_mock.py b/backend/apps/backend/src/chatbot/features/chat/whatsapp_mock.py
+index 9d6122d1..a65f83ee 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/whatsapp_mock.py
++++ b/backend/apps/backend/src/chatbot/features/chat/whatsapp_mock.py
+@@ -44,7 +44,10 @@ NotePoster = Callable[[str, str], Awaitable[Any]]
+ 
+ 
+ def mask_number(raw: str) -> str:
+-    """'+60•••••••123' style: everything but the last 3 digits hidden."""
++    """'+•••••••123' style: a plus sign, then dots, then only the last 3 digits.
++
++    The country code is hidden too. No digits at all gives '•••'.
++    """
+     digits = "".join(c for c in raw.removeprefix("whatsapp:") if c.isdigit())
+     if not digits:
+         return "•••"
+@@ -52,10 +55,17 @@ def mask_number(raw: str) -> str:
+ 
+ 
+ class WhatsAppAlertMock:
++    # Read by send_escalation_whatsapp: a mocked send is reported "mock", not "sent",
++    # so no audit row calls it delivered.
++    mocked = True
++
+     def __init__(self, note_poster: NotePoster | None) -> None:
+         self._post = note_poster
+ 
+     async def _record(self, to: str, key: str, conv_id: str, text: str, role: str) -> None:
++        if not any(c.isdigit() for c in to):
++            _log.info("whatsapp_alert_mock_skipped_no_number", template=key, role=role)
++            return
+         masked = mask_number(to)
+         if not conv_id or self._post is None:
+             _log.info(
+@@ -63,13 +73,12 @@ class WhatsAppAlertMock:
+                 template=key,
+                 role=role,
+                 to=masked,
+-                text=text,
+             )
+             return
+         note = f"{MOCK_HEADER}\nTo: {role} {masked}\nTemplate: {key}\n{text}"
+         try:
+             await self._post(conv_id, note)
+-        except Exception as exc:  # noqa: BLE001 - a mock note must never break an alert path
++        except Exception as exc:  # a mock note must never break an alert path
+             _log.warning(
+                 "whatsapp_alert_mock_note_failed", template=key, conv_id=conv_id,
+                 error=type(exc).__name__,
+@@ -95,6 +104,7 @@ class WhatsAppAlertMock:
+         self, conversation_id: str, text: str, media_url: str | None = None
+     ) -> None:
+         # Free-text staff fallback: it carries no case, so one log line only.
++        del media_url  # staff alerts never carry media
+         await self._record(conversation_id, "free_text", "", text, "Staff")
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index 3fceec1c..9ce05a7f 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -1023,6 +1023,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+             handoff_bridge=handoff_bridge,
+             human_agent_bridge=human_agent_bridge,
+             twilio_adapter=twilio_adapter,
++            staff_whatsapp_sender=staff_whatsapp_sender,
+             audit_log=audit_log,
+             acw_controller=_acw_controller,
+             resolved_case_index=_resolved_case_index,

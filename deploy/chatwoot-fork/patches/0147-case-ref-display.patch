@@ -1,0 +1,231 @@
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index f213654..2d661c3 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -229,6 +229,11 @@ export function mapConversationToCaseRow(conversation) {
+ 
+   return {
+     id: conversation.id,
++    // 0147: readable case reference (e.g. PRT-2612-00042), display only.
++    caseRef:
++      typeof customAttributes.case_ref === 'string'
++        ? blankToNull(customAttributes.case_ref.trim())
++        : null,
+     caseType: blankToNull(customAttributes.case_type),
+     division,
+     concern,
+diff --git a/app/javascript/dashboard/api/specs/protonCases.spec.js b/app/javascript/dashboard/api/specs/protonCases.spec.js
+index 09bd352..30bf683 100644
+--- a/app/javascript/dashboard/api/specs/protonCases.spec.js
++++ b/app/javascript/dashboard/api/specs/protonCases.spec.js
+@@ -88,3 +88,13 @@ describe('mapConversationToCaseRow WIP fields (0145)', () => {
+     expect(row.nextAction).toBeNull();
+   });
+ });
++
++describe('mapConversationToCaseRow case ref', () => {
++  it('row mapper reads case_ref', () => {
++    expect(
++      mapConversationToCaseRow({ id: 1, custom_attributes: { case_ref: 'PRT-2612-00042' } }).caseRef
++    ).toBe('PRT-2612-00042');
++    expect(mapConversationToCaseRow({ id: 2, custom_attributes: {} }).caseRef).toBeNull();
++    expect(mapConversationToCaseRow({ id: 3, custom_attributes: { case_ref: ' ' } }).caseRef).toBeNull();
++  });
++});
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index b1f4c3a..988bd17 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -171,6 +171,7 @@ export default {
+           const compactQ = q.replace(/[^a-z0-9]/g, '');
+           const hay = [
+             row.id != null ? `#${row.id}` : '',
++            row.caseRef,
+             row.carPlate,
+             row.concern,
+             row.assigneeName,
+@@ -459,6 +460,13 @@ export default {
+               >
+                 #{{ row.id }}
+               </router-link>
++              <div
++                v-if="row.caseRef"
++                data-test="case-ref"
++                class="text-xs text-n-slate-10"
++              >
++                {{ row.caseRef }}
++              </div>
+               <div class="text-xs text-n-slate-10">
+                 {{ row.channel ?? '—' }}
+               </div>
+@@ -700,6 +708,13 @@ export default {
+               >
+                 #{{ row.id }}
+               </router-link>
++              <div
++                v-if="row.caseRef"
++                data-test="case-ref"
++                class="text-xs text-n-slate-10"
++              >
++                {{ row.caseRef }}
++              </div>
+             </td>
+             <td class="px-3 py-2 whitespace-nowrap tabular-nums">
+               {{ formatCreated(row.createdAt) }}
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+index 5f1fb7c..26a16ff 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+@@ -99,6 +99,14 @@ const hasMultipleInboxes = computed(
+   () => store.getters['inboxes/getInboxes'].length > 1
+ );
+ 
++// 0147: the readable case reference (e.g. PRT-2612-00042) the backend writes
++// to custom_attributes.case_ref. Shown beside "Case #id", never instead of it
++// ([CASE-n] is still the email reply-matching token); absent -> nothing.
++const caseRef = computed(() => {
++  const value = props.chat?.custom_attributes?.case_ref;
++  return typeof value === 'string' && value.trim() ? value.trim() : '';
++});
++
+ const hasSlaPolicyId = computed(() => props.chat?.sla_policy_id);
+ 
+ // Proton (0115, MOM #1/#3): every conversation is a case. Say so in the
+@@ -185,6 +193,13 @@ const copyConversationId = async () => {
+           >
+             {{ `Case #${chat.id}` }}
+           </button>
++          <span
++            v-if="caseRef"
++            data-test="case-ref"
++            class="truncate text-label-small text-n-slate-11"
++          >
++            {{ caseRef }}
++          </span>
+           <template v-if="protonCaseStatus">
+             <span>•</span>
+             <span
+diff --git a/app/javascript/dashboard/components/widgets/conversation/specs/ConversationHeader.spec.js b/app/javascript/dashboard/components/widgets/conversation/specs/ConversationHeader.spec.js
+new file mode 100644
+index 0000000..944ba6d
+--- /dev/null
++++ b/app/javascript/dashboard/components/widgets/conversation/specs/ConversationHeader.spec.js
+@@ -0,0 +1,87 @@
++import { mount } from '@vue/test-utils';
++import ConversationHeader from '../ConversationHeader.vue';
++
++vi.mock('vuex', async importOriginal => ({
++  ...(await importOriginal()),
++  useStore: () => ({
++    getters: {
++      getSelectedChat: { status: 'open' },
++      getCurrentAccountId: 1,
++      'contacts/getContact': () => ({ name: 'Aina' }),
++      'inboxes/getInbox': () => ({}),
++      'inboxes/getInboxes': [],
++    },
++  }),
++}));
++vi.mock('vue-router', async importOriginal => ({
++  ...(await importOriginal()),
++  useRoute: () => ({ params: {}, query: {}, name: 'inbox_conversation' }),
++}));
++vi.mock('vue-i18n', async importOriginal => ({
++  ...(await importOriginal()),
++  useI18n: () => ({ t: k => k }),
++}));
++vi.mock('dashboard/composables/useInbox', () => ({
++  useInbox: () => ({ isAWebWidgetInbox: { value: false } }),
++}));
++vi.mock('dashboard/composables', async importOriginal => ({
++  ...(await importOriginal()),
++  useAlert: vi.fn(),
++}));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ hasFeature: () => false }),
++}));
++vi.mock('dashboard/composables/useProtonPermissions', () => ({
++  useProtonPermissions: () => ({ hasPermission: () => false }),
++}));
++
++const mountHeader = customAttributes =>
++  mount(ConversationHeader, {
++    props: {
++      chat: {
++        id: 42,
++        inbox_id: 1,
++        meta: { sender: { id: 7 } },
++        custom_attributes: customAttributes,
++      },
++    },
++    global: {
++      directives: { tooltip: {} },
++      stubs: {
++        BackButton: true,
++        InboxName: true,
++        MoreActions: true,
++        Avatar: true,
++        SLACardLabel: true,
++        ConversationCallButton: true,
++        ProtonEscalateButton: true,
++        ProtonLinkMasterButton: true,
++        'router-link': true,
++        'fluent-icon': true,
++      },
++    },
++  });
++
++describe('ConversationHeader case ref', () => {
++  it('header shows case ref beside #id', () => {
++    const wrapper = mountHeader({ case_ref: 'PRT-2612-00042' });
++    const ref = wrapper.find('[data-test="case-ref"]');
++    expect(ref.exists()).toBe(true);
++    expect(ref.text()).toBe('PRT-2612-00042');
++    expect(wrapper.text()).toContain('Case #42');
++  });
++
++  it('header unchanged without case ref', () => {
++    [
++      undefined,
++      {},
++      { case_ref: '' },
++      { case_ref: '  ' },
++      { case_ref: 5 },
++    ].forEach(attrs => {
++      const wrapper = mountHeader(attrs);
++      expect(wrapper.find('[data-test="case-ref"]').exists()).toBe(false);
++      expect(wrapper.text()).toContain('Case #42');
++    });
++  });
++});
+diff --git a/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js b/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
+index 3137785..0070d18 100644
+--- a/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
++++ b/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
+@@ -146,3 +146,26 @@ describe('ProtonCasesTable', () => {
+     });
+   });
+ });
++
++describe('ProtonCasesTable case ref', () => {
++  const refRows = [
++    { id: 1, status: 'open', caseRef: 'PRT-2612-00042', createdAt: 1700000000 },
++    { id: 2, status: 'open', createdAt: 1700000000 },
++  ];
++
++  it('cases table shows case ref in compact and full layouts', () => {
++    [true, false].forEach(compact => {
++      const wrapper = mountTable({ cases: refRows, compact });
++      const refs = wrapper.findAll('[data-test="case-ref"]');
++      expect(refs).toHaveLength(1);
++      expect(refs[0].text()).toBe('PRT-2612-00042');
++      expect(wrapper.text()).toContain('#1');
++    });
++  });
++
++  it('search finds a case by its case ref', async () => {
++    const wrapper = mountTable({ cases: refRows, compact: true });
++    await wrapper.find('#proton-cases-search').setValue('prt-2612-00042');
++    expect(wrapper.findAll('tbody tr')).toHaveLength(1);
++  });
++});

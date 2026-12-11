@@ -1,0 +1,69 @@
+diff --git a/agent/app/services/escalation_replies.py b/agent/app/services/escalation_replies.py
+index c4bcaf06..ea94aeac 100644
+--- a/agent/app/services/escalation_replies.py
++++ b/agent/app/services/escalation_replies.py
+@@ -506,8 +506,9 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
+ 
+ 
+ # `_credited_target` outcomes besides a target key: nobody on this case is to be
+-# credited (staff, no notified target, ambiguous, an echoed forward copy), or
+-# the lookup could not say (failed, no backend, an older backend).
++# credited (staff, a sender on no target of the existing record, ambiguous, an
++# echoed forward copy), or it cannot be said (no record yet, a failed lookup, no
++# backend, an older backend).
+ _NOBODY = None
+ _UNKNOWN = object()
+ 
+@@ -518,15 +519,28 @@ async def _credited_target(
+     """The single notified target this verified sender answers for.
+ 
+     Returns the target key; `None` (nobody to credit) for CRM staff, a sender
+-    on no notified target, an ambiguous sender (several: logged) or an echoed
+-    forward copy; or `_UNKNOWN` when the lookup could not say (no backend, a
+-    failed fetch, an older backend without `targets`). The banner is checked on
++    on no target of the case's existing record, an ambiguous sender (several:
++    logged) or an echoed forward copy; or `_UNKNOWN` when it cannot be said (no
++    backend, a failed fetch, an older backend without `targets`, or a case with
++    no `escalation_notified_targets` record at all). The banner is checked on
+     the text with its quoted trail stripped (what `_maybe_forward` checks): a
+     genuine reply-all that merely QUOTES a forwarded copy carries the banner
+     only in the quote, and is credited.
++
++    No record is `_UNKNOWN`, not nobody: the case can GAIN a record later (an
++    Escalate dialog round, or a label via `/escalation/notify`, seeds the
++    earlier label targets at the original time). An empty marker written now
++    would make it read post-fix from then on, and the department the AI
++    escalated to, whose first reply was never credited, would turn into a miss
++    once its window closed. With no marker the case stays legacy and the
++    backend credits that single earlier target with the case-level stamp.
+     """
+     if not notified:
+-        return _NOBODY
++        return _UNKNOWN
++    # Known gap, rare: a reply BOTTOM-posted under a quoted forward still carries
++    # the banner after the strip (it cuts from the first quote marker or drops a
++    # TRAILING `>` block, and a cut that leaves nothing returns the whole text),
++    # so that real answer is credited to nobody.
+     if FORWARD_BANNER in strip_quoted_trail(str(payload.get("content") or "")):
+         return _NOBODY
+     proton = get_proton_config_client()
+@@ -562,11 +576,15 @@ async def _reply_targets_update(
+ 
+     * credited: write the key (any reply);
+     * nobody to credit: write `{}` only on the case's FIRST linked reply;
+-    * could not attribute (lookup failed, older backend): write nothing, the
+-      case stays legacy, which is right for a single-target case;
++    * could not attribute (no `escalation_notified_targets` record yet, lookup
++      failed, older backend): write nothing, the case stays legacy, which is
++      right for a single-target case. Because of the next rule this is for
++      good: a failed lookup on the first reply keeps the case legacy for its
++      whole life (conservative by design; a later reply never converts it);
+     * a LATER reply on a case that has no attribute is a pre-fix case (the
+-      case-level stamp predates per-target stamps): write nothing at all, or
+-      the case would be converted and its dealer measured against a follow-up.
++      case-level stamp predates per-target stamps, or its first reply could not
++      be attributed): write nothing at all, or the case would be converted and
++      its earlier target measured against a follow-up.
+ 
+     The value is built from a FRESH read taken right before the write, never
+     the handler-start copy, so a stamp or a dialog round written meanwhile is

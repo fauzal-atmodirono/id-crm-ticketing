@@ -241,9 +241,10 @@ def build_metrics_insights_router(
     ) -> dict[str, Any]:
         _require_key(x_api_key)
         period = parse_period_or_400(period_query)
-        return _stamp_batch_freshness(
-            asdict(await port.fetch_departments(period, filters)), settings
-        )
+        # Task 35 C: `_with_scopes`, so a failed view reaches the page as
+        # `unavailable` instead of an empty block nobody warned about.
+        metrics = await port.fetch_departments(period, filters)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
     @router.get("/metrics/callcenter", dependencies=unscoped_only)
     async def callcenter(
@@ -430,9 +431,8 @@ def build_metrics_insights_router(
     ) -> dict[str, Any]:
         _require_key(x_api_key)
         period = parse_period_or_400(period_query)
-        return _stamp_batch_freshness(
-            asdict(await port.fetch_sla_buckets(period, filters)), settings
-        )
+        metrics = await port.fetch_sla_buckets(period, filters)  # Task 35 C: scopes carried
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
     @router.get("/metrics/case-aging", dependencies=scoped)
     async def case_aging(
@@ -473,11 +473,16 @@ def build_metrics_insights_router(
         The `note` is part of the payload, not a caption someone might forget:
         a case with three labels is counted three times, so these figures
         overlap and must not be summed into a total.
+
+        Task 35 C: `scopes.by_tag` rides along, so a failed read is
+        `unavailable` rather than an empty list the page reads as "no tags".
         """
         _require_key(x_api_key)
         period = parse_period_or_400(period_query)
         metrics = await port.fetch_by_tag(period, tag)
-        return _stamp_batch_freshness({**asdict(metrics), "note": metrics.note}, settings)
+        return _with_scopes(
+            _stamp_batch_freshness({**asdict(metrics), "note": metrics.note}, settings), metrics
+        )
 
     @router.get("/metrics/ai-performance", dependencies=unscoped_only)
     async def ai_performance(

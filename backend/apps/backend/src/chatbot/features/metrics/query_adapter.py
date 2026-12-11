@@ -227,6 +227,17 @@ def _in_period(day: Any, period: PeriodRange) -> bool:
 
 
 _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
+# Task 35 C: an all-time (no-period) read that FAILED. `unfiltered` says "these
+# rows are all-time figures", which over an empty list from a BigQuery error is
+# a false statement; the period path already said `unavailable` here.
+_UNAVAILABLE_ALL_TIME_SCOPE = BlockScope(
+    status="unavailable", period=None, supported_granularity=None
+)
+
+
+def _all_time_scope(ok: bool) -> BlockScope:
+    return _UNFILTERED_SCOPE if ok else _UNAVAILABLE_ALL_TIME_SCOPE
+
 
 # Task 32 views (flag-gated in bigquery_schema.view_ddls).
 COMPLAINT_RANKING_VIEW = "v_complaint_ranking"
@@ -662,14 +673,17 @@ class BigQueryMetricsQuery:
             exclude=kept,
         )
         if period is None:
-            return rows, _UNFILTERED_SCOPE
+            return rows, _all_time_scope(ok)
         return rows, BlockScope(
             status="ok" if ok else "unavailable", period=period, supported_granularity=None
         )
 
     def _monthly_rollup_block(self, view, row_type, group_columns, value_column, filters=None):
         """An additive day-keyed view summed to months: the all-time read of a
-        view whose row type is month-keyed (`month`, groups, a count)."""
+        view whose row type is month-keyed (`month`, groups, a count).
+
+        Returns `(rows, ok)` like `_query_block`, so a caller can tell a
+        failed all-time read from an empty one (Task 35 C)."""
         groups = ", ".join(group_columns)
         # Column names are this module's own literals, never request input.
         rollup = (
@@ -677,8 +691,7 @@ class BigQueryMetricsQuery:
             f"SUM({value_column}) AS {value_column} "
             f"FROM ({{inner}}) GROUP BY month, {groups}"
         )
-        rows, _ok = self._query_block(view, row_type, filters, rollup=rollup)
-        return rows
+        return self._query_block(view, row_type, filters, rollup=rollup)
 
     def _dated_block(self, view, row_type, period, group_columns, value_column, filters=None):
         """One block of a now-dated view, filtered when a period is given.
@@ -694,10 +707,10 @@ class BigQueryMetricsQuery:
         if view in DATED_AGGREGATE_VIEWS:
             return self._dated_aggregate_block(view, row_type, period, filters)
         if period is None:
-            return (
-                self._monthly_rollup_block(view, row_type, group_columns, value_column, filters),
-                _UNFILTERED_SCOPE,
+            rows, ok = self._monthly_rollup_block(
+                view, row_type, group_columns, value_column, filters
             )
+            return rows, _all_time_scope(ok)
         rows, ok = self._day_grain_block_for_period(
             view, row_type, period, group_columns, value_column, filters
         )
@@ -729,27 +742,29 @@ class BigQueryMetricsQuery:
         # v_category_by_vehicle_model has no day column (it is a taxonomy
         # breakdown, not a time series), so it stays unfiltered and SAYS so
         # rather than being quietly served inside a period-labelled response.
+        # The view is also split by `case_detail` (P3, for the concern pivot);
+        # `cases` is a count, so summing it away is exact.
+        category_rows, category_ok = self._query_block(
+            "v_category_by_vehicle_model",
+            CategoryByVehicleModelRow,
+            rollup=(
+                "SELECT category, subcategory, vehicle_model, case_type, "
+                "SUM(cases) AS cases FROM ({inner}) "
+                "GROUP BY category, subcategory, vehicle_model, case_type "
+                "ORDER BY cases DESC"
+            ),
+        )
         metrics = DepartmentsMetrics(
             dept_pic=dept_rows,
             reopen=reopen_rows,
-            # The view is also split by `case_detail` (P3, for the concern
-            # pivot); `cases` is a count, so summing it away is exact.
-            category_by_vehicle_model=self._query_block(
-                "v_category_by_vehicle_model",
-                CategoryByVehicleModelRow,
-                rollup=(
-                    "SELECT category, subcategory, vehicle_model, case_type, "
-                    "SUM(cases) AS cases FROM ({inner}) "
-                    "GROUP BY category, subcategory, vehicle_model, case_type "
-                    "ORDER BY cases DESC"
-                ),
-            )[0],
+            category_by_vehicle_model=category_rows,
         )
         metrics.attach_scopes(
             {
                 "dept_pic": dept_scope,
                 "reopen": reopen_scope,
-                "category_by_vehicle_model": _UNFILTERED_SCOPE,
+                # Task 35 C: unfiltered when read, unavailable when it failed.
+                "category_by_vehicle_model": _all_time_scope(category_ok),
             }
         )
         return metrics
@@ -1311,13 +1326,13 @@ class BigQueryMetricsQuery:
         response -- the failure this module's docstring exists to prevent.
         """
         if period is None:
-            volume_rows = self._monthly_rollup_block(
+            volume_rows, ok = self._monthly_rollup_block(
                 "v_volume_after_hours",
                 AfterHoursVolumeRow,
                 ("channel", "arrival_window"),
                 "volume",
             )
-            volume_scope = _UNFILTERED_SCOPE
+            volume_scope = _all_time_scope(ok)
         else:
             volume_rows, ok = self._day_grain_block_for_period(
                 "v_volume_after_hours",

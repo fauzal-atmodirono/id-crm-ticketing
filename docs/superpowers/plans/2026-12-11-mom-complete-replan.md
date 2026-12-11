@@ -63,7 +63,7 @@ Legend: **Seen** = seen working on proton today · **Live, not checked** = deplo
 | 37 | FAQ/SOP status + expiry | Seen | — |
 | 38 | FAQ suggestions while typing | **Built, off** (custom-feature toggle) | T12 |
 | 39 | Why several Assistants | Answered | — |
-| 40 | Reporting requirements | **Proton** (A24) | — (listed in T21 report) |
+| 40 | Reporting requirements | Already in the RFP (4.48-4.70, Appendix C1 monthly, C2 weekly). Weekly page Seen; **Monthly report not built**; AI reports (4.56) not visible | Phase 6 (from the reporting audit) |
 
 ## Global Constraints
 

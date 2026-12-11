@@ -502,12 +502,13 @@ async def _send_whatsapp_leg(
             customer_phone=_customer_phone(conv),
             dry_run=False,
         )
-        if wa_result.status == "sent":
+        if wa_result.status in ("sent", "mock"):
             if not wa_result.numbers:
                 return "failed"  # every send raised: nothing was delivered, nothing to audit
             await _audit_step(
                 audit, ticket_id, step, dealer, wa_result.numbers, [], elapsed_hours,
-                transport="whatsapp", delivery_status="delivered",
+                transport="whatsapp",
+                delivery_status="mocked" if wa_result.status == "mock" else "delivered",
             )
         return str(wa_result.status)
     except Exception as exc:  # WhatsApp must never break the ladder

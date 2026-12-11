@@ -598,6 +598,7 @@ class ChatRouter:
         caller_context_service: CallerContextService | None = None,
         call_queue: CallQueueStore | None = None,
         phone_knowledge_port: Any | None = None,
+        staff_whatsapp_sender: Any | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self._phone_knowledge_port_override = phone_knowledge_port
@@ -615,6 +616,10 @@ class ChatRouter:
         self._handoff_bridge = handoff_bridge
         self._human_agent_bridge = human_agent_bridge
         self._twilio_adapter = twilio_adapter
+        # The ONE staff-facing send this router makes (the SLA webhook's PIC alert)
+        # goes through the staff sender, so WHATSAPP_ALERTS_MOCK_ENABLED covers it.
+        # Customer sends keep `twilio_adapter`. Unset = the real adapter, as before.
+        self._staff_whatsapp_sender = staff_whatsapp_sender or twilio_adapter
         self._live_session_factory: _LiveFactory = live_session_factory or connect_live
         self._audit_log = audit_log
         # P6 task 5: None-defaulted so every existing caller (main.py,
@@ -1478,8 +1483,8 @@ class ChatRouter:
             at=datetime.now(UTC).isoformat(),
             remark=payload.remark or f"SLA {payload.level}",
         )
-        if payload.pic_whatsapp and self._twilio_adapter is not None:
-            await self._twilio_adapter.send_message(
+        if payload.pic_whatsapp and self._staff_whatsapp_sender is not None:
+            await self._staff_whatsapp_sender.send_message(
                 conversation_id="whatsapp:" + payload.pic_whatsapp.removeprefix("whatsapp:"),
                 text=f"⚠️ SLA {payload.level} on case {payload.ticket_id}. Please action.",
             )
@@ -3801,6 +3806,7 @@ def build_chat_router(
     caller_context_service: CallerContextService | None = None,
     call_queue: CallQueueStore | None = None,
     phone_knowledge_port: Any | None = None,
+    staff_whatsapp_sender: Any | None = None,
 ) -> APIRouter:
     """Builds and returns the configured FastAPI router instance."""
     return ChatRouter(
@@ -3808,6 +3814,7 @@ def build_chat_router(
         handoff_bridge=handoff_bridge,
         human_agent_bridge=human_agent_bridge,
         twilio_adapter=twilio_adapter,
+        staff_whatsapp_sender=staff_whatsapp_sender,
         live_session_factory=live_session_factory,
         audit_log=audit_log,
         acw_controller=acw_controller,

@@ -1023,6 +1023,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             handoff_bridge=handoff_bridge,
             human_agent_bridge=human_agent_bridge,
             twilio_adapter=twilio_adapter,
+            staff_whatsapp_sender=staff_whatsapp_sender,
             audit_log=audit_log,
             acw_controller=_acw_controller,
             resolved_case_index=_resolved_case_index,

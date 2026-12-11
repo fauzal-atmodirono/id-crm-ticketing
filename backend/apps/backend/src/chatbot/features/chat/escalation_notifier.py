@@ -58,6 +58,9 @@ from chatbot.features.metrics.email_sender import blocked_recipients
 # stamps `escalation_bounced_at`; this module only knows about the send itself.
 ESCALATION_DELIVERED = "delivered"
 ESCALATION_FAILED = "failed"
+# A WhatsApp alert the mock sender (WHATSAPP_ALERTS_MOCK_ENABLED) noted on the case
+# instead of sending. Never "delivered".
+ESCALATION_MOCKED = "mocked"
 
 # Conversation custom attribute stamped (ISO UTC, once) when an escalation leg
 # could not be sent at all. Its sibling `escalation_bounced_at` is stamped by
@@ -289,6 +292,7 @@ class EscalationNotifier:
         transport: str,
         ok: bool,
         error: str = "",
+        mocked: bool = False,
         actor_name: str | None = None,
         actor_user_id: int | None = None,
         sla_status: str | None = None,
@@ -302,7 +306,10 @@ class EscalationNotifier:
         that reached the dealer but was not logged is a reporting gap; one that
         never left is the failure this package exists to prevent.
         """
-        status = ESCALATION_DELIVERED if ok else ESCALATION_FAILED
+        if mocked:
+            status = ESCALATION_MOCKED  # not a delivery and not a failure
+        else:
+            status = ESCALATION_DELIVERED if ok else ESCALATION_FAILED
         # record_event never raises: a dead audit store must not stop a leg.
         await record_event(
             self._audit,
@@ -324,10 +331,10 @@ class EscalationNotifier:
             delivery_status=status,
         )
 
-        if not ok:
+        if not ok and not mocked:
             await self._stamp_send_failed(conv_id)
 
-        if ok or not getattr(self._settings, "escalation_failure_note_enabled", False):
+        if ok or mocked or not getattr(self._settings, "escalation_failure_note_enabled", False):
             return
         if self._post_message is None:
             return
@@ -890,7 +897,17 @@ class EscalationNotifier:
                 customer_phone=content.customer_phone,
                 dry_run=bool(getattr(self._settings, "escalation_policy_dry_run", False)),
             )
-            if result.status == "sent" and result.numbers:
+            if result.status == "mock" and result.numbers:
+                await self._record_delivery(
+                    conv_id,
+                    leg="pic_whatsapp",
+                    recipients=result.numbers,
+                    transport="whatsapp",
+                    ok=False,
+                    mocked=True,
+                    **ctx,
+                )
+            elif result.status == "sent" and result.numbers:
                 await self._record_delivery(
                     conv_id,
                     leg="pic_whatsapp",

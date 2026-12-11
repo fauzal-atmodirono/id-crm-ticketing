@@ -44,7 +44,10 @@ NotePoster = Callable[[str, str], Awaitable[Any]]
 
 
 def mask_number(raw: str) -> str:
-    """'+60•••••••123' style: everything but the last 3 digits hidden."""
+    """'+•••••••123' style: a plus sign, then dots, then only the last 3 digits.
+
+    The country code is hidden too. No digits at all gives '•••'.
+    """
     digits = "".join(c for c in raw.removeprefix("whatsapp:") if c.isdigit())
     if not digits:
         return "•••"
@@ -52,10 +55,17 @@ def mask_number(raw: str) -> str:
 
 
 class WhatsAppAlertMock:
+    # Read by send_escalation_whatsapp: a mocked send is reported "mock", not "sent",
+    # so no audit row calls it delivered.
+    mocked = True
+
     def __init__(self, note_poster: NotePoster | None) -> None:
         self._post = note_poster
 
     async def _record(self, to: str, key: str, conv_id: str, text: str, role: str) -> None:
+        if not any(c.isdigit() for c in to):
+            _log.info("whatsapp_alert_mock_skipped_no_number", template=key, role=role)
+            return
         masked = mask_number(to)
         if not conv_id or self._post is None:
             _log.info(
@@ -63,13 +73,12 @@ class WhatsAppAlertMock:
                 template=key,
                 role=role,
                 to=masked,
-                text=text,
             )
             return
         note = f"{MOCK_HEADER}\nTo: {role} {masked}\nTemplate: {key}\n{text}"
         try:
             await self._post(conv_id, note)
-        except Exception as exc:  # noqa: BLE001 - a mock note must never break an alert path
+        except Exception as exc:  # a mock note must never break an alert path
             _log.warning(
                 "whatsapp_alert_mock_note_failed", template=key, conv_id=conv_id,
                 error=type(exc).__name__,
@@ -95,6 +104,7 @@ class WhatsAppAlertMock:
         self, conversation_id: str, text: str, media_url: str | None = None
     ) -> None:
         # Free-text staff fallback: it carries no case, so one log line only.
+        del media_url  # staff alerts never carry media
         await self._record(conversation_id, "free_text", "", text, "Staff")
 
 

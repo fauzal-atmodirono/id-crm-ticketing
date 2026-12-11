@@ -28,6 +28,7 @@ _log = structlog.get_logger(__name__)
 @dataclass(frozen=True)
 class WhatsAppResult:
     # "disabled" | "no_recipients" | "dry_run" | "no_template" | "no_twilio" | "sent"
+    # | "mock" (the mock sender took it: nothing was sent, never audit it as delivered)
     status: str
     numbers: list[str]  # E.164 numbers sent to, or that would be in a dry run
     dropped: int  # invalid entries + the customer's own number
@@ -54,7 +55,7 @@ async def send_escalation_whatsapp(
         customer = normalize_e164(customer_phone) if customer_phone else None
         targets = [n for n in valid if n != customer]
         dropped = len(invalid_numbers(raw)) + (len(valid) - len(targets))
-    except Exception:  # noqa: BLE001 - malformed input must not reach the email leg
+    except Exception:
         _log.warning("escalation_whatsapp_bad_input", conv_id=conv_id, leg=leg)
         return WhatsAppResult("no_recipients", [], 0)
 
@@ -95,7 +96,7 @@ async def send_escalation_whatsapp(
                     to=mask_recipient(number),
                     error="rejected",
                 )
-        except Exception as exc:  # noqa: BLE001 - one number must not cost the rest
+        except Exception as exc:
             _log.warning(
                 "escalation_whatsapp_send_failed",
                 conv_id=conv_id,
@@ -103,4 +104,6 @@ async def send_escalation_whatsapp(
                 to=mask_recipient(number),
                 error=type(exc).__name__,
             )
+    if getattr(twilio, "mocked", False) is True:
+        return WhatsAppResult("mock", sent, dropped)
     return WhatsAppResult("sent", sent, dropped)

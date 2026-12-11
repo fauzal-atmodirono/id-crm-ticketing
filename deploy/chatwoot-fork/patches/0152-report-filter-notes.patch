@@ -1,0 +1,1056 @@
+diff --git a/app/javascript/dashboard/helper/reportQuery.js b/app/javascript/dashboard/helper/reportQuery.js
+index cae92e5..8df6f1f 100644
+--- a/app/javascript/dashboard/helper/reportQuery.js
++++ b/app/javascript/dashboard/helper/reportQuery.js
+@@ -12,40 +12,46 @@
+ // query_adapter.py. `team` and `department` both map to the `department`
+ // column; the bar sends `department` only (the plan's "division").
+ //
+-//   departments        v_dept_pic_performance {department,pic}
+-//                      v_reopen_rate {dealer,department,pic}        -> department
++//   departments        department, channel, agent_id   (Task 24b)
++//   dealer-escalation  dealer, channel, agent_id       (slowest_cases block
++//                      is labelled `unfiltered` by the backend)
++//   sla-buckets        channel, agent_id
++//   case-aging         dealer, channel, agent_id
++//   concern-pivot      channel, dealer
+ //   callcenter         v_sla_achievement {channel,division}
+ //                      v_tasks_per_agent {agent_id,pic}
+ //                      v_first_response_by_channel {channel}
+ //                      v_resolution_time {channel,division}
+ //                      v_nps_by_agent {agent_id,channel}            -> none
+-//   dealer-escalation  v_dealer_escalation {dealer}                 -> dealer
+-//   sla-buckets        v_resolution_sla_buckets {case_type}         -> none
+-//   case-aging         v_case_aging {case_type,division,dealer,..}  -> dealer
+ //   lifecycle, volume-by-type, dashboard, ai-performance: no filter params
+ //   declared at all (an undeclared param is silently dropped, so sending one
+ //   would look filtered and not be).
+ //
++// A page that combines endpoints shows a control if ANY of them takes it, so
++// a block whose endpoint does not must say so: `ignoredFilters` below feeds
++// ReportFilterNote.vue, the one "filters do not apply" note.
++//
+ // Keep this in step with the backend: when a view gains a column, add it here.
+ 
+ export const FILTER_KEYS = ['channel', 'department', 'agent_id', 'dealer'];
+ 
+ // endpoint -> filters it accepts. Every key here is period-capable.
+ export const ENDPOINT_FILTERS = {
+-  departments: ['department'],
++  // Task 24b: channel and agent_id joined the views behind these endpoints.
++  departments: ['department', 'channel', 'agent_id'],
+   callcenter: [],
+   lifecycle: [],
+-  'dealer-escalation': ['dealer'],
+-  'sla-buckets': [],
+-  'case-aging': ['dealer'],
++  'dealer-escalation': ['dealer', 'channel', 'agent_id'],
++  'sla-buckets': ['channel', 'agent_id'],
++  'case-aging': ['dealer', 'channel', 'agent_id'],
+   'volume-by-type': [],
+   dashboard: [],
+   'ai-performance': [],
+   // Monthly report scorecard (patch 0149): period only, no filters.
+   'control-items': [],
+-  // Concern x vehicle-model pivot (patch 0150): period only; case_type is
+-  // added by the caller, not a bar filter.
+-  'concern-pivot': [],
++  // Concern x vehicle-model pivot (patch 0150): case_type is added by the
++  // caller, not a bar filter; channel and dealer (Task 24b), no department.
++  'concern-pivot': ['channel', 'dealer'],
+   // Not a backend endpoint: the RSA incident list is windowed and filtered in
+   // the browser (the aggregate endpoint takes neither), by incident_date and
+   // purchased_from.
+@@ -143,6 +149,21 @@ export function acceptedFilters(endpoint, filters) {
+   return out;
+ }
+ 
++// Every non-blank filter, whether or not any endpoint takes it.
++export function activeFilters(filters) {
++  return FILTER_KEYS.filter(key => {
++    const value = filters?.[key];
++    return typeof value === 'string' && value.trim();
++  });
++}
++
++// The active filter keys this endpoint does NOT accept: the bar can show a
++// control another block on the page needs, and this block then ignores it.
++export function ignoredFilters(endpoint, filters) {
++  const allowed = ENDPOINT_FILTERS[endpoint] || [];
++  return activeFilters(filters).filter(key => !allowed.includes(key));
++}
++
+ // A query is { period, filters }. A bare { from, to, granularity } (the shape
+ // older callers pass) is read as a period alone.
+ function normalise(query) {
+diff --git a/app/javascript/dashboard/helper/specs/reportQuery.spec.js b/app/javascript/dashboard/helper/specs/reportQuery.spec.js
+index a4d0985..444dcde 100644
+--- a/app/javascript/dashboard/helper/specs/reportQuery.spec.js
++++ b/app/javascript/dashboard/helper/specs/reportQuery.spec.js
+@@ -4,6 +4,7 @@ import {
+   acceptedFilters,
+   reportQueryString,
+   availableFilters,
++  ignoredFilters,
+   periodLabel,
+ } from '../reportQuery';
+ 
+@@ -75,9 +76,11 @@ describe('acceptedFilters', () => {
+     const wanted = { department: 'Sales', dealer: 'Acme', channel: 'Email' };
+     expect(acceptedFilters('departments', wanted)).toEqual({
+       department: 'Sales',
++      channel: 'Email',
+     });
+     expect(acceptedFilters('dealer-escalation', wanted)).toEqual({
+       dealer: 'Acme',
++      channel: 'Email',
+     });
+     expect(acceptedFilters('callcenter', wanted)).toEqual({});
+   });
+@@ -135,7 +138,9 @@ describe('reportQueryString', () => {
+ describe('availableFilters', () => {
+   it('is the union of what a page endpoints accept', () => {
+     expect(availableFilters(['departments', 'callcenter'])).toEqual([
++      'channel',
+       'department',
++      'agent_id',
+     ]);
+     expect(
+       availableFilters([
+@@ -143,11 +148,36 @@ describe('availableFilters', () => {
+         'case-aging',
+         'departments',
+       ]).sort()
+-    ).toEqual(['dealer', 'department']);
++    ).toEqual(['agent_id', 'channel', 'dealer', 'department']);
+     expect(availableFilters(['callcenter', 'lifecycle'])).toEqual([]);
+   });
+ });
+ 
++describe('ignoredFilters', () => {
++  const all = {
++    department: 'Sales',
++    dealer: 'Acme',
++    channel: 'WhatsApp',
++    agent_id: '7',
++  };
++
++  it('ignoredFilters returns active keys the endpoint does not accept', () => {
++    expect(ignoredFilters('callcenter', all)).toEqual([
++      'channel',
++      'department',
++      'agent_id',
++      'dealer',
++    ]);
++    expect(ignoredFilters('concern-pivot', all)).toEqual([
++      'department',
++      'agent_id',
++    ]);
++    expect(ignoredFilters('departments', { channel: 'Email' })).toEqual([]);
++    expect(ignoredFilters('callcenter', { channel: ' ' })).toEqual([]);
++    expect(ignoredFilters('nope', { dealer: 'A' })).toEqual(['dealer']);
++  });
++});
++
+ describe('period stepping and labels', () => {
+   it('offset moves a week preset by whole weeks', () => {
+     expect(periodForPreset('this_week', {}, NOW, -1).from).toBe('2026-11-30');
+@@ -167,3 +197,68 @@ describe('period stepping and labels', () => {
+     expect(periodLabel(null)).toBe('');
+   });
+ });
++
++describe('channel and agent filters (Task 24b)', () => {
++  const all = {
++    department: 'Sales',
++    dealer: 'Acme',
++    channel: 'WhatsApp',
++    agent_id: '7',
++  };
++
++  it('departments accepts channel and agent filters', () => {
++    expect(acceptedFilters('departments', all)).toEqual({
++      department: 'Sales',
++      channel: 'WhatsApp',
++      agent_id: '7',
++    });
++    expect(availableFilters(['departments']).sort()).toEqual([
++      'agent_id',
++      'channel',
++      'department',
++    ]);
++  });
++
++  it('concern pivot sends channel and dealer but not department', () => {
++    expect(acceptedFilters('concern-pivot', all)).toEqual({
++      channel: 'WhatsApp',
++      dealer: 'Acme',
++    });
++  });
++
++  it('case aging and dealer escalation accept channel and agent', () => {
++    expect(acceptedFilters('case-aging', all)).toEqual({
++      dealer: 'Acme',
++      channel: 'WhatsApp',
++      agent_id: '7',
++    });
++    expect(acceptedFilters('dealer-escalation', all)).toEqual({
++      dealer: 'Acme',
++      channel: 'WhatsApp',
++      agent_id: '7',
++    });
++    expect(acceptedFilters('sla-buckets', all)).toEqual({
++      channel: 'WhatsApp',
++      agent_id: '7',
++    });
++  });
++
++  it.each([
++    ['departments', ['department', 'channel', 'agent_id']],
++    ['dealer-escalation', ['dealer', 'channel', 'agent_id']],
++    ['sla-buckets', ['channel', 'agent_id']],
++    ['case-aging', ['dealer', 'channel', 'agent_id']],
++    ['concern-pivot', ['channel', 'dealer']],
++  ])(
++    'a filter an endpoint does not accept is never sent: %s',
++    (endpoint, keys) => {
++      const qs = new URLSearchParams(
++        reportQueryString(endpoint, { filters: all })
++      );
++      expect([...qs.keys()].sort()).toEqual([...keys].sort());
++      ['department', 'dealer', 'channel', 'agent_id']
++        .filter(k => !keys.includes(k))
++        .forEach(k => expect(qs.has(k)).toBe(false));
++    }
++  );
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+index af412f0..6e1daf1 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+@@ -17,6 +17,8 @@ import {
+ } from './components/proton/reportBands';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ReportFilterNote from './components/proton/ReportFilterNote.vue';
++import { activeFilters } from 'dashboard/helper/reportQuery';
+ import { SCOPE_STATUS } from './components/proton/reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+@@ -35,6 +37,9 @@ const loading = ref(true);
+ const { reportQuery, appliedPeriod: period } = useReportFilters();
+ const IN_PERIOD = SCOPE_STATUS.OK;
+ const UNFILTERED = SCOPE_STATUS.UNFILTERED;
++const bandsFiltered = computed(
++  () => activeFilters(reportQuery.value.filters).length > 0
++);
+ const nextTrend = useLatestRequest();
+ const nextSla = useLatestRequest();
+ 
+@@ -177,11 +182,6 @@ const dayBands = computed(
+     dayBandsFromCases(bandCases.value)
+ );
+ 
+-const bandsFiltered = computed(() => {
+-  const { channel, department, agent_id: agent } = reportQuery.value.filters;
+-  return Boolean(channel || department || agent);
+-});
+-
+ const dayBandsCollection = computed(() => {
+   if (!dayBands.value) return null;
+   return {
+@@ -288,6 +288,7 @@ const recentCases = computed(() => {
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Resolution-Time Distribution <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ReportFilterNote unfiltered />
+         </h3>
+ 
+         <div
+@@ -312,14 +313,12 @@ const recentCases = computed(() => {
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Resolution by Days <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+-          <span
++          <ProtonScopeBadge
+             v-if="bandsFiltered"
+-            data-test="bands-unfiltered"
+-            class="ml-2 text-xs font-normal text-n-slate-10"
+-          >
+-            <ProtonScopeBadge class="mr-1 align-middle" :status="UNFILTERED" />
+-            Channel, division and agent filters do not apply to these bands
+-          </span>
++            class="ml-2 align-middle"
++            :status="UNFILTERED"
++          />
++          <ReportFilterNote data-test="bands-unfiltered" unfiltered />
+         </h3>
+ 
+         <div class="flex flex-col md:flex-row gap-6">
+@@ -367,6 +366,7 @@ const recentCases = computed(() => {
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Case State Trend <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ReportFilterNote endpoint="lifecycle" />
+         </h3>
+ 
+         <div
+@@ -388,7 +388,9 @@ const recentCases = computed(() => {
+       <div
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+-        <h3 class="text-sm font-semibold text-n-slate-12 mb-4">Recent Cases <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" /></h3>
++        <h3 class="text-sm font-semibold text-n-slate-12 mb-4">Recent Cases <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ReportFilterNote unfiltered />
++        </h3>
+ 
+         <div
+           v-if="!recentCases.length"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+index 59bbe07..92d8b73 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+@@ -5,6 +5,7 @@ import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import { getDepartments, getCallCentre } from 'dashboard/api/protonMetrics';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ReportFilterNote from './components/proton/ReportFilterNote.vue';
+ import { SCOPE_STATUS } from './components/proton/reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+@@ -343,6 +344,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Complaint-Type Ranking
+           <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          <ReportFilterNote endpoint="callcenter" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -419,6 +421,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Category × {{ t('asset_model') }}
+           <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          <ReportFilterNote data-test="category-unfiltered" unfiltered />
+         </h3>
+ 
+         <!-- Empty state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+index ac41301..4710c67 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+@@ -24,6 +24,7 @@ import { useAlert } from 'dashboard/composables';
+ import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ReportHeader from './components/ReportHeader.vue';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ReportFilterNote from './components/proton/ReportFilterNote.vue';
+ import ConcernModelPivot from './components/proton/ConcernModelPivot.vue';
+ import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+@@ -414,6 +415,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+         Channel Analysis Summary
+       </h3>
+       <ProtonScopeBadge :status="volumeScope" />
++      <ReportFilterNote endpoint="volume-by-type" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">{{ periodTitle }}</p>
+     <woot-loading-state
+@@ -477,6 +479,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+     <div class="flex items-center gap-2 mb-4">
+       <h3 class="text-sm font-semibold text-n-slate-12">Channel × Case Type</h3>
+       <ProtonScopeBadge :status="volumeScope" />
++      <ReportFilterNote endpoint="volume-by-type" />
+     </div>
+     <woot-loading-state
+       v-if="volumeLoader.loading.value"
+@@ -539,6 +542,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+     <div class="flex items-center gap-2 mb-1">
+       <h3 class="text-sm font-semibold text-n-slate-12">Incoming Calls</h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
++      <ReportFilterNote endpoint="callcenter" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Working hours (WH) against outside working hours; misdials are left out.
+@@ -611,6 +615,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+     <div class="flex items-center gap-2 mb-1">
+       <h3 class="text-sm font-semibold text-n-slate-12">AQT and AHT Trends</h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
++      <ReportFilterNote endpoint="callcenter" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Average queue time (answered calls, working hours) and average handling
+@@ -660,6 +665,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+         Inquiry / Complaint / Feedback Trend
+       </h3>
+       <ProtonScopeBadge :status="trendScope" />
++      <ReportFilterNote endpoint="volume-by-type" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Cases by type for the six months ending with this month, then division by
+@@ -691,6 +697,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+           Division × case type, this month
+         </h4>
+         <ProtonScopeBadge :status="volumeScope" />
++      <ReportFilterNote endpoint="volume-by-type" />
+       </div>
+       <div class="overflow-x-auto">
+         <table class="w-full text-sm text-left">
+@@ -761,6 +768,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+         Escalated to Dealer / HQ / N/A
+       </h3>
+       <ProtonScopeBadge :status="dealerScope" />
++      <ReportFilterNote endpoint="dealer-escalation" />
+     </div>
+     <woot-loading-state
+       v-if="dealerLoader.loading.value"
+@@ -814,6 +822,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+         Dealer Complaint Escalation Trend
+       </h3>
+       <ProtonScopeBadge :status="dealerScope" />
++      <ReportFilterNote endpoint="dealer-escalation" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Cases escalated to each dealer this month. The view carries no case type,
+@@ -869,6 +878,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+     <div class="flex items-center gap-2 mb-4">
+       <h3 class="text-sm font-semibold text-n-slate-12">Dealer Turnaround</h3>
+       <ProtonScopeBadge :status="dealerScope" />
++      <ReportFilterNote endpoint="dealer-escalation" />
+     </div>
+     <woot-loading-state
+       v-if="dealerLoader.loading.value"
+@@ -933,6 +943,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+       <div class="flex items-center gap-2 mb-2">
+         <h4 class="text-xs font-semibold text-n-slate-11">Slowest cases</h4>
+         <ProtonScopeBadge :status="ALL_TIME" />
++        <ReportFilterNote unfiltered />
+       </div>
+       <table v-if="slowest.length" class="w-full text-sm text-left mb-2">
+         <thead>
+@@ -993,6 +1004,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+           Outstanding by aging × division
+         </h4>
+         <ProtonScopeBadge :status="agingScope" />
++        <ReportFilterNote endpoint="case-aging" />
+       </div>
+       <div class="h-56">
+         <BarChart
+@@ -1013,6 +1025,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+       No open or pending cases for this month.
+     </div>
+     <div v-else data-test="monthly-cases">
++      <ReportFilterNote data-test="wip-list-unfiltered" unfiltered />
+       <ProtonCasesTable :cases="wip" hide-search-and-dates />
+     </div>
+   </div>
+@@ -1036,6 +1049,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+     <div class="flex items-center gap-2 mb-4">
+       <h3 class="text-sm font-semibold text-n-slate-12">RSA Call Analysis</h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
++      <ReportFilterNote endpoint="callcenter" />
+     </div>
+     <woot-loading-state
+       v-if="callLoader.loading.value"
+@@ -1103,6 +1117,9 @@ const scorecard = computed(() => control.value?.items ?? []);
+       <ProtonScopeBadge
+         :status="incidentsErrored ? SCOPE_STATUS.UNAVAILABLE : IN_PERIOD"
+       />
++      <!-- Windowed by incident_date only (windowRsaIncidents); unlike the RSA
++           page, no dealer filter is applied here, so every filter is ignored. -->
++      <ReportFilterNote data-test="rsa-cases-ignored" unfiltered />
+     </div>
+     <woot-loading-state
+       v-if="incidentsLoading"
+@@ -1179,6 +1196,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+         Control Item Scorecard
+       </h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
++      <ReportFilterNote endpoint="control-items" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       The month against target, and year to date where the backend provides it.
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index 7e4947b..38dab5c 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -39,6 +39,7 @@ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
+ import ReportHeader from './components/ReportHeader.vue';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ReportFilterNote from './components/proton/ReportFilterNote.vue';
+ import ConcernModelPivot from './components/proton/ConcernModelPivot.vue';
+ import ProtonDealerEscalationSection from './components/proton/ProtonDealerEscalationSection.vue';
+ import ProtonSlaComplianceSection from './components/proton/ProtonSlaComplianceSection.vue';
+@@ -699,6 +700,7 @@ onMounted(() => {
+     <div class="flex items-center gap-2 mb-1">
+       <h3 class="text-sm font-semibold text-n-slate-12">Case Volume</h3>
+       <ProtonScopeBadge :status="volumeScopeStatus" />
++      <ReportFilterNote endpoint="volume-by-type" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Read from the BigQuery reporting warehouse
+@@ -829,6 +831,7 @@ onMounted(() => {
+         Inquiries by Channel — 4 weeks
+       </h3>
+       <ProtonScopeBadge :status="weeklyScopeStatus" />
++      <ReportFilterNote endpoint="volume-by-type" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">{{ fourWeekSubtitle }}</p>
+     <woot-loading-state
+@@ -909,6 +912,7 @@ onMounted(() => {
+         Inquiries by Division
+       </h3>
+       <ProtonScopeBadge :status="volumeScopeStatus" />
++      <ReportFilterNote endpoint="volume-by-type" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+       Inquiries only, this period against the previous period of the same
+@@ -999,6 +1003,7 @@ onMounted(() => {
+     <div class="flex items-center gap-2 mb-1">
+       <h3 class="text-sm font-semibold text-n-slate-12">Case Status Trend</h3>
+       <ProtonScopeBadge :status="stateTrendScopeStatus" />
++      <ReportFilterNote endpoint="lifecycle" />
+     </div>
+ 
+     <!-- Headline and table both live only in this v-else branch — see the
+@@ -1081,6 +1086,7 @@ onMounted(() => {
+         Inquiry / Complaint / Feedback Detail — Departments &amp; PIC
+       </h3>
+       <ProtonScopeBadge :status="periodScope" />
++      <ReportFilterNote endpoint="departments" />
+     </div>
+ 
+     <woot-loading-state
+@@ -1263,6 +1269,7 @@ onMounted(() => {
+         Call Centre &amp; SLA Performance
+       </h3>
+       <ProtonScopeBadge :status="periodScope" />
++      <ReportFilterNote endpoint="callcenter" />
+     </div>
+ 
+     <woot-loading-state
+@@ -1568,6 +1575,7 @@ onMounted(() => {
+         Outstanding by Aging × Division
+       </h3>
+       <ProtonScopeBadge :status="agingScope" />
++      <ReportFilterNote endpoint="case-aging" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">Open cases now, by age.</p>
+     <woot-loading-state
+@@ -1607,6 +1615,7 @@ onMounted(() => {
+       <ProtonScopeBadge
+         :status="erroredCases ? SCOPE_STATUS.UNAVAILABLE : SCOPE_STATUS.OK"
+       />
++      <ReportFilterNote data-test="percase-unfiltered" unfiltered />
+     </div>
+ 
+     <woot-loading-state
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
+index a442156..af4fd97 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
+@@ -16,6 +16,7 @@ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import { getConcernPivot } from 'dashboard/api/protonMetrics';
+ import { fmtNum } from 'dashboard/helper/reportFormat';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
+ import {
+   SCOPE_STATUS,
+   scopeEmptyMessage,
+@@ -89,6 +90,7 @@ onMounted(load);
+     <div class="flex items-center gap-2 mb-4">
+       <h3 class="text-sm font-semibold text-n-slate-12">{{ title }}</h3>
+       <ProtonScopeBadge v-if="result && !errored" :status="scope" />
++      <ReportFilterNote data-test="pivot-ignored" endpoint="concern-pivot" />
+     </div>
+     <woot-loading-state v-if="loading" class="text-xs" message="Loading…" />
+     <p v-else-if="notCaptured" class="text-sm text-n-slate-10">
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue
+index b0e11b6..0d2f8a1 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue
+@@ -4,6 +4,7 @@ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getDealerEscalation } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ 
+ const { t } = useCustomFeatures();
+@@ -78,6 +79,7 @@ function fmtDays(val) {
+         {{ t('partner') }} Escalation Turnaround
+       </h3>
+       <ProtonScopeBadge v-if="scopeStatus" :status="scopeStatus" />
++      <ReportFilterNote data-test="by-dealer-ignored" endpoint="dealer-escalation" />
+     </div>
+ 
+     <!-- Loading state -->
+@@ -168,6 +170,7 @@ function fmtDays(val) {
+         <h4 class="text-xs font-semibold text-n-slate-11 mt-6 mb-3">
+           Slowest cases
+           <ProtonScopeBadge class="ml-2 align-middle" status="unfiltered" />
++          <ReportFilterNote data-test="slowest-unfiltered" unfiltered />
+         </h4>
+         <div class="overflow-x-auto">
+           <table class="w-full text-sm text-left">
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
+index 31234cf..4192ff8 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
+@@ -5,6 +5,7 @@ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import { getSlaBuckets } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
+ 
+ // `scopeStatus` is optional and unused by every existing embedding of this
+ // component (SLAReports.vue) — default null means "render no badge", so
+@@ -106,6 +107,7 @@ const barChartOptions = {
+         SLA Compliance by Bucket
+       </h3>
+       <ProtonScopeBadge v-if="scopeStatus" :status="scopeStatus" />
++      <ReportFilterNote endpoint="sla-buckets" />
+     </div>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
+index 1722814..9786817 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
+@@ -2,6 +2,7 @@
+ import { ref, computed, onMounted, watch } from 'vue';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
+ import { SCOPE_STATUS } from './reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+@@ -78,7 +79,9 @@ const barChartOptions = {
+     class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+     <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-      Cross-Channel SLA Achievement <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++      Cross-Channel SLA Achievement
++      <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++      <ReportFilterNote data-test="sla-not-applied" endpoint="callcenter" />
+     </h3>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue
+index be84efb..0c41cbe 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue
+@@ -4,6 +4,7 @@ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getCaseAging } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ 
+ const { t } = useCustomFeatures();
+@@ -69,6 +70,7 @@ function fmtDays(val) {
+         Work-in-Progress / Case Aging
+       </h3>
+       <ProtonScopeBadge v-if="scopeStatus" :status="scopeStatus" />
++      <ReportFilterNote endpoint="case-aging" />
+     </div>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterNote.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterNote.vue
+new file mode 100644
+index 0000000..606dba6
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterNote.vue
+@@ -0,0 +1,54 @@
++<script setup>
++// ReportFilterNote.vue — OUR file (Task 24b fix round 1). The single
++// "<Channel, agent> filters do not apply to this section" note, shown in a
++// block header when an active bar filter does not narrow that block.
++//
++// Pass `filters` (a list of filter keys), or `endpoint` to derive the active
++// filters that endpoint does not accept, or `unfiltered` for a block the
++// backend scopes `unfiltered` even though its endpoint accepts the filter
++// (every active filter is then listed). Renders nothing for an empty list.
++import { computed } from 'vue';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import { activeFilters, ignoredFilters } from 'dashboard/helper/reportQuery';
++
++const props = defineProps({
++  filters: { type: Array, default: null },
++  endpoint: { type: String, default: '' },
++  unfiltered: { type: Boolean, default: false },
++});
++
++const LABELS = {
++  channel: 'channel',
++  department: 'division',
++  agent_id: 'agent',
++  dealer: 'dealer',
++};
++
++const { state } = useReportFilters();
++
++const keys = computed(() => {
++  if (props.filters) return props.filters;
++  if (props.unfiltered) return activeFilters(state.filters);
++  return ignoredFilters(props.endpoint, state.filters);
++});
++
++const text = computed(() => {
++  const names = keys.value.map(key => LABELS[key] || key);
++  if (!names.length) return '';
++  const list =
++    names.length > 1
++      ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
++      : names[0];
++  return `${list.charAt(0).toUpperCase()}${list.slice(1)} filters do not apply to this section`;
++});
++</script>
++
++<template>
++  <span
++    v-if="keys.length"
++    data-test="filter-note"
++    class="ml-2 text-xs font-normal text-n-slate-10"
++  >
++    {{ text }}
++  </span>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDealerSlowest.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDealerSlowest.spec.js
+new file mode 100644
+index 0000000..35db9e7
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDealerSlowest.spec.js
+@@ -0,0 +1,44 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonDealerEscalationSection from '../components/proton/ProtonDealerEscalationSection.vue';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++import { getDealerEscalation } from 'dashboard/api/protonMetrics';
++
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getDealerEscalation: vi.fn(),
++}));
++
++const mountSection = () =>
++  mount(ProtonDealerEscalationSection, {
++    global: { stubs: { ProtonScopeBadge: true } },
++  });
++
++describe('dealer escalation slowest cases scope', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    getDealerEscalation.mockResolvedValue({
++      by_dealer: [{ dealer: 'Acme', escalated: 2, avg_turnaround_days: 1 }],
++      slowest_cases: [{ conversation_id: 1, dealer: 'Acme', hours: 5 }],
++    });
++  });
++
++  it('slowest cases shows the not-filtered note when a channel filter is active', async () => {
++    const { state } = useReportFilters();
++    state.filters.channel = 'WhatsApp';
++    const wrapper = mountSection();
++    await flushPromises();
++    expect(wrapper.find('[data-test="slowest-unfiltered"]').exists()).toBe(
++      true
++    );
++    state.filters.channel = '';
++    await flushPromises();
++    expect(wrapper.find('[data-test="slowest-unfiltered"]').exists()).toBe(
++      false
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonFilterNotes.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonFilterNotes.spec.js
+new file mode 100644
+index 0000000..af9239c
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonFilterNotes.spec.js
+@@ -0,0 +1,80 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonSlaSection from '../components/proton/ProtonSlaSection.vue';
++import ProtonDepartments from '../ProtonDepartments.vue';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++import { getCallCentre, getDepartments } from 'dashboard/api/protonMetrics';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getCallCentre: vi.fn(),
++  getDepartments: vi.fn(),
++}));
++
++const stubs = {
++  ReportFilterBar: true,
++  ReportHeader: true,
++  ProtonScopeBadge: true,
++  'woot-loading-state': true,
++};
++const mountIt = component => mount(component, { global: { stubs } });
++
++describe('filter note on blocks that ignore an active filter', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    getCallCentre.mockResolvedValue({
++      sla: [{ channel: 'WhatsApp', met: 1, with_sla: 2 }],
++      complaint_types: [],
++    });
++    getDepartments.mockResolvedValue({
++      dept_pic: [],
++      reopen: [],
++      category_by_vehicle_model: [{ category: 'A', model: 'X', count: 1 }],
++    });
++  });
++
++  it('cross-channel SLA shows the not-applied note when a channel filter is active', async () => {
++    const { state } = useReportFilters();
++    state.filters.channel = 'WhatsApp';
++    const wrapper = mountIt(ProtonSlaSection);
++    await flushPromises();
++    const note = wrapper.find('[data-test="sla-not-applied"]');
++    expect(note.exists()).toBe(true);
++    expect(note.text()).toBe('Channel filters do not apply to this section');
++  });
++
++  it('departments category block shows the note', async () => {
++    const { state } = useReportFilters();
++    state.filters.channel = 'WhatsApp';
++    state.filters.agent_id = '7';
++    const wrapper = mountIt(ProtonDepartments);
++    await flushPromises();
++    const note = wrapper.find('[data-test="category-unfiltered"]');
++    expect(note.exists()).toBe(true);
++    expect(note.text()).toBe(
++      'Channel and agent filters do not apply to this section'
++    );
++  });
++
++  it('the note is absent when no filter is active', async () => {
++    const sla = mountIt(ProtonSlaSection);
++    const departments = mountIt(ProtonDepartments);
++    await flushPromises();
++    expect(sla.find('[data-test="sla-not-applied"]').exists()).toBe(false);
++    expect(departments.find('[data-test="category-unfiltered"]').exists()).toBe(
++      false
++    );
++    expect(departments.find('[data-test="filter-note"]').exists()).toBe(false);
++    useReportFilters().state.filters.channel = 'WhatsApp';
++    await flushPromises();
++    expect(sla.find('[data-test="sla-not-applied"]').exists()).toBe(true);
++    expect(departments.find('[data-test="category-unfiltered"]').exists()).toBe(
++      true
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+index d1d61ad..150d32b 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+@@ -550,3 +550,46 @@ describe('ReportFilterBar month picker', () => {
+     expect(state.preset).toBe('this_month');
+   });
+ });
++
++describe('Monthly list and RSA table filter notes', () => {
++  beforeEach(() => {
++    vi.useFakeTimers({ toFake: ['Date'] });
++    vi.setSystemTime(new Date(2026, 11, 11, 12));
++    ALL_MOCKS.forEach(mock => mock.mockReset());
++    respond();
++  });
++
++  afterEach(() => {
++    mounted.splice(0).forEach(wrapper => wrapper.unmount());
++    useReportFilters().state.filters.channel = '';
++    useReportFilters().state.filters.agent_id = '';
++    useReportFilters().state.filters.dealer = '';
++    vi.useRealTimers();
++  });
++
++  it('WIP cases list shows the not-applied note when a filter is active', async () => {
++    const wrapper = await mountPage();
++    const sel = '[data-test="wip-list-unfiltered"]';
++    expect(wrapper.find(sel).exists()).toBe(false);
++    useReportFilters().state.filters.channel = 'WhatsApp';
++    await flushPromises();
++    expect(wrapper.find(sel).text()).toBe(
++      'Channel filters do not apply to this section'
++    );
++  });
++
++  // The Monthly RSA table is windowed by incident_date only: no filter,
++  // dealer included, narrows it.
++  it('RSA case table notes every active filter, dealer included', async () => {
++    const wrapper = await mountPage();
++    const sel = '[data-test="rsa-cases-ignored"]';
++    expect(wrapper.find(sel).exists()).toBe(false);
++    useReportFilters().state.filters.channel = 'WhatsApp';
++    useReportFilters().state.filters.agent_id = '7';
++    useReportFilters().state.filters.dealer = 'Proton Edar Shah Alam';
++    await flushPromises();
++    expect(wrapper.find(sel).text()).toBe(
++      'Channel, agent and dealer filters do not apply to this section'
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonSectionNotes.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonSectionNotes.spec.js
+new file mode 100644
+index 0000000..4726d79
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonSectionNotes.spec.js
+@@ -0,0 +1,109 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonSlaComplianceSection from '../components/proton/ProtonSlaComplianceSection.vue';
++import ProtonDealerEscalationSection from '../components/proton/ProtonDealerEscalationSection.vue';
++import ProtonWipAgingSection from '../components/proton/ProtonWipAgingSection.vue';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++import {
++  getSlaBuckets,
++  getDealerEscalation,
++  getCaseAging,
++  getConcernPivot,
++} from 'dashboard/api/protonMetrics';
++import ConcernModelPivot from '../components/proton/ConcernModelPivot.vue';
++
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getSlaBuckets: vi.fn(),
++  getDealerEscalation: vi.fn(),
++  getCaseAging: vi.fn(),
++  getConcernPivot: vi.fn(),
++}));
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: { name: 'BarChart', props: ['collection'], template: '<i />' },
++}));
++
++const mountIt = component =>
++  mount(component, {
++    global: {
++      stubs: { ProtonScopeBadge: true, 'woot-loading-state': true },
++    },
++  });
++
++describe('shared sections note the filters their endpoint ignores', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    getSlaBuckets.mockResolvedValue({ buckets: [] });
++    getDealerEscalation.mockResolvedValue({
++      by_dealer: [{ dealer: 'Acme', escalated: 2, avg_turnaround_days: 1 }],
++      slowest_cases: [],
++    });
++    getCaseAging.mockResolvedValue({ cases: [] });
++  });
++
++  it('SLA compliance section notes ignored dealer filter', async () => {
++    const wrapper = mountIt(ProtonSlaComplianceSection);
++    await flushPromises();
++    expect(wrapper.find('[data-test="filter-note"]').exists()).toBe(false);
++    useReportFilters().state.filters.dealer = 'Acme';
++    await flushPromises();
++    expect(wrapper.find('[data-test="filter-note"]').text()).toBe(
++      'Dealer filters do not apply to this section'
++    );
++  });
++
++  it('dealer escalation by-dealer notes ignored department filter', async () => {
++    const wrapper = mountIt(ProtonDealerEscalationSection);
++    await flushPromises();
++    expect(wrapper.find('[data-test="by-dealer-ignored"]').exists()).toBe(
++      false
++    );
++    useReportFilters().state.filters.department = 'Sales';
++    await flushPromises();
++    expect(wrapper.find('[data-test="by-dealer-ignored"]').text()).toBe(
++      'Division filters do not apply to this section'
++    );
++  });
++
++  it('concern pivot notes ignored agent and department filters', async () => {
++    getConcernPivot.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++    const wrapper = mount(ConcernModelPivot, {
++      props: {
++        caseType: 'Inquiry',
++        title: 'Inquiry pivot',
++        query: { period: null, filters: {} },
++      },
++      global: {
++        stubs: { ProtonScopeBadge: true, 'woot-loading-state': true },
++      },
++    });
++    await flushPromises();
++    expect(wrapper.find('[data-test="pivot-ignored"]').exists()).toBe(false);
++    const { state } = useReportFilters();
++    state.filters.agent_id = '7';
++    state.filters.department = 'Sales';
++    await flushPromises();
++    expect(wrapper.find('[data-test="pivot-ignored"]').text()).toBe(
++      'Division and agent filters do not apply to this section'
++    );
++  });
++
++  it('WIP aging notes ignored department filter', async () => {
++    const wrapper = mountIt(ProtonWipAgingSection);
++    await flushPromises();
++    expect(wrapper.find('[data-test="filter-note"]').exists()).toBe(false);
++    useReportFilters().state.filters.department = 'Sales';
++    await flushPromises();
++    expect(wrapper.find('[data-test="filter-note"]').text()).toBe(
++      'Division filters do not apply to this section'
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+index 6c88597..81e5853 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+@@ -392,3 +392,32 @@ it('week keys match the backend ISO buckets', () => {
+     expect(wrapper.find('[data-test="wip-fields-note"]').exists()).toBe(false);
+   });
+ });
++
++describe('Per-Case Detail filter note', () => {
++  beforeEach(() => {
++    [
++      getVolumeByType,
++      getLifecycle,
++      getDepartments,
++      getCallCentre,
++      getCaseAging,
++      fetchAllCases,
++      getConcernPivot,
++    ].forEach(mock => mock.mockReset());
++    respond();
++    useReportFilters().state.filters.department = '';
++  });
++
++  it('per-case detail shows the not-applied note when any filter is active', async () => {
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="percase-unfiltered"]').exists()).toBe(
++      false
++    );
++    useReportFilters().state.filters.department = 'Sales';
++    await flushPromises();
++    const note = wrapper.find('[data-test="percase-unfiltered"]');
++    expect(note.exists()).toBe(true);
++    expect(note.text()).toBe('Division filters do not apply to this section');
++    useReportFilters().state.filters.department = '';
++  });
++});

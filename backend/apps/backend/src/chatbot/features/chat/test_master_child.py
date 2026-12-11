@@ -313,3 +313,49 @@ def test_reports_count_the_master_only(enabled: bool, want: list[str]) -> None:
         fetch_csat=lambda _s: {},
     )
     assert [r.conversation_id for r in loaded] == want
+
+
+# --- a reopened child, unlinked by the agent, is a normal case again ---------
+# The agent clears master_case_id to null when a child reopens
+# (agent/app/services/master_child.py, maybe_unlink_reopened_child). Every
+# engine here reads the link live, so nothing else has to change.
+
+
+async def test_a_reopened_child_is_unlinked_and_treated_as_a_normal_case() -> None:
+    unlinked = _stale(336, master_case_id=None)
+    assert master_of(unlinked) is None
+    assert is_child_case(unlinked, _on()) is False
+
+    # The SLA scan times it again ...
+    settings = _on(sla_response_hours=8, sla_resolution_hours=1000)
+    fired = await scan_conversations(
+        settings, InMemoryAuditLog(), now=_NOW, fetch=lambda _s: [unlinked]
+    )
+    assert [(e.ticket_id, e.to_state) for e in fired] == [("336", NO_RESPONSE_BREACH)]
+
+    # ... the ladder no longer names it a child ...
+    ladder = _on(escalation_policy_enabled=True, escalation_policy_dry_run=False)
+    rows = await describe_in_flight(
+        [_escalated_child(master_case_id=None)], settings=ladder, now=_NOW
+    )
+    assert rows[0]["state"] != "child_case"
+
+    # ... and reports count it as a case of its own.
+    loaded: list[Any] = []
+    run_sync(
+        _sync_settings(True),
+        fetch=lambda _s: [
+            {
+                "id": 336,
+                "inbox_id": 7,
+                "status": "resolved",
+                "labels": ["csat_4"],
+                "meta": {"sender": {"identifier": "whatsapp-+61"}},
+                "custom_attributes": {"master_case_id": None},
+            }
+        ],
+        fetch_inbox=lambda _s, _i: None,
+        load=lambda _s, rows: loaded.extend(rows),
+        fetch_csat=lambda _s: {},
+    )
+    assert [r.conversation_id for r in loaded] == ["336"]

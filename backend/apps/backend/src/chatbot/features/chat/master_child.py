@@ -24,6 +24,12 @@ master; a resolved case is neither linked nor unlinked (its history is
 closed); a case already under one master must be unlinked before it is
 linked to another, so a re-link is always two recorded acts.
 
+**Two changes come from the agent, not from here** (agent/app/services/
+master_child.py): resolving a master resolves its open children, and a child
+that goes from resolved back to open or pending (its customer wrote again) is
+unlinked -- ``master_case_id`` set to null, a private note on both cases.
+Every engine reads the link live, so that child is a normal case at once.
+
 **Flag.** ``MASTER_CHILD_CASES_ENABLED`` off means ``is_child_case`` is
 always False: a ``master_case_id`` typed by hand, or left behind after the
 feature was switched off, changes nothing in the SLA engine, the ladder,

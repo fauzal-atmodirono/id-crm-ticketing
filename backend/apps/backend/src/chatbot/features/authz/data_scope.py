@@ -349,6 +349,9 @@ SCOPABLE_VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # `dealer` is the dealer target's own slug (case dealer label on department
     # rows). No department column -> a department-scoped caller gets a 403.
     "v_escalation_response": frozenset({"dealer"}),
+    # Task 29: its only block (rows) is read through the scope-aware helpers
+    # and the view carries `dealer`; a department-scoped caller gets a 403.
+    "v_case_state_trend": frozenset({"dealer"}),
 }
 
 

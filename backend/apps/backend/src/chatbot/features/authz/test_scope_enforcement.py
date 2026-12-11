@@ -455,6 +455,7 @@ def test_only_provably_filtered_report_routes_take_the_scoped_dependency() -> No
         "case-aging",
         "concern-pivot",
         "escalation-response",
+        "case-state-trend",
     }
 
 

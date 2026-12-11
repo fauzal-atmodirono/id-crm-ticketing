@@ -67,6 +67,7 @@ CONVERSATIONS_SCHEMA: list[bigquery.SchemaField] = [
     bigquery.SchemaField("wip_issue", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("wip_action_taken", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("wip_next_action", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("temp_close_reason", "STRING", mode="NULLABLE"),
     # P4 task 8: REPEATED, not a joined string -- a comma-joined value cannot
     # be UNNESTed, and splitting it in SQL would break on any label containing
     # a comma. Every dimension derived from labels (dept, dealer, category) is
@@ -808,6 +809,10 @@ def view_ddls(
             f"FROM {fq} "
             f"GROUP BY ROLLUP(month, division, concern_level_1, concern_level_2)"
         ),
+        # Task 29: day grain (any week/month window sums from it) and carries
+        # `division` -- the series are per (state, escalated_to, division), so a
+        # consumer must SUM across divisions, never overwrite one with another.
+        # `escalated_to` is dealer | hq | none; `temp_closed` is its own state.
         # P3: the four series the client's status slide asks for, from the
         # real case_state -- not inferred from Chatwoot's `status`, which
         # cannot distinguish WIP from temp-closed. `v_state_trend` above still
@@ -818,16 +823,17 @@ def view_ddls(
         # them a state would invent a trend.
         "v_case_state_trend": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_case_state_trend` AS "
-            f"SELECT FORMAT_DATE('%Y-%m', {d_created}) AS month, "
-            f"{d_created} AS day, "
+            f"SELECT {d_created} AS day, "
             f"CASE WHEN case_state IS NULL OR TRIM(case_state) = '' THEN 'unknown' "
             f"WHEN UPPER(case_state) = 'WIP' THEN 'wip' "
             f"WHEN UPPER(case_state) = 'TEMP_CLOSED' THEN 'temp_closed' "
             f"WHEN UPPER(case_state) IN ('SOLVED', 'CLOSED') THEN 'closed' "
             f"ELSE LOWER(case_state) END AS case_state, "
             f"COALESCE(escalated_to, 'none') AS escalated_to, "
+            f"COALESCE(division, 'Unknown') AS division, channel, dealer, "
             f"COUNT(*) AS cases "
-            f"FROM {fq} GROUP BY month, day, case_state, escalated_to"
+            f"FROM {fq} WHERE created_at IS NOT NULL "
+            f"GROUP BY day, case_state, escalated_to, division, channel, dealer"
         ),
         # ── P8 task 8: the four AI performance reports (§4.56 ①-④ plus the
         # satisfaction split). See `_HUMAN_TOUCH_SQL` above for why none of

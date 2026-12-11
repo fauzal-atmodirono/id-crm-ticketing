@@ -46,6 +46,8 @@ WIP_ATTRIBUTES: dict[str, str] = {
     "delay_reason": "Delay reason",
     "wip_action_taken": "Action taken",
     "wip_next_action": "Next action",
+    # Task 29: free-text reason the fork's "Temp close" action writes.
+    "temp_close_reason": "Temp close reason",
 }
 
 STARTUP_TIMEOUT_SECONDS = 20.0

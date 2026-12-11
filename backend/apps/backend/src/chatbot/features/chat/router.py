@@ -1001,11 +1001,32 @@ class ChatRouter:
         try:
             ticketing = self.orchestrator._ticketing_port
             if hasattr(ticketing, "_merge_custom_attributes"):
+                # Task 29: parking a case (snooze) after the agent recorded a
+                # TEMP_CLOSED must not turn it back into WIP. Open / pending /
+                # resolved still supersede it.
+                if (
+                    to_state is CaseState.WIP
+                    and (payload.conversation.status or "").lower() == "snoozed"
+                    and await self._case_state_attr(ticketing, conv_id)
+                    == CaseState.TEMP_CLOSED.value
+                ):
+                    return
                 await ticketing._merge_custom_attributes(
                     conv_id, {CHATWOOT_CASE_STATE_ATTR: to_state.value}
                 )
         except Exception as exc:
             _log.warning("case_state_attr_write_failed", conv_id=conv_id, error=str(exc))
+
+    @staticmethod
+    async def _case_state_attr(ticketing: Any, conv_id: str) -> str | None:
+        """The conversation's current `case_state` attribute, or None (fail-open)."""
+        try:
+            res = await ticketing._request("GET", f"/conversations/{conv_id}")
+            attrs = res.get("custom_attributes") if isinstance(res, dict) else None
+            value = (attrs or {}).get(CHATWOOT_CASE_STATE_ATTR)
+            return str(value) if value else None
+        except Exception:
+            return None
 
     async def _record_first_response(self, conv_id: str) -> None:
         """Record a FIRST_RESPONSE audit marker on the first agent reply (deduped)."""

@@ -30,6 +30,7 @@ NEW_COLUMNS = (
     "wip_issue",
     "wip_action_taken",
     "wip_next_action",
+    "temp_close_reason",
 )
 
 
@@ -109,10 +110,37 @@ def test_escalated_to_is_none_when_no_dealer_label_is_present():
     assert _row(labels=["dept_sales"]).escalated_to == "none"
 
 
-def test_escalated_to_is_never_hq_until_q5_is_answered():
-    """Even if somebody sets the attribute by hand."""
-    row = _row(labels=["dept_sales"], escalated_to="hq")
-    assert row.escalated_to != "hq"
+def test_escalation_to_a_department_only_is_HQ():
+    """Task 29: an internal department notified, no dealer, is an HQ escalation.
+    Fake department slug only -- never a real one."""
+    row = _row(
+        labels=["dept_fakedept"],
+        escalation_notified_targets={"dept:fakedept": "2026-12-10T08:00:00Z"},
+    )
+    assert row.escalated_to == "hq"
+
+
+def test_a_dealer_escalation_keeps_its_escalated_to():
+    row = _row(
+        labels=["dept_fakedept", "dealer_komang_motor"],
+        escalation_notified_targets={
+            "dept:fakedept": "2026-12-10T08:00:00Z",
+            "dealer:komang_motor": "2026-12-10T08:00:00Z",
+        },
+    )
+    assert row.escalated_to == "dealer"
+
+
+def test_a_routing_label_alone_is_not_an_hq_escalation():
+    """A dept_ label is also stamped by routing; only a notified target counts."""
+    assert _row(labels=["dept_fakedept"]).escalated_to == "none"
+
+
+def test_temp_close_reason_is_mapped():
+    row = _row(case_state="TEMP_CLOSED", temp_close_reason="Awaiting parts")
+    assert row.case_state == "TEMP_CLOSED"
+    assert row.temp_close_reason == "Awaiting parts"
+    assert _row().temp_close_reason is None
 
 
 # --- task 3: schema -------------------------------------------------------

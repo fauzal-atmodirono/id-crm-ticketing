@@ -156,6 +156,23 @@ def build_case_fields_router(
                 # shown to the operator who has to fix it.
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        # Task 29: a temp close must say why. The reason may arrive in the same
+        # write or already be on the case; a blank/cleared one does not count.
+        if updates.get("case_state") == "TEMP_CLOSED":
+            reason = updates["temp_close_reason"] if "temp_close_reason" in updates else None
+            if "temp_close_reason" not in updates:
+                if current is None:
+                    try:
+                        current = await chatwoot_read(conv_id)
+                    except Exception:
+                        _log.warning("case_fields_read_failed", conv_id=conv_id)
+                reason = ((current or {}).get("custom_attributes") or {}).get("temp_close_reason")
+            if not (reason or "").strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="A temp close needs a reason: set temp_close_reason.",
+                )
+
         # Wave 2 Task 28: a dealer-scoped caller may not re-attribute a case
         # to a dealer outside their scope (nor clear it, which would also
         # move it out of their scope). Same rule as RSA's purchased_from.

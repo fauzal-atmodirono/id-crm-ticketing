@@ -302,6 +302,17 @@ def build_metrics_insights_router(
         metrics = await port.fetch_concern_pivot(period, filters, case_type)
         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
+    @router.get("/metrics/case-state-trend", dependencies=scoped)
+    async def case_state_trend(
+        period_query: PeriodQuery,
+        filters: MetricFiltersQuery,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_key(x_api_key)
+        period = parse_period_or_400(period_query)
+        metrics = await port.fetch_case_state_trend(period, filters)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+
     @router.get("/metrics/escalation-response", dependencies=scoped)
     async def escalation_response(
         period_query: PeriodQuery,

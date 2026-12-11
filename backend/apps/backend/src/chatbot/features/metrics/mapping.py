@@ -113,6 +113,7 @@ class ConversationRow:
     wip_issue: str | None = None
     wip_action_taken: str | None = None
     wip_next_action: str | None = None
+    temp_close_reason: str | None = None
     # P4 task 8: the raw label list, for the tag breakdown. Every dimension
     # derived from labels already has its own column; this is the unreduced
     # source.
@@ -532,6 +533,21 @@ def _escalation_targets(
     ]
 
 
+def _escalated_to(dealer: str | None, targets: list[dict[str, Any]]) -> str:
+    """`dealer` when a dealer was involved, `hq` when only an internal
+    department was notified (Task 29), else `none`.
+
+    A bare `dept_` label is NOT an escalation (routing stamps it too); only a
+    notified department target -- the escalation record, or labels plus the
+    case-level notified-at stamp -- counts.
+    """
+    if dealer or any(t["target_type"] == "dealer" for t in targets):
+        return "dealer"
+    if any(t["target_type"] == "department" for t in targets):
+        return "hq"
+    return "none"
+
+
 def map_chatwoot_conversation_to_row(
     conv: dict[str, object], inbox: dict[str, object] | None = None
 ) -> ConversationRow | None:
@@ -636,7 +652,7 @@ def map_chatwoot_conversation_to_row(
         # Derived from the label, not read from an attribute: the dealer label
         # is what actually routed the escalation, so it cannot disagree with
         # itself. "hq" is unreachable by construction until Q5 is answered.
-        escalated_to="dealer" if dealer else "none",
+        escalated_to=_escalated_to(dealer, esc_targets),
         vehicle_plate=_case_field(custom_attrs, "vehicle_plate"),
         vehicle_chassis=_case_field(custom_attrs, "vehicle_chassis"),
         purchased_from_dealer=_case_field(custom_attrs, "purchased_from_dealer"),
@@ -644,6 +660,7 @@ def map_chatwoot_conversation_to_row(
         wip_issue=_case_field(custom_attrs, "wip_issue"),
         wip_action_taken=_case_field(custom_attrs, "wip_action_taken"),
         wip_next_action=_case_field(custom_attrs, "wip_next_action"),
+        temp_close_reason=_case_field(custom_attrs, "temp_close_reason"),
         labels=list(labels),
         escalation_notified_at=esc_notified,
         escalation_replied_at=esc_replied,

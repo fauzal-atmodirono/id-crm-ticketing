@@ -76,6 +76,9 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # department row). No agent_id: ranking dealers/departments by the case
     # assignee would be a different question.
     "v_escalation_response": frozenset({"channel", "dealer"}),
+    # Task 29: the case-state trend carries channel and dealer (and division,
+    # which is a series dimension in the payload, not a filter).
+    "v_case_state_trend": frozenset({"channel", "dealer"}),
 }
 
 

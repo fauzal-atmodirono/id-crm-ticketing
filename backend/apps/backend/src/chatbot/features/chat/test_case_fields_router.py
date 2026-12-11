@@ -98,7 +98,7 @@ async def test_get_returns_every_field_with_its_current_value(tmp_path, respx_mo
     assert by_name["wip_issue"]["value"] == "Waiting on parts"
     assert by_name["delay_reason"]["value"] is None
     # the panel needs the choices to render a dropdown
-    assert by_name["escalated_to"]["choices"] == ["dealer", "none"]
+    assert by_name["escalated_to"]["choices"] == ["dealer", "hq", "none"]
 
 
 @pytest.mark.asyncio
@@ -157,15 +157,14 @@ async def test_patch_rejects_an_invalid_dealer_slug_with_a_usable_message(
 
 
 @pytest.mark.asyncio
-async def test_patch_rejects_hq_and_says_why(tmp_path, respx_mock):
+async def test_patch_accepts_hq(tmp_path, respx_mock):
     client, _ = await _client(tmp_path, respx_mock, "patch_hq")
 
     res = client.patch(
         "/cases/42/fields", json={"fields": {"escalated_to": "hq"}}, headers=HEADERS
     )
 
-    assert res.status_code == 400
-    assert "Q5" in res.json()["detail"]
+    assert res.status_code == 200
 
 
 @pytest.mark.asyncio

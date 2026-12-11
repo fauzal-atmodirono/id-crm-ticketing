@@ -101,6 +101,8 @@ from chatbot.features.metrics.query_port import (
     CaseAgingMetrics,
     CaseAgingRow,
     CaseLifecycleRow,
+    CaseStateTrendMetrics,
+    CaseStateTrendRow,
     CategoryByVehicleModelRow,
     ConcernModelRow,
     ConcernPivotMetrics,
@@ -829,6 +831,46 @@ class BigQueryMetricsQuery:
         `vehicle_model` custom attribute (mapping.py).
         """
         return await asyncio.to_thread(self._fetch_concern_pivot_sync, period, filters, case_type)
+
+    def _fetch_case_state_trend_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> CaseStateTrendMetrics:
+        group = ("case_state", "escalated_to", "division")
+        if period is None:
+            # All-time: bucketed by calendar month from the day-grain view.
+            rows, ok = self._query_block(
+                "v_case_state_trend",
+                CaseStateTrendRow,
+                filters,
+                rollup=(
+                    f"SELECT FORMAT_DATE('%Y-%m', day) AS month, {', '.join(group)}, "
+                    f"SUM(cases) AS cases FROM ({{inner}}) "
+                    f"GROUP BY month, {', '.join(group)}"
+                ),
+            )
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            rows, ok = self._day_grain_block_for_period(
+                "v_case_state_trend", CaseStateTrendRow, period, group, "cases", filters
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        metrics = CaseStateTrendMetrics(rows=rows)
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_case_state_trend(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> CaseStateTrendMetrics:
+        """Cases per bucket by state (incl. `temp_closed`), escalated_to
+        (dealer | hq | none) and division. One row per (bucket, state,
+        escalated_to, division): every division is kept."""
+        return await asyncio.to_thread(self._fetch_case_state_trend_sync, period, filters)
 
     def _fetch_escalation_response_sync(
         self,

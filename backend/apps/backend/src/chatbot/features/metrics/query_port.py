@@ -646,6 +646,29 @@ class ConcernPivotMetrics(_ScopedMetrics):
 
 
 @dataclass(frozen=True)
+class CaseStateTrendRow:
+    """One (bucket, state, escalated_to, division) cell of `v_case_state_trend`.
+
+    `month` is the bucket key the read selects (an ISO week for a week period,
+    "YYYY-MM" otherwise); `bucket` repeats it for period consumers. Several rows
+    share a bucket and state -- one per division and escalated_to -- and a
+    consumer must SUM them, not overwrite.
+    """
+
+    month: str
+    case_state: str
+    escalated_to: str
+    division: str
+    cases: int
+    bucket: str | None = None
+
+
+@dataclass(frozen=True)
+class CaseStateTrendMetrics(_ScopedMetrics):
+    rows: list[CaseStateTrendRow]
+
+
+@dataclass(frozen=True)
 class EscalationResponseBucket:
     """One bucket of `v_escalation_response` as read from BigQuery; the
     adapter sums these into `EscalationResponseRow`s."""
@@ -735,6 +758,9 @@ class MetricsQueryPort(Protocol):
         filters: object | None = None,
         case_type: str | None = None,
     ) -> ConcernPivotMetrics: ...
+    async def fetch_case_state_trend(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CaseStateTrendMetrics: ...
     async def fetch_escalation_response(
         self,
         period: PeriodRange | None = None,
@@ -1042,6 +1068,18 @@ class MockMetricsQuery:
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 
+    async def fetch_case_state_trend(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CaseStateTrendMetrics:
+        del period, filters
+        metrics = CaseStateTrendMetrics(
+            rows=[]
+            if self._degraded
+            else [CaseStateTrendRow("2026-11", "temp_closed", "hq", "Sales", 2, "2026-11")]
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_escalation_response(
         self,
         period: PeriodRange | None = None,
@@ -1237,6 +1275,14 @@ class EmptyMetricsQuery:
     ) -> ConcernPivotMetrics:
         del period, filters, case_type
         metrics = ConcernPivotMetrics(rows=[])
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_case_state_trend(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CaseStateTrendMetrics:
+        del period, filters
+        metrics = CaseStateTrendMetrics(rows=[])
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 

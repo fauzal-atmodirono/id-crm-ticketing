@@ -49,6 +49,7 @@ def test_schema_has_expected_fields() -> None:
         "wip_issue",
         "wip_action_taken",
         "wip_next_action",
+        "temp_close_reason",  # Task 29
         # P4: the raw label list, for the tag breakdown
         "labels",
     }

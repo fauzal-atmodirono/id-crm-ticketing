@@ -36,12 +36,13 @@ async def test_missing_definitions_are_created_once():
 
     assert sorted(created) == sorted(wip_fields.WIP_ATTRIBUTES)
     assert get.call_count == 1
-    assert post.call_count == 3
+    assert post.call_count == 4  # + temp_close_reason (Task 29)
     bodies = [json.loads(c.request.content)["custom_attribute_definition"] for c in post.calls]
     by_key = {b["attribute_key"]: b for b in bodies}
     assert by_key["delay_reason"]["attribute_display_name"] == "Delay reason"
     assert by_key["wip_action_taken"]["attribute_display_name"] == "Action taken"
     assert by_key["wip_next_action"]["attribute_display_name"] == "Next action"
+    assert by_key["temp_close_reason"]["attribute_display_name"] == "Temp close reason"
     assert all(b["attribute_display_type"] == "text" for b in bodies)
     assert all(b["attribute_model"] == "conversation_attribute" for b in bodies)
 
@@ -103,7 +104,7 @@ async def test_only_the_three_named_attributes_are_ever_written():
     writes = [c.request for c in route.calls if c.request.method != "GET"]
     assert {r.method for r in writes} == {"POST"}  # never PATCH/PUT/DELETE
     keys = {json.loads(r.content)["custom_attribute_definition"]["attribute_key"] for r in writes}
-    assert keys == {"wip_action_taken", "wip_next_action"}
+    assert keys == {"wip_action_taken", "wip_next_action", "temp_close_reason"}
     assert keys <= set(wip_fields.WIP_ATTRIBUTES)
 
 

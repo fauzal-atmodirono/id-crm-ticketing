@@ -1,0 +1,138 @@
+diff --git a/app/javascript/dashboard/components/ChatList.vue b/app/javascript/dashboard/components/ChatList.vue
+index 3a40dfe6..ce635ecd 100644
+--- a/app/javascript/dashboard/components/ChatList.vue
++++ b/app/javascript/dashboard/components/ChatList.vue
+@@ -34,6 +34,7 @@ import { useConversationRequiredAttributes } from 'dashboard/composables/useConv
+ import { emitter } from 'shared/helpers/mitt';
+ 
+ import wootConstants from 'dashboard/constants/globals';
++import { myConversationsFilter } from 'dashboard/helper/myConversationsFilter';
+ import advancedFilterOptions from './widgets/conversation/advancedFilterItems';
+ import filterQueryGenerator from '../helper/filterQueryGenerator.js';
+ import languages from 'dashboard/components/widgets/conversation/advancedFilterItems/languages';
+@@ -78,6 +79,9 @@ const activeAssigneeTab = ref(wootConstants.ASSIGNEE_TYPE.ME);
+ const activeStatus = ref(wootConstants.STATUS_TYPE.ALL);
+ const activeSortBy = ref(wootConstants.SORT_BY_TYPE.LAST_ACTIVITY_AT_DESC);
+ const showAdvancedFilters = ref(false);
++// Patch 0135: the plain list opens filtered to "Assignee name = me". Once the
++// user clicks Clear filters, stop re-applying it until the page reloads.
++const skipMyDefaultFilter = ref(false);
+ // chatsOnView is to store the chats that are currently visible on the screen,
+ // which mirrors the conversationList.
+ const chatsOnView = ref([]);
+@@ -580,6 +584,20 @@ function resetAndFetchData() {
+   store.dispatch('conversationPage/reset');
+   store.dispatch('emptyAllConversations');
+   store.dispatch('clearConversationFilters');
++  const myFilter = skipMyDefaultFilter.value
++    ? null
++    : myConversationsFilter(currentUser.value, {
++        conversationInbox: props.conversationInbox,
++        label: props.label,
++        teamId: props.teamId,
++        foldersId: props.foldersId,
++        conversationType: props.conversationType,
++      });
++  if (myFilter) {
++    store.dispatch('setConversationFilters', myFilter);
++    onApplyFilter(myFilter);
++    return;
++  }
+   if (hasActiveFolders.value) {
+     const payload = activeFolder.value.query;
+     fetchSavedFilteredConversations(payload);
+@@ -590,6 +608,11 @@ function resetAndFetchData() {
+   fetchConversations();
+ }
+ 
++function onResetFilters() {
++  skipMyDefaultFilter.value = true;
++  resetAndFetchData();
++}
++
+ function loadMoreConversations() {
+   if (hasCurrentPageEndReached.value || chatListLoading.value) {
+     return;
+@@ -904,7 +927,7 @@ watch(conversationFilters, (newVal, oldVal) => {
+       @add-folders="onClickOpenAddFoldersModal"
+       @delete-folders="onClickOpenDeleteFoldersModal"
+       @filters-modal="onToggleAdvanceFiltersModal"
+-      @reset-filters="resetAndFetchData"
++      @reset-filters="onResetFilters"
+       @basic-filter-change="onBasicFilterChange"
+     />
+ 
+diff --git a/app/javascript/dashboard/helper/myConversationsFilter.js b/app/javascript/dashboard/helper/myConversationsFilter.js
+new file mode 100644
+index 00000000..313787bd
+--- /dev/null
++++ b/app/javascript/dashboard/helper/myConversationsFilter.js
+@@ -0,0 +1,23 @@
++// The filter the plain conversation list opens with: "Assignee name = me",
++// the same query the Filter conversations modal builds. With it applied,
++// Chatwoot hides the Mine / Unassigned / All tabs and shows only the signed-in
++// user's conversations. Inbox, label, team, folder and mention/participating/
++// unattended views keep their own scope, so they get no default filter.
++// Returns the snake_case payload setConversationFilters expects, or null.
++export const myConversationsFilter = (user, view) => {
++  if (!user?.id) return null;
++  const { conversationInbox, label, teamId, foldersId, conversationType } =
++    view;
++  if (conversationInbox || label || teamId || foldersId || conversationType) {
++    return null;
++  }
++  return [
++    {
++      attribute_key: 'assignee_id',
++      filter_operator: 'equal_to',
++      values: { id: user.id, name: user.name },
++      query_operator: 'and',
++      custom_attribute_type: '',
++    },
++  ];
++};
+diff --git a/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js b/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js
+new file mode 100644
+index 00000000..0852455f
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js
+@@ -0,0 +1,39 @@
++import { myConversationsFilter } from '../myConversationsFilter';
++
++const user = { id: 7, name: 'Nazatul' };
++const plainView = {
++  conversationInbox: 0,
++  label: '',
++  teamId: '',
++  foldersId: 0,
++  conversationType: '',
++};
++
++describe('myConversationsFilter', () => {
++  it('filters the plain conversation list to the signed-in user', () => {
++    expect(myConversationsFilter(user, plainView)).toEqual([
++      {
++        attribute_key: 'assignee_id',
++        filter_operator: 'equal_to',
++        values: { id: 7, name: 'Nazatul' },
++        query_operator: 'and',
++        custom_attribute_type: '',
++      },
++    ]);
++  });
++
++  it.each([
++    ['an inbox', { conversationInbox: 3 }],
++    ['a label', { label: 'escalate' }],
++    ['a team', { teamId: '2' }],
++    ['a saved folder', { foldersId: 5 }],
++    ['mentions', { conversationType: 'mention' }],
++  ])('leaves %s view alone', (_name, view) => {
++    expect(myConversationsFilter(user, { ...plainView, ...view })).toBeNull();
++  });
++
++  it('does nothing before the user is loaded', () => {
++    expect(myConversationsFilter({}, plainView)).toBeNull();
++    expect(myConversationsFilter(undefined, plainView)).toBeNull();
++  });
++});

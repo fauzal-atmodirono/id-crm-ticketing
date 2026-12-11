@@ -1597,6 +1597,15 @@ class Settings(BaseSettings):
     # anomaly_min_baseline (20) because an hour legitimately carries far less
     # volume than a day.
     anomaly_hourly_min_baseline: int = 5
+    # Task 35 (RFP 4.79): the four anomaly thresholds above (daily k/floor,
+    # hourly k/floor) become editable in the CRM (GET/PUT
+    # /admin/anomaly-thresholds, `alerts.manage`, Firestore collection
+    # `anomaly_thresholds`). The env values stay the defaults a grain falls back
+    # to when nothing is stored or the store cannot be read. Both anomaly
+    # endpoints apply the values in force at request time -- no view rebuild --
+    # and echo them with `thresholds_source: admin|env`. Off = the admin routes
+    # 404 and both endpoints are byte-identical to today.
+    anomaly_thresholds_admin_enabled: bool = False
     # Task 5: the shared as-of/source freshness contract on every report page.
     # Off = pages render exactly as today, with no freshness line. On, a page
     # states what its numbers are as-of and where they came from: alerting and

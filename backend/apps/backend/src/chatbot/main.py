@@ -1778,6 +1778,17 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     app.include_router(build_rules_router(settings, authz_repo, authz_validator))
     app.include_router(build_taxonomy_admin_router(settings, authz_repo, authz_validator, audit=audit_log))
 
+    # Task 35 A: the anomaly thresholds admin (`alerts.manage`, the same
+    # permission and the same repo/validator pair as the alert-rule defaults
+    # above). Mounted unconditionally like the rules router; the router 404s
+    # every request itself while ANOMALY_THRESHOLDS_ADMIN_ENABLED is off, and
+    # its store builds no Firestore client until a request reaches it.
+    from chatbot.features.metrics.anomaly_thresholds_router import (
+        build_anomaly_thresholds_router,
+    )
+
+    app.include_router(build_anomaly_thresholds_router(settings, authz_repo, authz_validator))
+
     @app.on_event("startup")
     async def _seed_taxonomy_store() -> None:
         """Seed the taxonomy store from the three CASE_*_JSON settings.

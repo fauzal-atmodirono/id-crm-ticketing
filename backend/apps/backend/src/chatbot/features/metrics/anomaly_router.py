@@ -11,10 +11,20 @@ An hour suppressed by the minimum-volume floor has to appear labelled
 `insufficient_volume` rather than be filtered out, because "we looked and it was
 fine" and "there was not enough traffic to look" are different statements and a
 page that shows only detections makes them identical.
+
+Task 35 A: with `anomaly_thresholds_admin_enabled`, both endpoints take their
+`zscore_k`/`min_baseline` from `AnomalyThresholdsStore` (env fallback) AT
+REQUEST TIME and echo the pair plus `thresholds_source` (`admin`/`env`). Neither
+view computes a verdict -- the flag/status is decided here from each row's
+baseline and z-score -- so an edit needs no view rebuild. The hourly view still
+prints the ENV tunables on its rows, but those columns never reach this
+response: every `hours[]` row carries the floor actually applied, which is the
+echoed one. Flag off: the store is never read and neither response gains a key.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +36,12 @@ from chatbot.features.metrics.anomaly import (
     evaluate_hourly_anomalies,
     flag_anomalies,
 )
+from chatbot.features.metrics.anomaly_thresholds_store import (
+    GRAIN_DAILY,
+    GRAIN_HOURLY,
+    AnomalyThresholdsStore,
+    build_anomaly_thresholds_store,
+)
 from chatbot.features.metrics.freshness import batch_freshness, stamp_freshness
 from chatbot.features.metrics.freshness_router import build_metrics_freshness_router
 
@@ -34,7 +50,12 @@ if TYPE_CHECKING:
     from chatbot.platform.config import Settings
 
 
-def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) -> APIRouter:
+def build_metrics_anomaly_router(
+    port: MetricsQueryPort,
+    settings: Settings,
+    *,
+    thresholds_store: AnomalyThresholdsStore | None = None,
+) -> APIRouter:
     # Wave 2 Task 28: no view behind this router carries a scope dimension
     # on every block, so a data-scoped caller is refused (data_scope.py rule
     # 6). Flag off: a no-op that never reads the session.
@@ -54,11 +75,27 @@ def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) -> 
             payload, batch_freshness(settings), enabled=settings.dashboard_freshness_enabled
         )
 
+    # Task 35 A. None = flag off: the store is never constructed or read.
+    store: AnomalyThresholdsStore | None = None
+    if getattr(settings, "anomaly_thresholds_admin_enabled", False):
+        store = thresholds_store or build_anomaly_thresholds_store(settings)
+
     @router.get("/metrics/anomalies")
     async def anomalies() -> dict[str, Any]:
-        rows = await port.fetch_anomalies()
-        flagged = flag_anomalies(rows, settings.anomaly_zscore_k, settings.anomaly_min_baseline)
-        return _stamp({"anomalies": [asdict(a) for a in flagged]})
+        if store is None:
+            rows = await port.fetch_anomalies()
+            flagged = flag_anomalies(rows, settings.anomaly_zscore_k, settings.anomaly_min_baseline)
+            return _stamp({"anomalies": [asdict(a) for a in flagged]})
+        rows, used = await asyncio.gather(port.fetch_anomalies(), store.resolve(GRAIN_DAILY))
+        flagged = flag_anomalies(rows, used.zscore_k, used.min_baseline)
+        return _stamp(
+            {
+                "anomalies": [asdict(a) for a in flagged],
+                "zscore_k": used.zscore_k,
+                "min_baseline": used.min_baseline,
+                "thresholds_source": used.source,
+            }
+        )
 
     @router.get("/metrics/anomalies/hourly")
     async def anomalies_hourly() -> dict[str, Any]:
@@ -72,12 +109,17 @@ def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) -> 
         """
         if not settings.anomaly_hourly_enabled:
             raise HTTPException(status_code=404, detail="Hourly anomaly detection is not enabled")
-        rows, ok = await port.fetch_hourly_anomalies()
-        evaluated = evaluate_hourly_anomalies(
-            rows,
-            settings.anomaly_hourly_zscore_k,
-            settings.anomaly_hourly_min_baseline,
-        )
+        if store is None:
+            rows, ok = await port.fetch_hourly_anomalies()
+            k, floor = settings.anomaly_hourly_zscore_k, settings.anomaly_hourly_min_baseline
+            source: dict[str, str] = {}
+        else:
+            (rows, ok), used = await asyncio.gather(
+                port.fetch_hourly_anomalies(), store.resolve(GRAIN_HOURLY)
+            )
+            k, floor = used.zscore_k, used.min_baseline
+            source = {"thresholds_source": used.source}
+        evaluated = evaluate_hourly_anomalies(rows, k, floor)
         return _stamp(
             {
                 "status": "ok" if ok else "unavailable",
@@ -85,8 +127,10 @@ def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) -> 
                 "anomalies": [asdict(h) for h in evaluated if h.status == HOURLY_STATUS_FLAGGED],
                 # The configuration in force for THIS answer, so the page renders
                 # the operator's floor and threshold rather than a hardcoded pair.
-                "zscore_k": settings.anomaly_hourly_zscore_k,
-                "min_baseline": settings.anomaly_hourly_min_baseline,
+                # Each `hours[]` row's `min_baseline` is this same `floor`.
+                "zscore_k": k,
+                "min_baseline": floor,
+                **source,
             }
         )
 

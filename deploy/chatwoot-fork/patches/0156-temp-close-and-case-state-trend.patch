@@ -1,0 +1,2039 @@
+diff --git a/app/javascript/dashboard/api/protonCaseFields.js b/app/javascript/dashboard/api/protonCaseFields.js
+new file mode 100644
+index 0000000..92c481e
+--- /dev/null
++++ b/app/javascript/dashboard/api/protonCaseFields.js
+@@ -0,0 +1,32 @@
++// protonCaseFields.js — OUR file (Task 29). Writes case fields through the
++// backend's PATCH /cases/:id/fields (features/chat/case_fields_router.py).
++//
++// Through adminRequest: the route is gated on the caller's own `cases.manage`
++// permission and records the acting agent in the audit trail. Any failure
++// throws (httpFailure: readable message plus `.status`): 404 = the flag
++// CASE_FIELDS_ENABLED is off, 403 = no cases.manage, 400 = a refused value
++// (a TEMP_CLOSED write without a reason in the same call), 401 = no session.
++import { adminRequest } from 'dashboard/api/protonAdmin';
++
++// GET /cases/:id/fields -> { fields: [{ name, type, choices, value }] }. The
++// Temp close button uses it as its probe: any failure (404 = CASE_FIELDS_ENABLED
++// off, 403, 401) means the action is not available.
++export function getCaseFields(conversationId) {
++  return adminRequest(`/cases/${encodeURIComponent(conversationId)}/fields`);
++}
++
++export function patchCaseFields(conversationId, fields) {
++  return adminRequest(`/cases/${encodeURIComponent(conversationId)}/fields`, {
++    method: 'PATCH',
++    body: { fields },
++  });
++}
++
++// One write for the state and its reason, so the backend's "a temp close
++// needs a reason in the same write" rule is met.
++export function tempCloseCase(conversationId, reason) {
++  return patchCaseFields(conversationId, {
++    case_state: 'TEMP_CLOSED',
++    temp_close_reason: String(reason || '').trim(),
++  });
++}
+diff --git a/app/javascript/dashboard/api/protonMetrics.js b/app/javascript/dashboard/api/protonMetrics.js
+index 88b8487..90417f2 100644
+--- a/app/javascript/dashboard/api/protonMetrics.js
++++ b/app/javascript/dashboard/api/protonMetrics.js
+@@ -206,6 +206,17 @@ export function getEscalationResponse(query, caseType = null) {
+   );
+ }
+ 
++// GET /metrics/case-state-trend -> { rows: [{ month, bucket, case_state,
++// escalated_to: 'dealer'|'hq'|'none', division, cases }], scopes: { rows } }
++// (Task 29). One row per bucket x state x escalated_to x DIVISION, so callers
++// SUM rows, never overwrite. Period-capable; filters channel and dealer only.
++// An older backend answers 404.
++export function getCaseStateTrend(query) {
++  return metricsRequest(
++    `/metrics/case-state-trend${reportQueryString('case-state-trend', query)}`
++  );
++}
++
+ // GET /metrics/ai-performance -> { blocks: { resolution, ai_vs_human, csat,
+ // escalation_reasons, accuracy, deflection, root_cause, kb_improvement },
+ // scopes } -- the eight RFP 4.56 AI performance reports. Rows keep their own
+diff --git a/app/javascript/dashboard/components-next/escalation/ProtonTempCloseButton.vue b/app/javascript/dashboard/components-next/escalation/ProtonTempCloseButton.vue
+new file mode 100644
+index 0000000..08ddb3c
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/escalation/ProtonTempCloseButton.vue
+@@ -0,0 +1,179 @@
++<script setup>
++// ProtonTempCloseButton.vue — OUR file (Task 29, RFP 4.77). "Temp close" in
++// the conversation header, beside "Resolve case". It asks for a reason, writes
++// case_state=TEMP_CLOSED + temp_close_reason through PATCH /cases/:id/fields,
++// and ONLY THEN snoozes the conversation until the next reply (the same
++// toggleStatus the Snooze action uses).
++//
++// Order matters: the backend's snooze guard keeps an existing TEMP_CLOSED from
++// being overwritten by the snoozed webhook, but only if the attribute is
++// already written when that webhook arrives. So the PATCH is awaited, and a
++// failed PATCH shows the error and leaves the conversation as it was.
++//
++// Visibility: the agent must hold `cases.manage` (UX only; the backend is the
++// real gate) AND a probe of GET /cases/:id/fields must succeed. Any failure of
++// the probe (404 = CASE_FIELDS_ENABLED off, 403, 401, backend down) renders
++// nothing, exactly like the Escalate button. Answers can arrive out of order
++// when the agent clicks through conversations, so each probe takes a sequence
++// number and only the newest may write. Hidden on a resolved case, and on a
++// snoozed case that is already TEMP_CLOSED.
++//
++// One message on failure, shown inline in the dialog (a toast would sit behind
++// the modal and repeat the same text).
++import { ref, computed, watch, onMounted } from 'vue';
++import { useAlert } from 'dashboard/composables';
++import { useStore } from 'dashboard/composables/store';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
++import Dialog from 'dashboard/components-next/dialog/Dialog.vue';
++import NextButton from 'dashboard/components-next/button/Button.vue';
++import { tempCloseCase, getCaseFields } from 'dashboard/api/protonCaseFields';
++
++const props = defineProps({
++  conversationId: {
++    type: [Number, String],
++    required: true,
++  },
++  // The conversation's status ('open', 'snoozed', 'resolved', ...).
++  status: {
++    type: String,
++    default: '',
++  },
++});
++
++const store = useStore();
++const { hasPermission } = useProtonPermissions();
++
++const dialogRef = ref(null);
++const reason = ref('');
++const sending = ref(false);
++const error = ref('');
++
++// The probe's answer: null = not available (or not answered yet).
++const fields = ref(null);
++let probeSeq = 0;
++
++async function probe({ refresh = false } = {}) {
++  probeSeq += 1;
++  const mine = probeSeq;
++  if (!refresh) fields.value = null;
++  if (!props.conversationId) return;
++  try {
++    const data = await getCaseFields(props.conversationId);
++    if (mine !== probeSeq) return;
++    fields.value = Array.isArray(data?.fields) ? data.fields : [];
++  } catch (err) {
++    if (mine === probeSeq && !refresh) fields.value = null;
++  }
++}
++
++const alreadyTempClosed = computed(() => {
++  const state = (fields.value || []).find(f => f.name === 'case_state')?.value;
++  return (
++    String(state ?? '')
++      .toLowerCase()
++      .replace(/[\s-]+/g, '_') === 'temp_closed'
++  );
++});
++const canTempClose = computed(
++  () =>
++    hasPermission('cases.manage') &&
++    fields.value !== null &&
++    props.status !== 'resolved' &&
++    !(props.status === 'snoozed' && alreadyTempClosed.value)
++);
++
++onMounted(probe);
++watch(
++  () => props.conversationId,
++  () => {
++    dialogRef.value?.close();
++    probe();
++  }
++);
++const canConfirm = computed(() => reason.value.trim().length > 0);
++
++function open() {
++  reason.value = '';
++  error.value = '';
++  dialogRef.value?.open();
++}
++
++function close() {
++  dialogRef.value?.close();
++}
++
++async function submit() {
++  if (sending.value || !canConfirm.value) return;
++  const conversationId = props.conversationId;
++  sending.value = true;
++  error.value = '';
++  try {
++    await tempCloseCase(conversationId, reason.value.trim());
++  } catch (err) {
++    sending.value = false;
++    error.value = err?.message || 'The case could not be temp closed.';
++    return;
++  }
++  await store.dispatch('toggleStatus', {
++    conversationId,
++    status: 'snoozed',
++    snoozedUntil: null,
++  });
++  sending.value = false;
++  // toggleStatus swallows its own errors: read the store to know it worked.
++  if (store.getters.getConversationById(conversationId)?.status !== 'snoozed') {
++    error.value =
++      'Marked temp closed, but the conversation could not be snoozed. Try again.';
++    return;
++  }
++  useAlert('Case temp closed.');
++  probe({ refresh: true });
++  close();
++}
++
++defineExpose({ open, close });
++</script>
++
++<template>
++  <div v-if="canTempClose" class="flex items-center">
++    <NextButton
++      data-testid="temp-close-button"
++      label="Temp close"
++      icon="i-lucide-pause-circle"
++      color="slate"
++      variant="outline"
++      size="sm"
++      type="button"
++      @click="open"
++    />
++    <Dialog
++      ref="dialogRef"
++      title="Temp close this case"
++      description="The case is snoozed until the customer replies and counts as temporarily closed in the reports."
++      confirm-button-label="Temp close"
++      :disable-confirm-button="!canConfirm"
++      :is-loading="sending"
++      @confirm="submit"
++    >
++      <div class="flex flex-col gap-2">
++        <label
++          for="proton-temp-close-reason"
++          class="text-sm font-medium text-n-slate-12"
++        >
++          Reason
++        </label>
++        <textarea
++          id="proton-temp-close-reason"
++          v-model="reason"
++          rows="3"
++          maxlength="2000"
++          placeholder="Why is this case being closed for now?"
++          class="!mb-0 !h-auto resize-y"
++        />
++        <p v-if="error" class="mb-0 text-sm text-n-ruby-11" role="alert">
++          {{ error }}
++        </p>
++      </div>
++    </Dialog>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/components-next/escalation/specs/ProtonTempCloseButton.spec.js b/app/javascript/dashboard/components-next/escalation/specs/ProtonTempCloseButton.spec.js
+new file mode 100644
+index 0000000..786b6f1
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/escalation/specs/ProtonTempCloseButton.spec.js
+@@ -0,0 +1,189 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonTempCloseButton from '../ProtonTempCloseButton.vue';
++import { useAlert } from 'dashboard/composables';
++import { tempCloseCase, getCaseFields } from 'dashboard/api/protonCaseFields';
++
++const dispatch = vi.fn();
++const closeSpy = vi.fn();
++const convo = { value: { status: 'snoozed' } };
++const perms = { value: ['cases.manage'] };
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/store', () => ({
++  useStore: () => ({
++    dispatch,
++    getters: { getConversationById: () => convo.value },
++  }),
++}));
++vi.mock('dashboard/composables/useProtonPermissions', () => ({
++  useProtonPermissions: () => ({
++    hasPermission: key => perms.value.includes(key),
++  }),
++}));
++vi.mock('dashboard/api/protonCaseFields', () => ({
++  tempCloseCase: vi.fn(),
++  getCaseFields: vi.fn(),
++}));
++
++const DialogStub = {
++  props: ['disableConfirmButton'],
++  emits: ['confirm', 'close'],
++  template:
++    '<div><slot /><button data-testid="confirm" :disabled="disableConfirmButton" @click="$emit(\'confirm\')" /></div>',
++  methods: { open() {}, close: closeSpy },
++};
++
++const fieldsWith = caseState => ({
++  fields: [{ name: 'case_state', value: caseState }],
++});
++
++const mountButton = async (props = {}) => {
++  const wrapper = mount(ProtonTempCloseButton, {
++    props: { conversationId: 9, status: 'open', ...props },
++    global: { stubs: { Dialog: DialogStub, NextButton: true } },
++  });
++  await flushPromises();
++  return wrapper;
++};
++
++const type = async (wrapper, text) => {
++  wrapper.vm.open();
++  await wrapper.vm.$nextTick();
++  await wrapper.find('textarea').setValue(text);
++};
++const button = wrapper => wrapper.find('[data-testid="temp-close-button"]');
++const confirm = wrapper => wrapper.find('[data-testid="confirm"]');
++
++describe('ProtonTempCloseButton', () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    perms.value = ['cases.manage'];
++    convo.value = { status: 'snoozed' };
++    getCaseFields.mockResolvedValue(fieldsWith('OPEN'));
++  });
++
++  it('temp close needs a reason', async () => {
++    const wrapper = await mountButton();
++    await type(wrapper, '   ');
++    expect(confirm(wrapper).element.disabled).toBe(true);
++    await confirm(wrapper).trigger('click');
++    expect(tempCloseCase).not.toHaveBeenCalled();
++    await wrapper.find('textarea').setValue('Waiting for the part');
++    expect(confirm(wrapper).element.disabled).toBe(false);
++  });
++
++  it('temp close patches before it snoozes', async () => {
++    const order = [];
++    let release;
++    tempCloseCase.mockImplementation(
++      () =>
++        new Promise(resolve => {
++          order.push('patch');
++          release = resolve;
++        })
++    );
++    dispatch.mockImplementation(() => order.push('snooze'));
++    const wrapper = await mountButton();
++    await type(wrapper, ' Waiting for the part ');
++    await confirm(wrapper).trigger('click');
++    expect(tempCloseCase).toHaveBeenCalledWith(9, 'Waiting for the part');
++    expect(dispatch).not.toHaveBeenCalled();
++    release({});
++    await flushPromises();
++    expect(order).toEqual(['patch', 'snooze']);
++    expect(dispatch).toHaveBeenCalledWith('toggleStatus', {
++      conversationId: 9,
++      status: 'snoozed',
++      snoozedUntil: null,
++    });
++    expect(closeSpy).toHaveBeenCalled();
++  });
++
++  it('a failed temp close does not snooze', async () => {
++    tempCloseCase.mockRejectedValue(new Error('Case fields are off'));
++    const wrapper = await mountButton();
++    await type(wrapper, 'Waiting');
++    await confirm(wrapper).trigger('click');
++    await flushPromises();
++    expect(dispatch).not.toHaveBeenCalled();
++    // One message, inline: not also a toast.
++    expect(wrapper.text().match(/Case fields are off/g)).toHaveLength(1);
++    expect(useAlert).not.toHaveBeenCalledWith('Case fields are off');
++  });
++
++  it('a failed snooze after a successful patch is reported and keeps the dialog open', async () => {
++    tempCloseCase.mockResolvedValue({});
++    convo.value = { status: 'open' };
++    const wrapper = await mountButton();
++    await type(wrapper, 'Waiting');
++    await confirm(wrapper).trigger('click');
++    await flushPromises();
++    expect(dispatch).toHaveBeenCalled();
++    expect(wrapper.text()).toContain(
++      'Marked temp closed, but the conversation could not be snoozed. Try again.'
++    );
++    expect(closeSpy).not.toHaveBeenCalled();
++    // Re-submitting is fine: the patch is idempotent.
++    convo.value = { status: 'snoozed' };
++    await confirm(wrapper).trigger('click');
++    await flushPromises();
++    expect(tempCloseCase).toHaveBeenCalledTimes(2);
++    expect(closeSpy).toHaveBeenCalled();
++  });
++
++  it('temp close is hidden without case permission', async () => {
++    perms.value = [];
++    expect(button(await mountButton()).exists()).toBe(false);
++    perms.value = ['cases.manage'];
++    expect(button(await mountButton()).exists()).toBe(true);
++  });
++
++  it('temp close is hidden when case fields are off', async () => {
++    getCaseFields.mockRejectedValue(
++      Object.assign(new Error('Not Found'), { status: 404 })
++    );
++    expect(button(await mountButton()).exists()).toBe(false);
++    getCaseFields.mockRejectedValue(
++      Object.assign(new Error('Forbidden'), { status: 403 })
++    );
++    expect(button(await mountButton()).exists()).toBe(false);
++  });
++
++  it('a stale probe for a previous conversation does not show the button', async () => {
++    let releaseFirst;
++    getCaseFields
++      .mockImplementationOnce(
++        () =>
++          new Promise(resolve => {
++            releaseFirst = () => resolve(fieldsWith('OPEN'));
++          })
++      )
++      .mockRejectedValueOnce(Object.assign(new Error('nf'), { status: 404 }));
++    const wrapper = await mountButton();
++    // Conversation 9's probe is still pending; the agent moves to 10, whose
++    // probe fails. The late answer for 9 must not reveal the button.
++    await wrapper.setProps({ conversationId: 10 });
++    await flushPromises();
++    releaseFirst();
++    await flushPromises();
++    expect(button(wrapper).exists()).toBe(false);
++  });
++
++  it('temp close is hidden on a resolved case', async () => {
++    expect(button(await mountButton({ status: 'resolved' })).exists()).toBe(
++      false
++    );
++  });
++
++  it('temp close is hidden on a snoozed case that is already temp closed', async () => {
++    getCaseFields.mockResolvedValue(fieldsWith('TEMP_CLOSED'));
++    expect(button(await mountButton({ status: 'snoozed' })).exists()).toBe(
++      false
++    );
++    // Snoozed but not temp closed: still offered.
++    getCaseFields.mockResolvedValue(fieldsWith('WIP'));
++    expect(button(await mountButton({ status: 'snoozed' })).exists()).toBe(
++      true
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+index fbdc195..0c4dba5 100644
+--- a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
++++ b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+@@ -12,7 +12,7 @@ import { FEATURE_FLAGS } from 'dashboard/featureFlags';
+ import { useWindowSize, useEventListener } from '@vueuse/core';
+ import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+-import { byTagMenuItems } from './protonReportItems';
++import { protonReportMenuItems } from './protonReportItems';
+ import { useProtonInboundAlerts } from 'dashboard/composables/useProtonInboundAlerts';
+ 
+ import Button from 'dashboard/components-next/button/Button.vue';
+@@ -857,34 +857,7 @@ const menuItems = computed(() => {
+           label: t('SIDEBAR.REPORTS_BOT'),
+           to: accountScopedRoute('bot_reports'),
+         },
+-        ...(protonHasFeature('reports_anomaly')
+-          ? [
+-              {
+-                name: 'Reports Anomaly',
+-                label: 'Anomaly',
+-                to: accountScopedRoute('proton_anomaly_reports'),
+-              },
+-            ]
+-          : []),
+-        ...(protonHasFeature('reports_departments')
+-          ? [
+-              {
+-                name: 'Reports Departments',
+-                label: 'Departments & PIC',
+-                to: accountScopedRoute('proton_departments_reports'),
+-              },
+-            ]
+-          : []),
+-        ...byTagMenuItems(protonHasFeature, accountScopedRoute),
+-        ...(protonHasFeature('reports_case_lifecycle')
+-          ? [
+-              {
+-                name: 'Reports CaseLifecycle',
+-                label: 'Case Lifecycle',
+-                to: accountScopedRoute('proton_case_lifecycle_reports'),
+-              },
+-            ]
+-          : []),
++        ...protonReportMenuItems(protonHasFeature, accountScopedRoute),
+       ],
+     },
+     {
+diff --git a/app/javascript/dashboard/components-next/sidebar/protonReportItems.js b/app/javascript/dashboard/components-next/sidebar/protonReportItems.js
+index e54cdff..1203ffa 100644
+--- a/app/javascript/dashboard/components-next/sidebar/protonReportItems.js
++++ b/app/javascript/dashboard/components-next/sidebar/protonReportItems.js
+@@ -18,3 +18,39 @@ export function byTagMenuItems(hasFeature, accountScopedRoute) {
+     },
+   ];
+ }
++
++// The Proton entries of the Reports group, in menu order: Anomaly, Departments
++// & PIC, By Tag, Case Lifecycle. Each is gated by its own feature key, the
++// same helper the rest of the sidebar uses.
++export function protonReportMenuItems(hasFeature, accountScopedRoute) {
++  return [
++    ...(hasFeature('reports_anomaly')
++      ? [
++          {
++            name: 'Reports Anomaly',
++            label: 'Anomaly',
++            to: accountScopedRoute('proton_anomaly_reports'),
++          },
++        ]
++      : []),
++    ...(hasFeature('reports_departments')
++      ? [
++          {
++            name: 'Reports Departments',
++            label: 'Departments & PIC',
++            to: accountScopedRoute('proton_departments_reports'),
++          },
++        ]
++      : []),
++    ...byTagMenuItems(hasFeature, accountScopedRoute),
++    ...(hasFeature('reports_case_lifecycle')
++      ? [
++          {
++            name: 'Reports CaseLifecycle',
++            label: 'Case Lifecycle',
++            to: accountScopedRoute('proton_case_lifecycle_reports'),
++          },
++        ]
++      : []),
++  ];
++}
+diff --git a/app/javascript/dashboard/components-next/sidebar/specs/protonReportItems.spec.js b/app/javascript/dashboard/components-next/sidebar/specs/protonReportItems.spec.js
+index bea5f03..428962f 100644
+--- a/app/javascript/dashboard/components-next/sidebar/specs/protonReportItems.spec.js
++++ b/app/javascript/dashboard/components-next/sidebar/specs/protonReportItems.spec.js
+@@ -1,4 +1,4 @@
+-import { byTagMenuItems } from '../protonReportItems';
++import { byTagMenuItems, protonReportMenuItems } from '../protonReportItems';
+ // Mounting the whole Sidebar pulls in the router, store and softphone, so the
+ // wiring is pinned from its source instead: the spread uses the SAME check
+ // (protonHasFeature) as the neighbouring Reports entries.
+@@ -26,16 +26,37 @@ describe('protonReportItems', () => {
+     expect(byTagMenuItems(tenantWith('reports_weekly'), route)).toEqual([]);
+   });
+ 
+-  it('the sidebar menu composes the by tag item with its neighbours gate', () => {
+-    expect(sidebarSource).toContain(
+-      '...byTagMenuItems(protonHasFeature, accountScopedRoute)'
++  it('the composed Proton Reports list keeps By Tag before Case Lifecycle', () => {
++    const all = tenantWith(
++      'reports_anomaly',
++      'reports_departments',
++      'reports_case_lifecycle'
+     );
+-    const reports = sidebarSource.slice(
+-      sidebarSource.indexOf('...byTagMenuItems')
++    const names = protonReportMenuItems(all, route).map(i => i.name);
++    expect(names).toEqual([
++      'Reports Anomaly',
++      'Reports Departments',
++      'Reports ByTag',
++      'Reports CaseLifecycle',
++    ]);
++    expect(names.indexOf('Reports ByTag')).toBeGreaterThan(-1);
++    expect(names.indexOf('Reports ByTag')).toBeLessThan(
++      names.indexOf('Reports CaseLifecycle')
+     );
+-    // Same group as Case Lifecycle, gated by the same helper.
++  });
++
++  it('each Proton Reports item is gated by its own feature key', () => {
++    expect(protonReportMenuItems(tenantWith(), route)).toEqual([]);
+     expect(
+-      reports.indexOf("protonHasFeature('reports_case_lifecycle')")
+-    ).toBeLessThan(400);
++      protonReportMenuItems(tenantWith('reports_case_lifecycle'), route).map(
++        i => i.name
++      )
++    ).toEqual(['Reports CaseLifecycle']);
++  });
++
++  it('the sidebar menu spreads the composed list', () => {
++    expect(sidebarSource).toContain(
++      '...protonReportMenuItems(protonHasFeature, accountScopedRoute)'
++    );
+   });
+ });
+diff --git a/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue b/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue
+index 448c010..cb1da6c 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue
+@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n';
+ import { emitter } from 'shared/helpers/mitt';
+ import EmailTranscriptModal from './EmailTranscriptModal.vue';
+ import ResolveAction from '../../buttons/ResolveAction.vue';
++import ProtonTempCloseButton from 'dashboard/components-next/escalation/ProtonTempCloseButton.vue';
+ import ButtonV4 from 'dashboard/components-next/button/Button.vue';
+ import DropdownMenu from 'dashboard/components-next/dropdown-menu/DropdownMenu.vue';
+ 
+@@ -92,6 +93,10 @@ onUnmounted(() => {
+ 
+ <template>
+   <div class="relative flex items-center gap-2 actions--container">
++    <ProtonTempCloseButton
++      :conversation-id="currentChat.id"
++      :status="currentChat.status"
++    />
+     <ResolveAction
+       :conversation-id="currentChat.id"
+       :status="currentChat.status"
+diff --git a/app/javascript/dashboard/helper/csvExport.js b/app/javascript/dashboard/helper/csvExport.js
+index b577a97..0f7a56d 100644
+--- a/app/javascript/dashboard/helper/csvExport.js
++++ b/app/javascript/dashboard/helper/csvExport.js
+@@ -12,7 +12,7 @@
+ //    are written as they are: a negative number is data, not a formula.
+ //  - A UTF-8 BOM leads the file so Excel reads non-ASCII names (Malay, ...).
+ 
+-import { REPORT_TIMEZONE } from 'dashboard/routes/dashboard/settings/reports/components/proton/reportBands';
++import { REPORT_TIMEZONE } from 'dashboard/helper/reportTimezone';
+ 
+ // A 0..1 fraction as a percent number rounded to one decimal, or null when
+ // there is no value. Report rates are fractions on the wire; a column headed
+diff --git a/app/javascript/dashboard/helper/reportQuery.js b/app/javascript/dashboard/helper/reportQuery.js
+index bde8416..8345202 100644
+--- a/app/javascript/dashboard/helper/reportQuery.js
++++ b/app/javascript/dashboard/helper/reportQuery.js
+@@ -57,6 +57,9 @@ export const ENDPOINT_FILTERS = {
+   // Dealer / department response ranking (Task 28): case_type is added by the
+   // caller; channel and dealer, no department or agent.
+   'escalation-response': ['channel', 'dealer'],
++  // Case-state trend (Task 29): v_case_state_trend carries channel and dealer
++  // (VIEW_COLUMNS in filter_query.py); division is a row dimension, not a filter.
++  'case-state-trend': ['channel', 'dealer'],
+   // Not a backend endpoint: the RSA incident list is windowed and filtered in
+   // the browser (the aggregate endpoint takes neither), by incident_date and
+   // purchased_from.
+diff --git a/app/javascript/dashboard/helper/reportTimezone.js b/app/javascript/dashboard/helper/reportTimezone.js
+new file mode 100644
+index 0000000..cfa2250
+--- /dev/null
++++ b/app/javascript/dashboard/helper/reportTimezone.js
+@@ -0,0 +1,59 @@
++// reportTimezone.js — OUR file (Task 35 review minors). The client's reporting
++// day is Kuala Lumpur, matching the backend's DATE(ts, REPORTING_TIMEZONE), and
++// every report period bound is read on that calendar, never the browser's: a
++// case created at 00:30 KL on 1 December is a December case for a browser in
++// Jakarta (where it is still 30 November, 23:30) as much as in KL.
++//
++// Never a hard-coded +8 h offset: the zone is resolved through Intl.
++
++export const REPORT_TIMEZONE = 'Asia/Kuala_Lumpur';
++
++const partsFormatter = new Intl.DateTimeFormat('en-US', {
++  timeZone: REPORT_TIMEZONE,
++  hourCycle: 'h23',
++  year: 'numeric',
++  month: 'numeric',
++  day: 'numeric',
++  hour: 'numeric',
++  minute: 'numeric',
++  second: 'numeric',
++});
++
++// Milliseconds the report zone is ahead of UTC at an instant.
++function zoneOffsetMs(instantMs) {
++  const p = Object.fromEntries(
++    partsFormatter
++      .formatToParts(new Date(instantMs))
++      .map(part => [part.type, Number(part.value)])
++  );
++  const wall = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
++  return wall - Math.floor(instantMs / 1000) * 1000;
++}
++
++// Unix seconds of 00:00:00 KL on an ISO "YYYY-MM-DD" day.
++export function reportDayStartSeconds(iso) {
++  const [y, m, d] = String(iso).split('-').map(Number);
++  const guess = Date.UTC(y, m - 1, d);
++  const first = guess - zoneOffsetMs(guess);
++  return Math.floor((guess - zoneOffsetMs(first)) / 1000);
++}
++
++// Unix seconds of the last second of a KL day (the next day's start minus 1).
++export function reportDayEndSeconds(iso) {
++  const [y, m, d] = String(iso).split('-').map(Number);
++  const next = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
++  return reportDayStartSeconds(next) - 1;
++}
++
++// Cases (createdAt = epoch seconds, protonCases.js) created inside the
++// period's KL days, both ends inclusive. No period keeps every case.
++export function casesCreatedInPeriod(cases, period) {
++  if (!period?.from || !period?.to) return cases ?? [];
++  const start = reportDayStartSeconds(period.from);
++  const end = reportDayEndSeconds(period.to);
++  return (cases ?? []).filter(row => {
++    if (!row.createdAt) return false;
++    const created = Number(row.createdAt);
++    return !Number.isNaN(created) && created >= start && created <= end;
++  });
++}
+diff --git a/app/javascript/dashboard/helper/specs/reportTimezone.spec.js b/app/javascript/dashboard/helper/specs/reportTimezone.spec.js
+new file mode 100644
+index 0000000..af756e0
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/reportTimezone.spec.js
+@@ -0,0 +1,60 @@
++import {
++  REPORT_TIMEZONE,
++  reportDayStartSeconds,
++  casesCreatedInPeriod,
++} from '../reportTimezone';
++import { wipCases } from 'dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1';
++
++// A browser in Jakarta (UTC+7): its local midnight is 17:00 UTC the day
++// before. Simulated here by making localDate return that instant, instead of
++// changing TZ, so the specs prove the report bounds do not read it.
++vi.mock('dashboard/helper/reportFormat', async importOriginal => ({
++  ...(await importOriginal()),
++  localDate: iso => {
++    const [y, m, d] = iso.split('-').map(Number);
++    return new Date(Date.UTC(y, m - 1, d) - 7 * 3600 * 1000);
++  },
++}));
++
++// Unix seconds of a Kuala Lumpur wall-clock time (UTC+8, no DST).
++const kl = (y, m, d, hh = 0, mm = 0) =>
++  Date.UTC(y, m - 1, d, hh - 8, mm) / 1000;
++
++describe('report period bounds (Asia/Kuala_Lumpur)', () => {
++  it('names the report time zone', () => {
++    expect(REPORT_TIMEZONE).toBe('Asia/Kuala_Lumpur');
++  });
++
++  it('a 00:30 KL case on 1 Dec belongs to December from a Jakarta browser', () => {
++    const cases = [
++      { id: 1, createdAt: kl(2026, 12, 1, 0, 30) },
++      { id: 2, createdAt: kl(2026, 11, 30, 23, 59) },
++      { id: 3, createdAt: kl(2026, 12, 31, 23, 59) },
++      { id: 4, createdAt: kl(2027, 1, 1, 0, 30) },
++    ];
++    const december = { from: '2026-12-01', to: '2026-12-31' };
++    expect(casesCreatedInPeriod(cases, december).map(c => c.id)).toEqual([
++      1, 3,
++    ]);
++    expect(reportDayStartSeconds('2026-12-01')).toBe(kl(2026, 12, 1));
++  });
++
++  it('wip cutoff is the end of the KL day, not the browser day', () => {
++    const open = (id, createdAt) => ({ id, status: 'open', createdAt });
++    const cases = [
++      open(1, kl(2026, 12, 1, 23, 30)),
++      // 00:30 KL on 2 Dec is still 1 Dec in Jakarta: it is NOT in a period
++      // that ends on 1 Dec.
++      open(2, kl(2026, 12, 2, 0, 30)),
++    ];
++    const ids = wipCases(cases, { from: '2026-12-01', to: '2026-12-01' }).map(
++      c => c.id
++    );
++    expect(ids).toEqual([1]);
++  });
++
++  it('no period keeps every case', () => {
++    const cases = [{ id: 1, createdAt: 5 }];
++    expect(casesCreatedInPeriod(cases, null)).toEqual(cases);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+index 77393b7..8b44f2e 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+@@ -228,7 +228,9 @@ const stateTrendCollection = computed(() => {
+   // Build a lookup: month+status -> cases COUNT
+   const lookup = {};
+   stateTrend.value.forEach(r => {
+-    lookup[`${r.month}__${r.status}`] = r.cases ?? 0;
++    // Rows are per division: add them up, the last division must not win.
++    const key = `${r.month}__${r.status}`;
++    lookup[key] = (lookup[key] ?? 0) + (r.cases ?? 0);
+   });
+ 
+   const datasets = statuses.map((status, i) => ({
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+index e973be4..10a2f9e 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+@@ -113,28 +113,34 @@ const sortedDeptPic = computed(() =>
+ 
+ const TOP_N = 10;
+ 
+-const deptCasesCollection = computed(() => {
+-  if (!deptPic.value.length) return null;
+-
+-  // Aggregate by department
++// Department totals, summed across PICs, biggest first, top N: the chart and
++// its CSV read the same rows.
++const topDepartments = computed(() => {
+   const agg = {};
+   deptPic.value.forEach(row => {
+     const dept = row.department ?? 'Unknown';
+     agg[dept] = (agg[dept] ?? 0) + (row.cases ?? 0);
+   });
+-
+-  // Sort and take top N
+-  const sorted = Object.entries(agg)
++  return Object.entries(agg)
+     .sort(([, a], [, b]) => b - a)
+-    .slice(0, TOP_N);
++    .slice(0, TOP_N)
++    .map(([department, cases]) => ({ department, cases }));
++});
++const TOP_DEPARTMENT_COLUMNS = [
++  { header: 'Department', key: 'department' },
++  { header: 'Cases', key: 'cases' },
++];
+ 
++const deptCasesCollection = computed(() => {
++  if (!deptPic.value.length) return null;
++  const sorted = topDepartments.value;
+   return {
+-    labels: sorted.map(([dept]) => dept),
++    labels: sorted.map(r => r.department),
+     datasets: [
+       {
+         label: 'Cases',
+         backgroundColor: '#6366f1',
+-        data: sorted.map(([, count]) => count),
++        data: sorted.map(r => r.cases),
+       },
+     ],
+   };
+@@ -284,6 +290,12 @@ const sortedCategoryByVehicleModel = computed(() =>
+           Top Departments by Cases
+           <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+           <ReportFilterNote endpoint="departments" />
++          <ReportExportButton
++            slug="top-departments-by-cases"
++            :columns="TOP_DEPARTMENT_COLUMNS"
++            :rows="topDepartments"
++            :loading="loading"
++          />
+         </h3>
+ 
+         <!-- Empty state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+index 62ba82d..51dfb2b 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+@@ -38,6 +38,7 @@ import {
+   getDealerEscalation,
+   getCaseAging,
+   getControlItems,
++  getCaseStateTrend,
+ } from 'dashboard/api/protonMetrics';
+ import { currentOf } from 'dashboard/helper/reportQuery';
+ import { formatKlDateTime } from 'dashboard/helper/csvExport';
+@@ -53,6 +54,11 @@ import {
+   scopeEmptyMessage,
+   scopeHasRenderableRows,
+ } from './components/proton/reportScope';
++import {
++  escalatedToTotals,
++  tempClosedSeries,
++  tempClosedTotal,
++} from './components/proton/caseStateTrend';
+ import {
+   monthWindow,
+   pivot,
+@@ -102,6 +108,7 @@ const nextCallLoad = useLatestRequest();
+ const nextDealerLoad = useLatestRequest();
+ const nextAgingLoad = useLatestRequest();
+ const nextControlLoad = useLatestRequest();
++const nextCaseStateLoad = useLatestRequest();
+ 
+ function makeLoader(nextLoad, label, run) {
+   const loading = ref(true);
+@@ -175,6 +182,29 @@ const dealerLoader = makeLoader(
+   }
+ );
+ 
++// Case-state trend (Task 29): C1-8 escalated to dealer / HQ / N/A and C1-12
++// temp close, both from /metrics/case-state-trend. A 404 (older backend) keeps
++// the "not captured" placeholder.
++const caseState = ref(null);
++const caseStateMissing = ref(false);
++const caseStateLoader = makeLoader(
++  nextCaseStateLoad,
++  'the case-state trend',
++  async isLatest => {
++    try {
++      const result = await getCaseStateTrend(reportQuery.value);
++      if (!isLatest()) return;
++      caseStateMissing.value = false;
++      caseState.value = result;
++    } catch (e) {
++      if (e?.status !== 404) throw e;
++      if (!isLatest()) return;
++      caseStateMissing.value = true;
++      caseState.value = null;
++    }
++  }
++);
++
+ // Case aging: a current snapshot (no from/to), like the Weekly page.
+ const aging = ref(null);
+ const agingLoader = makeLoader(nextAgingLoad, 'case aging', async isLatest => {
+@@ -232,6 +262,7 @@ function loadPeriodScoped() {
+   trendLoader.load();
+   callLoader.load();
+   dealerLoader.load();
++  caseStateLoader.load();
+   agingLoader.load();
+   controlLoader.load();
+ }
+@@ -369,8 +400,29 @@ const dealerScope = computed(() => {
+ const dealerRenderable = computed(() =>
+   scopeHasRenderableRows(dealerScope.value)
+ );
+-const dealerEscalated = computed(() =>
+-  dealers.value.reduce((sum, d) => sum + (d.cases_escalated ?? 0), 0)
++
++// ── Case-state trend: C1-8 and C1-12 ─────────────────────────────────────
++const caseStateScope = computed(
++  () => caseState.value?.scopes?.rows?.status ?? SCOPE_STATUS.UNAVAILABLE
++);
++const caseStateRenderable = computed(
++  () => !!caseState.value && scopeHasRenderableRows(caseStateScope.value)
++);
++const caseStateRows = computed(() =>
++  caseStateRenderable.value ? (caseState.value.rows ?? []) : []
++);
++// The three escalated-to rows reconcile: all come from the same rows.
++const escalatedTotals = computed(() => escalatedToTotals(caseStateRows.value));
++const tempClose = computed(() => tempClosedSeries(caseStateRows.value));
++const tempCloseTotal = computed(() =>
++  tempClosedTotal(tempClose.value, caseStateRows.value.length > 0)
++);
++// A figure the endpoint did not return is a dash, never 0.
++const orDash = v => (v == null ? '—' : fmtNum(v, 0));
++const caseStateMessage = computed(() =>
++  caseStateMissing.value
++    ? 'Not captured yet — this backend has no case-state trend.'
++    : scopeEmptyMessage(caseStateScope.value)
+ );
+ const fmtDays = v =>
+   v == null || Number.isNaN(Number(v)) ? '—' : Number(Number(v).toFixed(1));
+@@ -476,10 +528,14 @@ const trendExportRows = computed(() => seriesRows(trendCollection.value));
+ // The trend reads the six months ending with the selected month, not the month.
+ const trendWindow = computed(() => monthWindow(period.value)?.period ?? 'period');
+ const escalatedRows = computed(() => [
+-  { metric: 'Escalated to a dealer', value: dealerEscalated.value },
+-  { metric: 'Escalated to HQ', value: null },
+-  { metric: 'Not escalated (N/A)', value: null },
++  { metric: 'Escalated to a dealer', value: escalatedTotals.value?.dealer },
++  { metric: 'Escalated to HQ', value: escalatedTotals.value?.hq },
++  { metric: 'Not escalated (N/A)', value: escalatedTotals.value?.none },
+ ]);
++const TEMP_CLOSE_COLUMNS = [
++  { header: 'Period', key: 'label' },
++  { header: 'Temporarily closed cases', key: 'cases' },
++];
+ const DEALER_TREND_COLUMNS = [
+   { header: 'Dealer', key: 'dealer' },
+   { header: 'Escalated', key: 'cases_escalated' },
+@@ -632,6 +688,7 @@ const scorecardExportRows = computed(() =>
+       'case-aging',
+       'control-items',
+       'escalation-response',
++      'case-state-trend',
+     ]"
+   />
+ 
+@@ -1072,29 +1129,32 @@ const scorecardExportRows = computed(() =>
+       <h3 class="text-sm font-semibold text-n-slate-12">
+         Escalated to Dealer / HQ / N/A
+       </h3>
+-      <ProtonScopeBadge :status="dealerScope" />
+-      <ReportFilterNote endpoint="dealer-escalation" />
++      <ProtonScopeBadge v-if="!caseStateMissing" :status="caseStateScope" />
++      <ReportFilterNote endpoint="case-state-trend" />
+       <ReportExportButton
+         slug="monthly-escalated-to-dealer-hq"
+         :columns="METRIC_COLUMNS"
+-        :rows="dealerRenderable ? escalatedRows : []"
+-        :loading="dealerLoader.loading.value"
++        :rows="caseStateRenderable ? escalatedRows : []"
++        :loading="caseStateLoader.loading.value"
+       />
+     </div>
+     <woot-loading-state
+-      v-if="dealerLoader.loading.value"
++      v-if="caseStateLoader.loading.value"
+       class="text-xs"
+       message="Loading…"
+     />
+-    <div v-else-if="dealerLoader.errored.value" class="text-sm text-n-slate-10">
+-      {{ dealerLoader.errored.value }}
++    <div
++      v-else-if="caseStateLoader.errored.value"
++      class="text-sm text-n-slate-10"
++    >
++      {{ caseStateLoader.errored.value }}
+     </div>
+     <div
+-      v-else-if="!dealerRenderable"
+-      data-test="dealer-scope-message"
++      v-else-if="!caseStateRenderable"
++      data-test="case-state-message"
+       class="text-sm text-n-slate-10"
+     >
+-      {{ scopeEmptyMessage(dealerScope) }}
++      {{ caseStateMessage }}
+     </div>
+     <table v-else class="w-full text-sm text-left">
+       <tbody>
+@@ -1104,19 +1164,25 @@ const scorecardExportRows = computed(() =>
+             data-test="escalated-dealer"
+             class="py-2 text-n-slate-12 text-right tabular-nums"
+           >
+-            {{ fmtNum(dealerEscalated, 0) }}
++            {{ orDash(escalatedTotals?.dealer) }}
+           </td>
+         </tr>
+         <tr class="border-b border-n-container">
+           <td class="py-2 pr-4 text-n-slate-11">Escalated to HQ</td>
+-          <td data-test="escalated-hq" class="py-2 text-n-slate-10 text-right">
+-            {{ notCaptured(29) }}
++          <td
++            data-test="escalated-hq"
++            class="py-2 text-n-slate-12 text-right tabular-nums"
++          >
++            {{ orDash(escalatedTotals?.hq) }}
+           </td>
+         </tr>
+         <tr>
+           <td class="py-2 pr-4 text-n-slate-11">Not escalated (N/A)</td>
+-          <td data-test="escalated-na" class="py-2 text-n-slate-10 text-right">
+-            {{ notCaptured(29) }}
++          <td
++            data-test="escalated-na"
++            class="py-2 text-n-slate-12 text-right tabular-nums"
++          >
++            {{ orDash(escalatedTotals?.none) }}
+           </td>
+         </tr>
+       </tbody>
+@@ -1379,10 +1445,76 @@ const scorecardExportRows = computed(() =>
+     data-test="c1-temp-close"
+     class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+-    <h3 class="text-sm font-semibold text-n-slate-12 mb-2">
+-      Temporary Close Cases
+-    </h3>
+-    <p class="text-sm text-n-slate-10">List and count: {{ notCaptured(29) }}</p>
++    <div class="flex items-center gap-2 mb-4">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Temporary Close Cases
++      </h3>
++      <ProtonScopeBadge v-if="!caseStateMissing" :status="caseStateScope" />
++      <ReportFilterNote endpoint="case-state-trend" />
++      <ReportExportButton
++        slug="monthly-temporary-close-cases"
++        :columns="TEMP_CLOSE_COLUMNS"
++        :rows="caseStateRenderable ? tempClose : []"
++        :loading="caseStateLoader.loading.value"
++      />
++    </div>
++    <woot-loading-state
++      v-if="caseStateLoader.loading.value"
++      class="text-xs"
++      message="Loading…"
++    />
++    <div
++      v-else-if="caseStateLoader.errored.value"
++      class="text-sm text-n-slate-10"
++    >
++      {{ caseStateLoader.errored.value }}
++    </div>
++    <div
++      v-else-if="!caseStateRenderable"
++      data-test="temp-close-message"
++      class="text-sm text-n-slate-10"
++    >
++      {{ caseStateMessage }}
++    </div>
++    <template v-else>
++      <p class="text-xs text-n-slate-10 mb-2">
++        Cases created in this period that are currently temporarily closed.
++      </p>
++      <p class="text-sm text-n-slate-11 mb-3">
++        Temporarily closed cases:
++        <span data-test="temp-close-total" class="text-n-slate-12 tabular-nums">
++          {{ orDash(tempCloseTotal) }}
++        </span>
++      </p>
++      <table v-if="tempClose.length" class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Period
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++              Cases
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="r in tempClose"
++            :key="r.bucket"
++            data-test="temp-close-row"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-4 text-n-slate-11">{{ r.label }}</td>
++            <td class="py-2 text-n-slate-12 text-right tabular-nums">
++              {{ fmtNum(r.cases, 0) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++      <p v-else class="text-xs text-n-slate-10">
++        No case was temporarily closed in this period.
++      </p>
++    </template>
+   </div>
+ 
+   <!-- C1-13 RSA call analysis ───────────────────────────────────────────── -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index a6b5d36..b0b0fa2 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -61,6 +61,7 @@ import {
+ import { currentOf } from 'dashboard/helper/reportQuery';
+ import { formatKlDateTime } from 'dashboard/helper/csvExport';
+ import { fmtNum, fmtPct, localDate } from 'dashboard/helper/reportFormat';
++import { casesCreatedInPeriod } from 'dashboard/helper/reportTimezone';
+ import {
+   fourWeekWindow,
+   inquiriesByChannel,
+@@ -519,22 +520,10 @@ async function loadCases() {
+   }
+ }
+ 
+-const weekCases = computed(() => {
+-  if (!period.value) return allCases.value;
+-  const startSeconds = Math.floor(
+-    localDate(period.value.from).getTime() / 1000
+-  );
+-  // Exclusive upper bound: the start of the day after the window's last day,
+-  // minus one second.
+-  const end = localDate(period.value.to);
+-  end.setDate(end.getDate() + 1);
+-  const endSeconds = Math.floor(end.getTime() / 1000) - 1;
+-  return allCases.value.filter(row => {
+-    const created = Number(row.createdAt);
+-    if (!row.createdAt || Number.isNaN(created)) return false;
+-    return created >= startSeconds && created <= endSeconds;
+-  });
+-});
++// The week's cases, by created_at on the KL calendar (not the browser's).
++const weekCases = computed(() =>
++  casesCreatedInPeriod(allCases.value, period.value)
++);
+ 
+ // ── PDF / Excel download (FIX-14) ────────────────────────────────────────
+ // The backend's weekly-report export is key-gated, so a plain <a href> can't
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
+index 26ce488..006a290 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
+@@ -110,16 +110,24 @@ const nameOf = row =>
+ 
+ const withShare = (count, rate) => `${fmtNum(count, 0)} (${fmtPct(rate)})`;
+ const NULL_TIP = 'No rate — nothing notified in this period';
+-// "5 / 8 (62.5%)" when the backend says how many notified targets could be
+-// attributed (`reply_measured`); the old "5 (62.5%)" without it.
++const NOT_MEASURED_TIP =
++  'Not measured yet — notified, but no reply could be attributed (window still open, reply tracking off, or reply not attributable)';
++// Notified but nothing attributable yet is "Not measured yet"; nothing
++// notified at all is a dash.
++const notMeasuredYet = row =>
++  row.reply_measured === 0 && (row.notified ?? 0) > 0;
++// "62.5% of 8 measured" when the backend says how many notified targets could
++// be attributed (`reply_measured`); the old "5 (62.5%)" without it.
+ const onTimeText = row => {
+   if (row.reply_measured == null)
+     return withShare(row.replied_on_time, row.on_time_rate);
+-  // Nothing attributable: a dash, not "0 / 0 (—)".
++  if (notMeasuredYet(row)) return 'Not measured yet';
++  // Nothing attributable and nothing notified: a dash, not "0 / 0 (—)".
+   if (!row.reply_measured) return '—';
+-  return `${fmtNum(row.replied_on_time, 0)} / ${fmtNum(row.reply_measured, 0)} (${fmtPct(row.on_time_rate)})`;
++  return `${fmtPct(row.on_time_rate)} of ${fmtNum(row.reply_measured, 0)} measured`;
+ };
+ const onTimeTip = row => {
++  if (notMeasuredYet(row)) return NOT_MEASURED_TIP;
+   if (row.on_time_rate == null) return NULL_TIP;
+   if (row.reply_measured != null && row.reply_measured < row.notified) {
+     return `${row.notified - row.reply_measured} of ${row.notified} not measured (window still open, reply tracking off, or reply not attributable)`;
+@@ -132,12 +140,24 @@ const pct = rate =>
+     ? null
+     : Math.round(Number(rate) * 1000) / 10;
+ 
++const lowSampleText = flag => {
++  if (flag == null) return null;
++  return flag ? 'Yes' : 'No';
++};
++
+ const exportColumns = computed(() => [
+   { header: 'Rank', key: 'rank' },
+   { header: tab.value === 'dealer' ? 'Dealer' : 'Department', value: nameOf },
+   { header: 'Notified', key: 'notified' },
+-  { header: 'Replied within 2 working hrs', key: 'replied_on_time' },
++  {
++    header: 'Replied within 2 working hrs',
++    value: r => (notMeasuredYet(r) ? null : r.replied_on_time),
++  },
+   { header: 'Replies measured', key: 'reply_measured' },
++  {
++    header: 'Low sample',
++    value: r => lowSampleText(r.low_sample),
++  },
+   { header: 'On-time rate (%)', value: r => pct(r.on_time_rate) },
+   { header: 'Resolved', key: 'resolved' },
+   { header: 'Resolution rate (%)', value: r => pct(r.resolution_rate) },
+@@ -259,7 +279,17 @@ onMounted(() => {
+             class="border-b border-n-container text-n-slate-12"
+           >
+             <td class="py-2 pr-4 tabular-nums">{{ row.rank }}</td>
+-            <td class="py-2 pr-4">{{ nameOf(row) }}</td>
++            <td class="py-2 pr-4">
++              {{ nameOf(row) }}
++              <span
++                v-if="row.low_sample"
++                data-test="low-sample-badge"
++                class="ml-2 px-1.5 py-0.5 text-xs rounded bg-n-amber-3 text-n-amber-11"
++                title="Too few measured replies to rank reliably"
++              >
++                Low sample
++              </span>
++            </td>
+             <td class="py-2 pr-4 text-right tabular-nums">
+               {{ fmtNum(row.notified, 0) }}
+             </td>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/caseStateTrend.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/caseStateTrend.js
+new file mode 100644
+index 0000000..9e4ac02
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/caseStateTrend.js
+@@ -0,0 +1,76 @@
++// caseStateTrend.js — OUR file (Task 29). Pure readers for the rows of
++// GET /metrics/case-state-trend behind Monthly C1-8 (escalated to dealer / HQ /
++// N/A) and C1-12 (temporary close).
++//
++// A row is one (bucket, case_state, escalated_to, division): the backend keeps
++// every division, so several rows share a bucket and state. Every total here
++// SUMS them; none keeps the last row it saw. `escalated_to` is dealer | hq |
++// none. No rows at all is "no data" (null), never 0: a zero would read as
++// "nothing was escalated".
++const num = value => Number(value) || 0;
++const lower = value => String(value ?? '').toLowerCase();
++
++// -> { dealer, hq, none } case counts, or null when there are no rows.
++export function escalatedToTotals(rows) {
++  const list = rows ?? [];
++  if (!list.length) return null;
++  const totals = { dealer: 0, hq: 0, none: 0 };
++  list.forEach(row => {
++    const key = lower(row.escalated_to);
++    const bucket = key in totals ? key : 'none';
++    totals[bucket] += num(row.cases);
++  });
++  return totals;
++}
++
++const MONTHS = [
++  'Jan',
++  'Feb',
++  'Mar',
++  'Apr',
++  'May',
++  'Jun',
++  'Jul',
++  'Aug',
++  'Sep',
++  'Oct',
++  'Nov',
++  'Dec',
++];
++
++// "2026-11" -> "Nov 2026", "2026-11-03" -> "3 Nov 2026", "2026-W49" ->
++// "Week 49, 2026". Anything else is shown as it came.
++export function bucketLabel(bucket) {
++  const text = String(bucket ?? '');
++  let m = /^(\d{4})-(\d{2})$/.exec(text);
++  if (m) return `${MONTHS[Number(m[2]) - 1] ?? m[2]} ${m[1]}`;
++  m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
++  if (m) {
++    return `${Number(m[3])} ${MONTHS[Number(m[2]) - 1] ?? m[2]} ${m[1]}`;
++  }
++  m = /^(\d{4})-W(\d{2})$/.exec(text);
++  if (m) return `Week ${Number(m[2])}, ${m[1]}`;
++  return text;
++}
++
++// The temp_closed series: [{ bucket, cases }] in bucket order, divisions and
++// escalated_to summed. [] when no row is temp_closed.
++export function tempClosedSeries(rows) {
++  const byBucket = new Map();
++  (rows ?? [])
++    .filter(row => lower(row.case_state) === 'temp_closed')
++    .forEach(row => {
++      const bucket = row.bucket ?? row.month ?? '';
++      byBucket.set(bucket, (byBucket.get(bucket) ?? 0) + num(row.cases));
++    });
++  return Array.from(byBucket.entries())
++    .map(([bucket, cases]) => ({ bucket, label: bucketLabel(bucket), cases }))
++    .sort((a, b) => String(a.bucket).localeCompare(String(b.bucket)));
++}
++
++// null (a dash) only when the endpoint sent no rows at all. Rows with no
++// temp_closed among them is a real 0.
++export const tempClosedTotal = (series, hasRows = series.length > 0) => {
++  if (!hasRows) return null;
++  return series.reduce((sum, r) => sum + r.cases, 0);
++};
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
+index 860c5f0..c9cae9e 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
+@@ -6,6 +6,7 @@
+ // nothing is duplicated from it here.
+ import { localDate } from 'dashboard/helper/reportFormat';
+ import { toISODate } from 'dashboard/helper/reportQuery';
++import { reportDayEndSeconds } from 'dashboard/helper/reportTimezone';
+ 
+ const MONTHS = 6;
+ const pad2 = n => String(n).padStart(2, '0');
+@@ -237,12 +238,8 @@ export function windowRsaIncidents(incidents, period) {
+ // Cases still open or pending, created on or before the period's last day.
+ // `createdAt` is epoch seconds (protonCases.js).
+ export function wipCases(cases, period) {
+-  let cutoff = Infinity;
+-  if (period?.to) {
+-    const end = localDate(period.to);
+-    end.setDate(end.getDate() + 1);
+-    cutoff = Math.floor(end.getTime() / 1000) - 1;
+-  }
++  // The end of the period's last day on the KL calendar, not the browser's.
++  const cutoff = period?.to ? reportDayEndSeconds(period.to) : Infinity;
+   return (cases ?? []).filter(row => {
+     if (!['open', 'pending'].includes(row.status)) return false;
+     const created = Number(row.createdAt);
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js
+index c6c6bb7..47ae104 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js
+@@ -12,8 +12,11 @@ export const DAY_BANDS = [
+ const MS_PER_DAY = 24 * 60 * 60 * 1000;
+ 
+ // The client's reporting day is Kuala Lumpur, matching the backend's
+-// DATE(ts, REPORTING_TIMEZONE). Never a hard-coded +8 h offset.
+-export const REPORT_TIMEZONE = 'Asia/Kuala_Lumpur';
++// DATE(ts, REPORTING_TIMEZONE). Never a hard-coded +8 h offset. The constant
++// lives in helper/reportTimezone.js; re-exported so existing imports hold.
++import { REPORT_TIMEZONE } from 'dashboard/helper/reportTimezone';
++
++export { REPORT_TIMEZONE };
+ 
+ const dayFormatter = new Intl.DateTimeFormat('en-CA', {
+   timeZone: REPORT_TIMEZONE,
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js
+index af783fd..2a1be5e 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js
+@@ -107,13 +107,13 @@ describe('EscalationResponseTable', () => {
+     expect(wrapper.html()).toContain('nothing notified in this period');
+   });
+ 
+-  it('ranking shows replied over measured', async () => {
++  it('ranking shows the rate of the measured replies', async () => {
+     getEscalationResponse.mockResolvedValue(
+       ok([row('dealer', 'a', 1, { reply_measured: 8, on_time_rate: 0.625 })])
+     );
+     const wrapper = await mountTable();
+     const c = cells(wrapper.find('[data-test="dealer-rows"] tbody tr'));
+-    expect(c[3]).toBe('5 / 8 (62.5%)');
++    expect(c[3]).toBe('62.5% of 8 measured');
+   });
+ 
+   it('ranking without reply_measured renders as before', async () => {
+@@ -152,7 +152,7 @@ describe('EscalationResponseTable', () => {
+     expect(without.find('thead').text()).not.toContain('(of measured)');
+   });
+ 
+-  it('reply_measured of 0 renders a dash, not 0 / 0', async () => {
++  it('zero measured shows not measured yet', async () => {
+     getEscalationResponse.mockResolvedValue(
+       ok([
+         row('dealer', 'a', 1, {
+@@ -160,11 +160,53 @@ describe('EscalationResponseTable', () => {
+           replied_on_time: 0,
+           on_time_rate: null,
+         }),
++        // Nothing notified at all keeps the old wording.
++        row('dealer', 'b', 2, {
++          notified: 0,
++          reply_measured: 0,
++          replied_on_time: 0,
++          on_time_rate: null,
++        }),
+       ])
+     );
+     const wrapper = await mountTable();
+-    const c = cells(wrapper.find('[data-test="dealer-rows"] tbody tr'));
+-    expect(c[3]).toBe('—');
++    const trs = wrapper.findAll('[data-test="dealer-rows"] tbody tr');
++    const first = trs[0].findAll('td')[3];
++    expect(first.text()).toBe('Not measured yet');
++    expect(first.attributes('title')).toContain('Not measured yet');
++    expect(first.attributes('title')).not.toContain('nothing notified');
++    const second = trs[1].findAll('td')[3];
++    expect(second.text()).toBe('—');
++    expect(second.attributes('title')).toContain('nothing notified');
++  });
++
++  it('low sample rows show the badge', async () => {
++    getEscalationResponse.mockResolvedValue(
++      ok([
++        row('dealer', 'a', 1, { reply_measured: 2, low_sample: true }),
++        row('dealer', 'b', 2, { reply_measured: 30, low_sample: false }),
++        row('dealer', 'c', 3, { reply_measured: 30 }),
++      ])
++    );
++    const wrapper = await mountTable();
++    const trs = wrapper.findAll('[data-test="dealer-rows"] tbody tr');
++    expect(trs[0].find('[data-test="low-sample-badge"]').text()).toBe(
++      'Low sample'
++    );
++    expect(trs[1].find('[data-test="low-sample-badge"]').exists()).toBe(false);
++    expect(trs[2].find('[data-test="low-sample-badge"]').exists()).toBe(false);
++  });
++
++  it('low sample is in the CSV export', async () => {
++    getEscalationResponse.mockResolvedValue(
++      ok([row('dealer', 'a', 1, { reply_measured: 2, low_sample: true })])
++    );
++    const wrapper = await mountTable();
++    const button = wrapper.findComponent({ name: 'ReportExportButton' });
++    const headers = button.props('columns').map(c => c.header);
++    expect(headers).toContain('Low sample');
++    const column = button.props('columns').find(c => c.header === 'Low sample');
++    expect(column.value(button.props('rows')[0])).toBe('Yes');
+   });
+ 
+   it('case type switch sends case_type', async () => {
+@@ -255,4 +297,25 @@ describe('EscalationResponseTable', () => {
+     await flushPromises();
+     expect(listDealers).toHaveBeenCalledTimes(1);
+   });
++
++  it('the CSV blanks replied-on-time when nothing is measured yet', async () => {
++    getEscalationResponse.mockResolvedValue(
++      ok([
++        row('dealer', 'a', 1, {
++          reply_measured: 0,
++          replied_on_time: 0,
++          on_time_rate: null,
++        }),
++        row('dealer', 'b', 2, { reply_measured: 4, replied_on_time: 3 }),
++      ])
++    );
++    const wrapper = await mountTable();
++    const button = wrapper.findComponent({ name: 'ReportExportButton' });
++    const col = button
++      .props('columns')
++      .find(c => c.header === 'Replied within 2 working hrs');
++    const [notMeasured, measured] = button.props('rows');
++    expect(col.value(notMeasured)).toBeNull();
++    expect(col.value(measured)).toBe(3);
++  });
+ });
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonBotSection.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonBotSection.spec.js
+new file mode 100644
+index 0000000..938bf31
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonBotSection.spec.js
+@@ -0,0 +1,132 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonBotSection from '../ProtonBotSection.vue';
++import { getDashboard, getCallCentre } from 'dashboard/api/protonMetrics';
++import { buildCsv } from 'dashboard/helper/csvExport';
++import { resetReportFilters } from 'dashboard/composables/useReportFilters';
++
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getDashboard: vi.fn(),
++  getCallCentre: vi.fn(),
++}));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: { template: '<div />' },
++}));
++vi.mock('shared/components/charts/DoughnutChart.vue', () => ({
++  default: { template: '<div />' },
++}));
++
++const DASHBOARD = {
++  volume: [{ month: '2026-12', channel: 'WhatsApp', volume: 40 }],
++  resolution: [
++    { closed_by_bot: 5, transfer_to_agent: 3 },
++    { closed_by_bot: 2, transfer_to_agent: 1 },
++  ],
++  speed: [{ channel: 'WhatsApp', is_first_turn: true, p99_latency_ms: 900 }],
++  fallback: [{ channel: 'WhatsApp', fallback_rate: 0.125 }],
++  bounce: [{ channel: 'WhatsApp', bounce_rate: 0.5 }],
++  quality: [{ channel: 'WhatsApp', avg_accuracy: 4.5, avg_quality: null }],
++};
++const CALL_CENTRE = {
++  first_response: [
++    {
++      channel: 'WhatsApp',
++      avg_first_response_min: 2,
++      p90_first_response_min: 5,
++    },
++  ],
++  resolution_time: [{ channel: 'WhatsApp', avg_min: 30, p90_min: 90 }],
++  peak_hours: [{ hour_of_day: 9, volume: 7 }],
++};
++
++const exports = async (dashboard = DASHBOARD, callCentre = CALL_CENTRE) => {
++  getDashboard.mockResolvedValue(dashboard);
++  getCallCentre.mockResolvedValue(callCentre);
++  const wrapper = mount(ProtonBotSection, {
++    global: {
++      stubs: {
++        ProtonScopeBadge: true,
++        ReportMetricCard: true,
++        'woot-loading-state': true,
++      },
++    },
++  });
++  await flushPromises();
++  const bySlug = {};
++  wrapper.findAllComponents({ name: 'ReportExportButton' }).forEach(button => {
++    bySlug[button.props('slug')] = button.props();
++  });
++  return bySlug;
++};
++const csvOf = ({ columns, rows }) =>
++  buildCsv(columns, rows).replace('﻿', '').trim().split('\r\n');
++
++describe('ProtonBotSection exports', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    getDashboard.mockReset();
++    getCallCentre.mockReset();
++  });
++
++  it('every chart carries a Download CSV with its own columns', async () => {
++    const all = await exports();
++    expect(Object.keys(all).sort()).toEqual([
++      'bot-bounce-rate',
++      'bot-fallback-rate',
++      'bot-first-response',
++      'bot-peak-hours',
++      'bot-quality',
++      'bot-resolution-time',
++      'bot-resolved-vs-unresolved',
++      'bot-response-speed-p99',
++      'bot-volume-by-channel',
++    ]);
++    expect(csvOf(all['bot-volume-by-channel'])).toEqual([
++      'Month,Channel,Volume',
++      '2026-12,WhatsApp,40',
++    ]);
++    expect(csvOf(all['bot-response-speed-p99'])).toEqual([
++      'Channel,Turn,P99 latency (ms)',
++      'WhatsApp,First turn,900',
++    ]);
++    expect(csvOf(all['bot-fallback-rate'])).toEqual([
++      'Channel,Fallback rate (%)',
++      'WhatsApp,12.5',
++    ]);
++    expect(csvOf(all['bot-bounce-rate'])[1]).toBe('WhatsApp,50');
++    // A missing figure is an empty cell, never 0.
++    expect(csvOf(all['bot-quality'])).toEqual([
++      'Channel,Avg accuracy,Avg quality',
++      'WhatsApp,4.5,',
++    ]);
++    expect(csvOf(all['bot-first-response'])[1]).toBe('WhatsApp,2,5');
++    expect(csvOf(all['bot-resolution-time'])[1]).toBe('WhatsApp,30,90');
++    expect(csvOf(all['bot-peak-hours'])).toContain('09,7');
++  });
++
++  it('resolved vs unresolved sums the rows', async () => {
++    const all = await exports();
++    expect(csvOf(all['bot-resolved-vs-unresolved'])).toEqual([
++      'Outcome,Cases',
++      'Resolved,7',
++      'Unresolved,4',
++    ]);
++  });
++
++  it('resolved vs unresolved exports empty cells when there is no data', async () => {
++    const all = await exports({
++      ...DASHBOARD,
++      resolution: [{ closed_by_bot: 0, transfer_to_agent: 0 }],
++    });
++    expect(csvOf(all['bot-resolved-vs-unresolved'])).toEqual([
++      'Outcome,Cases',
++      'Resolved,',
++      'Unresolved,',
++    ]);
++  });
++
++  it('a chart with no rows has nothing to download', async () => {
++    const all = await exports({ ...DASHBOARD, resolution: [], volume: [] });
++    expect(all['bot-resolved-vs-unresolved'].rows).toEqual([]);
++    expect(all['bot-volume-by-channel'].rows).toEqual([]);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonCaseLifecycle.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonCaseLifecycle.spec.js
+new file mode 100644
+index 0000000..58eeaf5
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonCaseLifecycle.spec.js
+@@ -0,0 +1,75 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonCaseLifecycle from '../ProtonCaseLifecycle.vue';
++import {
++  getLifecycle,
++  getLifecycleCases,
++  getCallCentre,
++} from 'dashboard/api/protonMetrics';
++import { resetReportFilters } from 'dashboard/composables/useReportFilters';
++
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/composables/useProtonConfig', () => ({
++  useProtonConfig: () => ({ backendUrl: 'http://backend', backendKey: 'k' }),
++}));
++vi.mock('dashboard/api/protonAdmin', () => ({
++  listPics: () => Promise.resolve([]),
++  listDealers: () => Promise.resolve([]),
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getLifecycle: vi.fn(),
++  getLifecycleCases: vi.fn(),
++  getCallCentre: vi.fn(),
++  getCaseAging: vi.fn(() => Promise.resolve({ cases: [] })),
++  protonBackendHeaders: () => ({}),
++}));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: { template: '<div />' },
++}));
++vi.mock('shared/components/charts/LineChart.vue', () => ({
++  default: {
++    name: 'LineChart',
++    props: ['collection', 'chartOptions'],
++    template:
++      '<pre data-test="line-chart">{{ JSON.stringify(collection) }}</pre>',
++  },
++}));
++
++describe('ProtonCaseLifecycle state trend', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    getLifecycleCases.mockResolvedValue({ cases: [] });
++    getCallCentre.mockResolvedValue({ sla: [] });
++  });
++
++  it('state trend sums divisions', async () => {
++    // One row per month x status x DIVISION: the last division must not win.
++    getLifecycle.mockResolvedValue({
++      state_trend: [
++        { month: '2026-11', status: 'open', division: 'Sales', cases: 3 },
++        { month: '2026-11', status: 'open', division: 'Service', cases: 4 },
++        { month: '2026-11', status: 'open', division: 'Parts', cases: 5 },
++        { month: '2026-11', status: 'resolved', division: 'Sales', cases: 2 },
++      ],
++    });
++    const wrapper = mount(ProtonCaseLifecycle, {
++      global: {
++        stubs: {
++          ReportFilterBar: true,
++          ProtonWipAgingSection: true,
++          ProtonScopeBadge: true,
++          'woot-loading-state': true,
++        },
++      },
++    });
++    await flushPromises();
++    const collection = JSON.parse(
++      wrapper.find('[data-test="line-chart"]').text()
++    );
++    const open = collection.datasets.find(d => /open/i.test(d.label));
++    const resolved = collection.datasets.find(d => /resolved/i.test(d.label));
++    expect(open.data).toEqual([12]);
++    expect(resolved.data).toEqual([2]);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
+index c4c9f16..9b4392d 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
+@@ -74,3 +74,51 @@ describe('ProtonDepartments filter notes', () => {
+     });
+   });
+ });
++
++describe('ProtonDepartments Top Departments export', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    getCallCentre.mockResolvedValue({ complaint_types: [] });
++    getEscalationResponse.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++  });
++
++  it('top departments chart has its own Download CSV', async () => {
++    getDepartments.mockResolvedValue({
++      dept_pic: [
++        { department: 'Service', pic: 'A', cases: 3 },
++        { department: 'Service', pic: 'B', cases: 4 },
++        { department: 'Sales', pic: 'C', cases: 5 },
++      ],
++      reopen: [],
++      category_by_vehicle_model: [],
++    });
++    const wrapper = mount(ProtonDepartments, {
++      global: {
++        stubs: {
++          ReportFilterBar: true,
++          ProtonScopeBadge: true,
++          'woot-loading-state': true,
++        },
++      },
++    });
++    await flushPromises();
++    const heading = wrapper
++      .findAll('h3')
++      .find(h => h.text().includes('Top Departments by Cases'));
++    const button = heading.findComponent({ name: 'ReportExportButton' });
++    expect(button.exists()).toBe(true);
++    expect(button.props('window')).toBe('period');
++    expect(button.props('columns').map(c => c.header)).toEqual([
++      'Department',
++      'Cases',
++    ]);
++    // Same aggregation as the chart: summed across PICs, biggest first.
++    expect(button.props('rows')).toEqual([
++      { department: 'Service', cases: 7 },
++      { department: 'Sales', cases: 5 },
++    ]);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+index 106191b..b73809f 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+@@ -10,10 +10,11 @@ import {
+   getControlItems,
+   getConcernPivot,
+   getEscalationResponse,
++  getCaseStateTrend,
+ } from 'dashboard/api/protonMetrics';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+ import { listRsaIncidents } from 'dashboard/api/protonRsa';
+-import { downloadCsv } from 'dashboard/helper/csvExport';
++import { downloadCsv, buildCsv } from 'dashboard/helper/csvExport';
+ 
+ vi.mock('vuex', async importOriginal => ({
+   ...(await importOriginal()),
+@@ -38,6 +39,7 @@ vi.mock('dashboard/api/protonMetrics', () => ({
+   getControlItems: vi.fn(),
+   getConcernPivot: vi.fn(),
+   getEscalationResponse: vi.fn(),
++  getCaseStateTrend: vi.fn(),
+   protonBackendHeaders: () => ({}),
+ }));
+ vi.mock('dashboard/api/protonRsa', () => ({ listRsaIncidents: vi.fn() }));
+@@ -195,6 +197,26 @@ function respond(tag = 'NEW', n = 222) {
+   ]);
+ }
+ 
++const trendRow = (caseState, escalatedTo, division, cases) => ({
++  month: '2026-11',
++  bucket: '2026-11',
++  case_state: caseState,
++  escalated_to: escalatedTo,
++  division,
++  cases,
++});
++const trendResponse = (rows, status = 'ok') => ({
++  rows: rows ?? [
++    trendRow('wip', 'dealer', 'Sales', 3),
++    trendRow('wip', 'dealer', 'Service', 2),
++    trendRow('closed', 'hq', 'Sales', 4),
++    trendRow('temp_closed', 'hq', 'Sales', 1),
++    trendRow('temp_closed', 'none', 'Service', 2),
++    trendRow('closed', 'none', 'Parts', 6),
++  ],
++  scopes: { rows: { status } },
++});
++
+ const ALL_MOCKS = [
+   getVolumeByType,
+   getCallCentre,
+@@ -205,6 +227,7 @@ const ALL_MOCKS = [
+   listRsaIncidents,
+   getConcernPivot,
+   getEscalationResponse,
++  getCaseStateTrend,
+ ];
+ 
+ const STUBS = {
+@@ -242,6 +265,7 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+       rows: [],
+       scopes: { rows: { status: 'ok' } },
+     });
++    getCaseStateTrend.mockResolvedValue(trendResponse());
+   });
+ 
+   afterEach(() => {
+@@ -383,16 +407,193 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+         `Not captured yet — see Task ${task}`
+       );
+     };
+-    expectNot('[data-test="escalated-hq"]', 29);
+-    expectNot('[data-test="escalated-na"]', 29);
+     expectNot('[data-test="turnaround-reasons"]', 28);
+     expectNot('[data-test="dealer-ranking"]', 28);
+-    expectNot('[data-test="c1-temp-close"]', 29);
+     expectNot('[data-test="call-survey"]', 31);
+-    // Never a zero in their place.
+-    expect(wrapper.find('[data-test="c1-temp-close"]').text()).not.toMatch(
+-      /\b0\b/
++  });
++
++  it('escalated-to rows sum across divisions', async () => {
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="escalated-dealer"]').text()).toBe('5');
++    expect(getCaseStateTrend).toHaveBeenCalledTimes(1);
++    expect(getCaseStateTrend.mock.calls[0][0].period.granularity).toBe('month');
++  });
++
++  it('hq and n/a come from the endpoint', async () => {
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="escalated-hq"]').text()).toBe('5');
++    expect(wrapper.find('[data-test="escalated-na"]').text()).toBe('8');
++    expect(wrapper.find('[data-test="c1-escalated"]').text()).not.toContain(
++      'Not captured'
++    );
++  });
++
++  it('escalated rows with no data show a dash, never 0', async () => {
++    getCaseStateTrend.mockResolvedValue(trendResponse([]));
++    const wrapper = await mountPage();
++    ['escalated-dealer', 'escalated-hq', 'escalated-na'].forEach(id =>
++      expect(wrapper.find(`[data-test="${id}"]`).text()).toBe('—')
++    );
++  });
++
++  it('temp close block shows the temp_closed series', async () => {
++    getCaseStateTrend.mockResolvedValue(
++      trendResponse([
++        trendRow('temp_closed', 'hq', 'Sales', 1),
++        trendRow('temp_closed', 'none', 'Service', 2),
++        trendRow('wip', 'dealer', 'Sales', 30),
++      ])
++    );
++    const wrapper = await mountPage();
++    const block = wrapper.find('[data-test="c1-temp-close"]');
++    expect(block.find('[data-test="temp-close-total"]').text()).toBe('3');
++    const rows = block.findAll('[data-test="temp-close-row"]');
++    expect(rows).toHaveLength(1);
++    expect(rows[0].text()).toContain('Nov 2026');
++    expect(rows[0].text()).toContain('3');
++    expect(block.text()).not.toContain('Not captured');
++  });
++
++  it('temp close block with rows but none temp_closed shows 0', async () => {
++    getCaseStateTrend.mockResolvedValue(
++      trendResponse([trendRow('wip', 'dealer', 'Sales', 30)])
++    );
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="temp-close-total"]').text()).toBe('0');
++  });
++
++  it('temp close block with no rows at all shows a dash', async () => {
++    getCaseStateTrend.mockResolvedValue(trendResponse([]));
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="temp-close-total"]').text()).toBe('—');
++  });
++
++  it('temp close block explains what it counts', async () => {
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="c1-temp-close"]').text()).toContain(
++      'Cases created in this period that are currently temporarily closed.'
++    );
++  });
++
++  it('day and week buckets are labelled readably', async () => {
++    getCaseStateTrend.mockResolvedValue(
++      trendResponse(
++        ['2026-11-03', '2026-W49', '2026-11'].map(bucket => ({
++          ...trendRow('temp_closed', 'none', 'Sales', 2),
++          bucket,
++          month: bucket,
++        }))
++      )
++    );
++    const wrapper = await mountPage();
++    const labels = wrapper
++      .findAll('[data-test="temp-close-row"]')
++      .map(r => r.findAll('td')[0].text());
++    expect(labels).toEqual(['Nov 2026', '3 Nov 2026', 'Week 49, 2026']);
++  });
++
++  it('C1-8 and C1-12 CSV carry the endpoint rows, empty when no data', async () => {
++    const csvOf = (wrapper, id) => {
++      const button = wrapper
++        .find(`[data-test="${id}"]`)
++        .findComponent({ name: 'ReportExportButton' });
++      return buildCsv(button.props('columns'), button.props('rows'))
++        .replace('\uFEFF', '')
++        .trim()
++        .split('\r\n');
++    };
++    const wrapper = await mountPage();
++    expect(csvOf(wrapper, 'c1-escalated')).toEqual([
++      'Metric,Value',
++      'Escalated to a dealer,5',
++      'Escalated to HQ,5',
++      'Not escalated (N/A),8',
++    ]);
++    expect(csvOf(wrapper, 'c1-temp-close')).toEqual([
++      'Period,Temporarily closed cases',
++      'Nov 2026,3',
++    ]);
++    getCaseStateTrend.mockResolvedValue(trendResponse([]));
++    const empty = await mountPage();
++    expect(csvOf(empty, 'c1-escalated')).toEqual([
++      'Metric,Value',
++      'Escalated to a dealer,',
++      'Escalated to HQ,',
++      'Not escalated (N/A),',
++    ]);
++    expect(csvOf(empty, 'c1-temp-close')).toEqual([
++      'Period,Temporarily closed cases',
++    ]);
++  });
++
++  it('case-state-trend blocks note an ignored agent filter', async () => {
++    useReportFilters().state.filters.agent_id = '7';
++    const wrapper = await mountPage();
++    ['c1-escalated', 'c1-temp-close'].forEach(id =>
++      expect(
++        wrapper
++          .find(`[data-test="${id}"]`)
++          .find('[data-test="filter-note"]')
++          .text(),
++        id
++      ).toBe('Agent filters do not apply to this section')
+     );
++    useReportFilters().state.filters.agent_id = '';
++  });
++
++  it('the case-state loader ignores a stale month', async () => {
++    let release;
++    const gate = new Promise(resolve => {
++      release = resolve;
++    });
++    let calls = 0;
++    getCaseStateTrend.mockImplementation(async () => {
++      calls += 1;
++      if (calls === 1) {
++        await gate;
++        return trendResponse([trendRow('temp_closed', 'hq', 'Sales', 111)]);
++      }
++      return trendResponse([trendRow('temp_closed', 'hq', 'Sales', 7)]);
++    });
++    const wrapper = await mountPage();
++    useReportFilters().step(-1);
++    await flushPromises();
++    release();
++    await flushPromises();
++    expect(wrapper.find('[data-test="temp-close-total"]').text()).toBe('7');
++    expect(wrapper.find('[data-test="escalated-hq"]').text()).toBe('7');
++  });
++
++  it('unavailable shows the placeholder', async () => {
++    getCaseStateTrend.mockResolvedValue(trendResponse([], 'unavailable'));
++    const wrapper = await mountPage();
++    ['c1-escalated', 'c1-temp-close'].forEach(id => {
++      const block = wrapper.find(`[data-test="${id}"]`);
++      expect(block.text(), id).toContain('Temporarily unavailable');
++    });
++    expect(wrapper.find('[data-test="escalated-hq"]').exists()).toBe(false);
++  });
++
++  it('an older backend (404) keeps the placeholder', async () => {
++    getCaseStateTrend.mockRejectedValue(
++      Object.assign(new Error('Not Found'), { status: 404 })
++    );
++    const wrapper = await mountPage();
++    ['c1-escalated', 'c1-temp-close'].forEach(id =>
++      expect(wrapper.find(`[data-test="${id}"]`).text(), id).toContain(
++        'Not captured yet'
++      )
++    );
++  });
++
++  it('both blocks export from the endpoint rows', async () => {
++    const wrapper = await mountPage();
++    ['c1-escalated', 'c1-temp-close'].forEach(id => {
++      const button = wrapper
++        .find(`[data-test="${id}"]`)
++        .find('[data-test="export-csv"]');
++      expect(button.exists(), id).toBe(true);
++    });
+   });
+ 
+   const dailyRow = (day, over = {}) => ({
+@@ -689,10 +890,6 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+       scopes: { by_dealer: { current: { status: 'unavailable' } } },
+     });
+     const wrapper = await mountPage();
+-    const block = wrapper.find('[data-test="c1-escalated"]');
+-    expect(block.text()).toContain('Temporarily unavailable');
+-    expect(block.text()).not.toContain('Escalated to a dealer');
+-    expect(block.text()).not.toContain('Selected period');
+     expect(wrapper.find('[data-test="c1-dealer-trend"]').text()).toContain(
+       'Temporarily unavailable'
+     );

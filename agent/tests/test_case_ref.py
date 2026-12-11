@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timezone
 
 import httpx
+import pytest
 import respx
 
 from sqlalchemy import text
@@ -184,7 +185,7 @@ async def test_a_failed_write_is_retried_and_then_succeeds(monkeypatch):
     async def _sleep(s):
         sleeps.append(s)
 
-    monkeypatch.setattr(case_ref.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(case_ref, "_sleep", _sleep)
     respx.get(_conv_url(50)).mock(
         return_value=httpx.Response(200, json={"id": 50, "custom_attributes": {}})
     )
@@ -206,7 +207,7 @@ async def test_three_failed_writes_log_case_ref_write_failed_and_do_not_raise(
     async def _sleep(s):
         sleeps.append(s)
 
-    monkeypatch.setattr(case_ref.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(case_ref, "_sleep", _sleep)
     respx.get(_conv_url(51)).mock(
         return_value=httpx.Response(200, json={"id": 51, "custom_attributes": {}})
     )
@@ -216,9 +217,93 @@ async def test_three_failed_writes_log_case_ref_write_failed_and_do_not_raise(
     await assign_case_ref(_payload(51))
     assert post.call_count == 3
     assert sleeps == [1, 2]
-    lines = [r.getMessage() for r in caplog.records if "case_ref_write_failed" in r.getMessage()]
-    assert len(lines) == 1
-    assert "51" in lines[0] and "PRT-2612-00001" in lines[0]
+    records = _write_failed_records(caplog)
+    assert len(records) == 1
+    assert "51" in records[0].getMessage() and "PRT-2612-00001" in records[0].getMessage()
+    # structured fields, not only text in the message
+    assert records[0].conversation_id == 51
+    assert records[0].ref == "PRT-2612-00001"
+    assert records[0].status == 500
+    assert records[0].attempts == 3
+
+
+def _fake_sleep(monkeypatch):
+    sleeps = []
+
+    async def _sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(case_ref, "_sleep", _sleep)
+    return sleeps
+
+
+def _write_failed_records(caplog):
+    return [r for r in caplog.records if "case_ref_write_failed" in r.getMessage()]
+
+
+@respx.mock
+async def test_a_404_on_the_write_makes_one_call_and_logs_case_ref_write_failed(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    sleeps = _fake_sleep(monkeypatch)
+    respx.get(_conv_url(52)).mock(
+        return_value=httpx.Response(200, json={"id": 52, "custom_attributes": {}})
+    )
+    post = respx.post(f"{_conv_url(52)}/custom_attributes").mock(
+        return_value=httpx.Response(404)
+    )
+    await assign_case_ref(_payload(52))  # never raises
+    assert post.call_count == 1
+    assert sleeps == []
+    records = _write_failed_records(caplog)
+    assert len(records) == 1
+    assert records[0].conversation_id == 52
+    assert records[0].ref == "PRT-2612-00001"
+    assert records[0].status == 404
+    assert records[0].attempts == 1
+    assert not any("assign_case_ref: failed" in r.getMessage() for r in caplog.records)
+
+
+@respx.mock
+async def test_a_404_on_the_re_read_before_the_write_stops_at_once(monkeypatch, caplog):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    sleeps = _fake_sleep(monkeypatch)
+    get = respx.get(_conv_url(53)).mock(
+        side_effect=[
+            httpx.Response(200, json={"id": 53, "custom_attributes": {}}),
+            httpx.Response(404),
+            httpx.Response(404),
+            httpx.Response(404),
+        ]
+    )
+    post = respx.post(f"{_conv_url(53)}/custom_attributes").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    await assign_case_ref(_payload(53))
+    assert get.call_count == 2  # the first read, then one re-read
+    assert not post.called
+    assert sleeps == []
+    records = _write_failed_records(caplog)
+    assert len(records) == 1
+    assert records[0].status == 404
+
+
+@pytest.mark.parametrize("status", [429, 408])
+@respx.mock
+async def test_a_429_is_retried(monkeypatch, status):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    sleeps = _fake_sleep(monkeypatch)
+    respx.get(_conv_url(54)).mock(
+        return_value=httpx.Response(200, json={"id": 54, "custom_attributes": {}})
+    )
+    post = respx.post(f"{_conv_url(54)}/custom_attributes").mock(
+        side_effect=[httpx.Response(status), httpx.Response(200, json={})]
+    )
+    await assign_case_ref(_payload(54))
+    assert post.call_count == 2
+    assert sleeps == [1]
+    assert _sent_ref(post) == "PRT-2612-00001"
 
 
 @respx.mock

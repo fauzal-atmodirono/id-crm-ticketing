@@ -20,18 +20,27 @@ ISO, read by `sync._arrival_time`), converted to `CASE_REF_TIMEZONE` (default
 Asia/Kuala_Lumpur, so staff see the month they live in), not the wall clock,
 so a delayed webhook still lands in the right month.
 
+Write retries: the Chatwoot write is retried (3 attempts, 1 s then 2 s apart)
+on 5xx, 408, 429 and transport errors, which can clear up. Any other 4xx,
+typically a 404 for a conversation deleted after it was created, gives the
+same answer every time, so it stops at once rather than spending ~3 s on
+calls that cannot succeed. Either way the failure is logged once as
+`case_ref_write_failed`, with `conversation_id`, `ref`, `attempts` and
+`status` as record fields (never the payload or a token).
+
 Like every background task here it never raises for expected "nothing to do"
 cases; the "already has a case_ref" check also covers redelivery under a new
 delivery id.
 """
 
-import asyncio
 import logging
 import re
+from asyncio import sleep as _sleep  # a module-owned name tests can patch
 from datetime import datetime, timezone
 
 from zoneinfo import ZoneInfo
 
+import httpx
 from sqlalchemy import text
 
 from app.clients.deps import get_chatwoot_client
@@ -43,6 +52,8 @@ logger = logging.getLogger(__name__)
 
 _ATTR = "case_ref"
 _WRITE_ATTEMPTS = 3
+# Request timeout and rate limit: the only 4xx a later attempt can fix.
+_RETRYABLE_4XX = {408, 429}
 _TOKEN = re.compile(r"\{([^{}]*)\}")
 _SEQ = re.compile(r"seq:(\d+)")
 _SIMPLE_TOKENS = {"yyyy", "yy", "mm"}
@@ -102,6 +113,19 @@ def _period_key(pattern: str, now: datetime) -> str:
     if "{mm}" in pattern:
         return f"{now.year:04d}{now.month:02d}"
     return f"{now.year:04d}"
+
+
+def _http_status(exc: Exception) -> int | None:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code
+    return None
+
+
+def _is_retryable(status: int | None) -> bool:
+    """False for a 4xx other than 408/429: retrying cannot change the answer."""
+    if status is None or not 400 <= status < 500:
+        return True  # transport error, 5xx, or anything else unexpected
+    return status in _RETRYABLE_4XX
 
 
 _CLAIM_SQL = text(
@@ -175,18 +199,32 @@ async def assign_case_ref(payload: dict) -> None:
         # The claim is already committed and a 200 was returned, so Chatwoot
         # will not redeliver: retry the write here (3 attempts, 1 s then 2 s
         # apart), re-reading first each time so a ref stamped meanwhile wins.
-        for attempt in range(_WRITE_ATTEMPTS):
+        # A non-retryable 4xx on the re-read or the write stops at once.
+        attempts, status = 0, None
+        for attempts in range(1, _WRITE_ATTEMPTS + 1):
             try:
                 latest = await chatwoot.get_conversation(conversation_id)
                 if ((latest or {}).get("custom_attributes") or {}).get(_ATTR):
                     return
                 await chatwoot.set_custom_attributes(conversation_id, {_ATTR: ref})
                 return
-            except Exception:
-                if attempt < _WRITE_ATTEMPTS - 1:
-                    await asyncio.sleep(attempt + 1)
+            except Exception as exc:
+                status = _http_status(exc)
+                if not _is_retryable(status) or attempts == _WRITE_ATTEMPTS:
+                    break
+                await _sleep(attempts)
         logger.error(
-            "case_ref_write_failed conversation_id=%s ref=%s", conversation_id, ref
+            "case_ref_write_failed: conversation_id=%s ref=%s attempts=%s status=%s",
+            conversation_id,
+            ref,
+            attempts,
+            status,
+            extra={
+                "conversation_id": conversation_id,
+                "ref": ref,
+                "attempts": attempts,
+                "status": status,
+            },
         )
     except Exception:
         logger.exception("assign_case_ref: failed for conversation %s", conversation_id)

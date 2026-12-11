@@ -310,7 +310,8 @@ async def describe_in_flight(  # noqa: PLR0912, PLR0915 -- one branch per row st
             continue
 
         elapsed_hours = (
-            elapsed_minutes(started_at, clock, {}, working_hours=working_hours) / _MINUTES_PER_HOUR
+            elapsed_minutes(started_at, clock, {}, working_hours=working_hours)
+            / _MINUTES_PER_HOUR
         )
         current = _current_step(attrs)
         upcoming = next(
@@ -367,7 +368,8 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
 
     inbox = await cache.get(conv.get("inbox_id")) if working_hours else {}
     elapsed_hours = (
-        elapsed_minutes(started_at, clock, inbox, working_hours=working_hours) / _MINUTES_PER_HOUR
+        elapsed_minutes(started_at, clock, inbox, working_hours=working_hours)
+        / _MINUTES_PER_HOUR
     )
 
     step = due_step(steps, elapsed_hours, _current_step(attrs))
@@ -426,15 +428,8 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
             deadline=clock + _PHONE_RESPONSE_WINDOW,
         )
         await _audit_step(
-            audit,
-            ticket_id,
-            step,
-            dealer,
-            to,
-            cc,
-            elapsed_hours,
-            transport="phone_task",
-            delivery_status="task_raised",
+            audit, ticket_id, step, dealer, to, cc, elapsed_hours,
+            transport="phone_task", delivery_status="task_raised",
         )
         action = "phone_task"
     elif to:
@@ -448,13 +443,7 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
             elapsed_working_hours=elapsed_hours,
         )
         await _audit_step(
-            audit,
-            ticket_id,
-            step,
-            dealer,
-            to,
-            cc,
-            elapsed_hours,
+            audit, ticket_id, step, dealer, to, cc, elapsed_hours,
             transport="email",
             delivery_status="delivered" if ok else "failed",
             error=error,
@@ -473,15 +462,8 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
 
     if wa:
         status = await _send_whatsapp_leg(
-            notifier,
-            settings,
-            conv,
-            ticket_id,
-            step=step,
-            dealer=dealer,
-            numbers=wa,
-            elapsed_hours=elapsed_hours,
-            audit=audit,
+            notifier, settings, conv, ticket_id,
+            step=step, dealer=dealer, numbers=wa, elapsed_hours=elapsed_hours, audit=audit,
         )
         result["whatsapp_status"] = status
     return result
@@ -524,21 +506,12 @@ async def _send_whatsapp_leg(
             if not wa_result.numbers:
                 return "failed"  # every send raised: nothing was delivered, nothing to audit
             await _audit_step(
-                audit,
-                ticket_id,
-                step,
-                dealer,
-                wa_result.numbers,
-                [],
-                elapsed_hours,
-                transport="whatsapp",
-                delivery_status="delivered",
+                audit, ticket_id, step, dealer, wa_result.numbers, [], elapsed_hours,
+                transport="whatsapp", delivery_status="delivered",
             )
         return str(wa_result.status)
     except Exception as exc:  # WhatsApp must never break the ladder
-        _log.warning(
-            "escalation_ladder_whatsapp_failed", conv_id=ticket_id, error=type(exc).__name__
-        )
+        _log.warning("escalation_ladder_whatsapp_failed", conv_id=ticket_id, error=type(exc).__name__)
         return "error"
 
 

@@ -655,3 +655,44 @@ async def test_bulk_requires_escalation_manage(tmp_path, respx_mock):
             headers=HEADERS,
         )
         assert res.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_department_reimport_keeps_tier2_whatsapp(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        await pic_store.set(
+            "sales", "Old", "old@example.com", [], escalation_manager_whatsapp="+60111111111"
+        )
+        assert _upload(client, "/admin/escalation/departments/bulk", _DEPT_CSV).status_code == 200
+        rec = await pic_store.get("sales")
+    assert rec is not None
+    assert rec.pic_name == "Ann"
+    assert rec.escalation_manager_whatsapp == "+60111111111"
+
+
+@pytest.mark.asyncio
+async def test_department_empty_cells_keep_stored_values(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    csv_text = (
+        "slug,pic_name,pic_email,whatsapp_numbers,cc_emails,tier2_email\n"
+        "sales,Ann,ann@example.com,,,\n"
+    )
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        await pic_store.set(
+            "sales",
+            "Old",
+            "old@example.com",
+            ["+60123456789"],
+            cc_emails=["cc@example.com"],
+            escalation_manager_email="boss@example.com",
+        )
+        assert _upload(client, "/admin/escalation/departments/bulk", csv_text).status_code == 200
+        rec = await pic_store.get("sales")
+    assert rec is not None
+    assert rec.pic_name == "Ann"
+    assert rec.pic_whatsapp == ["+60123456789"]
+    assert rec.cc_emails == ["cc@example.com"]
+    assert rec.escalation_manager_email == "boss@example.com"

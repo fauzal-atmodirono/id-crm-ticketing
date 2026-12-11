@@ -22,13 +22,14 @@ fake example row.
 | slug | yes | Dealer key, same rules as above |
 | name | no | For your own reference; not stored |
 | emails | yes | One or more, separated with `;` |
-| whatsapp_numbers | no | International format, `;`-separated |
+| whatsapp_numbers | no | International format, `;`-separated. These are the dealer CRE's numbers, which get the first WhatsApp alert on the ladder |
 | region | no | PRO-NET region the dealer belongs to |
 
 ## How the import behaves
 
 - A slug that already exists is updated; a new slug is created. Rows missing
   from the file are never deleted.
+- An empty cell keeps the current value; a row never deletes a contact.
 - If any row is invalid, nothing is imported and every bad row number is listed
   (row 1 is the header). You can instead choose to import only the valid rows.
 - Save as CSV (UTF-8). Excel's "CSV UTF-8" is fine.

@@ -424,7 +424,10 @@ def build_pic_admin_router(
         whatsapp_numbers,cc_emails,tier2_email` (lists `;`-separated).
 
         UPSERT: a slug that exists is overwritten by the row, a new slug is
-        created. Departments absent from the CSV are NOT deleted. All-or-nothing
+        created. Departments absent from the CSV are NOT deleted. An empty
+        optional cell (`whatsapp_numbers`, `cc_emails`, `tier2_email`) keeps the
+        current value: a row never deletes a contact. Fields with no column
+        (`escalation_manager_whatsapp`) are preserved. All-or-nothing
         by default (422 listing every bad row number); `?partial=true` imports
         the valid rows and reports the rest. `tier2_email` maps to
         `escalation_manager_email`.
@@ -470,7 +473,18 @@ def build_pic_admin_router(
             )
         for slug, fields in valid:
             before = await _current(pic_store, slug)
-            await pic_store.set(slug, **fields)
+            kept = before or {}
+            # An empty cell keeps the stored value (a row never deletes a
+            # contact), and PicStore.set rewrites the whole document, so every
+            # field the CSV has no column for is carried over explicitly.
+            for key in ("pic_whatsapp", "cc_emails", "escalation_manager_email"):
+                if not fields[key]:
+                    fields[key] = kept.get(key) or fields[key]
+            await pic_store.set(
+                slug,
+                escalation_manager_whatsapp=kept.get("escalation_manager_whatsapp") or "",
+                **fields,
+            )
             await _audit(
                 actor, "pic", slug, before, await _current(pic_store, slug), "imported"
             )

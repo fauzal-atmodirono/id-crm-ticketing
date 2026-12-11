@@ -1,0 +1,356 @@
+diff --git a/app/javascript/dashboard/api/protonAdmin.js b/app/javascript/dashboard/api/protonAdmin.js
+index faae6e6..d01f14f 100644
+--- a/app/javascript/dashboard/api/protonAdmin.js
++++ b/app/javascript/dashboard/api/protonAdmin.js
+@@ -371,3 +371,8 @@ export function bulkImportDepartments(file, opts) {
+ export function bulkImportDealers(file, opts) {
+   return bulkImport('dealers', file, opts);
+ }
++
++// Customer-to-dealer records (phone/plate -> dealer slug), same contract.
++export function bulkImportCustomerDealers(file, opts) {
++  return bulkImport('customer-dealers', file, opts);
++}
+diff --git a/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue b/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue
+index 38a8afb..d020787 100644
+--- a/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue
++++ b/app/javascript/dashboard/components-next/escalation/ProtonEscalateDialog.vue
+@@ -69,6 +69,9 @@ const MONTHS = [
+ const dialogRef = ref(null);
+ const pickedDepartments = ref([]);
+ const pickedDealers = ref([]);
++// The dealer pre-ticked from a suggestion, so the caption can say where it
++// came from; cleared the moment the picks stop being exactly that dealer.
++const suggestedPick = ref('');
+ const query = ref('');
+ const message = ref('');
+ const attachFiles = ref(false);
+@@ -191,7 +194,8 @@ const dealerRows = computed(() => {
+         suggested:
+           firstEscalation.value &&
+           !!dealer.key &&
+-          dealer.key === props.state.suggested_dealer,
++          dealer.key === props.state.suggested_dealer &&
++          props.state.suggested_dealer_source !== 'mapping',
+       };
+     })
+     .sort(
+@@ -200,6 +204,19 @@ const dealerRows = computed(() => {
+         Number(b.key === suggestedDealer) - Number(a.key === suggestedDealer)
+     );
+ });
++// "AI suggests" / "From customer records" under the dealer field while the
++// pre-ticked suggestion is still the only pick. Older backends send no
++// suggested_dealer_source: no caption, the dialog looks as it always did.
++const DEALER_SOURCE_CAPTIONS = {
++  ai: 'AI suggests',
++  mapping: 'From customer records',
++};
++const dealerSourceCaption = computed(() => {
++  const picked = pickedDealers.value;
++  if (!suggestedPick.value || picked.length !== 1) return '';
++  if (picked[0] !== suggestedPick.value) return '';
++  return DEALER_SOURCE_CAPTIONS[props.state.suggested_dealer_source] || '';
++});
+ const noDealerMatch = computed(
+   () => !!query.value.trim() && dealerRows.value.length === 0
+ );
+@@ -312,6 +329,7 @@ function open() {
+   pickedDealers.value =
+     first && own && dealerList.value.some(d => d.key === own) ? [own] : [];
+   const suggestedDealer = props.state.suggested_dealer;
++  suggestedPick.value = '';
+   if (
+     first &&
+     !pickedDealers.value.length &&
+@@ -319,6 +337,7 @@ function open() {
+     dealerList.value.some(d => d.key === suggestedDealer)
+   ) {
+     pickedDealers.value = [suggestedDealer];
++    suggestedPick.value = suggestedDealer;
+   }
+   query.value = '';
+   message.value = '';
+@@ -481,6 +500,13 @@ defineExpose({ open, close });
+               No dealer matches “{{ query.trim() }}”.
+             </p>
+           </div>
++          <p
++            v-if="dealerSourceCaption"
++            data-testid="dealer-source-caption"
++            class="mb-0 text-xs text-n-slate-10"
++          >
++            {{ dealerSourceCaption }}
++          </p>
+           <p class="mb-0 text-xs text-n-slate-10">
+             Shows the customer's dealer first. All dealers in Escalation
+             Routing are searchable.
+diff --git a/app/javascript/dashboard/components-next/escalation/specs/ProtonEscalateDialog.spec.js b/app/javascript/dashboard/components-next/escalation/specs/ProtonEscalateDialog.spec.js
+new file mode 100644
+index 0000000..4223b07
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/escalation/specs/ProtonEscalateDialog.spec.js
+@@ -0,0 +1,73 @@
++import { mount } from '@vue/test-utils';
++import ProtonEscalateDialog from '../ProtonEscalateDialog.vue';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/api/protonEscalation', () => ({
++  submitEscalation: vi.fn(),
++}));
++
++const DialogStub = {
++  template: '<div><slot name="description" /><slot /></div>',
++  methods: { open() {}, close() {} },
++};
++
++const baseState = (extra = {}) => ({
++  first_escalation: true,
++  departments: [],
++  dealers: [
++    { key: 'maju', name: 'Maju Motors' },
++    { key: 'bintang', name: 'Bintang Auto' },
++  ],
++  suggested_dealer: 'maju',
++  ...extra,
++});
++
++const mountOpen = state => {
++  const wrapper = mount(ProtonEscalateDialog, {
++    props: { conversationId: 7, state },
++    global: { stubs: { Dialog: DialogStub, NextButton: true } },
++  });
++  wrapper.vm.open();
++  return wrapper;
++};
++
++const caption = wrapper =>
++  wrapper.find('[data-testid="dealer-source-caption"]');
++
++describe('ProtonEscalateDialog dealer source caption', () => {
++  it('dialog captions a mapped dealer as From customer records', async () => {
++    const wrapper = mountOpen(
++      baseState({ suggested_dealer_source: 'mapping' })
++    );
++    await wrapper.vm.$nextTick();
++    expect(caption(wrapper).text()).toBe('From customer records');
++  });
++
++  it('dialog captions an AI dealer as AI suggests', async () => {
++    const wrapper = mountOpen(baseState({ suggested_dealer_source: 'ai' }));
++    await wrapper.vm.$nextTick();
++    expect(caption(wrapper).text()).toBe('AI suggests');
++  });
++
++  it('no source, no caption', async () => {
++    const absent = mountOpen(baseState());
++    await absent.vm.$nextTick();
++    expect(caption(absent).exists()).toBe(false);
++    const nul = mountOpen(baseState({ suggested_dealer_source: null }));
++    await nul.vm.$nextTick();
++    expect(caption(nul).exists()).toBe(false);
++  });
++
++  it('caption hides after the agent changes the dealer', async () => {
++    const wrapper = mountOpen(
++      baseState({ suggested_dealer_source: 'mapping' })
++    );
++    await wrapper.vm.$nextTick();
++    expect(caption(wrapper).exists()).toBe(true);
++    const rows = wrapper
++      .findAll('button[aria-pressed]')
++      .filter(b => b.text().includes('Bintang Auto'));
++    await rows[0].trigger('click');
++    expect(caption(wrapper).exists()).toBe(false);
++  });
++});
+diff --git a/app/javascript/dashboard/views/escalationRouting/DealersTab.vue b/app/javascript/dashboard/views/escalationRouting/DealersTab.vue
+index a733f86..498ce74 100644
+--- a/app/javascript/dashboard/views/escalationRouting/DealersTab.vue
++++ b/app/javascript/dashboard/views/escalationRouting/DealersTab.vue
+@@ -70,6 +70,7 @@ function onSaved() {
+         />
+       </label>
+       <RoutingCsvImport v-if="canAdd" kind="dealers" @imported="emit('saved')" />
++      <RoutingCsvImport v-if="canAdd" kind="customer-dealers" @imported="emit('saved')" />
+       <button
+         v-if="canAdd"
+         type="button"
+diff --git a/app/javascript/dashboard/views/escalationRouting/RoutingCsvImport.vue b/app/javascript/dashboard/views/escalationRouting/RoutingCsvImport.vue
+index 206a523..3a841d6 100644
+--- a/app/javascript/dashboard/views/escalationRouting/RoutingCsvImport.vue
++++ b/app/javascript/dashboard/views/escalationRouting/RoutingCsvImport.vue
+@@ -9,10 +9,11 @@ import { useAlert } from 'dashboard/composables';
+ import {
+   bulkImportDepartments,
+   bulkImportDealers,
++  bulkImportCustomerDealers,
+ } from 'dashboard/api/protonAdmin';
+ 
+ const props = defineProps({
+-  // 'departments' | 'dealers'
++  // 'departments' | 'dealers' | 'customer-dealers'
+   kind: { type: String, required: true },
+ });
+ const emit = defineEmits(['imported']);
+@@ -27,6 +28,10 @@ const TEMPLATES = {
+     file: 'escalation-dealers.csv',
+     csv: 'slug,name,emails,whatsapp_numbers,region\n',
+   },
++  'customer-dealers': {
++    file: 'customer-dealers.csv',
++    csv: 'phone,plate,dealer_slug\n',
++  },
+ };
+ 
+ const HINTS = {
+@@ -34,6 +39,20 @@ const HINTS = {
+     'Columns: slug (department key, e.g. sales), pic_name, pic_email (one email), whatsapp_numbers (optional, e.g. +60123456789), cc_emails (optional), tier2_email (optional, the manager woken when the first alert goes unanswered).',
+   dealers:
+     'Columns: slug (dealer key), name (for your reference, not stored), emails (at least one), whatsapp_numbers (optional, the dealer CRE numbers, e.g. +60123456789), region (optional, the PRO-NET region).',
++  'customer-dealers':
++    "One row per customer: phone or plate (or both) and the dealer's slug from the Dealers tab.",
++};
++
++const CALLS = {
++  departments: bulkImportDepartments,
++  dealers: bulkImportDealers,
++  'customer-dealers': bulkImportCustomerDealers,
++};
++
++const BUTTON_LABELS = {
++  departments: 'Import CSV',
++  dealers: 'Import CSV',
++  'customer-dealers': 'Import customer records',
+ };
+ 
+ const fileInput = ref(null);
+@@ -55,16 +74,19 @@ function rowErrors(err) {
+ function summary(result) {
+   const created = result.created || 0;
+   const skipped = Array.isArray(result.errors) ? result.errors.length : 0;
+-  const noun = `${props.kind === 'dealers' ? 'dealer' : 'department'}${created === 1 ? '' : 's'}`;
++  const nouns = {
++    departments: 'department',
++    dealers: 'dealer',
++    'customer-dealers': 'customer record',
++  };
++  const noun = `${nouns[props.kind]}${created === 1 ? '' : 's'}`;
+   return `Import: ${created} ${noun} saved${skipped ? `, ${skipped} row${skipped === 1 ? '' : 's'} skipped` : ''}.`;
+ }
+ 
+ async function run(file, partial) {
+   uploading.value = true;
+   try {
+-    const call =
+-      props.kind === 'dealers' ? bulkImportDealers : bulkImportDepartments;
+-    const result = await call(file, { partial });
++    const result = await CALLS[props.kind](file, { partial });
+     if (result.imported === false) {
+       rejected.value = { file, errors: result.errors || [] };
+       return;
+@@ -118,7 +140,7 @@ function downloadTemplate() {
+       @click="fileInput && fileInput.click()"
+     >
+       <span class="i-lucide-upload size-4" aria-hidden="true" />
+-      {{ uploading ? 'Uploading…' : 'Import CSV' }}
++      {{ uploading ? 'Uploading…' : BUTTON_LABELS[kind] }}
+     </button>
+     <input
+       ref="fileInput"
+@@ -137,8 +159,10 @@ function downloadTemplate() {
+   </div>
+ 
+   <p class="m-0 text-xs basis-full text-n-slate-11">
+-    {{ HINTS[kind] }} Separate several values with ; An empty cell keeps the
+-    current value.
++    {{ HINTS[kind] }}
++    <template v-if="kind !== 'customer-dealers'">
++      Separate several values with ; An empty cell keeps the current value.
++    </template>
+   </p>
+ 
+   <div
+diff --git a/app/javascript/dashboard/views/escalationRouting/specs/RoutingImport.spec.js b/app/javascript/dashboard/views/escalationRouting/specs/RoutingImport.spec.js
+index bf7f4dc..2f95432 100644
+--- a/app/javascript/dashboard/views/escalationRouting/specs/RoutingImport.spec.js
++++ b/app/javascript/dashboard/views/escalationRouting/specs/RoutingImport.spec.js
+@@ -4,6 +4,7 @@ import DealersTab from '../DealersTab.vue';
+ import {
+   bulkImportDepartments,
+   bulkImportDealers,
++  bulkImportCustomerDealers,
+ } from 'dashboard/api/protonAdmin';
+ 
+ vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
+@@ -11,6 +12,7 @@ vi.mock('dashboard/api/protonAdmin', async importOriginal => ({
+   ...(await importOriginal()),
+   bulkImportDepartments: vi.fn(),
+   bulkImportDealers: vi.fn(),
++  bulkImportCustomerDealers: vi.fn(),
+ }));
+ 
+ const csv = new File(['slug,pic_name,pic_email\nsales,A,a@x.com\n'], 'd.csv', {
+@@ -43,6 +45,7 @@ describe('routing CSV import', () => {
+   beforeEach(() => {
+     bulkImportDepartments.mockReset();
+     bulkImportDealers.mockReset();
++    bulkImportCustomerDealers.mockReset();
+   });
+ 
+   it('departments import posts the file and reloads the list', async () => {
+@@ -104,6 +107,54 @@ describe('routing CSV import', () => {
+     expect(wrapper.text()).toContain('Download template');
+   });
+ 
++  it('dealers tab imports customer records to the customer-dealers endpoint', async () => {
++    bulkImportCustomerDealers.mockResolvedValue({
++      imported: true,
++      created: 3,
++      errors: [],
++    });
++    const wrapper = mount(DealersTab, { props: { roles: [] } });
++    expect(wrapper.text()).toContain('Import customer records');
++    expect(wrapper.text()).toContain(
++      "One row per customer: phone or plate (or both) and the dealer's slug from the Dealers tab."
++    );
++    const inputs = wrapper.findAll('input[type="file"]');
++    expect(inputs).toHaveLength(2);
++    Object.defineProperty(inputs[1].element, 'files', { value: [csv] });
++    await inputs[1].trigger('change');
++    await flushPromises();
++    expect(bulkImportCustomerDealers).toHaveBeenCalledWith(csv, {
++      partial: false,
++    });
++    expect(bulkImportDealers).not.toHaveBeenCalled();
++    expect(wrapper.emitted('saved')).toHaveLength(1);
++
++    // template is the header row only
++    let blob;
++    URL.createObjectURL = vi.fn(x => {
++      blob = x;
++      return 'blob:x';
++    });
++    URL.revokeObjectURL = vi.fn();
++    const dl = wrapper
++      .findAll('button')
++      .filter(x => x.text().includes('Download template'));
++    await dl[1].trigger('click');
++    const text = await new Promise(resolve => {
++      const r = new FileReader();
++      r.onload = () => resolve(r.result);
++      r.readAsText(blob);
++    });
++    expect(text.trim().split('\n')).toEqual(['phone,plate,dealer_slug']);
++  });
++
++  it('customer records import is hidden when the user cannot add', () => {
++    const wrapper = mount(DealersTab, {
++      props: { roles: [], canAdd: false },
++    });
++    expect(wrapper.text()).not.toContain('Import customer records');
++  });
++
+   it('downloaded template has the header row only', async () => {
+     let blob;
+     URL.createObjectURL = vi.fn(x => {

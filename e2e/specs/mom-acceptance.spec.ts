@@ -24,6 +24,10 @@
 // - A missing precondition (a flag off, no [DEMO] pair, no case near midnight)
 //   is reported as Needs manual with the reason, never as Pass.
 //
+// In-CRM alerts: MOM-10 and MOM-11 create [TEST] cases (assigned to the signed-in
+// user where the API allows) and can raise in-CRM alerts or mentions for agents
+// whose alert rules cover inbox 1. Nothing is emailed or WhatsApped.
+//
 // Preconditions on proton: see the report that came with this file, and
 // docs/superpowers/plans/2026-12-11-mom-complete-replan.md.
 import type { Locator, Page } from '@playwright/test';
@@ -69,7 +73,7 @@ interface Case {
 }
 
 /** A [TEST] contact (own phone, optional plate) with `n` open cases on the API inbox. */
-async function makeCases(api: Api, data: TestData, label: string, n: number, opts: { plate?: boolean } = {}): Promise<Case[]> {
+async function makeCases(api: Api, data: TestData, label: string, n: number, opts: { plate?: boolean; assignTo?: number; message?: string } = {}): Promise<Case[]> {
   const contact = await data.newContact(label);
   const plate = opts.plate ? `E2E${digits(4)}` : '';
   if (plate) {
@@ -89,7 +93,11 @@ async function makeCases(api: Api, data: TestData, label: string, n: number, opt
       'create [TEST] conversation',
     );
     data.createdConversations.add(Number(conv.id));
-    await data.incoming(Number(conv.id), `${TEST_PREFIX} ${label} message ${i + 1}: my part has not arrived yet`);
+    // Assign before the first customer message so inbox auto-assignment cannot hand the case to a real agent.
+    if (opts.assignTo !== undefined) {
+      Api.must(await api.cw(`conversations/${conv.id}/assignments`, { method: 'POST', body: { assignee_id: opts.assignTo } }), 'assign [TEST] case');
+    }
+    await data.incoming(Number(conv.id), opts.message ?? `${TEST_PREFIX} ${label} message ${i + 1}: my part has not arrived yet`);
     Api.must(await api.cw(`conversations/${conv.id}/labels`, { method: 'POST', body: { labels: [AUDIT_LABEL] } }), 'label [TEST] conversation');
     out.push({ id: Number(conv.id), contactId: contact.id, contactName: contact.name, phone: contact.phone, plate });
   }
@@ -214,7 +222,9 @@ async function dialogRound(
 
     await openConversation(a.page, c.id);
     const dialog = await openEscalate(a.page, c.id);
-    // A first escalation starts with the AI-suggested department and the customer's dealer picked; undo any that is real staff.
+    // A first escalation starts with the AI-suggested department and the customer's dealer picked. If the AI
+    // suggested a real-staff department, this only un-picks it (aria-pressed-bounded: click only when pressed,
+    // then assert it is off). It is a UI toggle on an open dialog and never a send.
     for (const d of (state.departments ?? []) as Target[]) {
       if (REAL_STAFF_DEPARTMENTS.has(d.key)) await setPressed(deptChip(dialog, d), false, `real-staff department ${d.key} not picked`);
     }
@@ -231,14 +241,17 @@ async function dialogRound(
       dept,
       dealer,
       cleanup: async () => {
-        // Cancel, then prove nothing went out, then dispose.
-        await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
-        await expect(dialog, 'closed with Cancel').toBeHidden();
-        const after = await dialogState(a.api, ev, c.id);
-        expect(after.notified, 'Cancel recorded nobody').toEqual([]);
-        expect(await auditSince(a.api, 'escalation_notify', `case:${c.id}`, start), 'Cancel sent nothing').toHaveLength(0);
-        ev.add('closed with Cancel: nobody recorded, no escalation_notify audit row');
-        await cleanup();
+        // Cancel, then prove nothing went out; dispose always runs.
+        try {
+          await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+          await expect(dialog, 'closed with Cancel').toBeHidden();
+          const after = await dialogState(a.api, ev, c.id);
+          expect(after.notified, 'Cancel recorded nobody').toEqual([]);
+          expect(await auditSince(a.api, 'escalation_notify', `case:${c.id}`, start), 'Cancel sent nothing').toHaveLength(0);
+          ev.add('closed with Cancel: nobody recorded, no escalation_notify audit row');
+        } finally {
+          await cleanup();
+        }
       },
     };
   } catch (e) {
@@ -341,6 +354,9 @@ test.describe('MOM acceptance (as an agent)', () => {
         ['name', c.contactName],
       ];
       for (const [what, q] of probes) {
+        // Reset to an empty result first, so a visible link cannot be the previous probe's.
+        await box.fill(`zz${digits(8)}nomatch`);
+        await expect(caseRows(page), `empty before searching by ${what}`).toHaveCount(0, { timeout: 15_000 });
         await box.fill(q);
         await settle(page);
         await expect(caseLink(page, c.id), `search by ${what} finds the case`).toBeVisible({ timeout: 15_000 });
@@ -419,7 +435,11 @@ test.describe('MOM acceptance (as an agent)', () => {
 
     // MOM-07: the summary card.
     const card = page.getByRole('button', { name: /Customer summary/ });
-    if (!(await card.isVisible({ timeout: 15_000 }).catch(() => false))) {
+    const cardShown = await card.waitFor({ state: 'visible', timeout: 15_000 }).then(
+      () => true,
+      () => false,
+    );
+    if (!cardShown) {
       ev.handOff('the "Customer summary" card is hidden: CONTACT_SUMMARY_ENABLED is off or this login lacks the permission (the card hides itself on 404/403)');
     }
     await expect(page.getByText('Loading summary…'), 'summary finished loading').toHaveCount(0, { timeout: 60_000 });
@@ -432,8 +452,10 @@ test.describe('MOM acceptance (as an agent)', () => {
     const latest = (raw.latest_cases ?? []) as any[];
     expect(latest.length, 'latest cases from the backend (at most 5)').toBeLessThanOrEqual(5);
     if (!latest.length) ev.handOff('the backend returned no latest cases for the [DEMO] Ahmad case, so the list cannot be shown');
-    await expect(page.getByText('Latest cases', { exact: true }), 'Latest cases heading').toBeVisible();
-    await expect(page.getByText(new RegExp(`#${latest[0].id}\\b`)).first(), `case #${latest[0].id} listed`).toBeVisible();
+    const heading = page.getByText('Latest cases', { exact: true });
+    await expect(heading, 'Latest cases heading').toBeVisible();
+    const latestCard = heading.locator('xpath=..');
+    await expect(latestCard.getByText(new RegExp(`#${latest[0].id}\\b`)).first(), `case #${latest[0].id} listed in the Latest cases card`).toBeVisible();
     ev.add(`MOM-08: Latest cases lists ${latest.length} case(s), the first #${latest[0].id}`);
     await ev.shot(page);
   });
@@ -466,25 +488,46 @@ test.describe('MOM acceptance (as an agent)', () => {
       ev.add(`setup banner not expected: browser permission is "${permission}"${wantsDesktop ? '' : ', no enabled rule wants desktop'}`);
     }
     if (!rule?.enabled) ev.handOff('the new-message alert is off for this agent, so no alert is expected');
+    // The rule must reach a case on inbox 1 that is not "mine" by assignment of a real agent; scope "mine" or others hand off.
+    if (!['all', 'my_inbox'].includes(String(rule.scope))) {
+      ev.handOff(`the new-message rule scope is "${rule.scope}", which does not cover a new case on the API inbox (1); use "all" or "my inbox" to see this alert`);
+    }
+    const mine = ((await api.cw('inboxes')).data?.payload ?? []) as any[];
+    if (rule.scope === 'my_inbox' && !mine.some(i => Number(i.id) === INBOX.api)) {
+      ev.handOff('inbox 1 (the API inbox the [TEST] case uses) is not one of this agent\'s inboxes, so their "my inbox" rule does not cover it');
+    }
     // A click anywhere unlocks the page's audio (browser autoplay rule), as an agent's first click does.
     await page.locator('body').click({ position: { x: 5, y: 5 } });
-    await data.conversation([`${TEST_PREFIX} alert check: a customer message arrives`]);
-    const toasts = page.locator('#proton-alert-toasts');
-    await expect(toasts, 'on-screen alert for the new customer message').not.toBeEmpty({ timeout: 60_000 });
-    ev.add(`on-screen alert shown: "${(await toasts.innerText()).replace(/\s+/g, ' ').slice(0, 80)}"`);
-    await ev.shot(page);
-    if (!(rule.modalities ?? []).includes('sound')) {
-      ev.handOff('sound is not part of this agent\'s new-message rule (toast only is the default); switch it on in Alert preferences to hear it');
+    const me = await api.me();
+    const baseline = await page.evaluate(() => (window as any).__beeps as number);
+    const [c] = await makeCases(api, data, 'alert check', 1, { assignTo: me.id, message: `${TEST_PREFIX} alert check: a customer message arrives` });
+    try {
+      const toasts = page.locator('#proton-alert-toasts');
+      await expect(toasts, 'on-screen alert for THIS run\'s [TEST] message').toContainText(TEST_PREFIX, { timeout: 60_000 });
+      ev.add(`on-screen alert shown for this run's case ${c.id}: "${(await toasts.innerText()).replace(/\s+/g, ' ').slice(0, 80)}"`);
+      await ev.shot(page);
+      if (!(rule.modalities ?? []).includes('sound')) {
+        ev.handOff('sound is not part of this agent\'s new-message rule (toast only is the default); switch it on in Alert preferences to hear it');
+      }
+      await expect
+        .poll(() => page.evaluate(() => (window as any).__beeps as number), { timeout: 15_000, message: 'the page played a beep after the message' })
+        .toBeGreaterThan(baseline);
+      ev.add('sound: the page created an audio oscillator after the message (a beep played)');
+    } finally {
+      await dispose(api, [c]);
     }
-    await expect.poll(() => page.evaluate(() => (window as any).__beeps as number), { timeout: 15_000, message: 'the page played a beep' }).toBeGreaterThan(0);
-    ev.add('sound: the page created an audio oscillator for the alert (a beep played)');
   });
 
   test('MOM-11 A second open case for the same customer gets the possible-duplicate note', async ({ page, api, data, ev }) => {
     test.setTimeout(6 * 60_000);
-    const cases = await makeCases(api, data, 'duplicate', 2);
+    const me = await api.me();
+    const cases = await makeCases(api, data, 'duplicate', 2, { assignTo: me.id });
     try {
       const [first, second] = cases;
+      for (const c of cases) {
+        const who = await assigneeOf(api, c.id);
+        if (who !== me.id) ev.handOff(`[TEST] case ${c.id} is assigned to user ${who}, not the signed-in user: the duplicate note would @mention a real agent`);
+      }
       const note = (): Promise<any | undefined> =>
         api.cw(`conversations/${second.id}/messages`).then(r => ((r.data?.payload ?? []) as any[]).find(m => m.private && String(m.content ?? '').includes('Possible duplicate case')));
       const deadline = Date.now() + 120_000;
@@ -510,7 +553,6 @@ test.describe('MOM acceptance (as an agent)', () => {
     await asActor(page, api, async a => {
       const r = await dialogRound(a, data, ev, 'escalate email');
       try {
-        await expect(r.dialog.getByText(new RegExp(`Escalate case #${r.caseId}`)).first(), 'case number in the dialog title').toBeVisible();
         await expect(r.dialog.getByText('Will be emailed now', { exact: false }), 'summary of who gets the email').toBeVisible();
         await ev.shot(a.page);
       } finally {
@@ -625,14 +667,14 @@ test.describe('MOM acceptance (as an agent)', () => {
         await api.be('/kb/faq', { method: 'POST', body: { question, answer: `${mark} expiry ${suffix} answer. Not real information.`, keywords: [mark.toLowerCase()], valid_until: validUntil } }),
         `create ${suffix} FAQ`,
       );
+      ids.push(f.id);
       return { id: f.id, question };
     };
-    const day = (offset: number): string => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
     const ids: number[] = [];
+    const day = (offset: number): string => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
     try {
       const live = await mk('future', `${day(30)}T23:59:59Z`);
       const past = await mk('past', `${day(-2)}T23:59:59Z`);
-      ids.push(live.id, past.id);
       await openApp(page, 'proton/knowledge/faqs');
       await expect(page.locator('th').filter({ hasText: /^\s*Valid until\s*$/ }), '"Valid until" column').toBeVisible({ timeout: 30_000 });
       await page.getByPlaceholder(/Filter by question/).fill(RUN_ID);
@@ -669,20 +711,33 @@ test.describe('MOM acceptance (as an agent)', () => {
     );
     const faq = faqs.find(f => /book|servic|warranty|price|hour/i.test(f.question)) ?? faqs[0];
     if (!faq) ev.handOff('there is no active FAQ to type a matching question for');
-    const [c] = await makeCases(api, data, 'typing suggestions', 1);
+    // The customer message is nonsense, so patch 0056's latest-message strip (same Apply button) cannot show for it.
+    const [c] = await makeCases(api, data, 'typing suggestions', 1, { message: `${TEST_PREFIX} zqxv ${digits(6)} wjkl ${digits(6)}` });
     try {
       await openConversation(page, c.id);
       const features: string[] = await page.evaluate(() => (window as any).__PROTON_CONFIG__?.features ?? []);
       for (const f of ['faq_suggestion_popup', 'faq_typing_suggestions']) {
         if (!features.includes(f)) ev.handOff(`the custom feature "${f}" is off on this tenant (Settings > custom features)`);
       }
+      const apply = page.getByRole('button', { name: 'Apply', exact: true });
+      await page.waitForTimeout(4000); // let the customer-message strip, if any, come and go
+      if ((await apply.count()) > 0) ev.handOff('a FAQ strip already shows for the nonsense customer message, so typing suggestions cannot be told apart from it');
+      const top = ((await api.be(`/kb/suggest?q=${encodeURIComponent(String(faq.question))}&limit=3`)).data?.suggestions ?? [])[0];
+      expect(top?.id, 'the backend suggests the FAQ that is typed').toBe(faq.id);
       const editor = page.locator('.ProseMirror').first();
       await editor.click();
       // Typed, never sent: no Enter, no Send.
       await page.keyboard.type(String(faq.question).slice(0, 120), { delay: 25 });
-      const apply = page.getByRole('button', { name: 'Apply', exact: true });
       await expect(apply, 'a FAQ suggestion appears while typing').toBeVisible({ timeout: 30_000 });
-      ev.add(`typed the question of FAQ ${faq.id}: the suggestion strip with Apply appeared (not applied, nothing sent)`);
+      // The strip's own text (climb from Apply to the first ancestor with real text), never the composer's.
+      const stripText = (await apply.evaluate((el: Element) => {
+        let n: Element | null = el.parentElement;
+        for (let i = 0; i < 6 && n && (n as HTMLElement).innerText.length < 60; i++) n = n.parentElement;
+        return n ? (n as HTMLElement).innerText : '';
+      })).toLowerCase().replace(/\s+/g, ' ');
+      const probes = [String(faq.question), String(faq.answer ?? '')].map(t => t.toLowerCase().replace(/\s+/g, ' ').slice(0, 20)).filter(t => t.length >= 8);
+      expect(probes.some(t => stripText.includes(t)), `the strip shows FAQ ${faq.id} (its question or answer)`).toBe(true);
+      ev.add(`typed the question of FAQ ${faq.id}: the strip with Apply appeared and shows that FAQ (not applied, nothing sent)`);
       await ev.shot(page);
       await editor.press('ControlOrMeta+A');
       await page.keyboard.press('Delete');

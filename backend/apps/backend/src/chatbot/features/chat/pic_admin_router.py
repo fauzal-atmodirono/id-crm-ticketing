@@ -6,11 +6,13 @@ Gated behind the `escalation.manage` permission via Phase 1's
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 from dataclasses import asdict, is_dataclass
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field, model_validator
 
 from chatbot.features.authz.data_scope import Scope, build_scope_dependency
@@ -87,6 +89,65 @@ def _reject_bad_numbers(values: list[str]) -> None:
                 "e.g. +60123456789"
             ),
         )
+
+
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _cell(row: dict[str, str | None], key: str) -> str:
+    return (row.get(key) or "").strip()
+
+
+def _cell_list(row: dict[str, str | None], key: str) -> list[str]:
+    """A `;`-separated cell as a list (commas and newlines also split)."""
+    return [p.strip() for p in re.split(r"[;,\n]", _cell(row, key)) if p.strip()]
+
+
+def _read_csv_rows(
+    raw: bytes, required: tuple[str, ...], max_bytes: int
+) -> list[tuple[int, dict[str, str | None]]]:
+    """(sheet row number, row) pairs; row 1 is the header, so data starts at 2.
+
+    Tolerates a UTF-8 BOM, CRLF endings and blank/all-empty rows (they are
+    skipped but still counted, so reported row numbers match the spreadsheet).
+    Header names are matched case-insensitively.
+    """
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=413, detail="File too large")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail="File must be UTF-8 encoded CSV") from exc
+    reader = csv.DictReader(io.StringIO(text))
+    reader.fieldnames = [(h or "").strip().lower() for h in (reader.fieldnames or [])]
+    missing = [c for c in required if c not in reader.fieldnames]
+    if missing:
+        raise HTTPException(
+            status_code=422, detail=f"missing required column(s): {', '.join(missing)}"
+        )
+    rows: list[tuple[int, dict[str, str | None]]] = []
+    for i, row in enumerate(reader, start=2):
+        if not any((v or "").strip() for k, v in row.items() if k is not None):
+            continue
+        rows.append((i, {k: v for k, v in row.items() if k is not None}))
+    return rows
+
+
+def _row_problem(slug: str, addresses: list[str], numbers: list[str], settings: Settings) -> str | None:
+    """First reason a CSV row cannot be saved, or None (same rules as the PUTs)."""
+    if not _SLUG_RE.match(slug):
+        return "slug must be lowercase letters, digits, - or _ (no spaces)"
+    problem = _first_bad_address(addresses, settings)
+    if problem:
+        return problem
+    bad = invalid_numbers(numbers)
+    if bad:
+        return f"{bad[0]}: not a WhatsApp number in international format, e.g. +60123456789"
+    return None
+
+
+def _norm_numbers(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(n for n in (normalize_e164(x) for x in values) if n))
 
 
 def _as_dict(rec: Any) -> dict[str, Any] | None:
@@ -346,6 +407,144 @@ def build_pic_admin_router(
         _changed()
         await _audit(actor, "dealer", dealer, before, {}, "deleted")
         return {"dealer": dealer, "status": "ok"}
+
+    def _bulk_result(
+        created: int, errors: list[dict[str, Any]], partial: bool
+    ) -> dict[str, Any]:
+        return {"imported": created > 0 or not errors, "created": created, "errors": errors}
+
+    @router.post("/departments/bulk", dependencies=[Depends(manage_escalation)])
+    async def bulk_import_departments(
+        file: UploadFile = File(...),
+        partial: bool = False,
+        actor: Actor = Depends(caller),
+        scope: Scope = Depends(data_scope),
+    ) -> dict:
+        """CSV import of PIC departments: `slug,pic_name,pic_email,
+        whatsapp_numbers,cc_emails,tier2_email` (lists `;`-separated).
+
+        UPSERT: a slug that exists is overwritten by the row, a new slug is
+        created. Departments absent from the CSV are NOT deleted. All-or-nothing
+        by default (422 listing every bad row number); `?partial=true` imports
+        the valid rows and reports the rest. `tier2_email` maps to
+        `escalation_manager_email`.
+        """
+        rows = _read_csv_rows(
+            await file.read(),
+            ("slug", "pic_name", "pic_email"),
+            settings.kb_max_upload_bytes,
+        )
+        errors: list[dict[str, Any]] = []
+        valid: list[tuple[str, dict[str, Any]]] = []
+        for i, row in rows:
+            slug = _cell(row, "slug").lower()
+            name, email = _cell(row, "pic_name"), _cell(row, "pic_email")
+            cc, tier2 = _cell_list(row, "cc_emails"), _cell(row, "tier2_email")
+            numbers = split_numbers(_cell_list(row, "whatsapp_numbers"))
+            reason = (
+                "pic_name and pic_email are required"
+                if not name or not email
+                else _row_problem(slug, [email, *cc, tier2], numbers, settings)
+            )
+            if reason is None and not scope.allows("departments", slug):
+                reason = f"{slug} is outside your data scope"
+            if reason:
+                errors.append({"row": i, "reason": reason})
+                continue
+            valid.append(
+                (
+                    slug,
+                    {
+                        "pic_name": name,
+                        "pic_email": email,
+                        "pic_whatsapp": _norm_numbers(numbers),
+                        "cc_emails": cc,
+                        "escalation_manager_email": tier2,
+                    },
+                )
+            )
+        if errors and not partial:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": "nothing imported: fix these rows", "errors": errors},
+            )
+        for slug, fields in valid:
+            before = await _current(pic_store, slug)
+            await pic_store.set(slug, **fields)
+            await _audit(
+                actor, "pic", slug, before, await _current(pic_store, slug), "imported"
+            )
+        if valid:
+            _changed()
+        return _bulk_result(len(valid), errors, partial)
+
+    @router.post("/dealers/bulk", dependencies=[Depends(manage_escalation)])
+    async def bulk_import_dealers(
+        file: UploadFile = File(...),
+        partial: bool = False,
+        actor: Actor = Depends(caller),
+        scope: Scope = Depends(data_scope),
+    ) -> dict:
+        """CSV import of dealers: `slug,name,emails,whatsapp_numbers,region`
+        (lists `;`-separated).
+
+        UPSERT: an existing slug is updated, a new one created; dealers absent
+        from the CSV are NOT deleted. An existing dealer keeps the fields the
+        CSV has no column for (cc_emails, named contacts, non-`cre` WhatsApp
+        roles); an empty `whatsapp_numbers`/`region` cell leaves the stored
+        value. `whatsapp_numbers` is stored as the `cre` role's numbers. `name`
+        is accepted but not stored (dealer records have no display-name field).
+        All-or-nothing by default, `?partial=true` imports the valid rows.
+        """
+        rows = _read_csv_rows(
+            await file.read(), ("slug", "emails"), settings.kb_max_upload_bytes
+        )
+        errors: list[dict[str, Any]] = []
+        valid: list[tuple[str, list[str], list[str], str]] = []
+        for i, row in rows:
+            slug = _cell(row, "slug").lower()
+            emails = _cell_list(row, "emails")
+            numbers = split_numbers(_cell_list(row, "whatsapp_numbers"))
+            reason = (
+                "at least one email is required"
+                if not emails
+                else _row_problem(slug, emails, numbers, settings)
+            )
+            if reason is None and not scope.allows("dealer_slugs", slug):
+                reason = f"{slug} is outside your data scope"
+            if reason:
+                errors.append({"row": i, "reason": reason})
+                continue
+            valid.append((slug, emails, _norm_numbers(numbers), _cell(row, "region")))
+        if errors and not partial:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": "nothing imported: fix these rows", "errors": errors},
+            )
+        for slug, emails, numbers, region in valid:
+            before = await _current(dealer_store, slug) or {}
+            whatsapp = {r: list(n) for r, n in (before.get("whatsapp") or {}).items()}
+            if numbers:
+                whatsapp["cre"] = numbers
+            await dealer_store.set(
+                slug,
+                emails=emails,
+                cc_emails=before.get("cc_emails") or [],
+                contacts=before.get("contacts") or None,
+                region=region or before.get("region") or "",
+                whatsapp=whatsapp or None,
+            )
+            await _audit(
+                actor,
+                "dealer",
+                slug,
+                before or None,
+                await _current(dealer_store, slug),
+                "imported",
+            )
+        if valid:
+            _changed()
+        return _bulk_result(len(valid), errors, partial)
 
     # --- PRO-NET regional contacts ------------------------------------------
     # Their own resource rather than fields on a dealer: the same Area/

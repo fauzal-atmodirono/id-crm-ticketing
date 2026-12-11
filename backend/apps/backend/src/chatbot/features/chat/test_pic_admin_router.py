@@ -512,3 +512,146 @@ async def test_list_pics_returns_numbers_as_list(tmp_path):
         res = client.get("/admin/escalation/pics", headers=_KEY)
     assert res.status_code == 200
     assert res.json()["pics"][0]["pic_whatsapp"] == ["+60123456789", "+60198765432"]
+
+
+# --- CSV bulk import (Task 16) ------------------------------------------------
+
+_DEPT_CSV = (
+    "slug,pic_name,pic_email,whatsapp_numbers,cc_emails,tier2_email\n"
+    "sales,Ann,ann@example.com,+60123456789;+60198765432,c1@example.com;c2@example.com,boss@example.com\n"
+    "service,Bob,bob@example.com,,,\n"
+)
+_DEALER_CSV = (
+    "slug,name,emails,whatsapp_numbers,region\n"
+    "acme,Acme Motors,a@example.com;b@example.com,+60123456789,north\n"
+    "zeta,Zeta,z@example.com,,south\n"
+)
+
+
+def _upload(client, path: str, text: str | bytes, partial: bool = False):
+    data = text.encode() if isinstance(text, str) else text
+    return client.post(
+        f"{path}?partial=true" if partial else path,
+        files={"file": ("x.csv", data, "text/csv")},
+        headers=_KEY,
+    )
+
+
+@pytest.mark.asyncio
+async def test_bulk_imports_two_departments(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = _upload(client, "/admin/escalation/departments/bulk", _DEPT_CSV)
+        assert res.status_code == 200
+        assert res.json() == {"imported": True, "created": 2, "errors": []}
+        sales = await pic_store.get("sales")
+        assert await pic_store.get("service") is not None
+    assert sales is not None
+    assert sales.pic_whatsapp == ["+60123456789", "+60198765432"]
+    assert sales.cc_emails == ["c1@example.com", "c2@example.com"]
+    assert sales.escalation_manager_email == "boss@example.com"
+
+
+@pytest.mark.asyncio
+async def test_bulk_upserts_and_keeps_absent_rows(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        await pic_store.set("legacy", "L", "l@example.com", [])
+        await pic_store.set("sales", "Old", "old@example.com", [])
+        assert _upload(client, "/admin/escalation/departments/bulk", _DEPT_CSV).status_code == 200
+        assert (await pic_store.get("sales")).pic_name == "Ann"
+        assert await pic_store.get("legacy") is not None
+
+
+@pytest.mark.asyncio
+async def test_bulk_rejects_whole_file_on_one_bad_email(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    bad = _DEPT_CSV + "ops,Cy,not-an-email,,,\n"
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = _upload(client, "/admin/escalation/departments/bulk", bad)
+        assert res.status_code == 422
+        errors = res.json()["detail"]["errors"]
+        assert [e["row"] for e in errors] == [4]
+        assert await pic_store.list_all() == []
+
+
+@pytest.mark.asyncio
+async def test_bulk_partial_imports_the_valid_rows(tmp_path):
+    client, pic_store, _ = _wa_client(tmp_path)
+    bad = _DEPT_CSV + "ops,Cy,not-an-email,,,\n"
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = _upload(client, "/admin/escalation/departments/bulk", bad, partial=True)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["created"] == 2
+        assert [e["row"] for e in body["errors"]] == [4]
+        assert sorted(r.department for r in await pic_store.list_all()) == ["sales", "service"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_csv_variants_import_identically(tmp_path):
+    variant = "﻿" + _DEPT_CSV.replace("\n", "\r\n") + "\r\n,,,,,\r\n"
+    results = []
+    for payload in (_DEPT_CSV, variant.encode("utf-8")):
+        client, pic_store, _ = _wa_client(tmp_path)
+        with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+            MockClient.return_value = _FakeFirestoreClient()
+            res = _upload(client, "/admin/escalation/departments/bulk", payload)
+            assert res.status_code == 200
+            stored = sorted(repr(r.__dict__) for r in await pic_store.list_all())
+            results.append((res.json(), stored))
+    assert results[0] == results[1]
+
+
+@pytest.mark.asyncio
+async def test_bulk_dealers_import(tmp_path):
+    client, _, dealer_store = _wa_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = _upload(client, "/admin/escalation/dealers/bulk", _DEALER_CSV)
+        assert res.status_code == 200
+        assert res.json()["created"] == 2
+        acme = await dealer_store.get("acme")
+    assert acme is not None
+    assert acme.emails == ["a@example.com", "b@example.com"]
+    assert acme.region == "north"
+    assert acme.whatsapp == {"cre": ["+60123456789"]}
+
+
+@pytest.mark.asyncio
+async def test_bulk_dealers_bad_number_and_slug_rejected(tmp_path):
+    client, _, dealer_store = _wa_client(tmp_path)
+    bad = _DEALER_CSV + "q,Q,q@example.com,12abc,\nBad Slug,B,b@example.com,,\n"
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        res = _upload(client, "/admin/escalation/dealers/bulk", bad)
+        assert res.status_code == 422
+        assert [e["row"] for e in res.json()["detail"]["errors"]] == [4, 5]
+        assert await dealer_store.list_all() == []
+
+
+@pytest.mark.asyncio
+async def test_bulk_requires_escalation_manage(tmp_path, respx_mock):
+    settings = get_settings().model_copy(update={"rbac_enabled": True})
+    authz_repo = await _build_authz_repo(tmp_path, "bulk_no_perm")
+    await seed_defaults(authz_repo)
+    await authz_repo.assign_role(chatwoot_user_id=9, role_id="agent")
+    respx_mock.get(f"{settings.chatwoot_api_url}/api/v1/profile").mock(
+        return_value=httpx.Response(200, json={"id": 9})
+    )
+    pic_store, dealer_store = _build_stores(settings)
+    router = build_pic_admin_router(
+        pic_store, dealer_store, authz_repo, TokenValidator(settings), settings
+    )
+    client = _app_with_router(router)
+    for path in ("departments", "dealers"):
+        res = client.post(
+            f"/admin/escalation/{path}/bulk",
+            files={"file": ("x.csv", b"slug\n", "text/csv")},
+            headers=HEADERS,
+        )
+        assert res.status_code == 403

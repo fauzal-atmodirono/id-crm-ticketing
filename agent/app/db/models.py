@@ -60,6 +60,20 @@ class AiAction(Base):
     )
 
 
+class CaseRefCounter(Base):
+    """Per-period sequence for the readable case reference (`PRT-2612-00042`).
+
+    One row per period key (`202612`, or `2026` for yearly patterns). The
+    increment is a single atomic insert-or-update RETURNING statement in
+    `services/case_ref.py`, so concurrent conversations never share a number.
+    """
+
+    __tablename__ = "case_ref_counters"
+
+    period: Mapped[str] = mapped_column(Text, primary_key=True)
+    last: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class ConversationLifecycle(Base):
     """Per-conversation lifecycle state for the auto-close / survey flow.
 

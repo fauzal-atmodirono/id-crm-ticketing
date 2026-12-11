@@ -153,6 +153,11 @@ class Settings(BaseSettings):
     # recomputation answers a different question. Default off.
     business_hours_stamp_enabled: bool = False
 
+    # Readable case reference stamped as custom attribute `case_ref` on
+    # conversation_created, e.g. "PRT-{yy}{mm}-{seq:5}" -> PRT-2612-00042.
+    # Empty = off. See services/case_ref.py.
+    case_ref_pattern: str = ""
+
     # Link an emailed reply (dealer/PIC/customer) back onto the conversation
     # it was escalated from. Requires the backend's
     # ESCALATION_REPLY_TO_TEMPLATE to be set, or no mail carries a token.

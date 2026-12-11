@@ -15,6 +15,7 @@ from app.config import get_settings
 from app.security import verify_chatwoot_signature
 from app.services import (
     bounce_handler,
+    case_ref,
     dept_suggestion,
     duplicate_detection,
     escalation_replies,
@@ -88,6 +89,8 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
         ):
             background_tasks.add_task(master_child.maybe_unlink_reopened_child, payload)
     elif event == "conversation_created":
+        # Readable case reference; the task is a no-op while the pattern is empty.
+        background_tasks.add_task(case_ref.assign_case_ref, payload)
         if settings_flags.lifecycle_enabled:
             background_tasks.add_task(lifecycle.on_conversation_created, payload)
         if settings_flags.duplicate_detection_enabled:

@@ -1,158 +1,171 @@
-.../src/chatbot/features/chat/wip_fields.py        | 108 +++++++++++++++++++++
- backend/apps/backend/src/chatbot/main.py           |  12 +++
- .../apps/backend/src/chatbot/platform/config.py    |   5 +
- deploy/tenants/example.env                         |   7 ++
- 4 files changed, 132 insertions(+)
-
---- Changes ---
-
-backend/apps/backend/src/chatbot/features/chat/wip_fields.py
-  @@ -0,0 +1,108 @@
-  +"""Task 26b -- ensure the three WIP conversation-attribute definitions exist.
-  +
-  +Weekly/Monthly WIP complaint lists read `delay_reason`, `wip_action_taken` and
-  +`wip_next_action` from the Chatwoot conversation custom attributes. Chatwoot
-  +renders an editable sidebar field for an attribute only when a DEFINITION
-  +exists, so without these three an agent has nowhere to type them.
-  +
-  +WHAT THIS DOES. At boot, one GET of the account's conversation-attribute
-  +definitions, then one POST for each of the three keys that is missing. Nothing
-  +else.
-  +
-  +WHAT THIS NEVER DOES. It never PATCHes, PUTs or DELETEs, and never touches any
-  +other key. That is deliberate: it is NOT the taxonomy sync
-  +(`taxonomy/chatwoot_sync.py`, TAXONOMY_CHATWOOT_SYNC_ENABLED, which stays off
-  +on proton because it once broke the agent sidebar cascade). A definition that
-  +already exists is left exactly as an operator made it.
-  +
-  +IDEMPOTENCY. List-then-create by `attribute_key`, restricted to the
-  +conversation_attribute model (a contact attribute sharing a key does not count
-  +as present). A second boot finds all three and writes nothing.
-  +
-  +TYPES. `delay_reason` is free text, not a list: `case_fields.py` accepts any
-  +text for it (no closed value list exists) and `chatwoot-config/
-  +provision_case_record_fields.py` provisions it as text. A list definition would
-  +reject values the PATCH /cases/{id}/fields path accepts.
-  +
-  +FAIL-OPEN. Every error is logged and swallowed; the boot wrapper is bounded by
-  +a timeout and never raises.
-  +"""
-  +
-  +from __future__ import annotations
-  +
-  +import asyncio
-  +from typing import TYPE_CHECKING, Any
-  +
-  +import httpx
-  +import structlog
-  +
-  +if TYPE_CHECKING:
-  +    from chatbot.platform.config import Settings
-  +
-  +_log = structlog.get_logger(__name__)
-  +
-  +# attribute_key -> display name agents see. All free text (see module docstring).
-  +WIP_ATTRIBUTES: dict[str, str] = {
-  +    "delay_reason": "Delay reason",
-  +    "wip_action_taken": "Action taken",
-  +    "wip_next_action": "Next action",
-  +}
-  +
-  +STARTUP_TIMEOUT_SECONDS = 20.0
-  +
-  +
-  +async def ensure_wip_definitions(settings: Settings) -> list[str]:
-  +    """Create the missing WIP definitions. Returns the keys created. Never raises."""
-  +    if not getattr(settings, "wip_fields_definitions_enabled", False):
-  +        return []
-  +
-  +    base = (
-  +        f"{settings.chatwoot_api_url.rstrip('/')}/api/v1/accounts/"
-  +        f"{settings.chatwoot_account_id}/custom_attribute_definitions"
-  +    )
-  +    token = settings.chatwoot_api_token
-  +    headers: dict[str, Any] = {
-  +        "Content-Type": "application/json",
-  +        "api_access_token": token,
-  +        "Api-Access-Token": token,
-  +    }
-  +    created: list[str] = []
-  +    try:
-  +        async with httpx.AsyncClient(timeout=10.0) as client:
-  +            res = await client.get(
-  +                base, params={"attribute_model": "conversation_attribute"}, headers=headers
-  +            )
-  +            res.raise_for_status()
-  +            data = res.json()
-  +            rows = data if isinstance(data, list) else []
-  +            present = {
-  +                r.get("attribute_key")
-  +                for r in rows
-  +                if r.get("attribute_model", "conversation_attribute") == "conversation_attribute"
-  +            }
-  +            for key, name in WIP_ATTRIBUTES.items():
-  +                if key in present:
-  +                    continue
-  +                body = {
-  +                    "custom_attribute_definition": {
-  +                        "attribute_display_name": name,
-  +                        "attribute_key": key,
-  +                        "attribute_display_type": "text",
-  +                        "attribute_model": "conversation_attribute",
-  +                    }
-  +                }
-  +                post = await client.post(base, json=body, headers=headers)
-  +                post.raise_for_status()
-  +                created.append(key)
-  +                _log.info("wip_field_definition_created", attribute_key=key)
-  +    except Exception as exc:
-  +        _log.warning("wip_field_definitions_failed", error=str(exc), created=created)
-  +    return created
-  ... (8 lines truncated)
-  +108 -0
-
-backend/apps/backend/src/chatbot/main.py
-  @@ -1712,6 +1712,18 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
-  +    @app.on_event("startup")
-  +    async def _ensure_wip_field_definitions() -> None:
-  +        """Task 26b: dispatched, never awaited; fail-open and time-bounded."""
-  +        if not settings.wip_fields_definitions_enabled:
-  +            return
-  +
-  +        import asyncio
-  +
-  +        from chatbot.features.chat.wip_fields import run_at_startup
-  +
-  +        app.state.wip_fields_task = asyncio.create_task(run_at_startup(settings))
-  +
-       # P11 task 1: `GET /calls/{conversation_id}/recording`. Mounted here for the
-       # same reason the two above are: the router was written, unit-tested against
-       # its own throwaway `FastAPI()` and never mounted, so on a live backend the
-  +12 -0
-
-backend/apps/backend/src/chatbot/platform/config.py
-  @@ -1588,6 +1588,11 @@ class Settings(BaseSettings):
-  +    # Task 26b: at boot, create (never update/delete) the Chatwoot conversation
-  +    # attribute definitions delay_reason / wip_action_taken / wip_next_action so
-  +    # agents can fill the report WIP fields in the sidebar. Independent of the
-  +    # taxonomy sync above.
-  +    wip_fields_definitions_enabled: bool = False
-       # Task 5: gates GET /admin/taxonomy/coverage (active categories with no
-       # mapped department; dept_* slugs no category maps to). Off = that endpoint
-       # 404s. Also requires taxonomy_admin_enabled, since the store is what the
-  +5 -0
-
-deploy/tenants/example.env
-  @@ -1217,6 +1217,13 @@ TAXONOMY_ADMIN_ENABLED=false
-  +# true -> at backend boot, CREATE (never update/delete) the Chatwoot conversation
-  +# attribute definitions delay_reason, wip_action_taken and wip_next_action (free
-  +# text) when missing, so agents can fill the Weekly/Monthly WIP fields in the
-  +# conversation sidebar. Independent of the taxonomy sync above. Setting:
-  +# wip_fields_definitions_enabled.
-  +WIP_FIELDS_DEFINITIONS_ENABLED=false
-  +
-   # true -> mounts GET /admin/taxonomy/coverage (every active category with no
-   # mapped department; every dept_* slug no category maps to). Off = that report
-   # 404s. Requires TAXONOMY_ADMIN_ENABLED as well, since the store is what the
-  +7 -0
-[full diff: rtk git diff --no-compact]
+diff --git a/backend/apps/backend/src/chatbot/features/chat/wip_fields.py b/backend/apps/backend/src/chatbot/features/chat/wip_fields.py
+new file mode 100644
+index 00000000..5b59726a
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/wip_fields.py
+@@ -0,0 +1,108 @@
++"""Task 26b -- ensure the three WIP conversation-attribute definitions exist.
++
++Weekly/Monthly WIP complaint lists read `delay_reason`, `wip_action_taken` and
++`wip_next_action` from the Chatwoot conversation custom attributes. Chatwoot
++renders an editable sidebar field for an attribute only when a DEFINITION
++exists, so without these three an agent has nowhere to type them.
++
++WHAT THIS DOES. At boot, one GET of the account's conversation-attribute
++definitions, then one POST for each of the three keys that is missing. Nothing
++else.
++
++WHAT THIS NEVER DOES. It never PATCHes, PUTs or DELETEs, and never touches any
++other key. That is deliberate: it is NOT the taxonomy sync
++(`taxonomy/chatwoot_sync.py`, TAXONOMY_CHATWOOT_SYNC_ENABLED, which stays off
++on proton because it once broke the agent sidebar cascade). A definition that
++already exists is left exactly as an operator made it.
++
++IDEMPOTENCY. List-then-create by `attribute_key`, restricted to the
++conversation_attribute model (a contact attribute sharing a key does not count
++as present). A second boot finds all three and writes nothing.
++
++TYPES. `delay_reason` is free text, not a list: `case_fields.py` accepts any
++text for it (no closed value list exists) and `chatwoot-config/
++provision_case_record_fields.py` provisions it as text. A list definition would
++reject values the PATCH /cases/{id}/fields path accepts.
++
++FAIL-OPEN. Every error is logged and swallowed; the boot wrapper is bounded by
++a timeout and never raises.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from typing import TYPE_CHECKING, Any
++
++import httpx
++import structlog
++
++if TYPE_CHECKING:
++    from chatbot.platform.config import Settings
++
++_log = structlog.get_logger(__name__)
++
++# attribute_key -> display name agents see. All free text (see module docstring).
++WIP_ATTRIBUTES: dict[str, str] = {
++    "delay_reason": "Delay reason",
++    "wip_action_taken": "Action taken",
++    "wip_next_action": "Next action",
++}
++
++STARTUP_TIMEOUT_SECONDS = 20.0
++
++
++async def ensure_wip_definitions(settings: Settings) -> list[str]:
++    """Create the missing WIP definitions. Returns the keys created. Never raises."""
++    if not getattr(settings, "wip_fields_definitions_enabled", False):
++        return []
++
++    base = (
++        f"{settings.chatwoot_api_url.rstrip('/')}/api/v1/accounts/"
++        f"{settings.chatwoot_account_id}/custom_attribute_definitions"
++    )
++    token = settings.chatwoot_api_token
++    headers: dict[str, Any] = {
++        "Content-Type": "application/json",
++        "api_access_token": token,
++        "Api-Access-Token": token,
++    }
++    created: list[str] = []
++    try:
++        async with httpx.AsyncClient(timeout=10.0) as client:
++            res = await client.get(
++                base, params={"attribute_model": "conversation_attribute"}, headers=headers
++            )
++            res.raise_for_status()
++            data = res.json()
++            rows = data if isinstance(data, list) else []
++            present = {
++                r.get("attribute_key")
++                for r in rows
++                if r.get("attribute_model", "conversation_attribute") == "conversation_attribute"
++            }
++            for key, name in WIP_ATTRIBUTES.items():
++                if key in present:
++                    continue
++                body = {
++                    "custom_attribute_definition": {
++                        "attribute_display_name": name,
++                        "attribute_key": key,
++                        "attribute_display_type": "text",
++                        "attribute_model": "conversation_attribute",
++                    }
++                }
++                post = await client.post(base, json=body, headers=headers)
++                post.raise_for_status()
++                created.append(key)
++                _log.info("wip_field_definition_created", attribute_key=key)
++    except Exception as exc:
++        _log.warning("wip_field_definitions_failed", error=str(exc), created=created)
++    return created
++
++
++async def run_at_startup(settings: Settings) -> None:
++    """Bounded, fail-open boot hook."""
++    try:
++        await asyncio.wait_for(ensure_wip_definitions(settings), STARTUP_TIMEOUT_SECONDS)
++    except Exception as exc:  # includes TimeoutError
++        _log.warning("wip_field_definitions_boot_failed", error=repr(exc))
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index 86462643..da990611 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -1712,6 +1712,18 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+         # Held on app.state so the task is not garbage-collected mid-flight.
+         app.state.taxonomy_seed_task = asyncio.create_task(_run())
+ 
++    @app.on_event("startup")
++    async def _ensure_wip_field_definitions() -> None:
++        """Task 26b: dispatched, never awaited; fail-open and time-bounded."""
++        if not settings.wip_fields_definitions_enabled:
++            return
++
++        import asyncio
++
++        from chatbot.features.chat.wip_fields import run_at_startup
++
++        app.state.wip_fields_task = asyncio.create_task(run_at_startup(settings))
++
+     # P11 task 1: `GET /calls/{conversation_id}/recording`. Mounted here for the
+     # same reason the two above are: the router was written, unit-tested against
+     # its own throwaway `FastAPI()` and never mounted, so on a live backend the
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index ddab00c0..ce2ba951 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -1588,6 +1588,11 @@ class Settings(BaseSettings):
+     # Retired values a conversation still carries stay displayed through fork
+     # patch 0109 -- deploy that image before (or with) turning this on.
+     taxonomy_chatwoot_sync_enabled: bool = False
++    # Task 26b: at boot, create (never update/delete) the Chatwoot conversation
++    # attribute definitions delay_reason / wip_action_taken / wip_next_action so
++    # agents can fill the report WIP fields in the sidebar. Independent of the
++    # taxonomy sync above.
++    wip_fields_definitions_enabled: bool = False
+     # Task 5: gates GET /admin/taxonomy/coverage (active categories with no
+     # mapped department; dept_* slugs no category maps to). Off = that endpoint
+     # 404s. Also requires taxonomy_admin_enabled, since the store is what the
+diff --git a/deploy/tenants/example.env b/deploy/tenants/example.env
+index 4c02a1f1..132aa6e6 100644
+--- a/deploy/tenants/example.env
++++ b/deploy/tenants/example.env
+@@ -1217,6 +1217,13 @@ TAXONOMY_ADMIN_ENABLED=false
+ # Setting: taxonomy_chatwoot_sync_enabled.
+ TAXONOMY_CHATWOOT_SYNC_ENABLED=false
+ 
++# true -> at backend boot, CREATE (never update/delete) the Chatwoot conversation
++# attribute definitions delay_reason, wip_action_taken and wip_next_action (free
++# text) when missing, so agents can fill the Weekly/Monthly WIP fields in the
++# conversation sidebar. Independent of the taxonomy sync above. Setting:
++# wip_fields_definitions_enabled.
++WIP_FIELDS_DEFINITIONS_ENABLED=false
++
+ # true -> mounts GET /admin/taxonomy/coverage (every active category with no
+ # mapped department; every dept_* slug no category maps to). Off = that report
+ # 404s. Requires TAXONOMY_ADMIN_ENABLED as well, since the store is what the

@@ -1,242 +1,297 @@
-.../src/chatbot/features/chat/whatsapp_mock.py     | 108 +++++++++++++++++++++
- .../chatbot/features/chat/whatsapp_templates.py    |  49 +++++++++-
- backend/apps/backend/src/chatbot/main.py           |  15 ++-
- .../apps/backend/src/chatbot/platform/config.py    |   5 +
- 4 files changed, 173 insertions(+), 4 deletions(-)
-
---- Changes ---
-
-backend/apps/backend/src/chatbot/features/chat/whatsapp_mock.py
-  @@ -0,0 +1,108 @@
-  +"""Mock sender for STAFF WhatsApp alerts (MOM 11 Dec #12, #13).
-  +
-  +Why: staff alert templates must be registered under Proton's own Meta Business
-  +account, which is not connected yet. Until it is, the CRM shows Proton every
-  +alert it WOULD send, as a private note on the case, and sends nothing.
-  +
-  +The seam: every staff WhatsApp site (PIC alert from the AI and the human
-  +escalation path, the PIC leg and ladder reminders via escalation_whatsapp, SLA
-  +alerts, the agent-unavailable alert) takes a sender with Twilio's
-  +``send_template`` / ``send_template_checked`` / ``send_message`` surface.
-  +``build_staff_whatsapp_sender`` returns the real adapter, or this mock when
-  +``whatsapp_alerts_mock_enabled`` is on. Call sites hold no ``if mock`` checks.
-  +
-  +Customer-facing WhatsApp (chat replies, lifecycle, CSAT) is wired to the real
-  +adapter in main.py and never sees this class.
-  +
-  +Privacy: the note carries the role and the last 3 digits of the number only; the
-  +rendered text is the template's own variables (no customer name or phone).
-  +Fail-open: a failed note is logged, never raised.
-  +"""
-  +
-  +from __future__ import annotations
-  +
-  +from collections.abc import Awaitable, Callable
-  +from typing import Any
-  +
-  +import structlog
-  +
-  +from chatbot.features.chat import whatsapp_templates
-  +
-  +_log = structlog.get_logger(__name__)
-  +
-  +MOCK_HEADER = "📱 WhatsApp alert — MOCK, not sent (waiting for Proton's Meta approval)"
-  +
-  +_ROLES = {
-  +    "pic_alert": "PIC",
-  +    "dealer_alert": "Dealer",
-  +    "sla_alert": "SLA watcher",
-  +    "agent_unavailable_alert": "Admin",
-  +    "ladder_reminder": "Escalation contact",
-  +}
-  +
-  +NotePoster = Callable[[str, str], Awaitable[Any]]
-  +
-  +
-  +def mask_number(raw: str) -> str:
-  +    """'+60•••••••123' style: everything but the last 3 digits hidden."""
-  +    digits = "".join(c for c in raw.removeprefix("whatsapp:") if c.isdigit())
-  +    if not digits:
-  +        return "•••"
-  +    return "+" + "•" * max(len(digits) - 3, 0) + digits[-3:]
-  +
-  +
-  +class WhatsAppAlertMock:
-  +    def __init__(self, note_poster: NotePoster | None) -> None:
-  +        self._post = note_poster
-  +
-  +    async def _record(self, to: str, key: str, conv_id: str, text: str, role: str) -> None:
-  +        masked = mask_number(to)
-  +        if not conv_id or self._post is None:
-  +            _log.info(
-  +                "whatsapp_alert_mock_no_case",
-  +                template=key,
-  +                role=role,
-  +                to=masked,
-  +                text=text,
-  +            )
-  +            return
-  +        note = f"{MOCK_HEADER}\nTo: {role} {masked}\nTemplate: {key}\n{text}"
-  +        try:
-  +            await self._post(conv_id, note)
-  +        except Exception as exc:  # noqa: BLE001 - a mock note must never break an alert path
-  +            _log.warning(
-  +                "whatsapp_alert_mock_note_failed", template=key, conv_id=conv_id,
-  +                error=type(exc).__name__,
-  +            )
-  +
-  +    async def send_template_checked(
-  +        self, to: str, template: whatsapp_templates.TemplateMessage
-  +    ) -> bool:
-  +        key = template.key or "unknown"
-  +        await self._record(
-  +            to,
-  +            key,
-  +            template.conv_id,
-  +            whatsapp_templates.render(key, template.variables),
-  +            _ROLES.get(key, "Staff"),
-  +        )
-  +        return True
-  +
-  +    async def send_template(self, to: str, template: whatsapp_templates.TemplateMessage) -> None:
-  +        await self.send_template_checked(to, template)
-  +
-  +    async def send_message(
-  +        self, conversation_id: str, text: str, media_url: str | None = None
-  +    ) -> None:
-  +        # Free-text staff fallback: it carries no case, so one log line only.
-  +        await self._record(conversation_id, "free_text", "", text, "Staff")
-  +
-  +
-  ... (8 lines truncated)
-  +108 -0
-
-backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
-  @@ -50,6 +50,41 @@ _reported_bad_config: set[str] = set()
-  +    # Which alert this is and which case it is about. Real sends ignore both; the
-  +    # mock sender (whatsapp_mock.py) uses them to render the draft body and to pick
-  +    # the case that gets the private note. Empty conv_id = an account-wide alert.
-  +    key: str = ""
-  +    conv_id: str = ""
-  +
-  +
-  +# Draft bodies, one per key, for the mock sender and for the Meta submission once
-  +# Proton's account is connected. pic_alert and ladder_reminder are the approved
-  +# wording; the others are drafts. Variables are {{1}}.. in the order each builder
-  +# below documents.
-  +DRAFT_BODIES: dict[str, str] = {
-  +    "pic_alert": (
-  +        "Proton CRM: case #{{1}} ({{2}}) has been escalated to you. Dealer: {{3}}. "
-  +        "Open the case here: {{4}} and reply to the escalation email when done."
-  +    ),
-  +    "dealer_alert": (
-  +        "Proton CRM: case #{{1}} ({{2}}) has been escalated to you. Dealer: {{3}}. "
-  +        "Open the case here: {{4}} and reply to the escalation email when done."
-  +    ),
-  +    "sla_alert": "Proton CRM: SLA alert on case #{{1}}. State: {{2}}. {{3}}",
-  +    "agent_unavailable_alert": "Proton CRM: {{1}}",
-  +    "ladder_reminder": (
-  +        "Proton CRM reminder, stage {{1}}: case #{{2}} (dealer {{3}}) has been waiting "
-  +        "{{4}} working hours for a reply. Open it here: {{5}} and reply to the escalation email."
-  +    ),
-  +}
-  +
-  +
-  +def render(key: str, variables: dict[str, str]) -> str:
-  +    """The draft body for `key` with {{n}} replaced from `variables`."""
-  +    text = DRAFT_BODIES.get(key, "")
-  +    for name, value in variables.items():
-  +        text = text.replace("{{" + name + "}}", value)
-  +    return text
-   
-   
-   def clean_variable(value: object) -> str:
-  @@ -80,6 +115,9 @@ def _parse_sids(raw: str) -> dict[str, str] | None:
-  +    if getattr(settings, "whatsapp_alerts_mock_enabled", False) is True and key in TEMPLATE_KEYS:
-  +        # Mock mode needs no Twilio SID: the sender never calls Twilio.
-  +        return f"MOCK_{key}"
-       sids = _parse_sids(getattr(settings, "whatsapp_template_sids_json", "") or "")
-       if not sids:
-           return None
-  @@ -87,7 +125,9 @@ def resolve(settings: Any, key: str) -> str | None:
-  -def build(settings: Any, key: str, values: list[object]) -> TemplateMessage | None:
-  +def build(
-  +    settings: Any, key: str, values: list[object], conv_id: str = ""
-  +) -> TemplateMessage | None:
-       """A TemplateMessage for `key` with `values` as {{1}}, {{2}}, ... or None.
-   
-       None means "send today's free text instead"; the miss is logged (key only).
-  @@ -99,6 +139,8 @@ def build(settings: Any, key: str, values: list[object]) -> TemplateMessage | No
-  +        key=key,
-  +        conv_id=conv_id,
-       )
-   
-   
-  @@ -119,6 +161,7 @@ def pic_alert(
-  +        conv_id=conv_id,
-       )
-   
-   
-  @@ -130,12 +173,13 @@ def dealer_alert(
-  +        conv_id=conv_id,
-       )
-   
-   
-   def sla_alert(settings: Any, *, conv_id: str, state: str, remark: str) -> TemplateMessage | None:
-       """{{1}} case, {{2}} SLA state, {{3}} remark."""
-  -    return build(settings, "sla_alert", [conv_id, state, remark])
-  +    return build(settings, "sla_alert", [conv_id, state, remark], conv_id=conv_id)
-   
-   
-   def agent_unavailable_alert(settings: Any, *, text: str) -> TemplateMessage | None:
-  @@ -161,4 +205,5 @@ def ladder_reminder(
-  +        conv_id=conv_id,
-       )
-  +47 -2
-
-backend/apps/backend/src/chatbot/main.py
-  @@ -33,6 +33,7 @@ from chatbot.features.chat.adapters.zendesk import ZendeskAdapter
-  +from chatbot.features.chat.whatsapp_mock import build_staff_whatsapp_sender
-   from chatbot.features.chat.escalation_notifier import EscalationNotifier, build_dealer_email_map
-   from chatbot.features.chat.escalation_router import build_escalation_router
-   from chatbot.features.chat.faq_admin_router import build_faq_admin_router
-  @@ -660,6 +661,16 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
-  +    # STAFF WhatsApp alerts (PIC, dealer, SLA, ladder) go through ONE seam. With
-  +    # WHATSAPP_ALERTS_MOCK_ENABLED the real sender is swapped for the mock, which
-  +    # posts a private note on the case instead of calling Twilio. Customer-facing
-  +    # WhatsApp (chat router replies, CSAT, lifecycle) keeps `twilio_adapter`.
-  +    staff_whatsapp_sender = build_staff_whatsapp_sender(
-  +        settings,
-  +        twilio_adapter,
-  +        note_poster=chatwoot_client.add_private_note if chatwoot_client is not None else None,
-  +    )
-  +
-       # --- Audit log (case state transition trail) ---
-       # Built before the escalation router because POST /escalation/acknowledge
-       # writes to it (P1 task 6).
-  @@ -673,7 +684,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
-  -            twilio_adapter=twilio_adapter,
-  +            twilio_adapter=staff_whatsapp_sender,
-               # Package C Task 5 review fix (Critical 1, round 2): inject the
-               # merge-safe writer, not the raw request method -- a bare POST
-               # to /custom_attributes REPLACES the whole object, and
-  @@ -1876,7 +1887,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
-  -        twilio_adapter=twilio_adapter,
-  +        twilio_adapter=staff_whatsapp_sender,
-           policy_repo=sla_policy_repo,
-           pic_registry=pic_registry,
-           email_sender=email_sender,
-  +13 -2
-
-backend/apps/backend/src/chatbot/platform/config.py
-  @@ -1253,6 +1253,11 @@ class Settings(BaseSettings):
-  +    # Mock mode for STAFF WhatsApp alerts (pic/dealer/SLA/agent-unavailable/ladder):
-  +    # nothing goes to Twilio; each alert becomes a private note on the case showing
-  +    # what would be sent. For use until Proton's own Meta Business account is
-  +    # connected. Customer-facing WhatsApp is never affected.
-  +    whatsapp_alerts_mock_enabled: bool = False
-       # Public https base of the CRM, used for the case link in WhatsApp alerts.
-       crm_public_url: str = ""
-       escalation_level2_whatsapp: str = ""  # E.164, e.g. "+60112345678"
-  +5 -0
-[full diff: rtk git diff --no-compact]
+diff --git a/backend/apps/backend/src/chatbot/features/chat/whatsapp_mock.py b/backend/apps/backend/src/chatbot/features/chat/whatsapp_mock.py
+new file mode 100644
+index 00000000..9d6122d1
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/whatsapp_mock.py
+@@ -0,0 +1,108 @@
++"""Mock sender for STAFF WhatsApp alerts (MOM 11 Dec #12, #13).
++
++Why: staff alert templates must be registered under Proton's own Meta Business
++account, which is not connected yet. Until it is, the CRM shows Proton every
++alert it WOULD send, as a private note on the case, and sends nothing.
++
++The seam: every staff WhatsApp site (PIC alert from the AI and the human
++escalation path, the PIC leg and ladder reminders via escalation_whatsapp, SLA
++alerts, the agent-unavailable alert) takes a sender with Twilio's
++``send_template`` / ``send_template_checked`` / ``send_message`` surface.
++``build_staff_whatsapp_sender`` returns the real adapter, or this mock when
++``whatsapp_alerts_mock_enabled`` is on. Call sites hold no ``if mock`` checks.
++
++Customer-facing WhatsApp (chat replies, lifecycle, CSAT) is wired to the real
++adapter in main.py and never sees this class.
++
++Privacy: the note carries the role and the last 3 digits of the number only; the
++rendered text is the template's own variables (no customer name or phone).
++Fail-open: a failed note is logged, never raised.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Awaitable, Callable
++from typing import Any
++
++import structlog
++
++from chatbot.features.chat import whatsapp_templates
++
++_log = structlog.get_logger(__name__)
++
++MOCK_HEADER = "📱 WhatsApp alert — MOCK, not sent (waiting for Proton's Meta approval)"
++
++_ROLES = {
++    "pic_alert": "PIC",
++    "dealer_alert": "Dealer",
++    "sla_alert": "SLA watcher",
++    "agent_unavailable_alert": "Admin",
++    "ladder_reminder": "Escalation contact",
++}
++
++NotePoster = Callable[[str, str], Awaitable[Any]]
++
++
++def mask_number(raw: str) -> str:
++    """'+60•••••••123' style: everything but the last 3 digits hidden."""
++    digits = "".join(c for c in raw.removeprefix("whatsapp:") if c.isdigit())
++    if not digits:
++        return "•••"
++    return "+" + "•" * max(len(digits) - 3, 0) + digits[-3:]
++
++
++class WhatsAppAlertMock:
++    def __init__(self, note_poster: NotePoster | None) -> None:
++        self._post = note_poster
++
++    async def _record(self, to: str, key: str, conv_id: str, text: str, role: str) -> None:
++        masked = mask_number(to)
++        if not conv_id or self._post is None:
++            _log.info(
++                "whatsapp_alert_mock_no_case",
++                template=key,
++                role=role,
++                to=masked,
++                text=text,
++            )
++            return
++        note = f"{MOCK_HEADER}\nTo: {role} {masked}\nTemplate: {key}\n{text}"
++        try:
++            await self._post(conv_id, note)
++        except Exception as exc:  # noqa: BLE001 - a mock note must never break an alert path
++            _log.warning(
++                "whatsapp_alert_mock_note_failed", template=key, conv_id=conv_id,
++                error=type(exc).__name__,
++            )
++
++    async def send_template_checked(
++        self, to: str, template: whatsapp_templates.TemplateMessage
++    ) -> bool:
++        key = template.key or "unknown"
++        await self._record(
++            to,
++            key,
++            template.conv_id,
++            whatsapp_templates.render(key, template.variables),
++            _ROLES.get(key, "Staff"),
++        )
++        return True
++
++    async def send_template(self, to: str, template: whatsapp_templates.TemplateMessage) -> None:
++        await self.send_template_checked(to, template)
++
++    async def send_message(
++        self, conversation_id: str, text: str, media_url: str | None = None
++    ) -> None:
++        # Free-text staff fallback: it carries no case, so one log line only.
++        await self._record(conversation_id, "free_text", "", text, "Staff")
++
++
++def build_staff_whatsapp_sender(
++    settings: Any, twilio_adapter: Any, *, note_poster: NotePoster | None = None
++) -> Any:
++    """The sender for staff alerts: the mock when the flag is on, else `twilio_adapter`."""
++    if getattr(settings, "whatsapp_alerts_mock_enabled", False) is True:
++        _log.info("whatsapp_alerts_mock_enabled")
++        return WhatsAppAlertMock(note_poster)
++    return twilio_adapter
+diff --git a/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py b/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
+index 275d0ea3..5c1a18a6 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
++++ b/backend/apps/backend/src/chatbot/features/chat/whatsapp_templates.py
+@@ -50,6 +50,41 @@ _reported_bad_config: set[str] = set()
+ class TemplateMessage:
+     content_sid: str
+     variables: dict[str, str] = field(default_factory=dict)
++    # Which alert this is and which case it is about. Real sends ignore both; the
++    # mock sender (whatsapp_mock.py) uses them to render the draft body and to pick
++    # the case that gets the private note. Empty conv_id = an account-wide alert.
++    key: str = ""
++    conv_id: str = ""
++
++
++# Draft bodies, one per key, for the mock sender and for the Meta submission once
++# Proton's account is connected. pic_alert and ladder_reminder are the approved
++# wording; the others are drafts. Variables are {{1}}.. in the order each builder
++# below documents.
++DRAFT_BODIES: dict[str, str] = {
++    "pic_alert": (
++        "Proton CRM: case #{{1}} ({{2}}) has been escalated to you. Dealer: {{3}}. "
++        "Open the case here: {{4}} and reply to the escalation email when done."
++    ),
++    "dealer_alert": (
++        "Proton CRM: case #{{1}} ({{2}}) has been escalated to you. Dealer: {{3}}. "
++        "Open the case here: {{4}} and reply to the escalation email when done."
++    ),
++    "sla_alert": "Proton CRM: SLA alert on case #{{1}}. State: {{2}}. {{3}}",
++    "agent_unavailable_alert": "Proton CRM: {{1}}",
++    "ladder_reminder": (
++        "Proton CRM reminder, stage {{1}}: case #{{2}} (dealer {{3}}) has been waiting "
++        "{{4}} working hours for a reply. Open it here: {{5}} and reply to the escalation email."
++    ),
++}
++
++
++def render(key: str, variables: dict[str, str]) -> str:
++    """The draft body for `key` with {{n}} replaced from `variables`."""
++    text = DRAFT_BODIES.get(key, "")
++    for name, value in variables.items():
++        text = text.replace("{{" + name + "}}", value)
++    return text
+ 
+ 
+ def clean_variable(value: object) -> str:
+@@ -80,6 +115,9 @@ def _parse_sids(raw: str) -> dict[str, str] | None:
+ 
+ def resolve(settings: Any, key: str) -> str | None:
+     """The content SID for `key`, or None when unconfigured or config is bad."""
++    if getattr(settings, "whatsapp_alerts_mock_enabled", False) is True and key in TEMPLATE_KEYS:
++        # Mock mode needs no Twilio SID: the sender never calls Twilio.
++        return f"MOCK_{key}"
+     sids = _parse_sids(getattr(settings, "whatsapp_template_sids_json", "") or "")
+     if not sids:
+         return None
+@@ -87,7 +125,9 @@ def resolve(settings: Any, key: str) -> str | None:
+     return sid or None
+ 
+ 
+-def build(settings: Any, key: str, values: list[object]) -> TemplateMessage | None:
++def build(
++    settings: Any, key: str, values: list[object], conv_id: str = ""
++) -> TemplateMessage | None:
+     """A TemplateMessage for `key` with `values` as {{1}}, {{2}}, ... or None.
+ 
+     None means "send today's free text instead"; the miss is logged (key only).
+@@ -99,6 +139,8 @@ def build(settings: Any, key: str, values: list[object]) -> TemplateMessage | No
+     return TemplateMessage(
+         content_sid=sid,
+         variables={str(i): clean_variable(v) for i, v in enumerate(values, start=1)},
++        key=key,
++        conv_id=conv_id,
+     )
+ 
+ 
+@@ -119,6 +161,7 @@ def pic_alert(
+         settings,
+         "pic_alert",
+         [conv_id, category or "-", dealer or "-", crm_case_link(settings, conv_id)],
++        conv_id=conv_id,
+     )
+ 
+ 
+@@ -130,12 +173,13 @@ def dealer_alert(
+         settings,
+         "dealer_alert",
+         [conv_id, category or "-", dealer or "-", crm_case_link(settings, conv_id)],
++        conv_id=conv_id,
+     )
+ 
+ 
+ def sla_alert(settings: Any, *, conv_id: str, state: str, remark: str) -> TemplateMessage | None:
+     """{{1}} case, {{2}} SLA state, {{3}} remark."""
+-    return build(settings, "sla_alert", [conv_id, state, remark])
++    return build(settings, "sla_alert", [conv_id, state, remark], conv_id=conv_id)
+ 
+ 
+ def agent_unavailable_alert(settings: Any, *, text: str) -> TemplateMessage | None:
+@@ -161,4 +205,5 @@ def ladder_reminder(
+             f"{elapsed_working_hours:.1f}",
+             crm_case_link(settings, conv_id),
+         ],
++        conv_id=conv_id,
+     )
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index a9b7e3d6..86462643 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -33,6 +33,7 @@ from chatbot.features.chat.adapters.zendesk import ZendeskAdapter
+ from chatbot.features.chat.dms_client import DmsClient, MockDmsClient
+ from chatbot.features.chat.dms_config_store import DmsConfigStore
+ from chatbot.features.chat.escalation_attachments import ChatwootAttachmentFetcher
++from chatbot.features.chat.whatsapp_mock import build_staff_whatsapp_sender
+ from chatbot.features.chat.escalation_notifier import EscalationNotifier, build_dealer_email_map
+ from chatbot.features.chat.escalation_router import build_escalation_router
+ from chatbot.features.chat.faq_admin_router import build_faq_admin_router
+@@ -660,6 +661,16 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+     if settings.twilio_account_sid and settings.twilio_auth_token:
+         twilio_adapter = TwilioChannelAdapter(settings)
+ 
++    # STAFF WhatsApp alerts (PIC, dealer, SLA, ladder) go through ONE seam. With
++    # WHATSAPP_ALERTS_MOCK_ENABLED the real sender is swapped for the mock, which
++    # posts a private note on the case instead of calling Twilio. Customer-facing
++    # WhatsApp (chat router replies, CSAT, lifecycle) keeps `twilio_adapter`.
++    staff_whatsapp_sender = build_staff_whatsapp_sender(
++        settings,
++        twilio_adapter,
++        note_poster=chatwoot_client.add_private_note if chatwoot_client is not None else None,
++    )
++
+     # --- Audit log (case state transition trail) ---
+     # Built before the escalation router because POST /escalation/acknowledge
+     # writes to it (P1 task 6).
+@@ -673,7 +684,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+             settings=settings,
+             pic_registry=pic_registry,
+             email_sender=email_sender,
+-            twilio_adapter=twilio_adapter,
++            twilio_adapter=staff_whatsapp_sender,
+             # Package C Task 5 review fix (Critical 1, round 2): inject the
+             # merge-safe writer, not the raw request method -- a bare POST
+             # to /custom_attributes REPLACES the whole object, and
+@@ -1876,7 +1887,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+     sla_scheduler = start_sla_scheduler(
+         settings,
+         audit_log,
+-        twilio_adapter=twilio_adapter,
++        twilio_adapter=staff_whatsapp_sender,
+         policy_repo=sla_policy_repo,
+         pic_registry=pic_registry,
+         email_sender=email_sender,
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index bc8182aa..ddab00c0 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -1253,6 +1253,11 @@ class Settings(BaseSettings):
+     # pic_alert / dealer_alert / sla_alert / agent_unavailable_alert. Empty (or
+     # malformed) keeps today's free-text alerts. See deploy/twilio/whatsapp-templates.md.
+     whatsapp_template_sids_json: str = ""
++    # Mock mode for STAFF WhatsApp alerts (pic/dealer/SLA/agent-unavailable/ladder):
++    # nothing goes to Twilio; each alert becomes a private note on the case showing
++    # what would be sent. For use until Proton's own Meta Business account is
++    # connected. Customer-facing WhatsApp is never affected.
++    whatsapp_alerts_mock_enabled: bool = False
+     # Public https base of the CRM, used for the case link in WhatsApp alerts.
+     crm_public_url: str = ""
+     escalation_level2_whatsapp: str = ""  # E.164, e.g. "+60112345678"
+diff --git a/deploy/tenants/example.env b/deploy/tenants/example.env
+index 6805c230..4c02a1f1 100644
+--- a/deploy/tenants/example.env
++++ b/deploy/tenants/example.env
+@@ -2026,3 +2026,10 @@ PASSWORD_MAX_AGE_DAYS=0
+ 
+ # public https base of the CRM, e.g. the tenant's Chatwoot FRONTEND_URL; used in WhatsApp alert links
+ # CRM_PUBLIC_URL=
++
++# Staff WhatsApp alerts in MOCK mode: PIC, dealer, SLA and escalation-ladder alerts
++# are NOT sent to Twilio; each one is posted as a private note on the case showing
++# what would be sent (role, number masked to the last 3 digits, template, text).
++# Use until Proton's own Meta Business account is connected and templates approved.
++# Customer-facing WhatsApp is never affected. Off = alerts go out as today.
++WHATSAPP_ALERTS_MOCK_ENABLED=false

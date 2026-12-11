@@ -41,14 +41,14 @@ counted must send `source=search`.
 **PII.** The query is masked before it is stored, in three layers (fix
 round 1, after a review found plates, glued phones and spaced ICs leaking):
 
-1. Separators. `: ; / = #` become spaces, and so do `.` and `-` between a
-   letter and a digit or between two digit groups (outside an e-mail), so
-   `hp:0123456789`, `no.0123456789`, `012/345/6789` and `wxy-1234` reach the
-   maskers as plain tokens.
+1. Separators. `: ; / = #` become spaces, and so do `.`, `-` and `_`
+   anywhere outside an e-mail, so `hp:0123456789`, `no.0123456789`,
+   `012/345/6789`, `wxy-1234`, `no.WXY1234` and `vba_1234` reach the maskers
+   as plain tokens.
 2. The repo's display masker (`privacy.pii.mask_pii_text`: phone, e-mail,
    MyKad IC, card, VIN, passport) and a vehicle-plate rule it does not have:
    one to three letters and one to four digits, glued (`wxy1234`, `W1234X`) or
-   spaced (`wxy 1234`, `w 1234 x`), in any case. A masked token is replaced
+   spaced (`wxy 1234`, `w 1234 x`, `WA 1234A`), in any case. A masked token is replaced
    whole by `<masked>` -- the masker keeps the last digits for display, and a
    log needs none of them -- and a plate by `<plate>`.
 3. A backstop: any token with six or more digits in a row, and any run of
@@ -58,8 +58,9 @@ round 1, after a review found plates, glued phones and spaced ICs leaking):
 Over-masking is accepted (`abs2`, `rm 500` and a full date are masked);
 leaking is not. Two exceptions keep the report readable: Proton model names
 (`_MODEL_NAMES`: X50, X70, X90, S70, e.MAS 5/7, with or without a space or a
-dot) are never plates, and a common short word before a one- or two-digit
-number (`at 10`, `no 2`) is not a plate. Then the text is lower-cased,
+dot; `e.mas` is split to `e mas` and still recognised) are never plates, and a
+common short word before a one- or two-digit number (`at 10`, `no 2`) is not a
+plate. Then the text is lower-cased,
 punctuation dropped and whitespace collapsed, so the same search typed twice
 groups as one query, and cut to 200 characters on a word boundary so a
 placeholder is never cut in half.
@@ -115,7 +116,9 @@ KB_SEARCH_LOG_SCHEMA: list[bigquery.SchemaField] = [
 
 # Layer 1: separators that glue PII to a label or to itself.
 _HARD_SEPARATORS = re.compile(r"[:;/=#]")
-_SOFT_SEPARATORS = re.compile(r"(?<=[A-Za-z])[.-](?=\d)|(?<=\d)[.-](?=[A-Za-z])|(?<=\d)[.-](?=\d)")
+# Outside an e-mail, `.`, `-` and `_` only ever join words, numbers or a
+# label to a value: every one is a separator ("no.WXY1234", "vba_1234").
+_SOFT_SEPARATORS = re.compile(r"[._-]")
 
 # Layer 2: Malaysian plates the display masker does not cover. Model names
 # are compared with spaces and dots removed; the longer names cannot take a
@@ -126,7 +129,9 @@ _MODEL_NAMES = frozenset(
 )
 _GLUED_PLATE = re.compile(r"[a-z]{1,3}\d{1,4}[a-z]{0,3}")
 _PLATE_LETTERS = re.compile(r"[a-z]{1,3}")
-_PLATE_NUMBER = re.compile(r"\d{1,4}")
+# The number of a spaced plate, with its suffix letter glued on or not
+# ("wa 1234", "WA 1234A").
+_PLATE_NUMBER = re.compile(r"\d{1,4}[a-z]?")
 _PLATE_SUFFIX = re.compile(r"[a-z]")
 # A common short word before a 1-2 digit number ("at 10", "no 2", "rm 50") is
 # not a plate. A longer number after it still is: plates win ties.
@@ -148,17 +153,22 @@ _BACKSTOP_DIGITS = 6
 _MASKED = "<masked>"
 _PLATE = "<plate>"
 _MASKED_SHAPE = re.compile(rf"[{MASK}*]")
-_NON_WORD = re.compile(r"[^\w]+")
+_NON_WORD = re.compile(r"[\W_]+")
 
 
 def _separate(text: str) -> str:
-    """Layer 1. An e-mail keeps its dots and dashes for the e-mail masker."""
+    """Layer 1. An e-mail keeps its dots, dashes and underscores for the
+    e-mail masker."""
     tokens = _HARD_SEPARATORS.sub(" ", text).split()
     return " ".join(t if "@" in t else _SOFT_SEPARATORS.sub(" ", t) for t in tokens)
 
 
 def _is_model(*parts: str) -> bool:
     return "".join(parts) in _MODEL_NAMES
+
+
+def _digits(word: str) -> int:
+    return sum(c.isdigit() for c in word)
 
 
 def _mask_plates(words: list[str]) -> list[str]:
@@ -169,7 +179,11 @@ def _mask_plates(words: list[str]) -> list[str]:
         word = words[i]
         nxt = words[i + 1] if i + 1 < len(words) else ""
         prev = words[i - 1] if i else ""
-        if _GLUED_PLATE.fullmatch(word) and not _is_model(word):
+        if (
+            _GLUED_PLATE.fullmatch(word)
+            and not _is_model(word)
+            and not (prev == "e" and _is_model(prev, word))  # "e.mas7"
+        ):
             out.append(_PLATE)
             i += 1
             continue
@@ -178,7 +192,7 @@ def _mask_plates(words: list[str]) -> list[str]:
             and _PLATE_NUMBER.fullmatch(nxt)
             and not _is_model(word, nxt)
             and not (prev == "e" and _is_model(prev, word, nxt))  # "e mas 7"
-            and not (word in _NOT_PLATE_WORDS and len(nxt) <= _SHORT_NUMBER)
+            and not (word in _NOT_PLATE_WORDS and _digits(nxt) <= _SHORT_NUMBER)
         ):
             out.append(_PLATE)
             i += 2

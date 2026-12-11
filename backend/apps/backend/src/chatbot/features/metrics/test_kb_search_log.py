@@ -108,6 +108,15 @@ _LEAKED_BEFORE_FIX1 = [
     ("0123456789/0198765432", ["6789", "5432"]),
     ("ic 900101 14 5678", ["900101", "5678"]),
     ("123456789", ["123456789", "6789"]),
+    # Fix round 2: a spaced number with a glued suffix letter, a plate glued to
+    # a word by `.` or `-` between letters, and `_` as a separator.
+    ("WA 1234A", ["1234"]),
+    ("W 1234A", ["1234"]),
+    ("QAA 1234A", ["qaa", "1234"]),
+    ("kereta wxy 1234a", ["wxy", "1234"]),
+    ("no.WXY1234", ["wxy", "1234"]),
+    ("plate-WXY1234", ["wxy", "1234"]),
+    ("vba_1234", ["vba", "1234"]),
 ]
 _MASKED_BEFORE_FIX1 = [
     ("customer 0123456789 towing", ["0123456789", "6789"]),
@@ -245,8 +254,10 @@ def test_kb_search_is_logged_with_pii_masked(raw: str, secrets: list[str]) -> No
         ("x90 launch", "x90 launch"),
         ("s70", "s70"),
         ("S70 at 10 km", "s70 at 10 km"),
-        ("e.mas 7", "emas 7"),
-        ("e.MAS 5 range", "emas 5 range"),
+        ("e.mas 7", "e mas 7"),
+        ("e.MAS 5 range", "e mas 5 range"),
+        ("e.MAS7", "e mas7"),
+        ("e-mas 5", "e mas 5"),
         ("e mas 7", "e mas 7"),
         ("emas7 charging", "emas7 charging"),
         ("proton saga 2024", "proton saga 2024"),

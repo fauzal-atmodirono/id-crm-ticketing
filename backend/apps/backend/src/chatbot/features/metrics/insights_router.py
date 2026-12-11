@@ -382,8 +382,10 @@ def build_metrics_insights_router(
         answered within the channel's target (SLA engine's
         SLA_ACK_MINUTES_BY_CHANNEL_JSON). An unanswered case older than the
         target (open, or closed without a reply) is `overdue`, a miss; one
-        still inside it is `in_flight`. A channel with no target has null
-        `target_minutes`, `met`, `overdue`, `in_flight` and `attainment` --
+        still open inside it is `in_flight`; one closed with no reply inside
+        it is `closed_unanswered`, never judged and outside the denominator.
+        A channel with no target has null `target_minutes`, `met`,
+        `overdue`, `in_flight`, `closed_unanswered` and `attainment` --
         never 0.
 
         `scoped` (the view carries `dealer`); filterable by `channel` and

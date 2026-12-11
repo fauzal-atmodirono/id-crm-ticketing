@@ -14,6 +14,8 @@ dependency lives in `authz/test_scope_enforcement.py`.
 
 from __future__ import annotations
 
+import operator
+import re
 from datetime import date
 from typing import Any
 
@@ -80,16 +82,67 @@ def _bucket(
     responded: int,
     met: int | None,
     overdue: int | None = None,
+    in_flight: int | None = None,
+    closed_unanswered: int | None = None,
 ) -> dict[str, Any]:
-    """A row as the window rollup returns it. `overdue` defaults to what the
-    view gives: 0 where there is a target, NULL where there is none."""
+    """A row as the window rollup returns it. The unanswered split defaults to
+    what the view gives: 0 where there is a target, NULL where there is none."""
+
+    def _split(value: int | None) -> int | None:
+        return value if value is not None or target is None else 0
+
     return {
         "channel": channel,
         "target_minutes": target,
         "cases": cases,
         "responded": responded,
         "met": met,
-        "overdue": overdue if overdue is not None or target is None else 0,
+        "overdue": _split(overdue),
+        "in_flight": _split(in_flight),
+        "closed_unanswered": _split(closed_unanswered),
+    }
+
+
+# The view's per-case COUNTIF predicates, read back out of the DDL so a test
+# can run the view's OWN conditions over synthetic cases (BigQuery is never
+# reached). `responded`'s COUNTIF has one closing paren; the target-gated ones
+# have two (the IF around them).
+_COUNTIF = re.compile(r"COUNTIF\(([^()]*)\)\)? AS (\w+)")
+_OPS = {"<=": operator.le, ">": operator.gt}
+
+
+def _holds(predicate: str, case: dict[str, Any]) -> bool:
+    """One COUNTIF predicate (`a AND b ...`) on one case, with SQL's NULL rule
+    for comparisons: a comparison with a NULL side is unknown, not counted.
+    Any term shape not understood here is a KeyError -- a loud failure, never
+    a silently skipped condition."""
+    for term in predicate.split(" AND "):
+        if term.endswith(" IS NOT NULL"):
+            ok = case[term.removesuffix(" IS NOT NULL")] is not None
+        elif term.endswith(" IS NULL"):
+            ok = case[term.removesuffix(" IS NULL")] is None
+        else:
+            left, op, right = term.split(" ")
+            a, b = case[left], case[right]
+            ok = a is not None and b is not None and _OPS[op](a, b)
+        if not ok:
+            return False
+    return True
+
+
+def _view_counts(sql: str, cases: list[dict[str, Any]]) -> dict[str, int]:
+    predicates = {column: pred for pred, column in _COUNTIF.findall(sql)}
+    return {
+        column: sum(_holds(pred, case) for case in cases) for column, pred in predicates.items()
+    }
+
+
+def _case(response: float | None, closed: bool, age: float, target: float = 2.0) -> dict[str, Any]:
+    return {
+        "response_minutes": response,
+        "resolved_at": "2026-12-01T10:00:00Z" if closed else None,
+        "age_minutes": age,
+        "target_minutes": target,
     }
 
 
@@ -177,6 +230,71 @@ def test_the_age_is_wall_clock_on_both_clocks() -> None:
         assert f"{_AGE} AS age_minutes" in sql, working
 
 
+_IN_FLIGHT = (
+    "IF(target_minutes IS NULL, NULL, COUNTIF(response_minutes IS NULL AND resolved_at IS NULL "
+    "AND age_minutes <= target_minutes)) AS in_flight"
+)
+_CLOSED_UNANSWERED = (
+    "IF(target_minutes IS NULL, NULL, COUNTIF(response_minutes IS NULL AND resolved_at IS NOT "
+    "NULL AND age_minutes <= target_minutes)) AS closed_unanswered"
+)
+
+
+def test_a_case_closed_without_a_reply_inside_its_target_is_not_in_flight() -> None:
+    """Spam, a duplicate, a temporary close: resolved with no reply before the
+    target passed. Frozen at `resolved_at`, it will never be judged -- not in
+    flight, not overdue, but closed_unanswered."""
+    sql = _ddl(sla_ack_minutes_by_channel_json='{"whatsapp": 2}')
+    assert _IN_FLIGHT in sql
+    assert _CLOSED_UNANSWERED in sql
+    counts = _view_counts(sql, [_case(None, closed=True, age=1.0)])
+    assert (counts["in_flight"], counts["closed_unanswered"], counts["overdue"]) == (0, 1, 0)
+
+
+def test_in_flight_counts_only_open_cases_inside_their_target() -> None:
+    sql = _ddl(sla_ack_minutes_by_channel_json='{"whatsapp": 2}')
+    counts = _view_counts(
+        sql,
+        [
+            _case(None, closed=False, age=1.0),  # open, inside: in flight
+            _case(None, closed=False, age=2.0),  # open, exactly at the target: in flight
+            _case(None, closed=False, age=3.0),  # open, past it: overdue
+            _case(None, closed=True, age=1.0),  # closed inside it: closed_unanswered
+            _case(1.0, closed=False, age=1.0),  # answered: responded
+        ],
+    )
+    assert counts["in_flight"] == 2
+    assert counts["overdue"] == 1
+    assert counts["closed_unanswered"] == 1
+    assert counts["responded"] == 1
+
+
+def test_unanswered_is_overdue_plus_in_flight_plus_closed_unanswered() -> None:
+    """On a target row the three split every unanswered case exactly once,
+    across open/closed, inside/at/past the target, answered or not."""
+    sql = _ddl(sla_ack_minutes_by_channel_json='{"whatsapp": 2}')
+    grid = [
+        _case(response, closed, age)
+        for response in (None, 1.0, 5.0)
+        for closed in (False, True)
+        for age in (1.0, 2.0, 3.0)
+    ]
+    split = ("overdue", "in_flight", "closed_unanswered")
+    for case in grid:
+        counts = _view_counts(sql, [case])
+        landed = sum(counts[name] for name in split)
+        assert landed == (1 if case["response_minutes"] is None else 0), case
+    totals = _view_counts(sql, grid)
+    unanswered = len(grid) - totals["responded"]
+    assert unanswered == sum(totals[name] for name in split) == 6
+
+
+def test_the_unanswered_split_is_null_without_a_target() -> None:
+    sql = _ddl()  # no targets configured at all
+    assert _IN_FLIGHT in sql
+    assert _CLOSED_UNANSWERED in sql
+
+
 def test_the_clock_follows_the_sla_engines_working_hours_switch() -> None:
     calendar = _ddl()
     assert "TIMESTAMP_DIFF(first_response_at, created_at, SECOND) / 60.0 AS response_minutes" in (
@@ -213,7 +331,7 @@ def test_the_settings_reach_the_view() -> None:
 async def test_attainment_is_null_where_a_channel_has_no_target() -> None:
     client = _Client(
         [
-            _bucket("WhatsApp", 4.0, cases=12, responded=10, met=8),
+            _bucket("WhatsApp", 4.0, cases=12, responded=10, met=8, in_flight=2),
             _bucket("Web", None, cases=5, responded=5, met=None),
         ]
     )
@@ -222,7 +340,7 @@ async def test_attainment_is_null_where_a_channel_has_no_target() -> None:
     web = by_channel["Web"]
     assert web.target_minutes is None
     assert web.met is None
-    assert web.overdue is None
+    assert (web.overdue, web.in_flight, web.closed_unanswered) == (None, None, None)
     assert web.attainment is None  # not 0: there is nothing to attain
     assert (web.cases, web.responded, web.unanswered) == (5, 5, 0)
     whatsapp = by_channel["WhatsApp"]
@@ -233,17 +351,19 @@ async def test_attainment_is_null_where_a_channel_has_no_target() -> None:
 async def test_nothing_due_is_a_null_attainment() -> None:
     """No case answered and none overdue (all still inside the target): there
     is nothing to attain yet."""
-    client = _Client([_bucket("Email", 960.0, cases=3, responded=0, met=0, overdue=0)])
+    client = _Client([_bucket("Email", 960.0, cases=3, responded=0, met=0, overdue=0, in_flight=3)])
     (row,) = (await _adapter(client).fetch_response_attainment(_PERIOD)).rows
     assert row.attainment is None
-    assert (row.unanswered, row.overdue, row.in_flight) == (3, 0, 3)
+    assert (row.unanswered, row.overdue, row.in_flight, row.closed_unanswered) == (3, 0, 3, 0)
 
 
 async def test_overdue_unanswered_cases_count_as_misses() -> None:
     """One case answered in time, one open past its target with no reply, one
     open inside its target: 1 of the 2 that are due, 50%. The in-flight case
     is not judged yet."""
-    client = _Client([_bucket("WhatsApp", 2.0, cases=3, responded=1, met=1, overdue=1)])
+    client = _Client(
+        [_bucket("WhatsApp", 2.0, cases=3, responded=1, met=1, overdue=1, in_flight=1)]
+    )
     (row,) = (await _adapter(client).fetch_response_attainment(_PERIOD)).rows
     assert row.attainment == 0.5
     assert (row.responded, row.met, row.unanswered, row.overdue, row.in_flight) == (
@@ -253,6 +373,30 @@ async def test_overdue_unanswered_cases_count_as_misses() -> None:
         1,
         1,
     )
+
+
+async def test_closed_unanswered_cases_are_reported_outside_the_denominator() -> None:
+    """A case closed with no reply inside its target is never judged: it is
+    reported as closed_unanswered, not in flight, and the rate is unchanged.
+    On a target row unanswered = overdue + in_flight + closed_unanswered."""
+    client = _Client(
+        [
+            _bucket(
+                "WhatsApp",
+                2.0,
+                cases=4,
+                responded=1,
+                met=1,
+                overdue=1,
+                in_flight=1,
+                closed_unanswered=1,
+            )
+        ]
+    )
+    (row,) = (await _adapter(client).fetch_response_attainment(_PERIOD)).rows
+    assert row.attainment == 0.5
+    assert (row.in_flight, row.closed_unanswered) == (1, 1)
+    assert row.unanswered == row.overdue + row.in_flight + row.closed_unanswered == 3
 
 
 async def test_a_channel_that_ignores_overdue_cases_cannot_show_full_marks() -> None:
@@ -267,10 +411,29 @@ async def test_a_target_less_row_is_null_whatever_counts_it_carries() -> None:
     """Reviewer minor 7: even a target-less row that arrives with met=0 and
     overdue=0 (rather than the view's NULLs) has no attainment, no met and no
     overdue -- never 0%."""
-    client = _Client([_bucket("Web", None, cases=4, responded=2, met=0, overdue=0)])
+    client = _Client(
+        [
+            _bucket(
+                "Web",
+                None,
+                cases=4,
+                responded=2,
+                met=0,
+                overdue=0,
+                in_flight=0,
+                closed_unanswered=0,
+            )
+        ]
+    )
     (row,) = (await _adapter(client).fetch_response_attainment(_PERIOD)).rows
     assert row.target_minutes is None
-    assert (row.met, row.overdue, row.in_flight, row.attainment) == (None, None, None, None)
+    assert (row.met, row.overdue, row.in_flight, row.closed_unanswered, row.attainment) == (
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
     assert row.unanswered == 2
 
 
@@ -283,6 +446,8 @@ async def test_the_period_read_is_bounded_and_sums_the_day_grain_view() -> None:
     assert "MAX(target_minutes) AS target_minutes" in sql
     assert "SUM(met) AS met" in sql
     assert "SUM(overdue) AS overdue" in sql
+    assert "SUM(in_flight) AS in_flight" in sql
+    assert "SUM(closed_unanswered) AS closed_unanswered" in sql
     assert "GROUP BY channel" in sql
     params = {p.name: p.value for p in client.configs[0].query_parameters}
     assert (params["start"], params["end"]) == (date(2026, 12, 1), date(2026, 12, 31))
@@ -399,8 +564,8 @@ def test_the_endpoint_serialises_the_pinned_shape() -> None:
             self.seen = (period, filters.active if filters is not None else None)
             metrics = ResponseAttainmentMetrics(
                 rows=[
-                    ResponseAttainmentRow("WhatsApp", 4.0, 12, 10, 2, 2, 0, 9, 0.75),
-                    ResponseAttainmentRow("Web", None, 5, 5, 0, None, None, None, None),
+                    ResponseAttainmentRow("WhatsApp", 4.0, 12, 10, 2, 2, 0, 0, 9, 0.75),
+                    ResponseAttainmentRow("Web", None, 5, 5, 0, None, None, None, None, None),
                 ],
                 clock="calendar",
                 timezone="Asia/Kuala_Lumpur",
@@ -424,6 +589,7 @@ def test_the_endpoint_serialises_the_pinned_shape() -> None:
             "unanswered": 2,
             "overdue": 2,
             "in_flight": 0,
+            "closed_unanswered": 0,
             "met": 9,
             "attainment": 0.75,
         },
@@ -435,6 +601,7 @@ def test_the_endpoint_serialises_the_pinned_shape() -> None:
             "unanswered": 0,
             "overdue": None,
             "in_flight": None,
+            "closed_unanswered": None,
             "met": None,
             "attainment": None,
         },

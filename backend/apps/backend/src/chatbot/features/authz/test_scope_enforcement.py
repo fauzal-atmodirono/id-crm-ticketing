@@ -1161,6 +1161,8 @@ async def test_response_attainment_is_filtered_by_dealer_scope(tmp_path, params)
                     "responded": 4,
                     "met": 3,
                     "overdue": 0,
+                    "in_flight": 0,
+                    "closed_unanswered": 0,
                     "dealer": "kl",
                 },
                 {
@@ -1170,6 +1172,8 @@ async def test_response_attainment_is_filtered_by_dealer_scope(tmp_path, params)
                     "responded": 9,
                     "met": None,
                     "overdue": None,
+                    "in_flight": None,
+                    "closed_unanswered": None,
                     "dealer": "penang",
                 },
             ]

@@ -920,6 +920,8 @@ class ResponseAttainmentBucket:
     responded: int
     met: int | None
     overdue: int | None
+    in_flight: int | None
+    closed_unanswered: int | None
 
 
 @dataclass(frozen=True)
@@ -927,11 +929,13 @@ class ResponseAttainmentRow:
     """First-response attainment for one channel (Task 32, RFP 4.65/C1-S8).
 
     `attainment` is `met / (responded + overdue)`, 0-1: of the cases whose
-    first response is due, the share answered within the target. `overdue`
-    is the unanswered cases older than the target (still open, or closed
-    without a reply) -- misses; `in_flight` is the unanswered cases still
-    inside it, not judged yet; `unanswered` is both. With no target
-    (`target_minutes` None) `met`, `overdue`, `in_flight` and `attainment`
+    first response is due, the share answered within the target. The
+    unanswered cases split three ways: `overdue`, older than the target
+    (still open, or closed without a reply) -- misses; `in_flight`, still
+    open inside it, not judged yet; `closed_unanswered`, closed with no
+    reply inside it, never judged and outside the denominator. On a target
+    row `unanswered == overdue + in_flight + closed_unanswered`. With no
+    target (`target_minutes` None) `met`, the three splits and `attainment`
     are all None, never 0; `attainment` is also None when nothing is due."""
 
     channel: str
@@ -941,6 +945,7 @@ class ResponseAttainmentRow:
     unanswered: int
     overdue: int | None
     in_flight: int | None
+    closed_unanswered: int | None
     met: int | None
     attainment: float | None
 
@@ -1497,8 +1502,8 @@ class MockMetricsQuery:
             rows=[]
             if self._degraded
             else [
-                ResponseAttainmentRow("WhatsApp", 2.0, 40, 38, 2, 1, 1, 30, 30 / 39),
-                ResponseAttainmentRow("Web", None, 12, 12, 0, None, None, None, None),
+                ResponseAttainmentRow("WhatsApp", 2.0, 40, 38, 2, 1, 1, 0, 30, 30 / 39),
+                ResponseAttainmentRow("Web", None, 12, 12, 0, None, None, None, None, None),
             ],
             clock="calendar",
             timezone="Asia/Kuala_Lumpur",

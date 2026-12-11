@@ -297,23 +297,30 @@ def _peak_hour_rows(buckets: list[ComplaintPeakHourBucket]) -> list[ComplaintPea
 def _attainment_row(b: ResponseAttainmentBucket) -> ResponseAttainmentRow:
     """`met / (responded + overdue)` where the channel has a target and
     something is due; otherwise None, never 0. An overdue case (no reply,
-    older than the target) is a miss; an in-flight one is not judged yet.
-    Without a target every target-derived count is None whatever the row
-    carries, so a stray 0 can never print as 0%."""
+    older than the target) is a miss; an in-flight one (open, inside it) is
+    not judged yet; a closed-unanswered one (closed with no reply inside it)
+    is never judged. The three splits come from the view, which tells open
+    from closed -- `unanswered - overdue` would count a closed case as in
+    flight. Without a target every target-derived count is None whatever the
+    row carries, so a stray 0 can never print as 0%."""
     cases, responded = int(b.cases or 0), int(b.responded or 0)
-    unanswered = cases - responded
     targeted = b.target_minutes is not None
-    met = int(b.met) if targeted and b.met is not None else None
-    overdue = int(b.overdue) if targeted and b.overdue is not None else None
+
+    def _target_count(value: int | None) -> int | None:
+        return int(value) if targeted and value is not None else None
+
+    met = _target_count(b.met)
+    overdue = _target_count(b.overdue)
     due = responded + overdue if overdue is not None else 0
     return ResponseAttainmentRow(
         channel=b.channel,
         target_minutes=float(b.target_minutes) if b.target_minutes is not None else None,
         cases=cases,
         responded=responded,
-        unanswered=unanswered,
+        unanswered=cases - responded,
         overdue=overdue,
-        in_flight=unanswered - overdue if overdue is not None else None,
+        in_flight=_target_count(b.in_flight),
+        closed_unanswered=_target_count(b.closed_unanswered),
         met=met,
         attainment=met / due if met is not None and due else None,
     )
@@ -1545,7 +1552,8 @@ class BigQueryMetricsQuery:
             filters,
             "SELECT channel, MAX(target_minutes) AS target_minutes, "
             "SUM(cases) AS cases, SUM(responded) AS responded, SUM(met) AS met, "
-            "SUM(overdue) AS overdue "
+            "SUM(overdue) AS overdue, SUM(in_flight) AS in_flight, "
+            "SUM(closed_unanswered) AS closed_unanswered "
             "FROM ({inner}) GROUP BY channel",
         )
         metrics = ResponseAttainmentMetrics(
@@ -1569,9 +1577,10 @@ class BigQueryMetricsQuery:
         answered within the channel's target. The targets are the SLA engine's
         SLA_ACK_MINUTES_BY_CHANNEL_JSON, baked into the view when it is
         created; a channel with none has `target_minutes`, `met`, `overdue`,
-        `in_flight` and `attainment` all None. `SUM(met)`/`SUM(overdue)` over
-        a target-less channel stay NULL in BigQuery, so "no target" survives
-        the rollup. See RESPONSE_ATTAINMENT_BASIS for the wall-clock age."""
+        `in_flight`, `closed_unanswered` and `attainment` all None. The
+        target-gated sums over a target-less channel stay NULL in BigQuery, so
+        "no target" survives the rollup. See RESPONSE_ATTAINMENT_BASIS for the
+        wall-clock age."""
         return await asyncio.to_thread(self._fetch_response_attainment_sync, period, filters)
 
     def _fetch_ai_escalation_reasons_sync(

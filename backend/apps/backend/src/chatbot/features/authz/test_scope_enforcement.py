@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -462,6 +463,48 @@ async def test_csat_by_agent_refuses_a_scoped_caller_and_serves_an_unrestricted_
     )
     assert admin.status_code == 200
     assert [r["agent_id"] for r in admin.json()["rows"]] == ["29"]
+
+
+@pytest.mark.parametrize(
+    ("path", "view", "row", "field"),
+    [
+        (
+            "/metrics/ai-escalation-reasons",
+            "v_ai_handoff_reasons",
+            {"handoff_reason_code": "help_request", "handoff_reason": "Asked", "cases": 2},
+            "handoff_reason_code",
+        ),
+        (
+            "/metrics/ai-draft-accuracy",
+            "v_ai_draft_accuracy",
+            {"draft_outcome": "as_is", "drafts": 2, "not_reopened": 2, "reopened": 0,
+             "scored": 2, "similarity_sum": 2.0},
+            "draft_outcome",
+        ),
+    ],
+)
+async def test_the_task33_ai_reports_refuse_a_scoped_caller_and_serve_an_unrestricted_one(
+    tmp_path, path: str, view: str, row: dict, field: str
+) -> None:
+    """Task 33: neither AI view has a dealer or department column, so a scoped
+    caller is refused (403) before any read; an unrestricted caller is served."""
+    repo = await _repo_with_scoped_user(tmp_path, Scope.build(dealer_slugs=["kl"]))
+    settings = scoped_settings(
+        metrics_api_key=METRICS_KEY,
+        metrics_provider="bigquery",
+        ai_handoff_reason_report_enabled=True,
+        ai_draft_accuracy_report_enabled=True,
+    )
+    fake = _ScopeHonouringClient({view: [row]})
+    client = _report_client(repo, BigQueryMetricsQuery(settings, client=fake), settings)
+
+    scoped = client.get(path, headers={"x-api-key": METRICS_KEY, **session("scoped")})
+    assert scoped.status_code == 403
+    assert fake.queries == []
+
+    admin = client.get(path, headers={"x-api-key": METRICS_KEY, **session("admin")})
+    assert admin.status_code == 200
+    assert row[field] in [r[field] for r in admin.json()["rows"]]
 
 
 def test_only_provably_filtered_report_routes_take_the_scoped_dependency() -> None:

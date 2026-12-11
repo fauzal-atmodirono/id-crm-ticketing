@@ -1,5 +1,6 @@
 """GET /metrics/{departments,callcenter,lifecycle,dealer-escalation,sla-buckets,
-case-aging,volume-by-type,ai-cost,csat-by-agent} — gated report reads.
+case-aging,volume-by-type,ai-cost,csat-by-agent,ai-escalation-reasons,
+ai-draft-accuracy} — gated report reads.
 
 Agent/PIC-level aggregates, so x-api-key gated (unlike /metrics/dashboard).
 
@@ -94,6 +95,10 @@ if TYPE_CHECKING:
 # Task 31: the view /metrics/csat-by-agent reads (its filters are validated
 # against it even when the port is a canned one).
 CSAT_BY_AGENT_VIEW = "v_csat_by_agent"
+# Task 33: the views /metrics/ai-escalation-reasons and /metrics/ai-draft-accuracy
+# read, for the same up-front filter validation.
+AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
+AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
 
 
 async def _ai_cost_payload(
@@ -437,6 +442,56 @@ def build_metrics_insights_router(
             "scopes": {k: asdict(v) for k, v in metrics.scopes.items()},
         }
         return _stamp_batch_freshness(payload, settings)
+
+    @router.get("/metrics/ai-escalation-reasons", dependencies=unscoped_only)
+    async def ai_escalation_reasons(
+        period_query: PeriodQuery,
+        filters: MetricFiltersQuery,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Task 33 (RFP 4.56-4): AI handoffs by the AI's OWN reason, stamped on
+        the case by the agent service, from `v_ai_handoff_reasons`. Rows are
+        summed over the window, largest first, each with its share of every AI
+        handoff; `handoffs` is the denominator. A human escalation is never
+        counted.
+
+        `unscoped_only` (the view has no dealer or department column);
+        filterable by `channel` only, any other filter is a 400. A failed read
+        is `scopes.rows.status == "unavailable"`, never an empty `ok`. 404
+        without `ai_handoff_reason_report_enabled` (the view does not exist)."""
+        _require_key(x_api_key)
+        if not getattr(settings, "ai_handoff_reason_report_enabled", False):
+            raise HTTPException(
+                status_code=404, detail="The AI escalation reasons report is not enabled"
+            )
+        period = parse_period_or_400(period_query)
+        filters.predicates_for(AI_HANDOFF_REASONS_VIEW)
+        metrics = await port.fetch_ai_escalation_reasons(period, filters)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+
+    @router.get("/metrics/ai-draft-accuracy", dependencies=unscoped_only)
+    async def ai_draft_accuracy(
+        period_query: PeriodQuery,
+        filters: MetricFiltersQuery,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Task 33 (RFP 4.56-5): what happened to suggest-mode AI drafts, from
+        `v_ai_draft_accuracy` -- one row per outcome (as_is / edited /
+        discarded) with its share of all drafts, how many of those cases were
+        not reopened, and the average similarity. `drafts` is the denominator.
+
+        `unscoped_only`; filterable by `agent_id` and `channel`, any other
+        filter is a 400. A failed read is `unavailable`. 404 without
+        `ai_draft_accuracy_report_enabled`."""
+        _require_key(x_api_key)
+        if not getattr(settings, "ai_draft_accuracy_report_enabled", False):
+            raise HTTPException(
+                status_code=404, detail="The AI draft accuracy report is not enabled"
+            )
+        period = parse_period_or_400(period_query)
+        filters.predicates_for(AI_DRAFT_ACCURACY_VIEW)
+        metrics = await port.fetch_ai_draft_accuracy(period, filters)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
     @router.get("/metrics/ai-cost", dependencies=unscoped_only)
     async def ai_cost(

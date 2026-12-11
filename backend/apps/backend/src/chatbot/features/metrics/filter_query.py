@@ -83,6 +83,11 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # dealer or department column, so those filters are a 400 here (and the
     # endpoint refuses a dealer/department-scoped caller outright).
     "v_csat_by_agent": frozenset({"agent_id", "channel"}),
+    # Task 33: AI handoffs by stamped reason are grouped by day and channel
+    # only -- an AI handoff has no assignee yet at handoff time, so agent_id is
+    # not offered. Draft accuracy carries the case assignee as well.
+    "v_ai_handoff_reasons": frozenset({"channel"}),
+    "v_ai_draft_accuracy": frozenset({"agent_id", "channel"}),
 }
 
 

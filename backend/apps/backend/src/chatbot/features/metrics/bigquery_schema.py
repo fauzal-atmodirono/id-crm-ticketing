@@ -96,6 +96,13 @@ CONVERSATIONS_SCHEMA: list[bigquery.SchemaField] = [
             bigquery.SchemaField("replied_on_time", "BOOLEAN"),
         ],
     ),
+    # Task 33 (RFP 4.56-4/-5): stamped by the agent service, additive and
+    # NULLABLE like Task 28 -- every older row has none, and NULL means "the
+    # AI never handed this case off" / "no judged draft", never zero.
+    bigquery.SchemaField("ai_handoff_reason", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("ai_handoff_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("ai_draft_outcome", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("ai_draft_similarity", "FLOAT64", mode="NULLABLE"),
 ]
 
 
@@ -223,6 +230,51 @@ AI_HANDOFF_REASON_BASIS = (
     "never folded into another reason."
 )
 
+# Task 33 (RFP 4.56-4): the AI's OWN handoff reason, stamped by the agent
+# service. Read by `v_ai_handoff_reasons`, which replaces the subcategory proxy
+# above in the ai-performance `escalation_reasons` block when
+# `ai_handoff_reason_report_enabled` is on.
+AI_HANDOFF_REASON_STAMPED_BASIS = (
+    "Reason is the AI own handoff reason, stamped on the case by the agent "
+    "service the first time the AI hands it to a human. The first reason wins: "
+    "a case the AI hands off twice counts once, under its first reason. A human "
+    "escalation (an agent adding the escalate or a dealer label) carries no AI "
+    "reason and is not counted. Cases are bucketed by the day they were "
+    "created. Cases handed off before the stamp was switched on have no reason "
+    "and are not counted, so a period that starts earlier under-counts."
+)
+# The stamped codes, as the report prints them. An unknown code (an operator
+# who edited the attribute by hand) is printed as written, never dropped.
+AI_HANDOFF_REASON_LABELS: dict[str, str] = {
+    "help_request": "Customer asked for a human",
+    "negative_sentiment": "Negative sentiment",
+    "keyword": "Escalation keyword",
+    "unknown_retry_limit": "Could not answer after retries",
+    "sales_lead": "Sales lead",
+    "needs_specialist": "Needs a specialist",
+    "uncertain": "AI unsure of the answer",
+    "model_no_action": "AI gave no decision",
+    "ai_unavailable": "AI unavailable",
+    "ai_empty_reply": "AI gave an empty reply",
+    "other": "Other",
+}
+
+# Task 33 (RFP 4.56-5): suggest-mode draft acceptance.
+AI_DRAFT_ACCURACY_BASIS = (
+    "Each suggest-mode AI draft is judged on the human first public reply "
+    "after it: as_is when the reply is the draft (ignoring whitespace, case and "
+    "bold or italic marks), edited when at least the configured share of its "
+    "words survive in order (AI_DRAFT_EDITED_MIN_SIMILARITY, default 0.6), "
+    "discarded otherwise or when the case is resolved with no reply after the "
+    "draft. A case counts its latest judged draft. Not reopened reads a case "
+    "with no recorded reopen as not reopened, which is only true while reopen "
+    "tracking (REOPEN_TRACKING_ENABLED) is on; a case still open has not had "
+    "the chance to be reopened. agent_id is the current assignee, not "
+    "necessarily who sent the reply. A signature appended to replies lowers "
+    "the similarity of an otherwise unchanged draft."
+)
+
+
 # Wave 2 task 27 (FIX-47): §4.56 ⑤ accuracy, ⑦ root cause, ⑧ KB improvement.
 # Each is built on the nearest signal the warehouse really carries, and says
 # so on every row.
@@ -319,6 +371,8 @@ def view_ddls(
     anomaly_hourly_enabled: bool = False,
     anomaly_hourly_zscore_k: float = 3.5,
     anomaly_hourly_min_baseline: int = 5,
+    ai_handoff_reason_report_enabled: bool = False,
+    ai_draft_accuracy_report_enabled: bool = False,
 ) -> dict[str, str]:
     """The CREATE OR REPLACE VIEW statements for the Looker tiles.
 
@@ -339,6 +393,10 @@ def view_ddls(
     parameters rather than constants for the reason P8 established: a view
     that hardcodes a value the operator believes they configured is inert
     configuration.
+
+    ``ai_handoff_reason_report_enabled`` / ``ai_draft_accuracy_report_enabled``
+    (Task 33) gate `v_ai_handoff_reasons` / `v_ai_draft_accuracy` the same way:
+    off, the key set is exactly what it was before.
     """
     fq = f"`{project}.{dataset}.{table}`"
     bucket_case = _sla_bucket_case_sql(sla_targets_json)
@@ -1147,6 +1205,65 @@ def view_ddls(
             f"FROM base b LEFT JOIN cur c USING (channel, hour_of_day)"
         )
 
+    # ── Task 33 (RFP 4.56-4): AI handoffs by the AI's OWN stamped reason.
+    #
+    # The same row shape as `v_ai_escalation_reasons` (day, handoff_reason,
+    # cases, escalated_cases, share_of_escalations, handoff_reason_basis) plus
+    # `channel` and the raw `handoff_reason_code`, so the Bot report's existing
+    # block renders it unchanged when ai-performance reads it instead. Only
+    # cases the AI handed off -- `ai_handoff_reason IS NOT NULL` -- so a human
+    # escalation, which carries no stamp, is never counted as an AI one. The
+    # share is within the day and channel.
+    if ai_handoff_reason_report_enabled:
+        label = (
+            "CASE ai_handoff_reason "
+            + " ".join(
+                f"WHEN {_sql_string(code)} THEN {_sql_string(text)}"
+                for code, text in AI_HANDOFF_REASON_LABELS.items()
+            )
+            + " ELSE ai_handoff_reason END"
+        )
+        ddls["v_ai_handoff_reasons"] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_ai_handoff_reasons` AS "
+            f"SELECT day, channel, handoff_reason_code, handoff_reason, cases, "
+            f"SUM(cases) OVER (PARTITION BY day, channel) AS escalated_cases, "
+            f"SAFE_DIVIDE(cases, SUM(cases) OVER (PARTITION BY day, channel)) "
+            f"AS share_of_escalations, "
+            f"handoff_reason_basis FROM ("
+            f"SELECT {d_created} AS day, channel, "
+            f"ai_handoff_reason AS handoff_reason_code, "
+            f"{label} AS handoff_reason, "
+            f"COUNT(*) AS cases, "
+            f"{_sql_string(AI_HANDOFF_REASON_STAMPED_BASIS)} AS handoff_reason_basis "
+            f"FROM {fq} WHERE ai_handoff_reason IS NOT NULL "
+            f"GROUP BY day, channel, handoff_reason_code, handoff_reason, "
+            f"handoff_reason_basis)"
+        )
+
+    # ── Task 33 (RFP 4.56-5): suggest-mode draft acceptance, with the reopen
+    # outcome of each case. One row per (day, channel, assignee, outcome).
+    # `scored`/`similarity_sum` let a window re-average the similarity without
+    # averaging averages (a resolve-time discard has no similarity). The
+    # `COALESCE(reopen_count, 0) = 0` reading is deliberate and printed in the
+    # basis: the reopen writer only ever writes on a reopen, so NULL is "never
+    # reopened" once reopen tracking is on (unlike `v_ai_accuracy`, which
+    # waits for an explicit 0 that is never written).
+    if ai_draft_accuracy_report_enabled:
+        ddls["v_ai_draft_accuracy"] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_ai_draft_accuracy` AS "
+            f"SELECT {d_created} AS day, channel, "
+            f"COALESCE(agent_id, 'Unassigned') AS agent_id, "
+            f"ai_draft_outcome AS draft_outcome, "
+            f"COUNT(*) AS drafts, "
+            f"COUNTIF(COALESCE(reopen_count, 0) = 0) AS not_reopened, "
+            f"COUNTIF(reopen_count > 0) AS reopened, "
+            f"COUNTIF(ai_draft_similarity IS NOT NULL) AS scored, "
+            f"SUM(ai_draft_similarity) AS similarity_sum, "
+            f"{_sql_string(AI_DRAFT_ACCURACY_BASIS)} AS accuracy_basis "
+            f"FROM {fq} WHERE ai_draft_outcome IN ('as_is', 'edited', 'discarded') "
+            f"GROUP BY day, channel, agent_id, draft_outcome, accuracy_basis"
+        )
+
     return ddls
 
 
@@ -1181,6 +1298,12 @@ def view_ddls_for_settings(settings: Any) -> dict[str, str]:
         anomaly_hourly_enabled=settings.anomaly_hourly_enabled,
         anomaly_hourly_zscore_k=settings.anomaly_hourly_zscore_k,
         anomaly_hourly_min_baseline=settings.anomaly_hourly_min_baseline,
+        ai_handoff_reason_report_enabled=getattr(
+            settings, "ai_handoff_reason_report_enabled", False
+        ),
+        ai_draft_accuracy_report_enabled=getattr(
+            settings, "ai_draft_accuracy_report_enabled", False
+        ),
     )
 
 

@@ -40,6 +40,10 @@ def test_schema_has_expected_fields() -> None:
         "escalation_notified_targets",
         "escalation_replied_targets",  # Task 28 fix 1
         "escalation_targets",
+        "ai_handoff_reason",  # Task 33
+        "ai_handoff_at",
+        "ai_draft_outcome",
+        "ai_draft_similarity",
         "case_detail",
         "case_state",
         "escalated_to",

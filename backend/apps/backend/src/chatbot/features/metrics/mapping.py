@@ -143,6 +143,17 @@ class ConversationRow:
     # on every real reply from a sender who belongs to exactly one notified
     # target. Absent on a case nobody has answered since that agent shipped.
     escalation_replied_targets: str | None = None
+    # Task 33 (RFP 4.56-4): the AI's own handoff, stamped once by the agent
+    # service (agent/app/services/ai_handoff_reason.py) as a short code. None
+    # on a case the AI never handed off -- including every human escalation.
+    ai_handoff_reason: str | None = None
+    ai_handoff_at: str | None = None
+    # Task 33 (RFP 4.56-5): what happened to the latest suggest-mode AI draft
+    # (agent/app/services/ai_draft_outcome.py): as_is / edited / discarded,
+    # and the word-level similarity of the human reply (None for a draft
+    # discarded at resolve). None on a case with no judged draft.
+    ai_draft_outcome: str | None = None
+    ai_draft_similarity: float | None = None
 
 
 def channel_from_external_id(external_id: str | None) -> str:
@@ -583,6 +594,39 @@ def _escalated_to(dealer: str | None, targets: list[dict[str, Any]]) -> str:
     return "none"
 
 
+_AI_REASON_CODE = re.compile(r"[^a-z0-9]+")
+AI_DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
+
+
+def _ai_handoff_reason(value: object) -> str | None:
+    """The stamped AI handoff reason as a short snake_case code (<= 64 chars).
+
+    The agent service writes one of a closed set of codes; an operator who
+    edits the attribute by hand may not. Normalising here keeps a hand-written
+    value groupable instead of one row per spelling. Empty reads as absent.
+    """
+    if value is None or isinstance(value, (dict, list)):
+        return None
+    code = _AI_REASON_CODE.sub("_", str(value).strip().lower()).strip("_")[:64]
+    return code or None
+
+
+def _ai_draft_outcome(value: object) -> str | None:
+    code = str(value or "").strip().lower()
+    return code if code in AI_DRAFT_OUTCOMES else None
+
+
+def _ai_draft_similarity(value: object) -> float | None:
+    """A 0..1 similarity, or None: anything else is a bad write, not a score."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        score = float(str(value).strip())
+    except ValueError:
+        return None
+    return round(score, 4) if 0.0 <= score <= 1.0 else None
+
+
 def map_chatwoot_conversation_to_row(
     conv: dict[str, object], inbox: dict[str, object] | None = None
 ) -> ConversationRow | None:
@@ -714,6 +758,10 @@ def map_chatwoot_conversation_to_row(
         escalation_replied_targets=json.dumps(replied_targets, sort_keys=True)
         if isinstance(raw_replied, dict)
         else None,
+        ai_handoff_reason=_ai_handoff_reason(custom_attrs.get("ai_handoff_reason")),
+        ai_handoff_at=_iso_attr(custom_attrs.get("ai_handoff_at")),
+        ai_draft_outcome=_ai_draft_outcome(custom_attrs.get("ai_draft_outcome")),
+        ai_draft_similarity=_ai_draft_similarity(custom_attrs.get("ai_draft_similarity")),
     )
 
 

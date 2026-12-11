@@ -758,6 +758,71 @@ class CsatByAgentMetrics(_ScopedMetrics):
 
 
 @dataclass(frozen=True)
+class AiEscalationReasonBucket:
+    """`v_ai_handoff_reasons` summed over the window, as read from BigQuery."""
+
+    handoff_reason_code: str
+    handoff_reason: str
+    cases: int
+
+
+@dataclass(frozen=True)
+class AiEscalationReasonRow:
+    """One AI handoff reason over the window (Task 33, RFP 4.56-4).
+
+    `cases` always travels with its share; `share_of_handoffs` is of every AI
+    handoff in the window (and filter), None when there were none."""
+
+    handoff_reason_code: str
+    handoff_reason: str
+    cases: int
+    share_of_handoffs: float | None
+
+
+@dataclass(frozen=True)
+class AiEscalationReasonsMetrics(_ScopedMetrics):
+    rows: list[AiEscalationReasonRow]
+    handoffs: int
+    basis: str
+
+
+@dataclass(frozen=True)
+class AiDraftAccuracyBucket:
+    """`v_ai_draft_accuracy` summed over the window, as read from BigQuery.
+    `similarity_sum`/`scored` re-average the similarity: never an average of
+    daily averages."""
+
+    draft_outcome: str
+    drafts: int
+    not_reopened: int
+    reopened: int
+    scored: int
+    similarity_sum: float | None
+
+
+@dataclass(frozen=True)
+class AiDraftAccuracyRow:
+    """One draft outcome over the window (Task 33, RFP 4.56-5). Always one row
+    per outcome, as_is / edited / discarded, zero when none. Rates are None,
+    never 0, when their denominator is 0."""
+
+    draft_outcome: str
+    drafts: int
+    share_of_drafts: float | None
+    not_reopened: int
+    reopened: int
+    not_reopened_rate: float | None
+    avg_similarity: float | None
+
+
+@dataclass(frozen=True)
+class AiDraftAccuracyMetrics(_ScopedMetrics):
+    rows: list[AiDraftAccuracyRow]
+    drafts: int
+    basis: str
+
+
+@dataclass(frozen=True)
 class DepartmentsMetrics(_ScopedMetrics):
     dept_pic: list[DeptPicRow]
     reopen: list[ReopenRow]
@@ -828,6 +893,14 @@ class MetricsQueryPort(Protocol):
     async def fetch_ai_performance(
         self, period: PeriodRange | None = None
     ) -> AiPerformanceMetrics: ...
+    # Task 33. Flag-gated views (`v_ai_handoff_reasons`, `v_ai_draft_accuracy`)
+    # with no dealer/department column: unscoped callers only.
+    async def fetch_ai_escalation_reasons(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiEscalationReasonsMetrics: ...
+    async def fetch_ai_draft_accuracy(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiDraftAccuracyMetrics: ...
 
 
 _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
@@ -1195,6 +1268,43 @@ class MockMetricsQuery:
         metrics.attach_scopes({key: self._scope for key in AI_PERFORMANCE_VIEWS})
         return metrics
 
+    async def fetch_ai_escalation_reasons(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiEscalationReasonsMetrics:
+        del period, filters
+        rows = (
+            []
+            if self._degraded
+            else [
+                AiEscalationReasonRow("help_request", "Customer asked for a human", 6, 0.75),
+                AiEscalationReasonRow("negative_sentiment", "Negative sentiment", 2, 0.25),
+            ]
+        )
+        metrics = AiEscalationReasonsMetrics(
+            rows=rows, handoffs=sum(r.cases for r in rows), basis="canned dev fixture"
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_ai_draft_accuracy(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiDraftAccuracyMetrics:
+        del period, filters
+        rows = (
+            []
+            if self._degraded
+            else [
+                AiDraftAccuracyRow("as_is", 5, 0.5, 5, 0, 1.0, 1.0),
+                AiDraftAccuracyRow("edited", 3, 0.3, 2, 1, 2 / 3, 0.8),
+                AiDraftAccuracyRow("discarded", 2, 0.2, 1, 1, 0.5, 0.2),
+            ]
+        )
+        metrics = AiDraftAccuracyMetrics(
+            rows=rows, drafts=sum(r.drafts for r in rows), basis="canned dev fixture"
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:
         del period  # mock always returns the same canned payload
         metrics = AfterHoursMetrics(
@@ -1384,6 +1494,22 @@ class EmptyMetricsQuery:
         del period
         metrics = AiPerformanceMetrics(blocks={key: [] for key in AI_PERFORMANCE_VIEWS})
         metrics.attach_scopes({key: self._scope for key in AI_PERFORMANCE_VIEWS})
+        return metrics
+
+    async def fetch_ai_escalation_reasons(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiEscalationReasonsMetrics:
+        del period, filters
+        metrics = AiEscalationReasonsMetrics(rows=[], handoffs=0, basis="")
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_ai_draft_accuracy(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiDraftAccuracyMetrics:
+        del period, filters
+        metrics = AiDraftAccuracyMetrics(rows=[], drafts=0, basis="")
+        metrics.attach_scopes({"rows": self._scope})
         return metrics
 
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:

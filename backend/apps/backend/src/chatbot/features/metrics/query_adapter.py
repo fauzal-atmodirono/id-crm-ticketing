@@ -82,6 +82,8 @@ from chatbot.features.authz.data_scope import (
     scope_predicates,
 )
 from chatbot.features.metrics.bigquery_schema import (
+    AI_DRAFT_ACCURACY_BASIS,
+    AI_HANDOFF_REASON_STAMPED_BASIS,
     DATED_AGGREGATE_VIEWS,
     EXTRA_DIMENSION_VIEWS,
     EXTRA_FILTER_DIMENSIONS,
@@ -94,6 +96,12 @@ from chatbot.features.metrics.query_port import (
     AfterHoursFirstResponseRow,
     AfterHoursMetrics,
     AfterHoursVolumeRow,
+    AiDraftAccuracyBucket,
+    AiDraftAccuracyMetrics,
+    AiDraftAccuracyRow,
+    AiEscalationReasonBucket,
+    AiEscalationReasonRow,
+    AiEscalationReasonsMetrics,
     AiPerformanceMetrics,
     AnomalyRow,
     BlockScope,
@@ -199,6 +207,11 @@ def _in_period(day: Any, period: PeriodRange) -> bool:
 
 
 _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
+
+# Task 33 views (flag-gated in bigquery_schema.view_ddls).
+AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
+AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
+DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
 
 
 def _jsonable_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -1268,7 +1281,12 @@ class BigQueryMetricsQuery:
         require_unrestricted(current_scope(), "The AI performance report")
         blocks: dict[str, list[dict]] = {}
         scopes: dict[str, BlockScope] = {}
-        for key, view in AI_PERFORMANCE_VIEWS.items():
+        views = dict(AI_PERFORMANCE_VIEWS)
+        if getattr(self._settings, "ai_handoff_reason_report_enabled", False):
+            # Task 33: the AI's own stamped reason, same row shape (plus
+            # channel and the raw code), replaces the subcategory proxy.
+            views["escalation_reasons"] = AI_HANDOFF_REASONS_VIEW
+        for key, view in views.items():
             sql = f"SELECT * FROM `{self._prefix}.{view}`"  # noqa: S608
             config = None
             if period is not None:
@@ -1305,6 +1323,130 @@ class BigQueryMetricsQuery:
 
     async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
         return await asyncio.to_thread(self._fetch_ai_performance_sync, period)
+
+    def _windowed_block(
+        self,
+        view: str,
+        row_type: Callable[..., _T],
+        period: PeriodRange | None,
+        filters: Any | None,
+        rollup: str,
+    ) -> tuple[list[_T], BlockScope]:
+        """A day-grain view summed over the window by `rollup` -- the
+        csat-by-agent shape: filters and scope on the view's own columns, the
+        window as bound `@start`/`@end`, `unavailable` on a failed read."""
+        if period is None:
+            rows, ok = self._query_block(view, row_type, filters, rollup=rollup)
+            return rows, (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        rows, ok = self._query_block(
+            view,
+            row_type,
+            filters,
+            source=(
+                f"(SELECT * FROM `{self._prefix}.{view}` "  # noqa: S608
+                "WHERE day BETWEEN @start AND @end)"
+            ),
+            bound=self._range_job_config(period).query_parameters,
+            rollup=rollup,
+        )
+        return rows, BlockScope(
+            status="ok" if ok else "unavailable", period=period, supported_granularity=None
+        )
+
+    def _fetch_ai_escalation_reasons_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> AiEscalationReasonsMetrics:
+        buckets, scope = self._windowed_block(
+            AI_HANDOFF_REASONS_VIEW,
+            AiEscalationReasonBucket,
+            period,
+            filters,
+            "SELECT handoff_reason_code, handoff_reason, SUM(cases) AS cases "
+            "FROM ({inner}) GROUP BY handoff_reason_code, handoff_reason",
+        )
+        total = sum(int(b.cases or 0) for b in buckets)
+        rows = sorted(
+            (
+                AiEscalationReasonRow(
+                    handoff_reason_code=str(b.handoff_reason_code),
+                    handoff_reason=str(b.handoff_reason),
+                    cases=int(b.cases or 0),
+                    share_of_handoffs=int(b.cases or 0) / total if total else None,
+                )
+                for b in buckets
+            ),
+            key=lambda r: (-r.cases, r.handoff_reason_code),
+        )
+        metrics = AiEscalationReasonsMetrics(
+            rows=rows, handoffs=total, basis=AI_HANDOFF_REASON_STAMPED_BASIS
+        )
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_ai_escalation_reasons(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> AiEscalationReasonsMetrics:
+        """AI handoffs by the AI's own stamped reason (Task 33, RFP 4.56-4),
+        from `v_ai_handoff_reasons` (flag `ai_handoff_reason_report_enabled`).
+        Filterable by channel only; the view has no dealer, department or
+        agent, so it cannot be scoped."""
+        return await asyncio.to_thread(self._fetch_ai_escalation_reasons_sync, period, filters)
+
+    def _fetch_ai_draft_accuracy_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> AiDraftAccuracyMetrics:
+        buckets, scope = self._windowed_block(
+            AI_DRAFT_ACCURACY_VIEW,
+            AiDraftAccuracyBucket,
+            period,
+            filters,
+            "SELECT draft_outcome, SUM(drafts) AS drafts, "
+            "SUM(not_reopened) AS not_reopened, SUM(reopened) AS reopened, "
+            "SUM(scored) AS scored, SUM(similarity_sum) AS similarity_sum "
+            "FROM ({inner}) GROUP BY draft_outcome",
+        )
+        if scope.status == "unavailable":
+            metrics = AiDraftAccuracyMetrics(rows=[], drafts=0, basis=AI_DRAFT_ACCURACY_BASIS)
+            metrics.attach_scopes({"rows": scope})
+            return metrics
+        by_outcome = {str(b.draft_outcome): b for b in buckets}
+        total = sum(int(b.drafts or 0) for b in buckets)
+
+        def _rate(num: float | None, den: int) -> float | None:
+            return float(num) / den if den and num is not None else None
+
+        rows = []
+        for outcome in DRAFT_OUTCOMES:
+            b = by_outcome.get(outcome)
+            drafts = int(b.drafts or 0) if b else 0
+            rows.append(
+                AiDraftAccuracyRow(
+                    draft_outcome=outcome,
+                    drafts=drafts,
+                    share_of_drafts=_rate(drafts, total),
+                    not_reopened=int(b.not_reopened or 0) if b else 0,
+                    reopened=int(b.reopened or 0) if b else 0,
+                    not_reopened_rate=_rate(b.not_reopened, drafts) if b else None,
+                    avg_similarity=_rate(b.similarity_sum, int(b.scored or 0)) if b else None,
+                )
+            )
+        metrics = AiDraftAccuracyMetrics(rows=rows, drafts=total, basis=AI_DRAFT_ACCURACY_BASIS)
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_ai_draft_accuracy(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> AiDraftAccuracyMetrics:
+        """Suggest-mode draft acceptance (Task 33, RFP 4.56-5) from
+        `v_ai_draft_accuracy` (flag `ai_draft_accuracy_report_enabled`): one
+        row per outcome (as_is / edited / discarded), each with its share of
+        all drafts, how many of those cases were not reopened, and the average
+        similarity. Filterable by agent and channel; not scopable."""
+        return await asyncio.to_thread(self._fetch_ai_draft_accuracy_sync, period, filters)
 
 
 def build_metrics_query_port(settings: Settings) -> MetricsQueryPort:

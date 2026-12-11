@@ -1,0 +1,204 @@
+diff --git a/app/javascript/dashboard/components/ChatList.vue b/app/javascript/dashboard/components/ChatList.vue
+index ce635ec..03a483a 100644
+--- a/app/javascript/dashboard/components/ChatList.vue
++++ b/app/javascript/dashboard/components/ChatList.vue
+@@ -82,6 +82,8 @@ const showAdvancedFilters = ref(false);
+ // Patch 0135: the plain list opens filtered to "Assignee name = me". Once the
+ // user clicks Clear filters, stop re-applying it until the page reloads.
+ const skipMyDefaultFilter = ref(false);
++// 0137b: only the first load after mount can be a deep link.
++let isInitialLoad = true;
+ // chatsOnView is to store the chats that are currently visible on the screen,
+ // which mirrors the conversationList.
+ const chatsOnView = ref([]);
+@@ -592,7 +594,10 @@ function resetAndFetchData() {
+         teamId: props.teamId,
+         foldersId: props.foldersId,
+         conversationType: props.conversationType,
++        conversationId: route.params.conversation_id,
++        isInitialLoad,
+       });
++  isInitialLoad = false;
+   if (myFilter) {
+     store.dispatch('setConversationFilters', myFilter);
+     onApplyFilter(myFilter);
+diff --git a/app/javascript/dashboard/components/buttons/ResolveAction.vue b/app/javascript/dashboard/components/buttons/ResolveAction.vue
+index a57bc18..687c9bf 100644
+--- a/app/javascript/dashboard/components/buttons/ResolveAction.vue
++++ b/app/javascript/dashboard/components/buttons/ResolveAction.vue
+@@ -178,7 +178,7 @@ useEmitter(CMD_RESOLVE_CONVERSATION, onCmdResolveConversation);
+     >
+       <Button
+         v-if="isOpen"
+-        :label="t('CONVERSATION.HEADER.RESOLVE_ACTION')"
++        :label="t('CONVERSATION.HEADER.RESOLVE_CASE_ACTION')"
+         size="sm"
+         color="slate"
+         no-animation
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index 92c8e5e..957f0a7 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -224,7 +224,11 @@ export default {
+       return row.agingDays == null ? '—' : `${row.agingDays}d`;
+     },
+     openCase(row) {
+-      this.$router.push(this.conversationLink(row));
++      // 0137: the conversation header reads ?from=cases to offer "← Cases".
++      this.$router.push({
++        path: this.conversationLink(row),
++        query: { from: 'cases' },
++      });
+     },
+     conversationLink(row) {
+       return frontendURL(
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+index 120310a..3b0c0cf 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+@@ -1,6 +1,7 @@
+ <script setup>
+ import { computed, ref } from 'vue';
+ import { useRoute } from 'vue-router';
++import { backToCasesLink } from 'dashboard/helper/caseNavigation';
+ import { useStore } from 'vuex';
+ import { useElementSize } from '@vueuse/core';
+ import BackButton from '../BackButton.vue';
+@@ -121,6 +122,9 @@ const showProtonCasesLink = computed(
+   () => protonHasFeature('cases') && protonHasPermission('cases.view')
+ );
+ 
++// 0137: set only when the case was opened from the Cases page.
++const backToCases = computed(() => backToCasesLink(route));
++
+ const copyConversationId = async () => {
+   try {
+     await copyTextToClipboard(String(props.chat.id));
+@@ -189,6 +193,15 @@ const copyConversationId = async () => {
+               {{ protonCaseStatus.text }}
+             </span>
+           </template>
++          <template v-if="backToCases">
++            <span>•</span>
++            <router-link
++              :to="backToCases"
++              class="font-medium text-n-blue-11 hover:underline"
++            >
++              ← Cases
++            </router-link>
++          </template>
+           <template v-if="showProtonCasesLink">
+             <span>•</span>
+             <router-link
+diff --git a/app/javascript/dashboard/helper/caseNavigation.js b/app/javascript/dashboard/helper/caseNavigation.js
+new file mode 100644
+index 0000000..7c2434d
+--- /dev/null
++++ b/app/javascript/dashboard/helper/caseNavigation.js
+@@ -0,0 +1,11 @@
++// Case <-> conversation link (0137, MOM #3). Cases opens a case with
++// ?from=cases; the conversation header reads that to offer "← Cases".
++// Returns a route location, or null when the case was not opened from Cases
++// (a deep link, the inbox list, a notification), so no stray link shows.
++export const backToCasesLink = route => {
++  if (route?.query?.from !== 'cases') return null;
++  return {
++    name: 'proton_cases',
++    params: { accountId: route.params?.accountId },
++  };
++};
+diff --git a/app/javascript/dashboard/helper/myConversationsFilter.js b/app/javascript/dashboard/helper/myConversationsFilter.js
+index 313787b..1d4babc 100644
+--- a/app/javascript/dashboard/helper/myConversationsFilter.js
++++ b/app/javascript/dashboard/helper/myConversationsFilter.js
+@@ -6,8 +6,19 @@
+ // Returns the snake_case payload setConversationFilters expects, or null.
+ export const myConversationsFilter = (user, view) => {
+   if (!user?.id) return null;
+-  const { conversationInbox, label, teamId, foldersId, conversationType } =
+-    view;
++  const {
++    conversationInbox,
++    label,
++    teamId,
++    foldersId,
++    conversationType,
++    conversationId,
++    isInitialLoad,
++  } = view;
++  // 0137: a URL that names a conversation (a case opened from Cases) must load
++  // and select it even when it is unassigned or someone else's.
++  // Later reloads (status, sort) keep the filter, so only the first load skips.
++  if (conversationId && isInitialLoad) return null;
+   if (conversationInbox || label || teamId || foldersId || conversationType) {
+     return null;
+   }
+diff --git a/app/javascript/dashboard/helper/specs/caseNavigation.spec.js b/app/javascript/dashboard/helper/specs/caseNavigation.spec.js
+new file mode 100644
+index 0000000..388bcc5
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/caseNavigation.spec.js
+@@ -0,0 +1,19 @@
++import { backToCasesLink } from '../caseNavigation';
++
++describe('backToCasesLink', () => {
++  it('returns the Cases route when opened from Cases', () => {
++    expect(
++      backToCasesLink({ query: { from: 'cases' }, params: { accountId: '3' } })
++    ).toEqual({ name: 'proton_cases', params: { accountId: '3' } });
++  });
++
++  it('returns null otherwise', () => {
++    expect(
++      backToCasesLink({ query: {}, params: { accountId: '3' } })
++    ).toBeNull();
++    expect(
++      backToCasesLink({ query: { from: 'inbox' }, params: { accountId: '3' } })
++    ).toBeNull();
++    expect(backToCasesLink(undefined)).toBeNull();
++  });
++});
+diff --git a/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js b/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js
+index 0852455..cfa6688 100644
+--- a/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js
++++ b/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js
+@@ -37,3 +37,27 @@ describe('myConversationsFilter', () => {
+     expect(myConversationsFilter(undefined, plainView)).toBeNull();
+   });
+ });
++
++describe('myConversationsFilter with a named conversation', () => {
++  it('opens a case outside My cases', () => {
++    expect(
++      myConversationsFilter(user, {
++        ...plainView,
++        conversationId: '999',
++        isInitialLoad: true,
++      })
++    ).toBeNull();
++  });
++});
++
++describe('myConversationsFilter after the first load', () => {
++  it('a status change after opening a conversation keeps the My filter', () => {
++    expect(
++      myConversationsFilter(user, {
++        ...plainView,
++        conversationId: '999',
++        isInitialLoad: false,
++      })
++    ).toEqual([expect.objectContaining({ attribute_key: 'assignee_id' })]);
++  });
++});
+diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
+index 045b8d0..7c68622 100644
+--- a/app/javascript/dashboard/i18n/locale/en/conversation.json
++++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
+@@ -99,6 +99,7 @@
+     },
+     "HEADER": {
+       "RESOLVE_ACTION": "Resolve",
++      "RESOLVE_CASE_ACTION": "Resolve case",
+       "REOPEN_ACTION": "Reopen",
+       "OPEN_ACTION": "Open",
+       "MORE_ACTIONS": "More actions",

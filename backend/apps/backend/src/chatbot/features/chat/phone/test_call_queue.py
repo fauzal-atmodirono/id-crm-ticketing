@@ -75,11 +75,15 @@ async def test_daily_stats_counts_answered_within_target(store: CallQueueStore) 
     await store.close("B", "answered", T0 + timedelta(seconds=40))
     await store.close("C", "voicemail", T0 + timedelta(seconds=50))
     rows = await store.daily_stats(date(2026, 11, 10), date(2026, 11, 10), now=T0)
-    assert rows == [
-        {"day": "2026-11-10", "offered": 3, "answered": 2, "answered_within_target": 1,
-         "abandoned": 0, "voicemail": 1, "avg_queue_seconds": 27.5,
-         "max_queue_seconds": 40.0}
-    ]
+    # Task 30 only ADDS keys: every key that existed before keeps its meaning.
+    assert len(rows) == 1
+    assert {
+        k: rows[0][k]
+        for k in ("day", "offered", "answered", "answered_within_target", "abandoned",
+                  "voicemail", "avg_queue_seconds", "max_queue_seconds")
+    } == {"day": "2026-11-10", "offered": 3, "answered": 2, "answered_within_target": 1,
+          "abandoned": 0, "voicemail": 1, "avg_queue_seconds": 27.5,
+          "max_queue_seconds": 40.0}
 
 
 async def test_stale_open_visit_counts_abandoned(store: CallQueueStore) -> None:
@@ -237,3 +241,228 @@ async def test_answer_time_never_negative(store: CallQueueStore) -> None:
     _post_dial_completed(client, settings, DialCallDuration="500")
     v = await store.get("CA9")
     assert v is not None and v.answered_after_seconds == 0
+
+
+# --- Task 30: call data for the call-centre reports ----------------------------
+
+
+def _answered_via_dial_status(client: TestClient, settings: Settings, sid: str, **extra: str) -> None:
+    params = {"CallSid": sid, "DialCallStatus": "completed", **extra}
+    sig = _sign(settings.twilio_auth_token, "http://testserver/webhooks/phone/dial-status", params)
+    res = client.post(
+        "/webhooks/phone/dial-status", data=params, headers={"X-Twilio-Signature": sig}
+    )
+    assert res.status_code == 200
+
+
+async def test_talk_seconds_stored_from_dial_call_duration(store: CallQueueStore) -> None:
+    client, settings = _handoff_client(_DialLog(), _settings(), call_queue=store)
+    await store.enter("CA9", urgent=False, now=datetime.now(UTC) - timedelta(seconds=100))
+    _answered_via_dial_status(client, settings, "CA9", DialCallDuration="85")
+    v = await store.get("CA9")
+    assert v is not None and v.outcome == "answered"
+    assert v.talk_seconds == 85
+    assert v.answered_at is not None and v.hangup_at is not None
+    assert (v.hangup_at - v.answered_at).total_seconds() == pytest.approx(85, abs=1)
+
+
+async def test_talk_seconds_does_not_reclose(store: CallQueueStore) -> None:
+    """Talk time is its own conditional update: a visit already closed
+    `abandoned` is not turned into an answered call by a late duration."""
+    await store.enter("CA1", urgent=False, now=T0)
+    await store.close("CA1", "abandoned", T0 + timedelta(seconds=30))
+    assert await store.record_talk("CA1", talk_seconds=60, answered_at=T0, hangup_at=T0) is False
+    v = await store.get("CA1")
+    assert v is not None and v.outcome == "abandoned" and v.talk_seconds is None
+
+
+async def test_call_outside_working_hours_flagged(store: CallQueueStore) -> None:
+    await store.enter("IN", urgent=False, now=T0, in_working_hours=True)
+    await store.enter("OUT", urgent=True, now=T0, in_working_hours=False)
+    a, b = await store.get("IN"), await store.get("OUT")
+    assert a is not None and a.in_working_hours is True
+    assert b is not None and b.in_working_hours is False
+
+
+async def test_router_flags_out_of_hours_visit(
+    store: CallQueueStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def closed(*_a, **_k) -> bool:
+        return False
+
+    monkeypatch.setattr(router_module, "within_business_hours", closed)
+    client, settings = _handoff_client(_DialLog(), _settings(), call_queue=store)
+
+    async def urgent(self, call_sid, params) -> bool:  # noqa: ANN001
+        return True
+
+    monkeypatch.setattr(router_module.ChatRouter, "_conversation_is_urgent", urgent)
+    params = {"CallSid": "CA7", "DialCallStatus": "no-answer"}
+    sig = _sign(settings.twilio_auth_token, "http://testserver/webhooks/phone/dial-status", params)
+    client.post("/webhooks/phone/dial-status", data=params, headers={"X-Twilio-Signature": sig})
+    v = await store.get("CA7")
+    assert v is not None and v.urgent is True and v.in_working_hours is False
+
+
+async def test_rsa_number_flags_is_rsa(store: CallQueueStore) -> None:
+    from chatbot.features.chat.phone.call_queue import called_is_rsa  # noqa: PLC0415
+
+    assert called_is_rsa("+60312345678, +60387654321", "+60387654321") is True
+    assert called_is_rsa("+60312345678", "whatsapp:+60312345678") is True
+    assert called_is_rsa("", "+60312345678") is False
+    assert called_is_rsa("+60312345678", "") is False
+    assert called_is_rsa("+60312345678", "+60399999999") is False
+    # Router path: a dial-status for a call to the RSA number stamps the visit.
+    settings = _settings(phone_rsa_numbers="+60312345678")
+    client, settings = _handoff_client(_DialLog(), settings, call_queue=store)
+    await store.enter("CA5", urgent=False)
+    await store.enter("CA6", urgent=False)
+    _answered_via_dial_status(client, settings, "CA5", To="+60312345678", DialCallDuration="30")
+    _answered_via_dial_status(client, settings, "CA6", To="+60399999999", DialCallDuration="30")
+    a, b = await store.get("CA5"), await store.get("CA6")
+    assert a is not None and a.is_rsa is True
+    assert b is not None and b.is_rsa is False
+
+
+async def test_misdial_excluded_from_aqt(store: CallQueueStore) -> None:
+    await store.enter("A", urgent=False, now=T0, in_working_hours=True)
+    await store.enter("M", urgent=False, now=T0, in_working_hours=True)
+    await store.close("A", "answered", T0 + timedelta(seconds=10))
+    await store.close("M", "answered", T0 + timedelta(seconds=50))
+    await store.record_talk("A", talk_seconds=120, answered_at=T0, hangup_at=T0)
+    await store.record_talk("M", talk_seconds=4, answered_at=T0, hangup_at=T0)
+    assert await store.mark_misdial("M") is True
+    [row] = await store.daily_stats(date(2026, 11, 10), date(2026, 11, 10), now=T0)
+    assert row["misdial"] == 1
+    assert row["wh_avg_queue_seconds"] == 10.0
+    assert row["aht_seconds"] == 120.0
+    # Existing keys keep their meaning (misdials were always in them).
+    assert row["answered"] == 2 and row["avg_queue_seconds"] == 30.0
+
+
+async def test_working_hours_and_rsa_kpis(store: CallQueueStore) -> None:
+    await store.enter("W1", urgent=False, now=T0, in_working_hours=True)
+    await store.enter("W2", urgent=False, now=T0, in_working_hours=True)
+    await store.enter("W3", urgent=False, now=T0, in_working_hours=True)
+    await store.enter("N1", urgent=True, now=T0, in_working_hours=False)
+    await store.enter("R1", urgent=True, now=T0, in_working_hours=True, is_rsa=True)
+    await store.close("W1", "answered", T0 + timedelta(seconds=15))
+    await store.close("W2", "answered", T0 + timedelta(seconds=40))
+    await store.close("W3", "abandoned", T0 + timedelta(seconds=60))
+    await store.close("N1", "abandoned", T0 + timedelta(seconds=60))
+    await store.close("R1", "answered", T0 + timedelta(seconds=5))
+    await store.record_talk("R1", talk_seconds=200, answered_at=T0, hangup_at=T0)
+    [row] = await store.daily_stats(date(2026, 11, 10), date(2026, 11, 10), now=T0)
+    assert row["wh_offered"] == 4 and row["wh_abandoned"] == 1  # N1 is out of hours
+    assert row["wh_answered_within_target"] == 2
+    assert row["wh_answered_within_target_pct"] == 50.0
+    assert row["abandoned"] == 2  # existing key: all hours
+    rsa = row["rsa"]
+    assert rsa["offered"] == 1 and rsa["answered"] == 1 and rsa["aht_seconds"] == 200.0
+    assert rsa["avg_queue_seconds"] == 5.0 and rsa["answered_within_target_pct"] == 100.0
+
+
+async def test_old_rows_without_the_new_columns_still_aggregate(tmp_path) -> None:
+    """A row written before Task 30 (all new columns NULL) is a working-hours
+    call with no talk time, never a crash."""
+    import sqlite3  # noqa: PLC0415
+
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE call_queue_visits (call_sid TEXT PRIMARY KEY, entered_at DATETIME NOT NULL,"
+        " attempts INTEGER NOT NULL, last_attempt_at DATETIME, urgent BOOLEAN NOT NULL,"
+        " outcome TEXT, ended_at DATETIME, answered_after_seconds FLOAT)"
+    )
+    con.execute(
+        "INSERT INTO call_queue_visits VALUES ('OLD','2026-11-10 03:00:00',0,NULL,0,"
+        "'answered','2026-11-10 03:00:12',12.0)"
+    )
+    con.commit()
+    con.close()
+    s = build_call_queue_store(f"sqlite:///{db}", "UTC")
+    await s.init()  # must add the columns to the existing table
+    [row] = await s.daily_stats(date(2026, 11, 10), date(2026, 11, 10), now=T0)
+    assert row["answered"] == 1 and row["wh_offered"] == 1
+    assert row["wh_avg_queue_seconds"] == 12.0 and row["aht_seconds"] == 0.0
+    assert row["misdial"] == 0
+    # And the write path works on the migrated table.
+    assert await s.mark_misdial("OLD") is True
+
+
+def test_phone_rsa_numbers_defaults_empty() -> None:
+    assert Settings(_env_file=None).phone_rsa_numbers == ""
+
+
+# --- Task 30: the softphone's "Misdial" end-of-call choice ---------------------
+
+_AGENT_LEG = "CA" + "b" * 32
+_CALLER_LEG = "CA" + "c" * 32
+_AUTH = {
+    "x-chatwoot-access-token": "tok",
+    "x-chatwoot-client": "cli",
+    "x-chatwoot-uid": "agent@proton.local",
+}
+
+
+def _misdial_client(store: CallQueueStore, *, leg_to: str = "client:agent_17"):
+    from unittest.mock import AsyncMock  # noqa: PLC0415
+
+    from fastapi import FastAPI  # noqa: PLC0415
+
+    from chatbot.features.chat.phone.softphone_router import build_softphone_router  # noqa: PLC0415
+
+    from chatbot.platform.config import get_settings  # noqa: PLC0415
+
+    settings = get_settings().model_copy(
+        update={"rbac_enabled": True, "phone_agent_softphone_enabled": True}
+    )
+    validator = AsyncMock()
+    validator.resolve_identity.return_value = (17, False)
+    repo = AsyncMock()
+    repo.permissions_for_user.return_value = {"voice.answer"}
+    control = AsyncMock()
+    control.fetch_call.return_value = {
+        "to": leg_to,
+        "from": "",
+        "parent_call_sid": _CALLER_LEG,
+        "status": "in-progress",
+    }
+    app = FastAPI()
+    app.include_router(
+        build_softphone_router(
+            settings,
+            AsyncMock(),
+            repo=repo,
+            validator=validator,
+            call_queue=store,
+            call_control=control,
+        )
+    )
+    return TestClient(app), control
+
+
+async def test_misdial_endpoint_marks_the_call(store: CallQueueStore) -> None:
+    await store.enter(_CALLER_LEG, urgent=False)
+    client, control = _misdial_client(store)
+    res = client.post("/voice/agent/call/misdial", json={"call_sid": _AGENT_LEG}, headers=_AUTH)
+    assert res.status_code == 200 and res.json() == {"status": "ok", "marked": True}
+    v = await store.get(_CALLER_LEG)
+    assert v is not None and v.misdial is True and v.outcome is None
+    control.end_call.assert_not_called()  # never touches the caller
+    control.redirect.assert_not_called()
+
+
+async def test_misdial_endpoint_refuses_someone_elses_leg(store: CallQueueStore) -> None:
+    await store.enter(_CALLER_LEG, urgent=False)
+    client, _ = _misdial_client(store, leg_to="client:agent_99")
+    res = client.post("/voice/agent/call/misdial", json={"call_sid": _AGENT_LEG}, headers=_AUTH)
+    assert res.status_code == 403
+    v = await store.get(_CALLER_LEG)
+    assert v is not None and v.misdial is False
+
+
+async def test_misdial_endpoint_needs_a_session(store: CallQueueStore) -> None:
+    client, _ = _misdial_client(store)
+    res = client.post("/voice/agent/call/misdial", json={"call_sid": _AGENT_LEG})
+    assert res.status_code == 401

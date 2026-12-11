@@ -20,6 +20,8 @@ from chatbot.features.chat.phone.agent_token import agent_identity, mint_agent_v
 if TYPE_CHECKING:
     from chatbot.features.authz.identity import TokenValidator
     from chatbot.features.authz.repository import AuthzRepository
+    from chatbot.features.chat.phone.call_control import CallControl
+    from chatbot.features.chat.phone.call_queue import CallQueueStore
     from chatbot.features.chat.phone.hold_transfer import HoldTransferController
     from chatbot.features.chat.phone.softphone_registry import SoftphoneRegistry
     from chatbot.platform.config import Settings
@@ -57,6 +59,8 @@ def build_softphone_router(  # noqa: PLR0915 - route factory, one nested handler
     repo: AuthzRepository | None = None,
     validator: TokenValidator | None = None,
     hold_transfer: HoldTransferController | None = None,
+    call_queue: CallQueueStore | None = None,
+    call_control: CallControl | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/voice/agent", tags=["voice-softphone"])
 
@@ -228,5 +232,34 @@ def build_softphone_router(  # noqa: PLR0915 - route factory, one nested handler
             # A watchdog fired during this poll; without this the callback is lost.
             background_tasks.add_task(controller.run_job, job)
         return state
+
+    @router.post("/call/misdial")
+    async def call_misdial(
+        body: CallActionRequest, agent_id: int = Depends(identity_dep)
+    ) -> dict[str, Any]:
+        """Task 30: the agent's "Misdial" end-of-call choice. Marks the call's
+        queue visit `misdial` so the call-centre report leaves it out of AHT
+        and AQT (it is still counted as a misdial). ONLY marks the row: the
+        caller is never touched. `call_sid` is the agent's OWN leg, like every
+        other route here; ownership is proved from Twilio (the leg's `to` must
+        be this agent's identity) and the visit is keyed on the leg's parent
+        (the caller's CallSid)."""
+        _check_enabled()
+        if call_queue is None or call_control is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Call queue is disabled (PHONE_QUEUE_ENABLED=false)",
+            )
+        leg = await call_control.fetch_call(body.call_sid)
+        if leg is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail="Could not look up the call"
+            )
+        if leg.get("to") != f"client:{agent_identity(agent_id)}":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not your call")
+        caller_sid = leg.get("parent_call_sid")
+        marked = bool(caller_sid) and await call_queue.mark_misdial(str(caller_sid))
+        _log.info("softphone_call_marked_misdial", agent_id=agent_id, marked=marked)
+        return {"status": "ok", "marked": marked}
 
     return router

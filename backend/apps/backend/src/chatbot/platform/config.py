@@ -209,6 +209,10 @@ class Settings(BaseSettings):
     phone_queue_hold_seconds: int = 20
     phone_queue_max_wait_seconds: int = 180
     phone_queue_answer_target_seconds: int = 20
+    # Task 30: the RSA (roadside assistance) line's INBOUND number(s), comma-
+    # separated E.164. A call to one of them is flagged `is_rsa` on its queue
+    # visit so /metrics/callcenter reports it separately. Empty = no call is RSA.
+    phone_rsa_numbers: str = ""
     # The queue's own hold clip, played once per lap after the busy prompt.
     # Should be a short clip, about phone_queue_hold_seconds long, because
     # Twilio plays the whole file before agents are re-rung. Empty = busy

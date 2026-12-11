@@ -1751,9 +1751,22 @@ class PhoneBridge:
     async def _open_queue_visit(self, call_sid: str, urgent: bool) -> None:
         root = self._settings.twilio_webhook_base_url.rstrip("/")
         try:
+            # Task 30: working hours at entry, the same check the handoff
+            # resolver and the router's queue entry use (fail-open = in hours).
+            # `is_rsa` is stamped later from the dial-status `To` (the bridge
+            # does not know the called number).
+            try:
+                in_hours = await asyncio.wait_for(
+                    within_business_hours(self._settings, self._log_port),
+                    timeout=_HANDOFF_RESOLVE_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                in_hours = True
             await asyncio.wait_for(
                 asyncio.gather(
-                    self._call_queue.enter(call_sid, urgent=urgent),  # type: ignore[union-attr]
+                    self._call_queue.enter(  # type: ignore[union-attr]
+                        call_sid, urgent=urgent, in_working_hours=bool(in_hours)
+                    ),
                     self._call_control.set_status_callback(
                         call_sid, f"{root}/webhooks/phone/queue/status"
                     ),

@@ -1373,6 +1373,8 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             repo=authz_repo,
             validator=authz_validator,
             hold_transfer=_hold_transfer,
+            call_queue=_call_queue_store_for(app, settings),
+            call_control=_call_control,
         )
     )
 

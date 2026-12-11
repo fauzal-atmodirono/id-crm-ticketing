@@ -102,6 +102,7 @@ from chatbot.features.chat.schemas import (
 )
 from chatbot.features.chat.service import OrchestratorService
 from chatbot.features.chat.sla import FIRST_RESPONSE_STATE
+from chatbot.features.chat.phone.call_queue import called_is_rsa
 from chatbot.features.chat.twilio_signature import verify_twilio_signature
 
 if TYPE_CHECKING:
@@ -2589,7 +2590,7 @@ class ChatRouter:
             raise HTTPException(status_code=401, detail="Invalid signature")
         return await self._dial_status_response(params, background_tasks)
 
-    async def _dial_status_response(
+    async def _dial_status_response(  # noqa: PLR0912 -- one branch per documented dial outcome
         self,
         params: dict[str, str],
         background_tasks: BackgroundTasks,
@@ -2607,6 +2608,11 @@ class ChatRouter:
         if not call_sid:
             _log.warning("phone_dial_status_missing_call_sid")
             return Response(content=_DIAL_HANGUP_TWIML, media_type="application/xml")
+
+        # Task 30: a call to the RSA line's number is flagged on its visit
+        # (After the response; fail-open; no-op without a visit or RSA numbers).
+        if self._rsa_call(params):
+            background_tasks.add_task(self._stamp_queue_rsa, call_sid)
 
         # FIX-16: record the handoff outcome (canceled == caller hung up before
         # any agent answered). Background + fail-open: never delays the TwiML.
@@ -2634,6 +2640,7 @@ class ChatRouter:
                     "answered",
                     self._queue_pick_up_time(call_sid, params.get("DialCallDuration")),
                 )
+                await self._record_queue_talk(call_sid, params)
             return held
 
         if status == "completed":
@@ -2681,6 +2688,9 @@ class ChatRouter:
                     "answered",
                     self._queue_pick_up_time(call_sid, params.get("DialCallDuration")),
                 )
+                # Task 30: talk time / who answered, a separate conditional
+                # update AFTER the close (close keeps first-closer-wins).
+                await self._record_queue_talk(call_sid, params)
             return Response(content=_DIAL_HANGUP_TWIML, media_type="application/xml")
 
         _log.info("phone_dial_status_unanswered", call_sid=call_sid, status=status)
@@ -2854,6 +2864,52 @@ class ChatRouter:
         except Exception as e:
             _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
 
+    async def _record_queue_talk(self, call_sid: str, params: dict[str, str]) -> None:
+        """Task 30: `DialCallDuration` -> talk_seconds, pick-up time ->
+        answered_at, now -> hangup_at, and the answering agent (softphone
+        flag on, a `client:` leg). Bounded and fail-open: never raises, never
+        delays the TwiML beyond the close cap (+ the agent lookup's own cap)."""
+        if self._call_queue is None:
+            return
+        try:
+            raw = str(params.get("DialCallDuration") or "").strip()
+            talk = int(raw) if raw.isdigit() else None
+            now = datetime.now(UTC)
+            agent_id = None
+            if self.orchestrator._settings.phone_agent_softphone_enabled:
+                agent_id = await asyncio.wait_for(
+                    self._answering_agent_id(params.get("DialCallSid") or None),
+                    timeout=_QUEUE_CLOSE_TIMEOUT_SECONDS,
+                )
+            await asyncio.wait_for(
+                self._call_queue.record_talk(
+                    call_sid,
+                    talk_seconds=talk,
+                    answered_at=self._queue_pick_up_time(call_sid, raw),
+                    hangup_at=now,
+                    agent_id=agent_id,
+                ),
+                timeout=_QUEUE_CLOSE_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            _log.warning("phone_queue_record_talk_failed", call_sid=call_sid, error=str(e))
+
+    def _rsa_call(self, params: dict[str, str]) -> bool:
+        """Task 30: did this call come in on the RSA line's number?"""
+        return self._call_queue is not None and called_is_rsa(
+            self.orchestrator._settings.phone_rsa_numbers, params.get("To") or params.get("Called")
+        )
+
+    async def _stamp_queue_rsa(self, call_sid: str) -> None:
+        if self._call_queue is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self._call_queue.stamp_rsa(call_sid), timeout=_QUEUE_CLOSE_TIMEOUT_SECONDS
+            )
+        except Exception as e:
+            _log.warning("phone_queue_stamp_rsa_failed", call_sid=call_sid, error=str(e))
+
     # --- call queue loop (B-IVR-08 / FIX-60) --------------------------------
     #
     # The loop, all on the caller's own live leg:
@@ -2991,7 +3047,11 @@ class ChatRouter:
         if ending is not None:
             return self._queue_entry_ending(call_sid, params, ending, background_tasks)
         background_tasks.add_task(
-            self._enter_queue, call_sid, urgent=bool(urgent), hold_session=bool(held)
+            self._enter_queue,
+            call_sid,
+            urgent=bool(urgent),
+            hold_session=bool(held),
+            called=params.get("To") or params.get("Called"),
         )
         return queue_hold_twiml(settings, retry_url)
 
@@ -3084,7 +3144,12 @@ class ChatRouter:
                 "phone_queue_priority_failed",
                 call_sid,
             )
-            await self._enter_queue(call_sid, urgent=bool(urgent), now=ring_started_at)
+            await self._enter_queue(
+                call_sid,
+                urgent=bool(urgent),
+                now=ring_started_at,
+                called=params.get("To") or params.get("Called"),
+            )
         except Exception as e:  # pragma: no cover -- every step above fails open
             _log.warning("phone_queue_first_ring_open_failed", call_sid=call_sid, error=str(e))
 
@@ -3095,6 +3160,7 @@ class ChatRouter:
         urgent: bool,
         hold_session: bool | None = None,
         now: datetime | None = None,
+        called: str | None = None,
     ) -> None:
         """Open the visit and point the caller leg's status callback at
         `/webhooks/phone/queue/status` (hang-up while waiting = abandoned).
@@ -3117,9 +3183,26 @@ class ChatRouter:
             # rule (open past max wait + grace = abandoned).
             _log.info("call_queue_status_callback_kept_hold_transfer", call_sid=call_sid)
             status_url = ""
+        # Task 30: working hours at entry (the same check the entry decision
+        # uses, fail-open = in hours) and whether this is the RSA line.
+        in_hours = await self._queue_bounded(
+            within_business_hours(
+                self.orchestrator._settings, self.orchestrator._conversation_log_port
+            ),
+            True,
+            "phone_queue_entry_hours_failed",
+            call_sid,
+        )
+        is_rsa = called_is_rsa(self.orchestrator._settings.phone_rsa_numbers, called)
         calls: list[Any] = [
             self._queue_bounded(
-                self._call_queue.enter(call_sid, urgent=urgent, now=now),
+                self._call_queue.enter(
+                    call_sid,
+                    urgent=urgent,
+                    now=now,
+                    in_working_hours=bool(in_hours),
+                    is_rsa=is_rsa,
+                ),
                 None,
                 "phone_queue_enter_failed",
                 call_sid,

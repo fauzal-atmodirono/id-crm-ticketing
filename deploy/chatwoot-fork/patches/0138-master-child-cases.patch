@@ -1,0 +1,1329 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] master and child cases: link, banner, child list (patch 0138)
+
+One customer issue often arrives as several cases (WhatsApp, a call, an
+email), and one incident can bring in many customers. An agent links the
+extra cases to one MASTER case; they become its CHILDREN
+(docs/proposals/2026-12-11-master-child-cases.md).
+
+Backend: GET /case-links/:id and POST/DELETE /case-links/:id/master
+(features/chat/master_child_router.py), behind MASTER_CHILD_CASES_ENABLED
+and the caller's own cases.manage. The backend is the only judge of the
+rules (one level only, a case cannot be its own master, nothing resolved is
+linked or unlinked, both cases visible to the agent) and of what is shown.
+
+- Conversation header, before Escalate: "Link to master" (slate outline,
+  link icon), only while the backend says the case may be linked. It opens
+  "Link case #335 to a master case": type the master's number (#300 or 300)
+  or pick one of the possible duplicates the CRM matched (one click fills the
+  number), then Link. The backend's refusal reads in the dialog as it is
+  ("Case #300 is itself handled under master case #290. Link to case #290
+  instead.").
+- Between the header and the messages, on a CHILD: "Handled under master
+  case #300", "Open #300", and Unlink (asks "Handle this case on its own
+  again?" first) while the case is not resolved.
+- Same strip on a case labelled possible_duplicate that may still be linked:
+  "Possible duplicate of case #300 (Ahmad)" and one-click "Link to master
+  #300". The click is the agent's confirmation; nothing links itself.
+- Contact sidebar, after the DMS card, on a MASTER: "Child cases (N)", each
+  "#336" (a link) with channel, customer and status; children outside the
+  agent's data scope are counted, never named.
+
+One shared answer per conversation (composables/useProtonCaseLinks.js): the
+first of the three asks, the others join that request, and all render from
+the same state, so the button and the banner cannot disagree. Reused for 15
+s, refreshed for both cases after a link or unlink. ANY failure (404 flag
+off or out of scope, 403, 401, backend down) stores null and every piece
+renders nothing, so the backend flag is the one switch, as for Escalate. A
+vhost that does not route /case-links/* says so once in the console.
+
+The CRM vhost must route /case-links/* (and only that) to the backend: add
+it to the @proton_backend matcher (docs/runbooks/proton-master-child-
+deploy.md).
+
+Strings live in the components (no i18n changes), rendered from script
+constants. No v-html.
+
+Files (new): api/protonCaseLinks.js, helper/protonCaseLinks.js (+ spec),
+composables/useProtonCaseLinks.js (+ spec), components-next/caseLinks/
+ProtonLinkMasterButton.vue, ProtonLinkMasterDialog.vue,
+ProtonCaseLinkBanner.vue (+ component spec), components/proton/
+ProtonChildCasesCard.vue. Upstream files, one import and one element each:
+ConversationHeader.vue, ConversationBox.vue, ContactPanel.vue.
+---
+diff --git a/app/javascript/dashboard/api/protonCaseLinks.js b/app/javascript/dashboard/api/protonCaseLinks.js
+new file mode 100644
+index 0000000..3be29ae
+--- /dev/null
++++ b/app/javascript/dashboard/api/protonCaseLinks.js
+@@ -0,0 +1,57 @@
++// protonCaseLinks.js — OUR file (patch 0138). Master and child cases talk to
++// the backend's GET /case-links/:id and POST/DELETE /case-links/:id/master
++// (features/chat/master_child_router.py).
++//
++// Through adminRequest, not the shared key alone: the backend gates every
++// route on the caller's own `cases.manage` permission and names that agent
++// in the private notes and the audit trail, so it needs the Chatwoot session
++// triplet adminRequest forwards. Any failure throws (protonError's
++// httpFailure: a readable message plus `.status`): 404 = the flag
++// MASTER_CHILD_CASES_ENABLED is off (or the case is outside the caller's
++// scope), 403 = no cases.manage, 401 = no session, 409/422 = a link the rules
++// refuse (the message says which rule), 502 = Chatwoot could not be read or
++// written.
++import { adminRequest } from 'dashboard/api/protonAdmin';
++
++const linksPath = conversationId =>
++  `/case-links/${encodeURIComponent(conversationId)}`;
++
++// { case_no, status, master, children, hidden_children, suggestions,
++//   can_link, can_unlink }. Read-only on the backend.
++export function fetchCaseLinks(conversationId) {
++  return adminRequest(linksPath(conversationId));
++}
++
++// Link this case under a master. Answers the case's new state.
++export function linkToMaster(conversationId, masterId) {
++  return adminRequest(`${linksPath(conversationId)}/master`, {
++    method: 'POST',
++    body: { master_id: masterId },
++  });
++}
++
++// Unlink this case from its master. Answers the case's new state.
++export function unlinkMaster(conversationId) {
++  return adminRequest(`${linksPath(conversationId)}/master`, {
++    method: 'DELETE',
++  });
++}
++
++// A vhost that does not route /case-links/* to the backend hands the request
++// to Chatwoot, whose HTML 404 hides everything exactly like the flag being
++// off. One console warning per page load names the fix. Only the status is
++// logged, never the body or a header. Returns whether it warned.
++let misrouteWarned = false;
++
++export function warnIfCaseLinksMisrouted(err) {
++  const detail = typeof err?.detail === 'string' ? err.detail.trimStart() : '';
++  if (misrouteWarned || !detail.startsWith('<')) return false;
++  misrouteWarned = true;
++  // eslint-disable-next-line no-console
++  console.warn(
++    `[Proton] Master and child cases are hidden: GET /case-links/ was ` +
++      `answered by the CRM itself (HTTP ${err.status}), not the backend. ` +
++      `The tenant's Caddy vhost must route /case-links/* to the backend.`
++  );
++  return true;
++}
+diff --git a/app/javascript/dashboard/components-next/caseLinks/ProtonCaseLinkBanner.vue b/app/javascript/dashboard/components-next/caseLinks/ProtonCaseLinkBanner.vue
+new file mode 100644
+index 0000000..ceea176
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/caseLinks/ProtonCaseLinkBanner.vue
+@@ -0,0 +1,176 @@
++<script setup>
++// ProtonCaseLinkBanner.vue — OUR file (patch 0138). The strip between the
++// conversation header and the messages:
++//
++// - on a CHILD case: "Handled under master case #300", a link to it, and
++//   Unlink while the case is not resolved (Unlink asks once more inline, so a
++//   stray click never unlinks);
++// - on a case duplicate detection labelled `possible_duplicate`, while it may
++//   still be linked: "Possible duplicate of case #300 (Ahmad)" with one-click
++//   "Link to master #300". The click is the agent's confirmation; nothing is
++//   ever linked on its own.
++//
++// Renders nothing when the backend says nothing (flag off, no permission,
++// any error): see useProtonCaseLinks. A refusal (409/422) is a toast with
++// the backend's reason, and the strip refreshes.
++import { computed, ref, watch } from 'vue';
++import { useAlert } from 'dashboard/composables';
++import { useMapGetter } from 'dashboard/composables/store';
++import NextButton from 'dashboard/components-next/button/Button.vue';
++import { linkToMaster, unlinkMaster } from 'dashboard/api/protonCaseLinks';
++import {
++  caseLinksState,
++  loadCaseLinks,
++  refreshCaseLinks,
++  setCaseLinksState,
++} from 'dashboard/composables/useProtonCaseLinks';
++import { bannerFor } from 'dashboard/helper/protonCaseLinks';
++import { conversationUrl, frontendURL } from 'dashboard/helper/URLHelper';
++
++const props = defineProps({
++  conversationId: {
++    type: [Number, String],
++    default: null,
++  },
++});
++
++const TEXT = {
++  open: 'Open',
++  unlink: 'Unlink',
++  confirmUnlink: 'Yes, unlink',
++  cancel: 'Cancel',
++  unlinkQuestion: 'Handle this case on its own again?',
++};
++
++const accountId = useMapGetter('getCurrentAccountId');
++const busy = ref(false);
++const confirming = ref(false);
++
++const banner = computed(() => bannerFor(caseLinksState(props.conversationId)));
++const masterPath = computed(() =>
++  banner.value
++    ? frontendURL(
++        conversationUrl({
++          accountId: accountId.value,
++          id: banner.value.masterId,
++        })
++      )
++    : ''
++);
++const linkLabel = computed(() =>
++  banner.value ? `Link to master #${banner.value.masterId}` : ''
++);
++const openLabel = computed(() =>
++  banner.value ? `${TEXT.open} #${banner.value.masterId}` : ''
++);
++
++watch(
++  () => props.conversationId,
++  id => {
++    confirming.value = false;
++    loadCaseLinks(id);
++  },
++  { immediate: true }
++);
++
++async function run(action, success) {
++  if (busy.value || !banner.value) return;
++  const caseId = props.conversationId;
++  const masterId = banner.value.masterId;
++  busy.value = true;
++  try {
++    const state = await action(caseId, masterId);
++    setCaseLinksState(caseId, state);
++    useAlert(success(caseId, masterId));
++  } catch (err) {
++    useAlert(err?.message || 'That did not work. Try again.');
++  } finally {
++    busy.value = false;
++    confirming.value = false;
++    refreshCaseLinks(caseId, masterId);
++  }
++}
++
++function link() {
++  run(
++    (caseId, masterId) => linkToMaster(caseId, masterId),
++    (caseId, masterId) =>
++      `Case #${caseId} is now handled under master case #${masterId}.`
++  );
++}
++
++function unlink() {
++  run(
++    caseId => unlinkMaster(caseId),
++    (caseId, masterId) =>
++      `Case #${caseId} was unlinked from master case #${masterId}.`
++  );
++}
++</script>
++
++<template>
++  <div
++    v-if="banner"
++    class="flex flex-wrap items-center gap-2 px-4 py-2 text-sm border-b border-n-weak"
++    :class="
++      banner.kind === 'child'
++        ? 'bg-n-blue-2 text-n-blue-11'
++        : 'bg-n-amber-2 text-n-amber-11'
++    "
++    role="status"
++  >
++    <span
++      class="size-4 flex-shrink-0"
++      :class="banner.kind === 'child' ? 'i-lucide-link' : 'i-lucide-copy'"
++    />
++    <span class="font-medium">{{ banner.text }}</span>
++    <router-link
++      :to="masterPath"
++      class="underline hover:no-underline text-current"
++    >
++      {{ openLabel }}
++    </router-link>
++    <div class="flex items-center gap-2 ltr:ml-auto rtl:mr-auto">
++      <template v-if="banner.kind === 'child' && banner.canUnlink">
++        <template v-if="confirming">
++          <span class="text-xs">{{ TEXT.unlinkQuestion }}</span>
++          <NextButton
++            type="button"
++            size="xs"
++            color="ruby"
++            :label="TEXT.confirmUnlink"
++            :is-loading="busy"
++            @click="unlink"
++          />
++          <NextButton
++            type="button"
++            size="xs"
++            variant="faded"
++            color="slate"
++            :label="TEXT.cancel"
++            @click="confirming = false"
++          />
++        </template>
++        <NextButton
++          v-else
++          type="button"
++          size="xs"
++          variant="outline"
++          color="slate"
++          :label="TEXT.unlink"
++          @click="confirming = true"
++        />
++      </template>
++      <NextButton
++        v-else-if="banner.kind === 'suggestion'"
++        type="button"
++        size="xs"
++        color="amber"
++        icon="i-lucide-link"
++        :label="linkLabel"
++        :is-loading="busy"
++        @click="link"
++      />
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/components-next/caseLinks/ProtonLinkMasterButton.vue b/app/javascript/dashboard/components-next/caseLinks/ProtonLinkMasterButton.vue
+new file mode 100644
+index 0000000..99cc230
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/caseLinks/ProtonLinkMasterButton.vue
+@@ -0,0 +1,64 @@
++<script setup>
++// ProtonLinkMasterButton.vue — OUR file (patch 0138). "Link to master" in
++// the conversation header, next to Escalate (patch 0110's pattern). It opens
++// ProtonLinkMasterDialog.
++//
++// Shown only while the backend says this case may be linked (`can_link`): not
++// a child already (the banner shows its master instead), not a master with
++// children (one level only), not resolved. Any backend failure leaves the
++// shared state null and renders nothing (useProtonCaseLinks), so
++// MASTER_CHILD_CASES_ENABLED is the one switch.
++import { computed, ref, watch } from 'vue';
++import NextButton from 'dashboard/components-next/button/Button.vue';
++import ProtonLinkMasterDialog from './ProtonLinkMasterDialog.vue';
++import {
++  caseLinksState,
++  loadCaseLinks,
++} from 'dashboard/composables/useProtonCaseLinks';
++
++const props = defineProps({
++  conversationId: {
++    type: [Number, String],
++    default: null,
++  },
++});
++
++const LABEL = 'Link to master';
++const TIP = 'Handle this case under another (master) case';
++
++const dialogRef = ref(null);
++const state = computed(() => caseLinksState(props.conversationId));
++const visible = computed(() => Boolean(state.value?.can_link));
++const suggestions = computed(() =>
++  Array.isArray(state.value?.suggestions) ? state.value.suggestions : []
++);
++
++watch(
++  () => props.conversationId,
++  id => {
++    dialogRef.value?.close();
++    loadCaseLinks(id);
++  },
++  { immediate: true }
++);
++</script>
++
++<template>
++  <div v-if="visible" class="flex items-center">
++    <NextButton
++      v-tooltip="TIP"
++      :label="LABEL"
++      icon="i-lucide-link"
++      color="slate"
++      variant="outline"
++      size="sm"
++      type="button"
++      @click="dialogRef?.open()"
++    />
++    <ProtonLinkMasterDialog
++      ref="dialogRef"
++      :conversation-id="conversationId"
++      :suggestions="suggestions"
++    />
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/components-next/caseLinks/ProtonLinkMasterDialog.vue b/app/javascript/dashboard/components-next/caseLinks/ProtonLinkMasterDialog.vue
+new file mode 100644
+index 0000000..c884c2c
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/caseLinks/ProtonLinkMasterDialog.vue
+@@ -0,0 +1,163 @@
++<script setup>
++// ProtonLinkMasterDialog.vue — OUR file (patch 0138). "Link case #335 to a
++// master case": the agent types the master's case number, or picks one of
++// the duplicates the CRM matched (one click fills the number; nothing is
++// linked until the agent presses Link). The backend checks every rule (one
++// level only, not itself, nothing resolved, both cases visible to this
++// agent) and its refusal is shown in the dialog as it reads.
++//
++// Every button is type="button": Dialog wraps its slot in a <form @submit>,
++// and Enter in the number field must submit through `submit`, once.
++import { computed, ref } from 'vue';
++import { useAlert } from 'dashboard/composables';
++import Dialog from 'dashboard/components-next/dialog/Dialog.vue';
++import NextButton from 'dashboard/components-next/button/Button.vue';
++import { linkToMaster } from 'dashboard/api/protonCaseLinks';
++import {
++  refreshCaseLinks,
++  setCaseLinksState,
++} from 'dashboard/composables/useProtonCaseLinks';
++import {
++  linkInputProblem,
++  parseCaseNumber,
++  suggestionLabel,
++} from 'dashboard/helper/protonCaseLinks';
++
++const props = defineProps({
++  conversationId: {
++    type: [Number, String],
++    default: null,
++  },
++  suggestions: {
++    type: Array,
++    default: () => [],
++  },
++});
++
++const TEXT = {
++  fieldLabel: 'Master case number',
++  placeholder: 'e.g. 300',
++  hint: 'Replies, escalations and SLA follow the master. Closing the master closes this case.',
++  suggested: 'Possible duplicates',
++  cancel: 'Cancel',
++  link: 'Link',
++};
++
++const dialogRef = ref(null);
++const input = ref('');
++const error = ref('');
++const sending = ref(false);
++const touched = ref(false);
++
++const title = computed(
++  () => `Link case #${props.conversationId} to a master case`
++);
++const problem = computed(() =>
++  linkInputProblem(input.value, props.conversationId)
++);
++const shownProblem = computed(() => (touched.value ? problem.value : ''));
++
++function open() {
++  input.value = '';
++  error.value = '';
++  touched.value = false;
++  sending.value = false;
++  dialogRef.value?.open();
++}
++
++function close() {
++  dialogRef.value?.close();
++}
++
++function pick(suggestion) {
++  input.value = String(suggestion.id);
++  touched.value = true;
++  error.value = '';
++}
++
++async function submit() {
++  touched.value = true;
++  if (sending.value || problem.value) return;
++  const caseId = props.conversationId;
++  const masterId = parseCaseNumber(input.value);
++  sending.value = true;
++  error.value = '';
++  try {
++    const state = await linkToMaster(caseId, masterId);
++    setCaseLinksState(caseId, state);
++    useAlert(`Case #${caseId} is now handled under master case #${masterId}.`);
++    refreshCaseLinks(caseId, masterId);
++    close();
++  } catch (err) {
++    error.value = err?.message || 'The case could not be linked. Try again.';
++  } finally {
++    sending.value = false;
++  }
++}
++
++defineExpose({ open, close });
++</script>
++
++<template>
++  <Dialog ref="dialogRef" :title="title" width="md" position="top">
++    <div class="flex flex-col gap-4">
++      <label class="flex flex-col gap-1 text-sm text-n-slate-12">
++        <span class="font-medium">{{ TEXT.fieldLabel }}</span>
++        <input
++          v-model="input"
++          type="text"
++          inputmode="numeric"
++          autocomplete="off"
++          :placeholder="TEXT.placeholder"
++          class="!mb-0 reset-base rounded-lg border border-n-weak bg-n-alpha-black2 px-3 py-2 text-sm"
++          @blur="touched = true"
++          @keydown.enter.prevent="submit"
++        />
++      </label>
++      <p v-if="shownProblem" class="m-0 text-xs text-n-ruby-11">
++        {{ shownProblem }}
++      </p>
++      <div v-if="suggestions.length" class="flex flex-col gap-2">
++        <span class="text-xs font-medium text-n-slate-11">
++          {{ TEXT.suggested }}
++        </span>
++        <div class="flex flex-wrap gap-2">
++          <NextButton
++            v-for="suggestion in suggestions"
++            :key="suggestion.id"
++            type="button"
++            size="sm"
++            variant="faded"
++            color="slate"
++            :label="suggestionLabel(suggestion)"
++            @click="pick(suggestion)"
++          />
++        </div>
++      </div>
++      <p class="m-0 text-xs text-n-slate-11">{{ TEXT.hint }}</p>
++      <p v-if="error" class="m-0 text-sm text-n-ruby-11" role="alert">
++        {{ error }}
++      </p>
++    </div>
++
++    <template #footer>
++      <div class="flex items-center justify-end w-full gap-3">
++        <NextButton
++          type="button"
++          variant="faded"
++          color="slate"
++          :label="TEXT.cancel"
++          @click="close"
++        />
++        <NextButton
++          type="button"
++          color="blue"
++          :label="TEXT.link"
++          :is-loading="sending"
++          :disabled="sending || Boolean(touched && problem)"
++          @click="submit"
++        />
++      </div>
++    </template>
++  </Dialog>
++</template>
+diff --git a/app/javascript/dashboard/components-next/caseLinks/specs/ProtonCaseLinks.spec.js b/app/javascript/dashboard/components-next/caseLinks/specs/ProtonCaseLinks.spec.js
+new file mode 100644
+index 0000000..af3c3d6
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/caseLinks/specs/ProtonCaseLinks.spec.js
+@@ -0,0 +1,168 @@
++import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils';
++import { ref } from 'vue';
++import ProtonCaseLinkBanner from '../ProtonCaseLinkBanner.vue';
++import ProtonLinkMasterButton from '../ProtonLinkMasterButton.vue';
++import ProtonChildCasesCard from 'dashboard/components/proton/ProtonChildCasesCard.vue';
++import {
++  fetchCaseLinks,
++  linkToMaster,
++  unlinkMaster,
++} from 'dashboard/api/protonCaseLinks';
++import { resetCaseLinksCache } from 'dashboard/composables/useProtonCaseLinks';
++import { useAlert } from 'dashboard/composables';
++
++vi.mock('dashboard/api/protonCaseLinks', () => ({
++  fetchCaseLinks: vi.fn(),
++  linkToMaster: vi.fn(),
++  unlinkMaster: vi.fn(),
++  warnIfCaseLinksMisrouted: vi.fn(),
++}));
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/store', () => ({
++  useMapGetter: () => ref(1),
++}));
++
++const ButtonStub = {
++  name: 'NextButton',
++  props: ['label'],
++  emits: ['click'],
++  template:
++    '<button type="button" @click="$emit(\'click\')">{{ label }}</button>',
++};
++
++const global = {
++  stubs: {
++    'router-link': RouterLinkStub,
++    Button: ButtonStub,
++    NextButton: ButtonStub,
++    ProtonLinkMasterDialog: {
++      template: '<div />',
++      methods: { open() {}, close() {} },
++    },
++  },
++};
++
++const CHILD = {
++  case_no: 336,
++  status: 'open',
++  master: { id: 300, status: 'open' },
++  children: [],
++  hidden_children: 0,
++  suggestions: [],
++  can_link: false,
++  can_unlink: true,
++};
++
++describe('master and child case components', () => {
++  beforeEach(() => {
++    resetCaseLinksCache();
++    vi.clearAllMocks();
++  });
++
++  it('renders nothing anywhere when the backend says nothing', async () => {
++    fetchCaseLinks.mockRejectedValue(
++      Object.assign(new Error('x'), { status: 404 })
++    );
++    const banner = mount(ProtonCaseLinkBanner, {
++      props: { conversationId: 335 },
++      global,
++    });
++    const button = mount(ProtonLinkMasterButton, {
++      props: { conversationId: 335 },
++      global,
++    });
++    const card = mount(ProtonChildCasesCard, {
++      props: { conversationId: 335 },
++      global,
++    });
++    await flushPromises();
++    expect(banner.text()).toBe('');
++    expect(button.text()).toBe('');
++    expect(card.text()).toBe('');
++    expect(fetchCaseLinks).toHaveBeenCalledTimes(1);
++  });
++
++  it('shows the master on a child and unlinks after a second click', async () => {
++    fetchCaseLinks.mockResolvedValue(CHILD);
++    unlinkMaster.mockResolvedValue({
++      ...CHILD,
++      master: null,
++      can_unlink: false,
++      can_link: true,
++    });
++    const banner = mount(ProtonCaseLinkBanner, {
++      props: { conversationId: 336 },
++      global,
++    });
++    await flushPromises();
++    expect(banner.text()).toContain('Handled under master case #300');
++    expect(banner.findComponent(RouterLinkStub).props('to')).toBe(
++      '/app/accounts/1/conversations/300'
++    );
++    const unlink = banner.findAll('button').find(b => b.text() === 'Unlink');
++    await unlink.trigger('click');
++    expect(unlinkMaster).not.toHaveBeenCalled();
++    const confirm = banner
++      .findAll('button')
++      .find(b => b.text() === 'Yes, unlink');
++    await confirm.trigger('click');
++    await flushPromises();
++    expect(unlinkMaster).toHaveBeenCalledWith(336);
++    expect(useAlert).toHaveBeenCalledWith(
++      'Case #336 was unlinked from master case #300.'
++    );
++  });
++
++  it('links a possible duplicate in one click', async () => {
++    fetchCaseLinks.mockResolvedValue({
++      ...CHILD,
++      case_no: 335,
++      master: null,
++      can_link: true,
++      can_unlink: false,
++      suggestions: [{ id: 300, customer: 'Ahmad', status: 'open' }],
++    });
++    linkToMaster.mockResolvedValue(CHILD);
++    const banner = mount(ProtonCaseLinkBanner, {
++      props: { conversationId: 335 },
++      global,
++    });
++    const button = mount(ProtonLinkMasterButton, {
++      props: { conversationId: 335 },
++      global,
++    });
++    await flushPromises();
++    expect(banner.text()).toContain('Possible duplicate of case #300 (Ahmad)');
++    expect(button.text()).toContain('Link to master');
++    await banner
++      .findAll('button')
++      .find(b => b.text() === 'Link to master #300')
++      .trigger('click');
++    await flushPromises();
++    expect(linkToMaster).toHaveBeenCalledWith(335, 300);
++  });
++
++  it('lists a master case’s children with links', async () => {
++    fetchCaseLinks.mockResolvedValue({
++      ...CHILD,
++      case_no: 300,
++      master: null,
++      can_unlink: false,
++      children: [
++        { id: 336, channel: 'Email', customer: 'Siti', status: 'open' },
++      ],
++      hidden_children: 1,
++    });
++    const card = mount(ProtonChildCasesCard, {
++      props: { conversationId: 300 },
++      global,
++    });
++    await flushPromises();
++    expect(card.text()).toContain('Child cases (2)');
++    expect(card.text()).toContain('Email · Siti · Open');
++    expect(card.text()).toContain('1 more case you do not have access to');
++    expect(card.findComponent(RouterLinkStub).props('to')).toBe(
++      '/app/accounts/1/conversations/336'
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/components/proton/ProtonChildCasesCard.vue b/app/javascript/dashboard/components/proton/ProtonChildCasesCard.vue
+new file mode 100644
+index 0000000..8115cc8
+--- /dev/null
++++ b/app/javascript/dashboard/components/proton/ProtonChildCasesCard.vue
+@@ -0,0 +1,90 @@
++<script setup>
++// ProtonChildCasesCard.vue — OUR file (patch 0138). On a MASTER case, the
++// contact sidebar lists its child cases: number (a link), channel, customer
++// and status. Children the agent may not see (outside their data scope) are
++// counted, never named. Hidden on any case without children and whenever the
++// backend says nothing (useProtonCaseLinks: flag off, no permission, error).
++import { computed, ref, watch } from 'vue';
++import { useMapGetter } from 'dashboard/composables/store';
++import {
++  caseLinksState,
++  loadCaseLinks,
++} from 'dashboard/composables/useProtonCaseLinks';
++import {
++  childCaseLine,
++  childCasesTitle,
++} from 'dashboard/helper/protonCaseLinks';
++import { conversationUrl, frontendURL } from 'dashboard/helper/URLHelper';
++
++const props = defineProps({
++  conversationId: {
++    type: [Number, String],
++    required: true,
++  },
++});
++
++const HINT =
++  'Closing this case closes every child case. Children get no SLA reminders.';
++
++const expanded = ref(true);
++const toggleGlyph = computed(() => (expanded.value ? '−' : '+'));
++const accountId = useMapGetter('getCurrentAccountId');
++const state = computed(() => caseLinksState(props.conversationId));
++const title = computed(() => childCasesTitle(state.value));
++const children = computed(() =>
++  Array.isArray(state.value?.children) ? state.value.children : []
++);
++const hiddenText = computed(() => {
++  const hidden = Number(state.value?.hidden_children) || 0;
++  if (!hidden) return '';
++  return hidden === 1
++    ? '1 more case you do not have access to'
++    : `${hidden} more cases you do not have access to`;
++});
++
++function pathFor(id) {
++  return frontendURL(conversationUrl({ accountId: accountId.value, id }));
++}
++
++watch(
++  () => props.conversationId,
++  id => loadCaseLinks(id),
++  { immediate: true }
++);
++</script>
++
++<template>
++  <div
++    v-if="title"
++    class="mx-2 my-2 border rounded-lg border-n-weak bg-n-solid-2"
++  >
++    <button
++      type="button"
++      class="flex items-center justify-between w-full px-3 py-2 text-xs font-medium text-left text-n-slate-12"
++      :aria-expanded="expanded"
++      @click="expanded = !expanded"
++    >
++      <span>{{ title }}</span>
++      <span class="text-n-slate-11">{{ toggleGlyph }}</span>
++    </button>
++    <div v-if="expanded" class="px-3 pb-3 text-xs text-n-slate-11">
++      <ul class="p-0 m-0 space-y-1 list-none">
++        <li
++          v-for="child in children"
++          :key="child.id"
++          class="flex items-center justify-between gap-2"
++        >
++          <router-link
++            :to="pathFor(child.id)"
++            class="font-medium text-n-brand hover:underline"
++          >
++            {{ `#${child.id}` }}
++          </router-link>
++          <span class="truncate">{{ childCaseLine(child) }}</span>
++        </li>
++      </ul>
++      <p v-if="hiddenText" class="m-0 mt-1">{{ hiddenText }}</p>
++      <p class="m-0 mt-2 text-n-slate-10">{{ HINT }}</p>
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationBox.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationBox.vue
+index 7d04470..de64c25 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationBox.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationBox.vue
+@@ -4,6 +4,8 @@ import ConversationHeader from './ConversationHeader.vue';
+ import DashboardAppFrame from '../DashboardApp/Frame.vue';
+ import EmptyState from './EmptyState/EmptyState.vue';
+ import MessagesView from './MessagesView.vue';
++// 0138: "Handled under master case #N" / possible-duplicate suggestion.
++import ProtonCaseLinkBanner from 'dashboard/components-next/caseLinks/ProtonCaseLinkBanner.vue';
+ 
+ export default {
+   components: {
+@@ -11,6 +13,7 @@ export default {
+     DashboardAppFrame,
+     EmptyState,
+     MessagesView,
++    ProtonCaseLinkBanner,
+   },
+   props: {
+     inboxId: {
+@@ -104,6 +107,10 @@ export default {
+         'border-b border-b-n-weak !pt-2': !dashboardApps.length,
+       }"
+     />
++    <ProtonCaseLinkBanner
++      v-if="currentChat.id"
++      :conversation-id="currentChat.id"
++    />
+     <woot-tabs
+       v-if="dashboardApps.length && currentChat.id"
+       :index="activeIndex"
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+index 120310a..2234ce1 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+@@ -10,6 +10,8 @@ import Avatar from 'next/avatar/Avatar.vue';
+ import SLACardLabel from './components/SLACardLabel.vue';
+ import ConversationCallButton from './ConversationCallButton.vue';
+ import ProtonEscalateButton from 'dashboard/components-next/escalation/ProtonEscalateButton.vue';
++// 0138: master and child cases; hidden unless the case may be linked.
++import ProtonLinkMasterButton from 'dashboard/components-next/caseLinks/ProtonLinkMasterButton.vue';
+ import wootConstants from 'dashboard/constants/globals';
+ import { conversationListPageURL } from 'dashboard/helper/URLHelper';
+ import { snoozedReopenTime } from 'dashboard/helper/snoozeHelpers';
+@@ -218,6 +220,7 @@ const copyConversationId = async () => {
+         class="hidden md:flex"
+       />
+       <ConversationCallButton :inbox="inbox" :chat="currentChat" />
++      <ProtonLinkMasterButton :conversation-id="currentChat.id" />
+       <ProtonEscalateButton :conversation-id="currentChat.id" />
+       <MoreActions :conversation-id="currentChat.id" />
+     </div>
+diff --git a/app/javascript/dashboard/composables/spec/useProtonCaseLinks.spec.js b/app/javascript/dashboard/composables/spec/useProtonCaseLinks.spec.js
+new file mode 100644
+index 0000000..13bbac3
+--- /dev/null
++++ b/app/javascript/dashboard/composables/spec/useProtonCaseLinks.spec.js
+@@ -0,0 +1,88 @@
++import {
++  MAX_AGE_MS,
++  caseLinksState,
++  loadCaseLinks,
++  refreshCaseLinks,
++  resetCaseLinksCache,
++  setCaseLinksState,
++} from '../useProtonCaseLinks';
++import {
++  fetchCaseLinks,
++  warnIfCaseLinksMisrouted,
++} from 'dashboard/api/protonCaseLinks';
++
++vi.mock('dashboard/api/protonCaseLinks', () => ({
++  fetchCaseLinks: vi.fn(),
++  warnIfCaseLinksMisrouted: vi.fn(),
++}));
++
++const STATE = { case_no: 335, can_link: true, master: null, children: [] };
++
++describe('useProtonCaseLinks', () => {
++  beforeEach(() => {
++    resetCaseLinksCache();
++    fetchCaseLinks.mockReset();
++    warnIfCaseLinksMisrouted.mockReset();
++    vi.useRealTimers();
++  });
++
++  it('asks once for callers that arrive together', async () => {
++    fetchCaseLinks.mockResolvedValue(STATE);
++    const [a, b, c] = await Promise.all([
++      loadCaseLinks(335),
++      loadCaseLinks(335),
++      loadCaseLinks('335'),
++    ]);
++    expect(fetchCaseLinks).toHaveBeenCalledTimes(1);
++    expect(a).toEqual(STATE);
++    expect(b).toBe(a);
++    expect(c).toBe(a);
++    expect(caseLinksState(335)).toEqual(STATE);
++  });
++
++  it('reuses a fresh answer and asks again once it is old', async () => {
++    vi.useFakeTimers();
++    fetchCaseLinks.mockResolvedValue(STATE);
++    await loadCaseLinks(335);
++    await loadCaseLinks(335);
++    expect(fetchCaseLinks).toHaveBeenCalledTimes(1);
++    vi.advanceTimersByTime(MAX_AGE_MS + 1);
++    await loadCaseLinks(335);
++    expect(fetchCaseLinks).toHaveBeenCalledTimes(2);
++  });
++
++  it('stores null on any failure, so everything hides', async () => {
++    const err = Object.assign(new Error('Not found'), { status: 404 });
++    fetchCaseLinks.mockRejectedValue(err);
++    expect(await loadCaseLinks(335)).toBeNull();
++    expect(caseLinksState(335)).toBeNull();
++    expect(warnIfCaseLinksMisrouted).toHaveBeenCalledWith(err);
++  });
++
++  it('keeps the last good answer when a forced refresh fails', async () => {
++    fetchCaseLinks.mockResolvedValueOnce(STATE);
++    await loadCaseLinks(335);
++    fetchCaseLinks.mockRejectedValueOnce(new Error('down'));
++    await refreshCaseLinks(335);
++    expect(caseLinksState(335)).toEqual(STATE);
++  });
++
++  it('refreshes every case named, skipping empty ids', async () => {
++    fetchCaseLinks.mockResolvedValue(STATE);
++    await refreshCaseLinks(335, null, 300);
++    expect(fetchCaseLinks.mock.calls.map(c => c[0])).toEqual([335, 300]);
++  });
++
++  it('takes a state the backend just answered', () => {
++    setCaseLinksState(336, { case_no: 336, master: { id: 300 } });
++    expect(caseLinksState(336).master.id).toBe(300);
++    setCaseLinksState(336, null);
++    expect(caseLinksState(336).master.id).toBe(300);
++  });
++
++  it('does nothing without an id', async () => {
++    expect(await loadCaseLinks(null)).toBeNull();
++    expect(fetchCaseLinks).not.toHaveBeenCalled();
++    expect(caseLinksState(undefined)).toBeNull();
++  });
++});
+diff --git a/app/javascript/dashboard/composables/useProtonCaseLinks.js b/app/javascript/dashboard/composables/useProtonCaseLinks.js
+new file mode 100644
+index 0000000..845e0e5
+--- /dev/null
++++ b/app/javascript/dashboard/composables/useProtonCaseLinks.js
+@@ -0,0 +1,88 @@
++// useProtonCaseLinks.js — OUR file (patch 0138). One shared, reactive copy of
++// GET /case-links/:id per conversation, for the three places that show it:
++// the header's "Link to master" button, the banner above the messages and the
++// "Child cases" card in the contact sidebar.
++//
++// Why shared: each of the three asking on its own would be three identical
++// requests every time an agent opens a conversation. Here the first asker
++// fetches, the others join the same request, and all three render from the
++// same answer, so they can never disagree (a banner saying "child" next to a
++// button offering "Link").
++//
++// Freshness: an answer is reused for MAX_AGE_MS, then the next asker fetches
++// again, so a link a teammate made shows up when the conversation is opened
++// again. After a link or unlink the components call refreshCaseLinks for both
++// cases involved, which fetches at once.
++//
++// ANY failure stores null, and null renders nothing anywhere: 404 (flag off,
++// or the case is outside the agent's scope), 403 (no cases.manage), 401, a
++// backend that is down. So the backend flag is the one switch, exactly as for
++// the Escalate button. A forced refresh that fails keeps the last good
++// answer, so a blip does not yank a banner away.
++import { reactive } from 'vue';
++import {
++  fetchCaseLinks,
++  warnIfCaseLinksMisrouted,
++} from 'dashboard/api/protonCaseLinks';
++
++export const MAX_AGE_MS = 15000;
++
++const entries = reactive({});
++const inflight = new Map();
++
++function keyOf(conversationId) {
++  return conversationId ? String(conversationId) : '';
++}
++
++export function caseLinksState(conversationId) {
++  return entries[keyOf(conversationId)]?.state ?? null;
++}
++
++export function loadCaseLinks(conversationId, { force = false } = {}) {
++  const key = keyOf(conversationId);
++  if (!key) return Promise.resolve(null);
++  const entry = entries[key];
++  const fresh = entry && Date.now() - entry.at < MAX_AGE_MS;
++  if (!force && fresh) return Promise.resolve(entry.state);
++  if (inflight.has(key)) return inflight.get(key);
++
++  const request = fetchCaseLinks(conversationId)
++    .then(data => {
++      const state = data && typeof data === 'object' ? data : null;
++      entries[key] = { state, at: Date.now() };
++      return state;
++    })
++    .catch(err => {
++      warnIfCaseLinksMisrouted(err);
++      const keep = force && entries[key]?.state;
++      entries[key] = { state: keep || null, at: Date.now() };
++      return entries[key].state;
++    })
++    .finally(() => inflight.delete(key));
++  inflight.set(key, request);
++  return request;
++}
++
++// After a link or unlink: both cases changed (the child's master, the
++// master's children list).
++export function refreshCaseLinks(...conversationIds) {
++  return Promise.all(
++    conversationIds
++      .filter(Boolean)
++      .map(id => loadCaseLinks(id, { force: true }))
++  );
++}
++
++// Store a state the backend just answered (POST/DELETE return the new state).
++export function setCaseLinksState(conversationId, state) {
++  const key = keyOf(conversationId);
++  if (key && state && typeof state === 'object') {
++    entries[key] = { state, at: Date.now() };
++  }
++}
++
++// Specs only.
++export function resetCaseLinksCache() {
++  Object.keys(entries).forEach(key => delete entries[key]);
++  inflight.clear();
++}
+diff --git a/app/javascript/dashboard/helper/protonCaseLinks.js b/app/javascript/dashboard/helper/protonCaseLinks.js
+new file mode 100644
+index 0000000..59bac74
+--- /dev/null
++++ b/app/javascript/dashboard/helper/protonCaseLinks.js
+@@ -0,0 +1,103 @@
++// protonCaseLinks.js — OUR file (patch 0138). The pure rules the master and
++// child case components share: reading a typed case number, what the banner
++// above a conversation says, and how a child case is listed. No Vue, no I/O,
++// so the specs pin the wording and the rules without mounting anything.
++//
++// The backend (features/chat/master_child_router.py) is the one judge of
++// whether a link is allowed; the only check made here is the one the browser
++// can make for free (an empty or non-numeric field, the case itself), so an
++// agent never waits on a round trip to learn they typed their own number.
++
++const STATUS_LABELS = {
++  open: 'Open',
++  pending: 'Pending',
++  resolved: 'Resolved',
++  snoozed: 'Snoozed',
++};
++
++// "300", " #300 " and 300 are case 300; anything else (empty, 0, "30a",
++// "3.5") is null.
++export function parseCaseNumber(input) {
++  if (typeof input === 'number') {
++    return Number.isInteger(input) && input > 0 ? input : null;
++  }
++  if (typeof input !== 'string') return null;
++  const text = input.trim().replace(/^#/, '');
++  if (!/^\d+$/.test(text)) return null;
++  const value = Number(text);
++  return value > 0 ? value : null;
++}
++
++// '' when the typed master number may be sent, else what to fix.
++export function linkInputProblem(input, caseId) {
++  if (typeof input !== 'string' || !input.trim()) {
++    return 'Enter the master case number.';
++  }
++  const value = parseCaseNumber(input);
++  if (value === null) return 'Enter a case number, for example 300.';
++  if (String(value) === String(caseId)) {
++    return 'A case cannot be its own master.';
++  }
++  return '';
++}
++
++export function statusLabel(status) {
++  return STATUS_LABELS[status] || 'Unknown';
++}
++
++// What the strip above the messages shows, or null for nothing:
++// - on a child: its master, and whether it may still be unlinked;
++// - on a case the agent may still link that duplicate detection matched:
++//   the first suggested master (always a suggestion; nothing links itself).
++export function bannerFor(state) {
++  if (!state || typeof state !== 'object') return null;
++  if (state.master && state.master.id) {
++    return {
++      kind: 'child',
++      masterId: state.master.id,
++      text: `Handled under master case #${state.master.id}`,
++      canUnlink: Boolean(state.can_unlink),
++    };
++  }
++  const suggestions = Array.isArray(state.suggestions) ? state.suggestions : [];
++  const first = suggestions.find(s => s && s.id);
++  if (state.can_link && first) {
++    const who = first.customer ? ` (${first.customer})` : '';
++    return {
++      kind: 'suggestion',
++      masterId: first.id,
++      text: `Possible duplicate of case #${first.id}${who}`,
++    };
++  }
++  return null;
++}
++
++function countOf(state) {
++  if (!state || typeof state !== 'object') return 0;
++  const shown = Array.isArray(state.children) ? state.children.length : 0;
++  return shown + (Number(state.hidden_children) || 0);
++}
++
++// "Child cases (3)", or '' when the case has none (the card then hides).
++export function childCasesTitle(state) {
++  const count = countOf(state);
++  return count ? `Child cases (${count})` : '';
++}
++
++// "WhatsApp · Siti · Open": only the parts the backend knows.
++export function childCaseLine(child) {
++  return [child?.channel, child?.customer, statusLabel(child?.status)]
++    .filter(Boolean)
++    .join(' · ');
++}
++
++// The one-click choice in the Link dialog: "Case #300 · Ahmad · Pending".
++export function suggestionLabel(suggestion) {
++  return [
++    `Case #${suggestion?.id}`,
++    suggestion?.customer,
++    statusLabel(suggestion?.status),
++  ]
++    .filter(Boolean)
++    .join(' · ');
++}
+diff --git a/app/javascript/dashboard/helper/specs/protonCaseLinks.spec.js b/app/javascript/dashboard/helper/specs/protonCaseLinks.spec.js
+new file mode 100644
+index 0000000..49ba3d3
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/protonCaseLinks.spec.js
+@@ -0,0 +1,144 @@
++import {
++  bannerFor,
++  childCaseLine,
++  childCasesTitle,
++  linkInputProblem,
++  parseCaseNumber,
++  statusLabel,
++  suggestionLabel,
++} from '../protonCaseLinks';
++
++describe('parseCaseNumber', () => {
++  it.each([
++    ['300', 300],
++    [' #300 ', 300],
++    ['#300', 300],
++    [300, 300],
++  ])('reads %p as %p', (input, want) => {
++    expect(parseCaseNumber(input)).toBe(want);
++  });
++
++  it.each(['', '  ', '0', '-3', '30a', '3.5', 'abc', null, undefined, 0])(
++    'refuses %p',
++    input => {
++      expect(parseCaseNumber(input)).toBeNull();
++    }
++  );
++});
++
++describe('linkInputProblem', () => {
++  it('asks for a number when the field is empty', () => {
++    expect(linkInputProblem('', 335)).toBe('Enter the master case number.');
++  });
++
++  it('explains the format when the text is not a number', () => {
++    expect(linkInputProblem('abc', 335)).toBe(
++      'Enter a case number, for example 300.'
++    );
++  });
++
++  it('refuses the case itself', () => {
++    expect(linkInputProblem('#335', '335')).toBe(
++      'A case cannot be its own master.'
++    );
++  });
++
++  it('accepts another case', () => {
++    expect(linkInputProblem('300', 335)).toBe('');
++  });
++});
++
++describe('bannerFor', () => {
++  it('shows nothing without a state', () => {
++    expect(bannerFor(null)).toBeNull();
++    expect(bannerFor(undefined)).toBeNull();
++  });
++
++  it('shows the master on a child, with unlink only while allowed', () => {
++    const state = { master: { id: 300 }, can_unlink: true, suggestions: [] };
++    expect(bannerFor(state)).toEqual({
++      kind: 'child',
++      masterId: 300,
++      text: 'Handled under master case #300',
++      canUnlink: true,
++    });
++    expect(bannerFor({ ...state, can_unlink: false }).canUnlink).toBe(false);
++  });
++
++  it('suggests the first duplicate while the case can be linked', () => {
++    const state = {
++      master: null,
++      can_link: true,
++      suggestions: [
++        { id: 300, customer: 'Ahmad', status: 'open' },
++        { id: 301, customer: null, status: 'pending' },
++      ],
++    };
++    expect(bannerFor(state)).toEqual({
++      kind: 'suggestion',
++      masterId: 300,
++      text: 'Possible duplicate of case #300 (Ahmad)',
++    });
++  });
++
++  it('suggests nothing once the case can no longer be linked', () => {
++    const state = {
++      master: null,
++      can_link: false,
++      suggestions: [{ id: 300 }],
++    };
++    expect(bannerFor(state)).toBeNull();
++  });
++
++  it('shows nothing on a plain case', () => {
++    expect(bannerFor({ master: null, can_link: true, suggestions: [] })).toBe(
++      null
++    );
++  });
++});
++
++describe('statusLabel', () => {
++  it.each([
++    ['open', 'Open'],
++    ['pending', 'Pending'],
++    ['resolved', 'Resolved'],
++    ['snoozed', 'Snoozed'],
++    [null, 'Unknown'],
++    ['weird', 'Unknown'],
++  ])('%p reads %p', (status, want) => {
++    expect(statusLabel(status)).toBe(want);
++  });
++});
++
++describe('childCasesTitle and childCaseLine', () => {
++  it('counts the children the agent cannot see', () => {
++    expect(childCasesTitle({ children: [{ id: 1 }], hidden_children: 2 })).toBe(
++      'Child cases (3)'
++    );
++    expect(childCasesTitle({ children: [], hidden_children: 0 })).toBe('');
++    expect(childCasesTitle(null)).toBe('');
++  });
++
++  it('joins only what is known', () => {
++    expect(
++      childCaseLine({
++        id: 336,
++        channel: 'WhatsApp',
++        customer: 'Siti',
++        status: 'open',
++      })
++    ).toBe('WhatsApp · Siti · Open');
++    expect(childCaseLine({ id: 336, status: 'resolved' })).toBe('Resolved');
++  });
++});
++
++describe('suggestionLabel', () => {
++  it('names the case, its customer and its status', () => {
++    expect(
++      suggestionLabel({ id: 300, customer: 'Ahmad', status: 'pending' })
++    ).toBe('Case #300 · Ahmad · Pending');
++    expect(suggestionLabel({ id: 300, status: 'open' })).toBe(
++      'Case #300 · Open'
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
+index d01c00c..df61bda 100644
+--- a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
++++ b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
+@@ -31,6 +31,8 @@ import ProtonCallRecordingPanel from 'dashboard/components/proton/ProtonCallReco
+ import ProtonDmsCard from 'dashboard/components/proton/ProtonDmsCard.vue';
+ // 0117 (MOM #7, #8): AI customer summary + latest 5 cases card.
+ import ProtonCustomerSummaryCard from 'dashboard/components/proton/ProtonCustomerSummaryCard.vue';
++// 0138: a master case's child cases.
++import ProtonChildCasesCard from 'dashboard/components/proton/ProtonChildCasesCard.vue';
+ 
+ const props = defineProps({
+   conversationId: {
+@@ -163,6 +165,8 @@ onMounted(() => {
+     <ProtonCallRecordingPanel :conversation-id="conversationId" />
+     <!-- 0099: shown only with the customer360 feature + customer360.view -->
+     <ProtonDmsCard :contact="contact" :conversation-id="conversationId" />
++    <!-- 0138: shown only on a master case with child cases -->
++    <ProtonChildCasesCard :conversation-id="conversationId" />
+     <div class="px-2 pb-8 list-group">
+       <Draggable
+         :list="conversationSidebarItems"

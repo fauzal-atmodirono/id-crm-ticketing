@@ -1,0 +1,638 @@
+diff --git a/app/javascript/dashboard/api/protonMetrics.js b/app/javascript/dashboard/api/protonMetrics.js
+index 0ecb715..8724266 100644
+--- a/app/javascript/dashboard/api/protonMetrics.js
++++ b/app/javascript/dashboard/api/protonMetrics.js
+@@ -158,6 +158,19 @@ export function getControlItems(query) {
+   );
+ }
+ 
++// GET /metrics/concern-pivot?case_type=Inquiry|Complaint -> { rows: [{
++// division, category, subcategory, vehicle_model, count }], scopes: { rows } }
++// -- the concern x vehicle-model pivot behind Weekly C2-3 / C2-8 and Monthly
++// C1-6 / C1-7 (patch 0150, Task 27). Period only; `case_type` is matched
++// server-side. An older backend answers 404 (callers keep their placeholder).
++export function getConcernPivot(query, caseType) {
++  const qs = reportQueryString('concern-pivot', query);
++  const type = `case_type=${encodeURIComponent(caseType)}`;
++  return metricsRequest(
++    `/metrics/concern-pivot${qs ? `${qs}&${type}` : `?${type}`}`
++  );
++}
++
+ // GET /metrics/ai-performance -> { blocks: { resolution, ai_vs_human, csat,
+ // escalation_reasons, accuracy, deflection, root_cause, kb_improvement },
+ // scopes } -- the eight RFP 4.56 AI performance reports. Rows keep their own
+diff --git a/app/javascript/dashboard/helper/reportQuery.js b/app/javascript/dashboard/helper/reportQuery.js
+index 4c5d5e2..cae92e5 100644
+--- a/app/javascript/dashboard/helper/reportQuery.js
++++ b/app/javascript/dashboard/helper/reportQuery.js
+@@ -43,6 +43,9 @@ export const ENDPOINT_FILTERS = {
+   'ai-performance': [],
+   // Monthly report scorecard (patch 0149): period only, no filters.
+   'control-items': [],
++  // Concern x vehicle-model pivot (patch 0150): period only; case_type is
++  // added by the caller, not a bar filter.
++  'concern-pivot': [],
+   // Not a backend endpoint: the RSA incident list is windowed and filtered in
+   // the browser (the aggregate endpoint takes neither), by incident_date and
+   // purchased_from.
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+index 1ff67c2..ac41301 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+@@ -24,6 +24,7 @@ import { useAlert } from 'dashboard/composables';
+ import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ReportHeader from './components/ReportHeader.vue';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ConcernModelPivot from './components/proton/ConcernModelPivot.vue';
+ import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+@@ -734,18 +735,21 @@ const scorecard = computed(() => control.value?.items ?? []);
+     </div>
+   </div>
+ 
+-  <!-- C1-7 Analysis tables (concern x model) ────────────────────────────── -->
+-  <div
++  <!-- C1-6 Inquiry concern x model (patch 0150, Task 27) ──────────────── -->
++  <ConcernModelPivot
++    data-test="c1-concern-inquiry"
++    case-type="Inquiry"
++    title="Inquiry Analysis — Concern × Vehicle Model"
++    :query="reportQuery"
++  />
++
++  <!-- C1-7 Complaint concern x model (patch 0150, Task 27) ──────────────── -->
++  <ConcernModelPivot
+     data-test="c1-concern-analysis"
+-    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+-  >
+-    <h3 class="text-sm font-semibold text-n-slate-12 mb-2">
+-      Inquiry / Complaint / Feedback Analysis
+-    </h3>
+-    <p class="text-sm text-n-slate-10">
+-      Concern by vehicle model: {{ notCaptured(27) }}
+-    </p>
+-  </div>
++    case-type="Complaint"
++    title="Complaint Analysis — Concern × Vehicle Model"
++    :query="reportQuery"
++  />
+ 
+   <!-- C1-8 Escalated to dealer / HQ / N/A ───────────────────────────────── -->
+   <div
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index 5b1cfa5..1358836 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -39,6 +39,7 @@ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
+ import ReportHeader from './components/ReportHeader.vue';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ConcernModelPivot from './components/proton/ConcernModelPivot.vue';
+ import ProtonDealerEscalationSection from './components/proton/ProtonDealerEscalationSection.vue';
+ import ProtonSlaComplianceSection from './components/proton/ProtonSlaComplianceSection.vue';
+ import ProtonWipAgingSection from './components/proton/ProtonWipAgingSection.vue';
+@@ -974,6 +975,20 @@ onMounted(() => {
+     </div>
+   </div>
+ 
++  <!-- Sections: Inquiries / Complaints by concern x model (Appendix C2-3, C2-8, patch 0150) -->
++  <ConcernModelPivot
++    data-test="concern-pivot-inquiry"
++    case-type="Inquiry"
++    title="Inquiries by Concern × Vehicle Model"
++    :query="reportQuery"
++  />
++  <ConcernModelPivot
++    data-test="concern-pivot-complaint"
++    case-type="Complaint"
++    title="Complaints by Concern × Vehicle Model"
++    :query="reportQuery"
++  />
++
+   <!-- Section: Case Status Trend (lifecycle state_trend) ────── -->
+   <div
+     class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
+new file mode 100644
+index 0000000..a442156
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ConcernModelPivot.vue
+@@ -0,0 +1,158 @@
++<!-- ConcernModelPivot.vue — OUR file (patch 0150, Task 27). One concern x
++     vehicle-model table of Proton's RFP report appendices (Weekly C2-3 / C2-8,
++     Monthly C1-6 / C1-7): division -> category -> subcategory down, vehicle
++     models across, case counts in the cells. One instance per case type, each
++     with its own request behind useLatestRequest so a slow reply for the
++     previous period never overwrites the current one.
++
++     Three honest non-table outcomes: an older backend (404) keeps today's
++     "Not captured yet" text; a scope that ran no query (unavailable /
++     unsupported granularity) shows the scope message, never an empty table
++     under an ok badge; an ok scope with no rows says the period is empty. -->
++<script setup>
++import { ref, computed, watch, onMounted } from 'vue';
++import { useAlert } from 'dashboard/composables';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { getConcernPivot } from 'dashboard/api/protonMetrics';
++import { fmtNum } from 'dashboard/helper/reportFormat';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import {
++  SCOPE_STATUS,
++  scopeEmptyMessage,
++  scopeHasRenderableRows,
++} from './reportScope';
++import { buildConcernPivot } from './concernPivot';
++
++const props = defineProps({
++  caseType: { type: String, required: true },
++  title: { type: String, required: true },
++  // { period, filters } from useReportFilters().reportQuery.
++  query: { type: Object, required: true },
++});
++
++const nextLoad = useLatestRequest();
++const loading = ref(true);
++const errored = ref(null);
++const notCaptured = ref(false);
++const result = ref(null);
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  errored.value = null;
++  notCaptured.value = false;
++  try {
++    const response = await getConcernPivot(props.query, props.caseType);
++    if (isLatest()) result.value = response;
++  } catch (e) {
++    if (!isLatest()) return;
++    result.value = null;
++    if (e?.status === 404) {
++      notCaptured.value = true;
++    } else {
++      errored.value = e?.message || `Failed to load ${props.title}`;
++      useAlert(`Failed to load ${props.title}: ${errored.value}`);
++    }
++  } finally {
++    if (isLatest()) loading.value = false;
++  }
++}
++
++const scope = computed(
++  () => result.value?.scopes?.rows?.status ?? SCOPE_STATUS.OK
++);
++const pivot = computed(() =>
++  scopeHasRenderableRows(scope.value)
++    ? buildConcernPivot(result.value?.rows)
++    : null
++);
++const hasRows = computed(() => (pivot.value?.lines.length ?? 0) > 0);
++
++const INDENT = ['pl-0', 'pl-4', 'pl-8'];
++const ROW_CLASS = [
++  'font-semibold text-n-slate-12 bg-n-alpha-1',
++  'font-medium text-n-slate-12',
++  'text-n-slate-11',
++];
++
++watch(
++  () => props.query,
++  () => load()
++);
++onMounted(load);
++</script>
++
++<template>
++  <div
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-4">
++      <h3 class="text-sm font-semibold text-n-slate-12">{{ title }}</h3>
++      <ProtonScopeBadge v-if="result && !errored" :status="scope" />
++    </div>
++    <woot-loading-state v-if="loading" class="text-xs" message="Loading…" />
++    <p v-else-if="notCaptured" class="text-sm text-n-slate-10">
++      Not captured yet — see Task 27
++    </p>
++    <div v-else-if="errored" class="text-sm text-n-slate-10">{{ errored }}</div>
++    <p v-else-if="!pivot || !hasRows" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(scope) }}
++    </p>
++    <div v-else class="overflow-x-auto">
++      <table class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Division / Category / Subcategory
++            </th>
++            <th
++              v-for="col in pivot.columns"
++              :key="col"
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              {{ col }}
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++              Total
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="line in pivot.lines"
++            :key="line.key"
++            class="border-b border-n-container"
++            :class="ROW_CLASS[line.level]"
++          >
++            <td class="py-2 pr-4" :class="INDENT[line.level]">
++              {{ line.label }}
++            </td>
++            <td
++              v-for="(n, i) in line.cells"
++              :key="i"
++              class="py-2 pr-4 text-right tabular-nums"
++            >
++              {{ fmtNum(n, 0) }}
++            </td>
++            <td class="py-2 text-right tabular-nums">
++              {{ fmtNum(line.total, 0) }}
++            </td>
++          </tr>
++          <tr class="font-semibold text-n-slate-12">
++            <td class="py-2 pr-4">Total</td>
++            <td
++              v-for="(n, i) in pivot.grand.cells"
++              :key="i"
++              class="py-2 pr-4 text-right tabular-nums"
++            >
++              {{ fmtNum(n, 0) }}
++            </td>
++            <td class="py-2 text-right tabular-nums">
++              {{ fmtNum(pivot.grand.total, 0) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/concernPivot.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/concernPivot.js
+new file mode 100644
+index 0000000..fd9739b
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/concernPivot.js
+@@ -0,0 +1,97 @@
++// concernPivot.js — OUR file (patch 0150, Task 27). Pure helper behind
++// ConcernModelPivot: turns /metrics/concern-pivot's flat rows
++// ({division, category, subcategory, vehicle_model, count}) into the Appendix
++// table -- division -> category -> subcategory down, vehicle models across,
++// a subtotal at every group level and a grand total.
++//
++// Models are the ones present in the data, busiest first. Only the top
++// MAX_MODELS keep their own column; the tail folds into one "Other models"
++// column so the table stays printable however many models a month touches.
++// A null field is a real answer ("the case was never classified"), shown as
++// "Unspecified" rather than dropped or merged into a neighbour.
++
++export const MAX_MODELS = 8;
++export const UNSPECIFIED = 'Unspecified';
++export const OTHER_MODELS = 'Other models';
++
++const label = value =>
++  typeof value === 'string' && value.trim() ? value.trim() : UNSPECIFIED;
++
++// Alphabetical, with "Unspecified" always last.
++const byLabel = (a, b) => {
++  if (a === b) return 0;
++  if (a === UNSPECIFIED) return 1;
++  if (b === UNSPECIFIED) return -1;
++  return a.localeCompare(b);
++};
++
++export function buildConcernPivot(rows) {
++  const clean = (rows ?? [])
++    .map(row => ({
++      division: label(row.division),
++      category: label(row.category),
++      subcategory: label(row.subcategory),
++      model: label(row.vehicle_model),
++      count: Number(row.count) || 0,
++    }))
++    .filter(row => row.count !== 0);
++
++  const modelTotals = new Map();
++  clean.forEach(row =>
++    modelTotals.set(row.model, (modelTotals.get(row.model) ?? 0) + row.count)
++  );
++  const ranked = [...modelTotals.entries()]
++    .sort((a, b) => b[1] - a[1] || byLabel(a[0], b[0]))
++    .map(([model]) => model);
++  const shown = ranked.slice(0, MAX_MODELS);
++  const hasOther = ranked.length > MAX_MODELS;
++  const columns = hasOther ? [...shown, OTHER_MODELS] : shown;
++  const columnOf = model => (shown.includes(model) ? model : OTHER_MODELS);
++
++  const blank = () => ({ cells: columns.map(() => 0), total: 0 });
++  const add = (bucket, model, count) => {
++    bucket.cells[columns.indexOf(columnOf(model))] += count;
++    bucket.total += count;
++  };
++
++  const tree = new Map();
++  const grand = blank();
++  clean.forEach(row => {
++    add(grand, row.model, row.count);
++    if (!tree.has(row.division))
++      tree.set(row.division, { ...blank(), kids: new Map() });
++    const div = tree.get(row.division);
++    add(div, row.model, row.count);
++    if (!div.kids.has(row.category))
++      div.kids.set(row.category, { ...blank(), kids: new Map() });
++    const cat = div.kids.get(row.category);
++    add(cat, row.model, row.count);
++    if (!cat.kids.has(row.subcategory)) cat.kids.set(row.subcategory, blank());
++    add(cat.kids.get(row.subcategory), row.model, row.count);
++  });
++
++  const lines = [];
++  [...tree.keys()].sort(byLabel).forEach(divName => {
++    const div = tree.get(divName);
++    lines.push({ key: `d:${divName}`, level: 0, label: divName, ...div });
++    [...div.kids.keys()].sort(byLabel).forEach(catName => {
++      const cat = div.kids.get(catName);
++      lines.push({
++        key: `c:${divName}/${catName}`,
++        level: 1,
++        label: catName,
++        ...cat,
++      });
++      [...cat.kids.keys()].sort(byLabel).forEach(subName => {
++        lines.push({
++          key: `s:${divName}/${catName}/${subName}`,
++          level: 2,
++          label: subName,
++          ...cat.kids.get(subName),
++        });
++      });
++    });
++  });
++
++  return { columns, lines, grand };
++}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ConcernModelPivot.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ConcernModelPivot.spec.js
+new file mode 100644
+index 0000000..424c80e
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ConcernModelPivot.spec.js
+@@ -0,0 +1,128 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ConcernModelPivot from '../ConcernModelPivot.vue';
++import { getConcernPivot } from 'dashboard/api/protonMetrics';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getConcernPivot: vi.fn(),
++}));
++
++const QUERY = {
++  period: { from: '2026-11-01', to: '2026-11-30', granularity: 'month' },
++  filters: {},
++};
++const r = (division, category, subcategory, vehicle_model, count) => ({
++  division,
++  category,
++  subcategory,
++  vehicle_model,
++  count,
++});
++const ok = rows => ({ rows, scopes: { rows: { status: 'ok' } } });
++
++async function mountPivot(caseType = 'Inquiry') {
++  const wrapper = mount(ConcernModelPivot, {
++    props: { caseType, title: 'Pivot', query: QUERY },
++    global: { stubs: { 'woot-loading-state': true } },
++  });
++  await flushPromises();
++  return wrapper;
++}
++
++const cells = tr => tr.findAll('th,td').map(c => c.text());
++
++describe('ConcernModelPivot', () => {
++  beforeEach(() => vi.clearAllMocks());
++
++  it('pivot groups by division, category and subcategory with model columns', async () => {
++    getConcernPivot.mockResolvedValue(
++      ok([
++        r('Sales', 'Price', 'Discount', 'X50', 4),
++        r('Sales', 'Price', 'Discount', 'S70', 1),
++        r('Sales', 'Price', 'Quote', 'X50', 2),
++        r('Service', 'Parts', 'Delay', 'S70', 4),
++      ])
++    );
++    const wrapper = await mountPivot();
++    // X50 totals 6, S70 totals 5: X50 first.
++    expect(cells(wrapper.find('thead tr'))).toEqual([
++      'Division / Category / Subcategory',
++      'X50',
++      'S70',
++      'Total',
++    ]);
++    const rows = wrapper.findAll('tbody tr').map(tr => cells(tr));
++    expect(rows).toEqual([
++      ['Sales', '6', '1', '7'],
++      ['Price', '6', '1', '7'],
++      ['Discount', '4', '1', '5'],
++      ['Quote', '2', '0', '2'],
++      ['Service', '0', '4', '4'],
++      ['Parts', '0', '4', '4'],
++      ['Delay', '0', '4', '4'],
++      ['Total', '6', '5', '11'],
++    ]);
++  });
++
++  it('models beyond eight fold into Other models', async () => {
++    const rows = [];
++    for (let i = 1; i <= 10; i += 1) {
++      rows.push(r('Sales', 'Price', 'Quote', `M${i}`, 11 - i));
++    }
++    getConcernPivot.mockResolvedValue(ok(rows));
++    const wrapper = await mountPivot();
++    expect(cells(wrapper.find('thead tr'))).toEqual([
++      'Division / Category / Subcategory',
++      'M1',
++      'M2',
++      'M3',
++      'M4',
++      'M5',
++      'M6',
++      'M7',
++      'M8',
++      'Other models',
++      'Total',
++    ]);
++    const grand = cells(wrapper.findAll('tbody tr').pop());
++    // M9 (2) + M10 (1) fold together.
++    expect(grand[9]).toBe('3');
++    expect(grand[10]).toBe('55');
++  });
++
++  it('null fields show as Unspecified', async () => {
++    getConcernPivot.mockResolvedValue(ok([r(null, null, null, null, 2)]));
++    const wrapper = await mountPivot();
++    const unspecified = wrapper.text().match(/Unspecified/g) || [];
++    // Division, category, subcategory and the model column.
++    expect(unspecified.length).toBeGreaterThanOrEqual(4);
++    expect(cells(wrapper.find('thead tr'))).toContain('Unspecified');
++  });
++
++  it('404 keeps the Not captured yet text', async () => {
++    getConcernPivot.mockRejectedValue(
++      Object.assign(new Error('not found'), { status: 404 })
++    );
++    const wrapper = await mountPivot();
++    expect(wrapper.text()).toContain('Not captured yet — see Task 27');
++    expect(wrapper.find('table').exists()).toBe(false);
++  });
++
++  it('unavailable scope shows the scope message', async () => {
++    getConcernPivot.mockResolvedValue({
++      rows: [r('Sales', 'Price', 'Quote', 'X50', 9)],
++      scopes: { rows: { status: 'unavailable' } },
++    });
++    const wrapper = await mountPivot();
++    expect(wrapper.text()).toContain('Temporarily unavailable');
++    expect(wrapper.text()).toContain('could not be loaded');
++    expect(wrapper.find('table').exists()).toBe(false);
++  });
++
++  it('ok scope with no rows shows the empty message', async () => {
++    getConcernPivot.mockResolvedValue(ok([]));
++    const wrapper = await mountPivot();
++    expect(wrapper.text()).toContain('No data for this period.');
++    expect(wrapper.find('table').exists()).toBe(false);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+index 44f4b35..d1d61ad 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+@@ -8,6 +8,7 @@ import {
+   getDealerEscalation,
+   getCaseAging,
+   getControlItems,
++  getConcernPivot,
+ } from 'dashboard/api/protonMetrics';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+ import { listRsaIncidents } from 'dashboard/api/protonRsa';
+@@ -33,6 +34,7 @@ vi.mock('dashboard/api/protonMetrics', () => ({
+   getDealerEscalation: vi.fn(),
+   getCaseAging: vi.fn(),
+   getControlItems: vi.fn(),
++  getConcernPivot: vi.fn(),
+   protonBackendHeaders: () => ({}),
+ }));
+ vi.mock('dashboard/api/protonRsa', () => ({ listRsaIncidents: vi.fn() }));
+@@ -193,6 +195,7 @@ const ALL_MOCKS = [
+   getControlItems,
+   fetchAllCases,
+   listRsaIncidents,
++  getConcernPivot,
+ ];
+ 
+ const STUBS = {
+@@ -233,6 +236,19 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+     vi.useRealTimers();
+   });
+ 
++  it('weekly and monthly request inquiries and complaints separately', async () => {
++    getConcernPivot.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++    await mountPage();
++    const types = getConcernPivot.mock.calls.map(call => call[1]).sort();
++    expect(types).toEqual(['Complaint', 'Inquiry']);
++    getConcernPivot.mock.calls.forEach(call =>
++      expect(call[0].period.granularity).toBeTruthy()
++    );
++  });
++
+   it('defaults to last month, a calendar month', async () => {
+     await mountPage();
+     expect(useReportFilters().state.preset).toBe('last_month');
+@@ -251,7 +267,8 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+       ['c1-incoming-calls', 'Incoming Calls'],
+       ['c1-aqt-aht', 'AQT and AHT Trends'],
+       ['c1-concern-trend', 'Inquiry / Complaint / Feedback Trend'],
+-      ['c1-concern-analysis', 'Inquiry / Complaint / Feedback Analysis'],
++      ['c1-concern-inquiry', 'Inquiry Analysis — Concern × Vehicle Model'],
++      ['c1-concern-analysis', 'Complaint Analysis — Concern × Vehicle Model'],
+       ['c1-escalated', 'Escalated to Dealer / HQ / N/A'],
+       ['c1-dealer-trend', 'Dealer Complaint Escalation Trend'],
+       ['c1-dealer-turnaround', 'Dealer Turnaround'],
+@@ -276,6 +293,7 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+           'c1-incoming-calls',
+           'c1-aqt-aht',
+           'c1-concern-trend',
++          'c1-concern-inquiry',
+           'c1-concern-analysis',
+           'c1-escalated',
+           'c1-dealer-trend',
+@@ -352,7 +370,6 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+         `Not captured yet — see Task ${task}`
+       );
+     };
+-    expectNot('[data-test="c1-concern-analysis"]', 27);
+     expectNot('[data-test="escalated-hq"]', 29);
+     expectNot('[data-test="escalated-na"]', 29);
+     expectNot('[data-test="turnaround-reasons"]', 28);
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+index 0f7e387..6c88597 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+@@ -7,6 +7,7 @@ import {
+   getDepartments,
+   getCallCentre,
+   getCaseAging,
++  getConcernPivot,
+ } from 'dashboard/api/protonMetrics';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+ import {
+@@ -28,6 +29,7 @@ vi.mock('dashboard/api/protonMetrics', () => ({
+   getDepartments: vi.fn(),
+   getCallCentre: vi.fn(),
+   getCaseAging: vi.fn(),
++  getConcernPivot: vi.fn(),
+   protonBackendHeaders: () => ({}),
+ }));
+ vi.mock('dashboard/api/protonCases', async importOriginal => ({
+@@ -189,11 +191,25 @@ describe('ProtonWeeklyReport (Appendix C2)', () => {
+       getCallCentre,
+       getCaseAging,
+       fetchAllCases,
++      getConcernPivot,
+     ].forEach(mock => mock.mockReset());
+     respond();
+   });
+ 
+-  it('week keys match the backend ISO buckets', () => {
++    it('weekly and monthly request inquiries and complaints separately', async () => {
++  getConcernPivot.mockResolvedValue({
++    rows: [],
++    scopes: { rows: { status: 'ok' } },
++  });
++  await mountPage();
++  const types = getConcernPivot.mock.calls.map(call => call[1]).sort();
++  expect(types).toEqual(['Complaint', 'Inquiry']);
++  getConcernPivot.mock.calls.forEach(call =>
++    expect(call[0].period.granularity).toBeTruthy()
++  );
++});
++
++it('week keys match the backend ISO buckets', () => {
+     expect([W1, W2, W3, W4]).toEqual([
+       '2026-W47',
+       '2026-W48',

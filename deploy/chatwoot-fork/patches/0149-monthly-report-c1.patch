@@ -1,0 +1,2414 @@
+diff --git a/app/javascript/dashboard/api/protonMetrics.js b/app/javascript/dashboard/api/protonMetrics.js
+index 8bcb243..0ecb715 100644
+--- a/app/javascript/dashboard/api/protonMetrics.js
++++ b/app/javascript/dashboard/api/protonMetrics.js
+@@ -147,6 +147,17 @@ export function getCaseAging(query) {
+   );
+ }
+ 
++// GET /metrics/control-items -> { items: [{ number, label, measurable,
++// blocking_reason, status, actual, target, variance, unit, ytd? }], period,
++// note } -- the control-item scorecard (patch 0149, Monthly Report). Period
++// only. `ytd` ({ status, actual, target, variance, unit }) is optional; the
++// page renders whatever rows come back.
++export function getControlItems(query) {
++  return metricsRequest(
++    `/metrics/control-items${reportQueryString('control-items', query)}`
++  );
++}
++
+ // GET /metrics/ai-performance -> { blocks: { resolution, ai_vs_human, csat,
+ // escalation_reasons, accuracy, deflection, root_cause, kb_improvement },
+ // scopes } -- the eight RFP 4.56 AI performance reports. Rows keep their own
+diff --git a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+index c4ac567..a693e77 100644
+--- a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
++++ b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+@@ -821,6 +821,13 @@ const menuItems = computed(() => {
+                 label: 'Weekly Report',
+                 to: accountScopedRoute('proton_weekly_report'),
+               },
++              // Patch 0149: the Monthly Report (RFP Appendix C1) sits beside
++              // the Weekly one and shares its feature gate and permissions.
++              {
++                name: 'Reports Monthly',
++                label: 'Monthly Report',
++                to: accountScopedRoute('proton_monthly_report'),
++              },
+             ]
+           : []),
+         {
+diff --git a/app/javascript/dashboard/helper/reportFormat.js b/app/javascript/dashboard/helper/reportFormat.js
+new file mode 100644
+index 0000000..79605dc
+--- /dev/null
++++ b/app/javascript/dashboard/helper/reportFormat.js
+@@ -0,0 +1,22 @@
++// reportFormat.js — OUR file (patch 0149). The number / date formatting the
++// Proton report pages share. Moved out of ProtonWeeklyReport.vue so the
++// Monthly page reads the same helpers (Number.isNaN, never the global
++// isNaN, same dash for a missing figure).
++
++export function fmtNum(n, decimals = 1) {
++  if (n == null || Number.isNaN(Number(n))) return '—';
++  const num = Number(n);
++  return decimals === 0 ? String(Math.round(num)) : num.toFixed(decimals);
++}
++
++// A 0..1 share as a percentage.
++export function fmtPct(n) {
++  if (n == null || Number.isNaN(Number(n))) return '—';
++  return `${(Number(n) * 100).toFixed(1)}%`;
++}
++
++// "2026-12-07" -> local midnight (never UTC, so the day cannot shift).
++export function localDate(iso) {
++  const [y, m, d] = iso.split('-').map(Number);
++  return new Date(y, m - 1, d);
++}
+diff --git a/app/javascript/dashboard/helper/reportQuery.js b/app/javascript/dashboard/helper/reportQuery.js
+index e2d36be..4c5d5e2 100644
+--- a/app/javascript/dashboard/helper/reportQuery.js
++++ b/app/javascript/dashboard/helper/reportQuery.js
+@@ -41,6 +41,8 @@ export const ENDPOINT_FILTERS = {
+   'volume-by-type': [],
+   dashboard: [],
+   'ai-performance': [],
++  // Monthly report scorecard (patch 0149): period only, no filters.
++  'control-items': [],
+   // Not a backend endpoint: the RSA incident list is windowed and filtered in
+   // the browser (the aggregate endpoint takes neither), by incident_date and
+   // purchased_from.
+@@ -114,6 +116,19 @@ export function periodForPreset(
+   return null;
+ }
+ 
++// Months between `now`'s month and a picked "YYYY-MM": the offset that makes
++// the `this_month` preset mean that calendar month (patch 0149 month picker),
++// so stepping from a picked month keeps working. null for a malformed value.
++export function monthOffset(value, now = new Date()) {
++  const match = /^(\d{4})-(\d{2})$/.exec(String(value ?? ''));
++  if (!match) return null;
++  const month = Number(match[2]);
++  if (month < 1 || month > 12) return null;
++  return (
++    (Number(match[1]) - now.getFullYear()) * 12 + (month - 1 - now.getMonth())
++  );
++}
++
+ // Only the non-blank filters this endpoint can honour.
+ export function acceptedFilters(endpoint, filters) {
+   const allowed = ENDPOINT_FILTERS[endpoint] || [];
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+index 7671e19..59bbe07 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+@@ -8,6 +8,7 @@ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
+ import { SCOPE_STATUS } from './components/proton/reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { fmtPct } from 'dashboard/helper/reportFormat';
+ 
+ const { t } = useCustomFeatures();
+ 
+@@ -62,11 +63,6 @@ const fmtNum = (n, decimals = 1) => {
+   });
+ };
+ 
+-const fmtPct = n => {
+-  if (n == null || Number.isNaN(Number(n))) return '—';
+-  return `${(Number(n) * 100).toFixed(1)}%`;
+-};
+-
+ // ── Dept/PIC table — sorted by cases desc ────────────────────────────────────
+ 
+ const sortedDeptPic = computed(() =>
+@@ -152,7 +148,8 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Department / PIC Performance <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          Department / PIC Performance
++          <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -235,7 +232,8 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Top Departments by Cases <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          Top Departments by Cases
++          <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -259,7 +257,8 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Reopen / Case Reopen Rate (CRR) <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          Reopen / Case Reopen Rate (CRR)
++          <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -342,7 +341,8 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Complaint-Type Ranking <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          Complaint-Type Ranking
++          <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -417,7 +417,8 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Category × {{ t('asset_model') }} <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          Category × {{ t('asset_model') }}
++          <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+         </h3>
+ 
+         <!-- Empty state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+new file mode 100644
+index 0000000..1ff67c2
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+@@ -0,0 +1,1306 @@
++<!-- ProtonMonthlyReport.vue — OUR file (patch 0149, Task 25). Proton's RFP
++     Appendix C1 monthly report on one screen, sections in C1's own order:
++     channel summary, channel x type matrix, incoming calls, AQT / AHT
++     trends, inquiry / complaint / feedback trend and analysis, escalated to
++     dealer / HQ / N/A, dealer complaint trend, dealer turnaround, WIP list,
++     temp-close list, RSA calls and cases, and the control-item scorecard
++     (month + YTD against target).
++
++     It is the Weekly page's sibling and shares its parts: the period bar
++     (ReportFilterBar + useReportFilters, with its month picker), the stale-
++     response guard (useLatestRequest on every period-scoped loader), the scope
++     badge, the metrics client, BarChart, weeklyC2's inquiry helpers and the
++     per-case table's WIP columns. The page defaults to last month.
++
++     A section whose data is not captured anywhere yet says so ("Not captured
++     yet — see Task N") instead of drawing a zero; a zero would read as "nothing
++     happened". The scorecard draws whatever rows /metrics/control-items
++     returns (never a fixed count) and shows YTD only when a row carries it. -->
++<script setup>
++import { ref, computed, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import { useAlert } from 'dashboard/composables';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
++import ReportHeader from './components/ReportHeader.vue';
++import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
++import BarChart from 'shared/components/charts/BarChart.vue';
++import { fetchAllCases } from 'dashboard/api/protonCases';
++import { listRsaIncidents } from 'dashboard/api/protonRsa';
++import {
++  getVolumeByType,
++  getCallCentre,
++  getDealerEscalation,
++  getCaseAging,
++  getControlItems,
++} from 'dashboard/api/protonMetrics';
++import { currentOf } from 'dashboard/helper/reportQuery';
++import { fmtNum, fmtPct } from 'dashboard/helper/reportFormat';
++import {
++  isInquiry,
++  caseTypesSeen,
++  agingByDivisionCollection,
++  agingChartOptions,
++} from './components/proton/weeklyC2';
++import {
++  SCOPE_STATUS,
++  scopeEmptyMessage,
++  scopeHasRenderableRows,
++} from './components/proton/reportScope';
++import {
++  monthWindow,
++  pivot,
++  caseTypeTrend,
++  queueTotals,
++  rsaTotals,
++  dailyCollection,
++  windowRsaIncidents,
++  ahtWeight,
++  wipCases,
++  statusLabel,
++  fmtValue,
++  fmtSeconds,
++} from './components/proton/monthlyC1';
++
++const ALL_TIME = SCOPE_STATUS.UNFILTERED;
++const IN_PERIOD = SCOPE_STATUS.OK;
++
++// Shown in place of a figure that is not captured anywhere yet.
++const notCaptured = task => `Not captured yet — see Task ${task}`;
++
++// ── Period ───────────────────────────────────────────────────────────────
++const { state, reportQuery, appliedPeriod: period } = useReportFilters();
++
++// A week preset left over from the Weekly page means nothing here: start on
++// last month, the report this page is for. A month or custom range is kept.
++function defaultToLastMonth() {
++  if (['this_week', 'last_week'].includes(state.preset)) {
++    state.preset = 'last_month';
++  }
++}
++defaultToLastMonth();
++
++const periodTitle = computed(() =>
++  period.value ? `${period.value.from} – ${period.value.to}` : ''
++);
++
++// ── Loaders ──────────────────────────────────────────────────────────────
++// One loading / error pair per endpoint, each behind useLatestRequest, so a
++// slow request for the previous month can never overwrite the current one
++// and one failing endpoint never paints another section's data as failed.
++
++const nextVolumeLoad = useLatestRequest();
++const nextTrendLoad = useLatestRequest();
++const nextCallLoad = useLatestRequest();
++const nextDealerLoad = useLatestRequest();
++const nextAgingLoad = useLatestRequest();
++const nextControlLoad = useLatestRequest();
++
++function makeLoader(nextLoad, label, run) {
++  const loading = ref(true);
++  const errored = ref(null);
++  async function load() {
++    const isLatest = nextLoad();
++    loading.value = true;
++    errored.value = null;
++    try {
++      await run(isLatest);
++    } catch (e) {
++      if (!isLatest()) return;
++      errored.value = e.message || `Failed to load ${label}`;
++      useAlert(`Failed to load ${label}: ${errored.value}`);
++    } finally {
++      if (isLatest()) loading.value = false;
++    }
++  }
++  return { loading, errored, load };
++}
++
++// Channel summary, matrix: /metrics/volume-by-type for the month.
++const volume = ref(null);
++const volumeLoader = makeLoader(
++  nextVolumeLoad,
++  'case volume',
++  async isLatest => {
++    const result = await getVolumeByType(reportQuery.value);
++    if (isLatest()) volume.value = result;
++  }
++);
++
++// Trend: the same endpoint over the last six months, month buckets.
++const trend = ref(null);
++const trendLoader = makeLoader(
++  nextTrendLoad,
++  'the monthly trend',
++  async isLatest => {
++    const window = monthWindow(reportQuery.value.period);
++    if (!window) {
++      trend.value = null;
++      return;
++    }
++    const result = await getVolumeByType({
++      period: window.period,
++      filters: {},
++    });
++    if (isLatest()) trend.value = result;
++  }
++);
++
++// Call queue: /metrics/callcenter's `queue.daily` (Task 30 keys).
++const callCentre = ref(null);
++const callLoader = makeLoader(
++  nextCallLoad,
++  'call-centre data',
++  async isLatest => {
++    const result = await getCallCentre(reportQuery.value);
++    if (isLatest()) callCentre.value = result;
++  }
++);
++
++// Dealer escalation: period-capable.
++const dealer = ref(null);
++const dealerLoader = makeLoader(
++  nextDealerLoad,
++  'dealer escalation',
++  async isLatest => {
++    const result = await getDealerEscalation(reportQuery.value);
++    if (isLatest()) dealer.value = result;
++  }
++);
++
++// Case aging: a current snapshot (no from/to), like the Weekly page.
++const aging = ref(null);
++const agingLoader = makeLoader(nextAgingLoad, 'case aging', async isLatest => {
++  const result = await getCaseAging({ filters: reportQuery.value.filters });
++  if (isLatest()) aging.value = result;
++});
++
++// Scorecard.
++const control = ref(null);
++const controlLoader = makeLoader(
++  nextControlLoad,
++  'the scorecard',
++  async isLatest => {
++    const result = await getControlItems(reportQuery.value);
++    if (isLatest()) control.value = result;
++  }
++);
++
++// Cases and RSA incidents are read once; the month is applied in the browser
++// (Chatwoot has no period API; the RSA aggregate takes none).
++const allCases = ref([]);
++const casesLoading = ref(true);
++const casesErrored = ref(null);
++async function loadCases() {
++  casesLoading.value = true;
++  casesErrored.value = null;
++  try {
++    const { rows } = await fetchAllCases();
++    allCases.value = rows;
++  } catch (e) {
++    casesErrored.value = e.message || 'Failed to load cases';
++    useAlert(`Failed to load cases: ${casesErrored.value}`);
++  } finally {
++    casesLoading.value = false;
++  }
++}
++
++const incidents = ref([]);
++const incidentsLoading = ref(true);
++const incidentsErrored = ref(null);
++async function loadIncidents() {
++  incidentsLoading.value = true;
++  incidentsErrored.value = null;
++  try {
++    incidents.value = await listRsaIncidents();
++  } catch (e) {
++    incidentsErrored.value = e.message || 'Failed to load RSA incidents';
++  } finally {
++    incidentsLoading.value = false;
++  }
++}
++
++function loadPeriodScoped() {
++  volumeLoader.load();
++  trendLoader.load();
++  callLoader.load();
++  dealerLoader.load();
++  agingLoader.load();
++  controlLoader.load();
++}
++
++watch(reportQuery, loadPeriodScoped);
++onMounted(() => {
++  loadPeriodScoped();
++  loadCases();
++  loadIncidents();
++});
++
++// ── Channel summary + matrix ─────────────────────────────────────────────
++const volumeScope = computed(
++  () =>
++    volume.value?.scopes?.volume?.current?.status ?? SCOPE_STATUS.UNAVAILABLE
++);
++const volumeRows = computed(() =>
++  scopeHasRenderableRows(volumeScope.value)
++    ? (currentOf(volume.value)?.volume ?? [])
++    : []
++);
++const volumeTotal = computed(() =>
++  volumeRows.value.reduce((sum, r) => sum + (r.volume ?? 0), 0)
++);
++const channelSummary = computed(() => {
++  const byChannel = pivot(volumeRows.value, 'channel');
++  return byChannel.rows.map(r => ({
++    channel: r.label,
++    cases: r.total,
++    share: volumeTotal.value ? r.total / volumeTotal.value : null,
++  }));
++});
++const channelMatrix = computed(() => pivot(volumeRows.value, 'channel'));
++
++// ── Inquiry / complaint / feedback trend ─────────────────────────────────
++const trendScope = computed(
++  () => trend.value?.scopes?.volume?.current?.status ?? SCOPE_STATUS.UNAVAILABLE
++);
++const trendRows = computed(() =>
++  scopeHasRenderableRows(trendScope.value)
++    ? (currentOf(trend.value)?.volume ?? [])
++    : []
++);
++const trendCollection = computed(() => {
++  const window = monthWindow(period.value);
++  return window ? caseTypeTrend(trendRows.value, window.keys) : null;
++});
++const divisionByType = computed(() => pivot(volumeRows.value, 'division'));
++const trendChartOptions = {
++  plugins: { legend: { display: true, position: 'bottom' } },
++  scales: { y: { beginAtZero: true } },
++};
++const inquiryTypesNote = computed(() =>
++  volumeRows.value.length && !volumeRows.value.some(isInquiry)
++    ? `No inquiry-type cases found (case types seen: ${caseTypesSeen(volumeRows.value).join(', ')})`
++    : ''
++);
++
++// ── Call queue ───────────────────────────────────────────────────────────
++const queueState = computed(() => {
++  const queue = callCentre.value?.queue;
++  if (!queue) return 'absent';
++  if (queue.ok === false || !Array.isArray(queue.daily)) return 'failed';
++  return 'ready';
++});
++const daily = computed(() =>
++  queueState.value === 'ready' ? callCentre.value.queue.daily : []
++);
++const queueMessage = computed(() =>
++  queueState.value === 'failed'
++    ? 'Temporarily unavailable — the call queue could not be read.'
++    : 'Call queueing is not switched on for this tenant, so no call figures exist.'
++);
++const calls = computed(() => queueTotals(daily.value));
++const rsaCalls = computed(() => rsaTotals(daily.value));
++const whWithinText = computed(() =>
++  calls.value.whWithinPct == null
++    ? '—'
++    : `${calls.value.whWithinPct.toFixed(1)}%`
++);
++const aqtText = computed(() => fmtSeconds(calls.value.whAqt));
++const ahtText = computed(() =>
++  calls.value.aht == null
++    ? '—'
++    : `${fmtSeconds(calls.value.aht)}${calls.value.ahtApproximate ? ' (approximate)' : ''}`
++);
++const rsaAhtText = computed(() =>
++  rsaCalls.value.aht == null
++    ? '—'
++    : `${fmtSeconds(rsaCalls.value.aht)}${rsaCalls.value.ahtApproximate ? ' (approximate)' : ''}`
++);
++const chartOptions = {
++  plugins: { legend: { display: false } },
++  scales: { y: { beginAtZero: true } },
++};
++const aqtCollection = computed(() =>
++  dailyCollection(
++    daily.value,
++    'AQT, working hours (s)',
++    r => r.wh_avg_queue_seconds,
++    r => r.wh_answered,
++    '#3b82f6'
++  )
++);
++const ahtCollection = computed(() =>
++  dailyCollection(
++    daily.value,
++    'AHT (s)',
++    r => r.aht_seconds,
++    ahtWeight,
++    '#f59e0b'
++  )
++);
++
++// ── Dealer escalation ────────────────────────────────────────────────────
++const dealers = computed(() =>
++  [...(dealer.value?.by_dealer ?? [])].sort(
++    (a, b) => (b.cases_escalated ?? 0) - (a.cases_escalated ?? 0)
++  )
++);
++const slowest = computed(() => dealer.value?.slowest_cases ?? []);
++// The dealer block's own scope, read the way the volume section reads its.
++// /metrics/dealer-escalation does not attach `scopes` to its body today, so a
++// successful response without one counts as in-period; one that says
++// unavailable (or any non-renderable status) shows that message, not a 0.
++const dealerScope = computed(() => {
++  const scopes = dealer.value?.scopes;
++  const block =
++    scopes?.by_dealer ?? scopes?.dealer_escalation ?? scopes?.dealers;
++  return block?.current?.status ?? block?.status ?? IN_PERIOD;
++});
++const dealerRenderable = computed(() =>
++  scopeHasRenderableRows(dealerScope.value)
++);
++const dealerEscalated = computed(() =>
++  dealers.value.reduce((sum, d) => sum + (d.cases_escalated ?? 0), 0)
++);
++const fmtDays = v =>
++  v == null || Number.isNaN(Number(v)) ? '—' : Number(Number(v).toFixed(1));
++
++// ── WIP ──────────────────────────────────────────────────────────────────
++const agingScope = computed(
++  () => aging.value?.scopes?.cases?.status ?? ALL_TIME
++);
++const agingCollection = computed(() =>
++  agingByDivisionCollection(aging.value?.cases ?? [])
++);
++const wip = computed(() => wipCases(allCases.value, period.value));
++
++// ── RSA ──────────────────────────────────────────────────────────────────
++const rsaIncidents = computed(() =>
++  windowRsaIncidents(incidents.value, period.value)
++);
++
++// ── Scorecard ────────────────────────────────────────────────────────────
++// Whatever rows come back; YTD only when a row carries it.
++const scorecard = computed(() => control.value?.items ?? []);
++</script>
++
++<template>
++  <ReportHeader
++    header-title="Monthly Report"
++    header-description="Proton's monthly report (RFP Appendix C1) on one screen."
++  />
++
++  <ReportFilterBar
++    stepper
++    month-picker
++    :endpoints="[
++      'volume-by-type',
++      'callcenter',
++      'dealer-escalation',
++      'case-aging',
++      'control-items',
++    ]"
++  />
++
++  <!-- C1-1 Channel analysis summary ─────────────────────────────────────── -->
++  <div
++    data-test="c1-channel-summary"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Channel Analysis Summary
++      </h3>
++      <ProtonScopeBadge :status="volumeScope" />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">{{ periodTitle }}</p>
++    <woot-loading-state
++      v-if="volumeLoader.loading.value"
++      class="text-xs"
++      message="Loading case volume…"
++    />
++    <div v-else-if="volumeLoader.errored.value" class="text-sm text-n-slate-10">
++      {{ volumeLoader.errored.value }}
++    </div>
++    <div v-else-if="!volumeRows.length" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(volumeScope) }}
++    </div>
++    <template v-else>
++      <div class="flex items-baseline gap-2 mb-4">
++        <span class="text-2xl font-semibold tabular-nums text-n-slate-12">
++          {{ fmtNum(volumeTotal, 0) }}
++        </span>
++        <span class="text-sm text-n-slate-11">total incoming contacts</span>
++      </div>
++      <table class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Channel
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Cases
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++              Share
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="r in channelSummary"
++            :key="r.channel"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-4 text-n-slate-12">{{ r.channel }}</td>
++            <td class="py-2 pr-4 text-n-slate-12 text-right tabular-nums">
++              {{ fmtNum(r.cases, 0) }}
++            </td>
++            <td class="py-2 text-n-slate-12 text-right tabular-nums">
++              {{ fmtPct(r.share) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++    </template>
++  </div>
++
++  <!-- C1-2 Channel x type matrix ────────────────────────────────────────── -->
++  <div
++    data-test="c1-channel-matrix"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-4">
++      <h3 class="text-sm font-semibold text-n-slate-12">Channel × Case Type</h3>
++      <ProtonScopeBadge :status="volumeScope" />
++    </div>
++    <woot-loading-state
++      v-if="volumeLoader.loading.value"
++      class="text-xs"
++      message="Loading…"
++    />
++    <div v-else-if="volumeLoader.errored.value" class="text-sm text-n-slate-10">
++      {{ volumeLoader.errored.value }}
++    </div>
++    <div v-else-if="!channelMatrix.rows.length" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(volumeScope) }}
++    </div>
++    <div v-else class="overflow-x-auto">
++      <table class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Channel
++            </th>
++            <th
++              v-for="col in channelMatrix.cols"
++              :key="col"
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              {{ col }}
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++              Total
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="r in channelMatrix.rows"
++            :key="r.label"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-4 text-n-slate-12">{{ r.label }}</td>
++            <td
++              v-for="col in channelMatrix.cols"
++              :key="col"
++              class="py-2 pr-4 text-n-slate-12 text-right tabular-nums"
++            >
++              {{ fmtNum(r.counts[col] ?? 0, 0) }}
++            </td>
++            <td class="py-2 text-n-slate-12 text-right tabular-nums">
++              {{ fmtNum(r.total, 0) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++    </div>
++  </div>
++
++  <!-- C1-3 Incoming calls ───────────────────────────────────────────────── -->
++  <div
++    data-test="c1-incoming-calls"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">Incoming Calls</h3>
++      <ProtonScopeBadge :status="IN_PERIOD" />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">
++      Working hours (WH) against outside working hours; misdials are left out.
++      The percentage answered in the target time is of calls offered.
++    </p>
++    <woot-loading-state
++      v-if="callLoader.loading.value"
++      class="text-xs"
++      message="Loading calls…"
++    />
++    <div v-else-if="callLoader.errored.value" class="text-sm text-n-slate-10">
++      {{ callLoader.errored.value }}
++    </div>
++    <div v-else-if="queueState !== 'ready'" class="text-sm text-n-slate-10">
++      {{ queueMessage }}
++    </div>
++    <table v-else class="w-full text-sm text-left">
++      <tbody>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">
++            Calls offered, working hours
++          </td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ fmtNum(calls.whOffered, 0) }}
++          </td>
++        </tr>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">
++            Calls offered, outside working hours
++          </td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ fmtNum(calls.nonWhOffered, 0) }}
++          </td>
++        </tr>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">
++            All calls recorded (incl. misdials: {{ fmtNum(calls.misdial, 0) }})
++          </td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ fmtNum(calls.offered, 0) }}
++          </td>
++        </tr>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">
++            Answered in the target time, working hours
++          </td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ fmtNum(calls.whWithin, 0) }}
++            <span class="text-n-slate-10">({{ whWithinText }})</span>
++          </td>
++        </tr>
++        <tr>
++          <td class="py-2 pr-4 text-n-slate-11">Abandoned, working hours</td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ fmtNum(calls.whAbandoned, 0) }}
++          </td>
++        </tr>
++      </tbody>
++    </table>
++    <p data-test="call-survey" class="mt-4 text-xs text-n-slate-10">
++      Survey after a human-handled call: {{ notCaptured(31) }}
++    </p>
++  </div>
++
++  <!-- C1-4 / C1-5 AQT and AHT trends ────────────────────────────────────── -->
++  <div
++    data-test="c1-aqt-aht"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">AQT and AHT Trends</h3>
++      <ProtonScopeBadge :status="IN_PERIOD" />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">
++      Average queue time (answered calls, working hours) and average handling
++      time, by day. A day with no answered call is a gap.
++    </p>
++    <woot-loading-state
++      v-if="callLoader.loading.value"
++      class="text-xs"
++      message="Loading…"
++    />
++    <div v-else-if="callLoader.errored.value" class="text-sm text-n-slate-10">
++      {{ callLoader.errored.value }}
++    </div>
++    <div v-else-if="queueState !== 'ready'" class="text-sm text-n-slate-10">
++      {{ queueMessage }}
++    </div>
++    <template v-else>
++      <div class="flex items-baseline gap-2 mb-4 text-sm text-n-slate-11">
++        <span>AQT (WH):</span>
++        <strong class="text-n-slate-12">{{ aqtText }}</strong>
++        <span>AHT:</span>
++        <strong class="text-n-slate-12">{{ ahtText }}</strong>
++        <span
++          v-if="calls.aht == null"
++          data-test="aht-none"
++          class="text-n-slate-10"
++        >
++          No talk time recorded
++        </span>
++      </div>
++      <div v-if="aqtCollection" class="h-48 mb-4">
++        <BarChart :collection="aqtCollection" :chart-options="chartOptions" />
++      </div>
++      <div v-if="ahtCollection" class="h-48">
++        <BarChart :collection="ahtCollection" :chart-options="chartOptions" />
++      </div>
++    </template>
++  </div>
++
++  <!-- C1-6 Inquiry / complaint / feedback trend ─────────────────────────── -->
++  <div
++    data-test="c1-concern-trend"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Inquiry / Complaint / Feedback Trend
++      </h3>
++      <ProtonScopeBadge :status="trendScope" />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">
++      Cases by type for the six months ending with this month, then division by
++      type for the month itself.
++    </p>
++    <woot-loading-state
++      v-if="trendLoader.loading.value"
++      class="text-xs"
++      message="Loading trend…"
++    />
++    <div v-else-if="trendLoader.errored.value" class="text-sm text-n-slate-10">
++      {{ trendLoader.errored.value }}
++    </div>
++    <div v-else-if="!trendCollection" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(trendScope) }}
++    </div>
++    <div v-else class="h-64 mb-4">
++      <BarChart
++        :collection="trendCollection"
++        :chart-options="trendChartOptions"
++      />
++    </div>
++    <p v-if="inquiryTypesNote" class="text-xs text-n-slate-10 mb-2">
++      {{ inquiryTypesNote }}
++    </p>
++    <div v-if="divisionByType.rows.length" data-test="division-by-type">
++      <div class="flex items-center gap-2 mb-2">
++        <h4 class="text-xs font-semibold text-n-slate-11">
++          Division × case type, this month
++        </h4>
++        <ProtonScopeBadge :status="volumeScope" />
++      </div>
++      <div class="overflow-x-auto">
++        <table class="w-full text-sm text-left">
++          <thead>
++            <tr class="border-b border-n-container">
++              <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++                Division
++              </th>
++              <th
++                v-for="col in divisionByType.cols"
++                :key="col"
++                class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++              >
++                {{ col }}
++              </th>
++              <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++                Total
++              </th>
++            </tr>
++          </thead>
++          <tbody>
++            <tr
++              v-for="r in divisionByType.rows"
++              :key="r.label"
++              class="border-b border-n-container last:border-0"
++            >
++              <td class="py-2 pr-4 text-n-slate-12">{{ r.label }}</td>
++              <td
++                v-for="col in divisionByType.cols"
++                :key="col"
++                class="py-2 pr-4 text-n-slate-12 text-right tabular-nums"
++              >
++                {{ fmtNum(r.counts[col] ?? 0, 0) }}
++              </td>
++              <td class="py-2 text-n-slate-12 text-right tabular-nums">
++                {{ fmtNum(r.total, 0) }}
++              </td>
++            </tr>
++          </tbody>
++        </table>
++      </div>
++    </div>
++  </div>
++
++  <!-- C1-7 Analysis tables (concern x model) ────────────────────────────── -->
++  <div
++    data-test="c1-concern-analysis"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <h3 class="text-sm font-semibold text-n-slate-12 mb-2">
++      Inquiry / Complaint / Feedback Analysis
++    </h3>
++    <p class="text-sm text-n-slate-10">
++      Concern by vehicle model: {{ notCaptured(27) }}
++    </p>
++  </div>
++
++  <!-- C1-8 Escalated to dealer / HQ / N/A ───────────────────────────────── -->
++  <div
++    data-test="c1-escalated"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-4">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Escalated to Dealer / HQ / N/A
++      </h3>
++      <ProtonScopeBadge :status="dealerScope" />
++    </div>
++    <woot-loading-state
++      v-if="dealerLoader.loading.value"
++      class="text-xs"
++      message="Loading…"
++    />
++    <div v-else-if="dealerLoader.errored.value" class="text-sm text-n-slate-10">
++      {{ dealerLoader.errored.value }}
++    </div>
++    <div
++      v-else-if="!dealerRenderable"
++      data-test="dealer-scope-message"
++      class="text-sm text-n-slate-10"
++    >
++      {{ scopeEmptyMessage(dealerScope) }}
++    </div>
++    <table v-else class="w-full text-sm text-left">
++      <tbody>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">Escalated to a dealer</td>
++          <td
++            data-test="escalated-dealer"
++            class="py-2 text-n-slate-12 text-right tabular-nums"
++          >
++            {{ fmtNum(dealerEscalated, 0) }}
++          </td>
++        </tr>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">Escalated to HQ</td>
++          <td data-test="escalated-hq" class="py-2 text-n-slate-10 text-right">
++            {{ notCaptured(29) }}
++          </td>
++        </tr>
++        <tr>
++          <td class="py-2 pr-4 text-n-slate-11">Not escalated (N/A)</td>
++          <td data-test="escalated-na" class="py-2 text-n-slate-10 text-right">
++            {{ notCaptured(29) }}
++          </td>
++        </tr>
++      </tbody>
++    </table>
++  </div>
++
++  <!-- C1-9 Dealer complaint escalation trend ────────────────────────────── -->
++  <div
++    data-test="c1-dealer-trend"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Dealer Complaint Escalation Trend
++      </h3>
++      <ProtonScopeBadge :status="dealerScope" />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">
++      Cases escalated to each dealer this month. The view carries no case type,
++      so every escalated case counts, not only complaints.
++    </p>
++    <woot-loading-state
++      v-if="dealerLoader.loading.value"
++      class="text-xs"
++      message="Loading…"
++    />
++    <div v-else-if="dealerLoader.errored.value" class="text-sm text-n-slate-10">
++      {{ dealerLoader.errored.value }}
++    </div>
++    <div
++      v-else-if="!dealerRenderable"
++      data-test="dealer-scope-message"
++      class="text-sm text-n-slate-10"
++    >
++      {{ scopeEmptyMessage(dealerScope) }}
++    </div>
++    <div v-else-if="!dealers.length" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(IN_PERIOD) }}
++    </div>
++    <table v-else class="w-full text-sm text-left">
++      <thead>
++        <tr class="border-b border-n-container">
++          <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">Dealer</th>
++          <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++            Escalated
++          </th>
++        </tr>
++      </thead>
++      <tbody>
++        <tr
++          v-for="(d, idx) in dealers"
++          :key="`${d.dealer}-${idx}`"
++          class="border-b border-n-container last:border-0"
++        >
++          <td class="py-2 pr-4 text-n-slate-12">{{ d.dealer ?? '—' }}</td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ fmtNum(d.cases_escalated ?? 0, 0) }}
++          </td>
++        </tr>
++      </tbody>
++    </table>
++  </div>
++
++  <!-- C1-10 Dealer turnaround + slowest with reasons ────────────────────── -->
++  <div
++    data-test="c1-dealer-turnaround"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-4">
++      <h3 class="text-sm font-semibold text-n-slate-12">Dealer Turnaround</h3>
++      <ProtonScopeBadge :status="dealerScope" />
++    </div>
++    <woot-loading-state
++      v-if="dealerLoader.loading.value"
++      class="text-xs"
++      message="Loading…"
++    />
++    <div v-else-if="dealerLoader.errored.value" class="text-sm text-n-slate-10">
++      {{ dealerLoader.errored.value }}
++    </div>
++    <div
++      v-else-if="!dealerRenderable"
++      data-test="dealer-scope-message"
++      class="text-sm text-n-slate-10"
++    >
++      {{ scopeEmptyMessage(dealerScope) }}
++    </div>
++    <template v-else>
++      <table v-if="dealers.length" class="w-full text-sm text-left mb-4">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Dealer
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Avg days
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Median
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++              P90
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="(d, idx) in dealers"
++            :key="`${d.dealer}-${idx}`"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-4 text-n-slate-12">{{ d.dealer ?? '—' }}</td>
++            <td class="py-2 pr-4 text-n-slate-12 text-right tabular-nums">
++              {{ fmtDays(d.avg_turnaround_days) }}
++            </td>
++            <td class="py-2 pr-4 text-n-slate-12 text-right tabular-nums">
++              {{ fmtDays(d.p50_turnaround_days) }}
++            </td>
++            <td class="py-2 text-n-slate-12 text-right tabular-nums">
++              {{ fmtDays(d.p90_turnaround_days) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++      <div v-else class="text-sm text-n-slate-10 mb-4">
++        {{ scopeEmptyMessage(IN_PERIOD) }}
++      </div>
++
++      <div class="flex items-center gap-2 mb-2">
++        <h4 class="text-xs font-semibold text-n-slate-11">Slowest cases</h4>
++        <ProtonScopeBadge :status="ALL_TIME" />
++      </div>
++      <table v-if="slowest.length" class="w-full text-sm text-left mb-2">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">Case</th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Days
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11">Reason</th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="(c, idx) in slowest"
++            :key="`${c.conversation_id}-${idx}`"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-4 text-n-slate-12">
++              #{{ c.conversation_id ?? '—' }}
++            </td>
++            <td class="py-2 pr-4 text-n-slate-12 text-right tabular-nums">
++              {{ fmtDays(c.turnaround_days) }}
++            </td>
++            <td class="py-2 text-n-slate-10">{{ notCaptured(28) }}</td>
++          </tr>
++        </tbody>
++      </table>
++      <p data-test="turnaround-reasons" class="text-xs text-n-slate-10">
++        Reason for each slow case: {{ notCaptured(28) }}
++      </p>
++      <p data-test="dealer-ranking" class="text-xs text-n-slate-10 mt-1">
++        Dealer and department response ranking: {{ notCaptured(28) }}
++      </p>
++    </template>
++  </div>
++
++  <!-- C1-11 WIP cases with delay reason ─────────────────────────────────── -->
++  <div
++    data-test="c1-wip"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">WIP Cases</h3>
++      <ProtonScopeBadge
++        :status="casesErrored ? SCOPE_STATUS.UNAVAILABLE : IN_PERIOD"
++      />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">
++      Cases still open or pending, created on or before the month's last day.
++      Cases are read live from Chatwoot, so a case resolved since then is not
++      listed.
++    </p>
++    <div v-if="agingCollection && !agingLoader.errored.value" class="mb-4">
++      <div class="flex items-center gap-2 mb-2">
++        <h4 class="text-xs font-semibold text-n-slate-11">
++          Outstanding by aging × division
++        </h4>
++        <ProtonScopeBadge :status="agingScope" />
++      </div>
++      <div class="h-56">
++        <BarChart
++          :collection="agingCollection"
++          :chart-options="agingChartOptions"
++        />
++      </div>
++    </div>
++    <woot-loading-state
++      v-if="casesLoading"
++      class="text-xs"
++      message="Loading cases…"
++    />
++    <div v-else-if="casesErrored" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE) }}
++    </div>
++    <div v-else-if="!wip.length" class="text-sm text-n-slate-10">
++      No open or pending cases for this month.
++    </div>
++    <div v-else data-test="monthly-cases">
++      <ProtonCasesTable :cases="wip" hide-search-and-dates />
++    </div>
++  </div>
++
++  <!-- C1-12 Temp close ──────────────────────────────────────────────────── -->
++  <div
++    data-test="c1-temp-close"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <h3 class="text-sm font-semibold text-n-slate-12 mb-2">
++      Temporary Close Cases
++    </h3>
++    <p class="text-sm text-n-slate-10">List and count: {{ notCaptured(29) }}</p>
++  </div>
++
++  <!-- C1-13 RSA call analysis ───────────────────────────────────────────── -->
++  <div
++    data-test="c1-rsa-calls"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-4">
++      <h3 class="text-sm font-semibold text-n-slate-12">RSA Call Analysis</h3>
++      <ProtonScopeBadge :status="IN_PERIOD" />
++    </div>
++    <woot-loading-state
++      v-if="callLoader.loading.value"
++      class="text-xs"
++      message="Loading…"
++    />
++    <div v-else-if="callLoader.errored.value" class="text-sm text-n-slate-10">
++      {{ callLoader.errored.value }}
++    </div>
++    <div v-else-if="queueState !== 'ready'" class="text-sm text-n-slate-10">
++      {{ queueMessage }}
++    </div>
++    <table v-else class="w-full text-sm text-left">
++      <tbody>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">RSA calls offered</td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ fmtNum(rsaCalls.offered, 0) }}
++          </td>
++        </tr>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">Answered</td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ fmtNum(rsaCalls.answered, 0) }}
++          </td>
++        </tr>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">Abandoned</td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ fmtNum(rsaCalls.abandoned, 0) }}
++          </td>
++        </tr>
++        <tr class="border-b border-n-container">
++          <td class="py-2 pr-4 text-n-slate-11">
++            Answered in the target time (of offered)
++          </td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{
++              rsaCalls.withinPct == null
++                ? '—'
++                : `${rsaCalls.withinPct.toFixed(1)}%`
++            }}
++          </td>
++        </tr>
++        <tr>
++          <td class="py-2 pr-4 text-n-slate-11">AHT</td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{ rsaAhtText }}
++            <span v-if="rsaCalls.aht == null" class="text-n-slate-10">
++              (No talk time recorded)
++            </span>
++          </td>
++        </tr>
++      </tbody>
++    </table>
++  </div>
++
++  <!-- C1-14 RSA case table ──────────────────────────────────────────────── -->
++  <div
++    data-test="c1-rsa-cases"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-4">
++      <h3 class="text-sm font-semibold text-n-slate-12">RSA Case Table</h3>
++      <ProtonScopeBadge
++        :status="incidentsErrored ? SCOPE_STATUS.UNAVAILABLE : IN_PERIOD"
++      />
++    </div>
++    <woot-loading-state
++      v-if="incidentsLoading"
++      class="text-xs"
++      message="Loading RSA incidents…"
++    />
++    <div v-else-if="incidentsErrored" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE) }}
++    </div>
++    <div v-else-if="!rsaIncidents.length" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(IN_PERIOD) }}
++    </div>
++    <div v-else class="overflow-x-auto">
++      <table class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">Date</th>
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Vehicle
++            </th>
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">Model</th>
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">Cause</th>
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Purchased from
++            </th>
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Called in
++            </th>
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Arrived at breakdown
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11">
++              Late reason
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="i in rsaIncidents"
++            :key="i.id"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-4 text-n-slate-12 whitespace-nowrap">
++              {{ i.incident_date ?? '—' }}
++            </td>
++            <td class="py-2 pr-4 text-n-slate-12">{{ i.vehicle_no ?? '—' }}</td>
++            <td class="py-2 pr-4 text-n-slate-12">
++              {{ i.vehicle_model ?? '—' }}
++            </td>
++            <td class="py-2 pr-4 text-n-slate-12">{{ i.cause ?? '—' }}</td>
++            <td class="py-2 pr-4 text-n-slate-12">
++              {{ i.purchased_from ?? '—' }}
++            </td>
++            <td class="py-2 pr-4 text-n-slate-12">
++              {{ i.customer_called_in_time ?? '—' }}
++            </td>
++            <td class="py-2 pr-4 text-n-slate-12">
++              {{ i.time_arrived_breakdown_area ?? '—' }}
++            </td>
++            <td class="py-2 text-n-slate-12">{{ i.late_reason ?? '—' }}</td>
++          </tr>
++        </tbody>
++      </table>
++    </div>
++  </div>
++
++  <!-- C1 summary: control-item scorecard (month + YTD) ──────────────────── -->
++  <div
++    data-test="c1-scorecard"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Control Item Scorecard
++      </h3>
++      <ProtonScopeBadge :status="IN_PERIOD" />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">
++      The month against target, and year to date where the backend provides it.
++      A dash is a figure that is not measured, never a zero.
++    </p>
++    <woot-loading-state
++      v-if="controlLoader.loading.value"
++      class="text-xs"
++      message="Loading scorecard…"
++    />
++    <div
++      v-else-if="controlLoader.errored.value"
++      class="text-sm text-n-slate-10"
++    >
++      {{ controlLoader.errored.value }}
++    </div>
++    <div v-else-if="!scorecard.length" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(IN_PERIOD) }}
++    </div>
++    <div v-else class="overflow-x-auto">
++      <table class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-3 text-xs font-medium text-n-slate-11">#</th>
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Control item
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Target
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Month
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Variance
++            </th>
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Status
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              YTD
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              YTD variance
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11">YTD status</th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="item in scorecard"
++            :key="item.number"
++            data-test="scorecard-row"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-3 text-n-slate-11 tabular-nums">
++              {{ item.number }}
++            </td>
++            <td class="py-2 pr-4 text-n-slate-12">
++              {{ item.label }}
++              <span
++                v-if="
++                  item.status === 'no_data' ||
++                  (item.measurable === false && item.blocking_reason)
++                "
++                data-test="blocking-reason"
++                class="block text-xs text-n-slate-10"
++              >
++                {{ item.blocking_reason || 'Not measured this run' }}
++              </span>
++            </td>
++            <td
++              class="py-2 pr-4 text-n-slate-12 text-right tabular-nums whitespace-nowrap"
++            >
++              {{ fmtValue(item.target, item.unit) }}
++            </td>
++            <td
++              data-test="month-actual"
++              class="py-2 pr-4 text-n-slate-12 text-right tabular-nums whitespace-nowrap"
++            >
++              {{ fmtValue(item.actual, item.unit) }}
++            </td>
++            <td
++              class="py-2 pr-4 text-n-slate-12 text-right tabular-nums whitespace-nowrap"
++            >
++              {{ fmtValue(item.variance, item.unit) }}
++            </td>
++            <td data-test="month-status" class="py-2 pr-4 text-n-slate-12">
++              {{ statusLabel(item.status) }}
++            </td>
++            <td
++              data-test="ytd-actual"
++              class="py-2 pr-4 text-n-slate-12 text-right tabular-nums whitespace-nowrap"
++            >
++              {{
++                item.ytd
++                  ? fmtValue(item.ytd.actual, item.ytd.unit ?? item.unit)
++                  : '—'
++              }}
++            </td>
++            <td
++              data-test="ytd-variance"
++              class="py-2 pr-4 text-n-slate-12 text-right tabular-nums whitespace-nowrap"
++            >
++              {{
++                item.ytd
++                  ? fmtValue(item.ytd.variance, item.ytd.unit ?? item.unit)
++                  : '—'
++              }}
++            </td>
++            <td data-test="ytd-status" class="py-2 text-n-slate-12">
++              {{ item.ytd ? statusLabel(item.ytd.status) : '—' }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index b9c49c7..5b1cfa5 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -56,6 +56,7 @@ import {
+   protonBackendHeaders,
+ } from 'dashboard/api/protonMetrics';
+ import { currentOf } from 'dashboard/helper/reportQuery';
++import { fmtNum, fmtPct, localDate } from 'dashboard/helper/reportFormat';
+ import {
+   fourWeekWindow,
+   inquiriesByChannel,
+@@ -90,24 +91,8 @@ const periodParams = computed(() => period.value);
+ const periodScope = SCOPE_STATUS.OK;
+ const ALL_TIME = SCOPE_STATUS.UNFILTERED;
+ 
+-function localDate(iso) {
+-  const [y, m, d] = iso.split('-').map(Number);
+-  return new Date(y, m - 1, d);
+-}
+-
+-// ── Formatting helpers (same convention as ProtonDepartments.vue /
+-// ProtonDealerEscalationSection.vue: Number.isNaN, never global isNaN) ────
+-
+-function fmtNum(n, decimals = 1) {
+-  if (n == null || Number.isNaN(Number(n))) return '—';
+-  const num = Number(n);
+-  return decimals === 0 ? String(Math.round(num)) : num.toFixed(decimals);
+-}
+-
+-function fmtPct(n) {
+-  if (n == null || Number.isNaN(Number(n))) return '—';
+-  return `${(Number(n) * 100).toFixed(1)}%`;
+-}
++// fmtNum / fmtPct / localDate: shared with the Monthly page (patch 0149),
++// see dashboard/helper/reportFormat.js.
+ 
+ // ── Period-scoped data: /metrics/volume-by-type, /metrics/lifecycle ──────
+ 
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue
+index 279c654..cb57436 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue
+@@ -27,6 +27,7 @@ import {
+   availableFilters,
+   periodLabel,
+   periodForPreset,
++  monthOffset,
+   toISODate,
+ } from 'dashboard/helper/reportQuery';
+ 
+@@ -37,6 +38,11 @@ const props = defineProps({
+   // Shown above the controls, e.g. on pages that also keep Chatwoot's own
+   // date picker for its native reports.
+   caption: { type: String, default: '' },
++  // Monthly page (patch 0149): a month input beside the Period select. Picking
++  // a month is the `this_month` preset stepped to it, so the arrows keep
++  // working and from/to are that calendar month (the same local-day rule
++  // periodForPreset always used).
++  monthPicker: { type: Boolean, default: false },
+ });
+ 
+ const store = useStore();
+@@ -109,6 +115,23 @@ const nextDisabled = computed(() => {
+   return !next || next.from > toISODate(new Date());
+ });
+ const showArrows = computed(() => props.stepper && state.preset !== 'custom');
++
++const isMonthPreset = computed(() =>
++  ['this_month', 'last_month'].includes(state.preset)
++);
++const pickedMonth = computed({
++  get: () =>
++    appliedPeriod.value?.granularity === 'month' && isMonthPreset.value
++      ? appliedPeriod.value.from.slice(0, 7)
++      : '',
++  set: value => {
++    const offset = monthOffset(value);
++    if (offset == null) return;
++    // Preset first: a preset change resets the offset (useReportFilters).
++    state.preset = 'this_month';
++    state.offset = offset;
++  },
++});
+ </script>
+ 
+ <template>
+@@ -127,6 +150,18 @@ const showArrows = computed(() => props.stepper && state.preset !== 'custom');
+       <span class="text-xs text-n-slate-11">Period</span>
+       <Select v-model="state.preset" :options="PERIOD_PRESETS" />
+     </div>
++    <div v-if="monthPicker" class="flex flex-col gap-1">
++      <label class="text-xs text-n-slate-11" for="report-filter-month">
++        Month
++      </label>
++      <input
++        id="report-filter-month"
++        v-model="pickedMonth"
++        type="month"
++        data-test="month-picker"
++        class="px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 !mb-0"
++      />
++    </div>
+     <V4Button
+       v-if="showArrows"
+       icon="i-lucide-chevron-left"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
+new file mode 100644
+index 0000000..43536eb
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
+@@ -0,0 +1,224 @@
++// monthlyC1.js — OUR file (patch 0149). Pure helpers behind the Monthly
++// Report's Appendix C1 blocks. No fetching here: the page passes in rows it
++// already loaded, so every rule below is testable on its own.
++//
++// The case-type test (inquiry / enquiry prefix) is weeklyC2's isInquiryType;
++// nothing is duplicated from it here.
++import { localDate } from 'dashboard/helper/reportFormat';
++import { toISODate } from 'dashboard/helper/reportQuery';
++
++const MONTHS = 6;
++const pad2 = n => String(n).padStart(2, '0');
++
++// "2026-11" for a local date.
++export function monthKey(date) {
++  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}`;
++}
++
++// The month trend window: the MONTHS calendar months ending with the month
++// the period ends in. One /metrics/volume-by-type request at month
++// granularity covers it (bucket keys are "%Y-%m", query_adapter.py).
++export function monthWindow(period, months = MONTHS) {
++  if (!period?.to) return null;
++  const last = localDate(period.to);
++  const first = new Date(last.getFullYear(), last.getMonth() - (months - 1), 1);
++  const keys = [];
++  for (let i = 0; i < months; i += 1) {
++    keys.push(monthKey(new Date(first.getFullYear(), first.getMonth() + i, 1)));
++  }
++  return {
++    period: { from: toISODate(first), to: period.to, granularity: 'month' },
++    keys,
++  };
++}
++
++// rows -> { cols, rows: [{ label, counts: {col: n}, total }], totals }.
++// `rowKey` / `colKey` name the volume-by-type dimensions to cross.
++export function pivot(rows, rowKey, colKey = 'case_type') {
++  const cols = [];
++  const byRow = new Map();
++  (rows ?? []).forEach(r => {
++    const col = r[colKey] ?? 'Unknown';
++    const label = r[rowKey] ?? 'Unknown';
++    if (!cols.includes(col)) cols.push(col);
++    if (!byRow.has(label)) byRow.set(label, {});
++    const counts = byRow.get(label);
++    counts[col] = (counts[col] ?? 0) + (r.volume ?? 0);
++  });
++  cols.sort();
++  const out = Array.from(byRow.entries())
++    .map(([label, counts]) => ({
++      label,
++      counts,
++      total: Object.values(counts).reduce((a, b) => a + b, 0),
++    }))
++    .sort((a, b) => b.total - a.total || a.label.localeCompare(b.label));
++  const totals = Object.fromEntries(
++    cols.map(c => [c, out.reduce((sum, r) => sum + (r.counts[c] ?? 0), 0)])
++  );
++  return { cols, rows: out, totals };
++}
++
++const TYPE_COLORS = ['#3b82f6', '#ef4444', '#22c55e', '#f59e0b', '#a855f7'];
++
++// Month trend by case type: one column per month, one series per case type.
++export function caseTypeTrend(rows, keys) {
++  const types = [];
++  (rows ?? []).forEach(r => {
++    const type = r.case_type ?? 'Unknown';
++    if (!types.includes(type)) types.push(type);
++  });
++  types.sort();
++  if (!types.length) return null;
++  return {
++    labels: keys,
++    datasets: types.map((type, i) => ({
++      label: type,
++      backgroundColor: TYPE_COLORS[i % TYPE_COLORS.length],
++      data: keys.map(key =>
++        rows
++          .filter(r => (r.case_type ?? 'Unknown') === type)
++          .filter(r => (r.bucket ?? r.month) === key)
++          .reduce((sum, r) => sum + (r.volume ?? 0), 0)
++      ),
++    })),
++  };
++}
++
++const sum = (rows, pick) => rows.reduce((acc, r) => acc + (pick(r) ?? 0), 0);
++
++// Weighted mean of per-day averages, weighted by that day's answered count.
++function weighted(rows, value, weight) {
++  const w = sum(rows, weight);
++  if (!w) return null;
++  return (
++    rows.reduce((acc, r) => acc + (value(r) ?? 0) * (weight(r) ?? 0), 0) / w
++  );
++}
++
++// How many calls a day's `aht_seconds` was averaged over. The backend sends
++// `aht_calls` (the count `_aht` used: answered, non-misdial calls that recorded
++// talk time). An older backend does not: then a day whose aht_seconds is 0
++// (= no talk time recorded) counts for nothing, and any other day is weighted
++// by its answered calls, which is only approximate.
++export function ahtWeight(row) {
++  if (row?.aht_calls != null) return Number(row.aht_calls) || 0;
++  return Number(row?.aht_seconds) > 0 ? (row?.answered ?? 0) : 0;
++}
++
++// -> { value: seconds | null, approximate }. null = no talk time recorded.
++export function ahtSummary(rows) {
++  const list = rows ?? [];
++  return {
++    value: weighted(list, r => r.aht_seconds, ahtWeight),
++    approximate: list.some(r => ahtWeight(r) > 0 && r.aht_calls == null),
++  };
++}
++
++// call-queue daily rows -> the Incoming Calls block. Outside working hours =
++// real (non-misdial) offered calls minus the working-hours ones.
++export function queueTotals(daily) {
++  const rows = daily ?? [];
++  const offered = sum(rows, r => r.offered);
++  const misdial = sum(rows, r => r.misdial);
++  const whOffered = sum(rows, r => r.wh_offered);
++  const whWithin = sum(rows, r => r.wh_answered_within_target);
++  return {
++    offered,
++    misdial,
++    whOffered,
++    nonWhOffered: Math.max(0, offered - misdial - whOffered),
++    whAnswered: sum(rows, r => r.wh_answered),
++    whWithin,
++    whWithinPct: whOffered ? (100 * whWithin) / whOffered : null,
++    whAbandoned: sum(rows, r => r.wh_abandoned),
++    whAqt: weighted(
++      rows,
++      r => r.wh_avg_queue_seconds,
++      r => r.wh_answered
++    ),
++    ...(() => {
++      const { value, approximate } = ahtSummary(rows);
++      return { aht: value, ahtApproximate: approximate };
++    })(),
++  };
++}
++
++// RSA calls: the `rsa` object of each daily row.
++export function rsaTotals(daily) {
++  const rows = (daily ?? []).map(r => r.rsa ?? {});
++  const offered = sum(rows, r => r.offered);
++  const within = sum(rows, r => r.answered_within_target);
++  return {
++    offered,
++    answered: sum(rows, r => r.answered),
++    abandoned: sum(rows, r => r.abandoned),
++    withinPct: offered ? (100 * within) / offered : null,
++    ...(() => {
++      const { value, approximate } = ahtSummary(rows);
++      return { aht: value, ahtApproximate: approximate };
++    })(),
++    whOffered: sum(rows, r => r.wh_offered),
++  };
++}
++
++// A daily line (AQT in working hours, AHT) as a bar collection. A day with no
++// answered call is a gap, not a zero.
++export function dailyCollection(daily, label, valueOf, answeredOf, color) {
++  const rows = daily ?? [];
++  if (!rows.length) return null;
++  return {
++    labels: rows.map(r => r.day),
++    datasets: [
++      {
++        label,
++        backgroundColor: color,
++        data: rows.map(r => (answeredOf(r) ? valueOf(r) : null)),
++      },
++    ],
++  };
++}
++
++// RSA incidents inside the period, by incident_date (same rule as
++// ProtonRsaPage's browser-side window).
++export function windowRsaIncidents(incidents, period) {
++  if (!period) return incidents ?? [];
++  return (incidents ?? []).filter(row => {
++    const day = String(row.incident_date ?? '').slice(0, 10);
++    return day >= period.from && day <= period.to;
++  });
++}
++
++// Cases still open or pending, created on or before the period's last day.
++// `createdAt` is epoch seconds (protonCases.js).
++export function wipCases(cases, period) {
++  let cutoff = Infinity;
++  if (period?.to) {
++    const end = localDate(period.to);
++    end.setDate(end.getDate() + 1);
++    cutoff = Math.floor(end.getTime() / 1000) - 1;
++  }
++  return (cases ?? []).filter(row => {
++    if (!['open', 'pending'].includes(row.status)) return false;
++    const created = Number(row.createdAt);
++    return !Number.isNaN(created) && created <= cutoff;
++  });
++}
++
++const STATUS_LABELS = { met: 'Met', missed: 'Missed', no_data: 'No data' };
++export const statusLabel = status => STATUS_LABELS[status] ?? '—';
++
++// "120 contacts", "60%", "—". A missing value is a dash, never a zero.
++export function fmtValue(value, unit) {
++  if (value == null || Number.isNaN(Number(value))) return '—';
++  const n = Number(value);
++  const text = Number.isInteger(n) ? String(n) : n.toFixed(1);
++  if (!unit) return text;
++  return unit === '%' ? `${text}%` : `${text} ${unit}`;
++}
++
++export function fmtSeconds(value) {
++  if (value == null || Number.isNaN(Number(value))) return '—';
++  const total = Math.round(Number(value));
++  return `${Math.floor(total / 60)}m ${pad2(total % 60)}s`;
++}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/weeklyC2.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/weeklyC2.js
+index 8f7e015..035ee65 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/weeklyC2.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/weeklyC2.js
+@@ -4,6 +4,8 @@
+ // the page passes in rows it already loaded, so every rule below is testable
+ // on its own.
+ 
++import { localDate } from 'dashboard/helper/reportFormat';
++
+ const WEEKS = 4;
+ 
+ const pad2 = n => String(n).padStart(2, '0');
+@@ -12,11 +14,6 @@ function isoDate(d) {
+   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+ }
+ 
+-function localDate(iso) {
+-  const [y, m, d] = iso.split('-').map(Number);
+-  return new Date(y, m - 1, d);
+-}
+-
+ function addDays(d, n) {
+   const date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+   date.setDate(date.getDate() + n);
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js b/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js
+index c26a174..e6f0eec 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js
+@@ -27,6 +27,7 @@ import ProtonAnomaly from './ProtonAnomaly.vue';
+ import ProtonDepartments from './ProtonDepartments.vue';
+ import ProtonCaseLifecycle from './ProtonCaseLifecycle.vue';
+ import ProtonWeeklyReport from './ProtonWeeklyReport.vue';
++import ProtonMonthlyReport from './ProtonMonthlyReport.vue';
+ 
+ const meta = {
+   featureFlag: FEATURE_FLAGS.REPORTS,
+@@ -196,6 +197,12 @@ export default {
+           meta: { permissions: ['administrator', 'report_manage'] },
+           component: ProtonWeeklyReport,
+         },
++        {
++          path: 'proton_monthly_report',
++          name: 'proton_monthly_report',
++          meta: { permissions: ['administrator', 'report_manage'] },
++          component: ProtonMonthlyReport,
++        },
+       ],
+     },
+   ],
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+new file mode 100644
+index 0000000..44f4b35
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+@@ -0,0 +1,535 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonMonthlyReport from '../ProtonMonthlyReport.vue';
++import ReportFilterBar from '../components/proton/ReportFilterBar.vue';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import {
++  getVolumeByType,
++  getCallCentre,
++  getDealerEscalation,
++  getCaseAging,
++  getControlItems,
++} from 'dashboard/api/protonMetrics';
++import { fetchAllCases } from 'dashboard/api/protonCases';
++import { listRsaIncidents } from 'dashboard/api/protonRsa';
++
++vi.mock('vuex', async importOriginal => ({
++  ...(await importOriginal()),
++  useStore: () => ({ getters: {} }),
++}));
++vi.mock('dashboard/api/protonAdmin', () => ({
++  listPics: () => Promise.resolve([]),
++  listDealers: () => Promise.resolve([]),
++}));
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/composables/useProtonConfig', () => ({
++  useProtonConfig: () => ({ backendUrl: 'http://backend', backendKey: 'k' }),
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getVolumeByType: vi.fn(),
++  getCallCentre: vi.fn(),
++  getDealerEscalation: vi.fn(),
++  getCaseAging: vi.fn(),
++  getControlItems: vi.fn(),
++  protonBackendHeaders: () => ({}),
++}));
++vi.mock('dashboard/api/protonRsa', () => ({ listRsaIncidents: vi.fn() }));
++vi.mock('dashboard/api/protonCases', async importOriginal => ({
++  ...(await importOriginal()),
++  fetchAllCases: vi.fn(),
++}));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: {
++    name: 'BarChart',
++    props: ['collection', 'chartOptions'],
++    template:
++      '<pre data-test="bar-chart">{{ JSON.stringify(collection) }}</pre>',
++  },
++}));
++
++const okScope = { current: { status: 'ok' }, previous: { status: 'ok' } };
++const row = (bucket, channel, caseType, division, volume) => ({
++  bucket,
++  channel,
++  case_type: caseType,
++  division,
++  volume,
++});
++
++// `tag` marks which load a fixture came from, so a stale one is visible.
++function fixtures(tag = 'NEW', n = 222) {
++  return {
++    volume: {
++      current: {
++        volume: [
++          row('2026-11', `${tag}-WhatsApp`, 'Inquiry', 'Sales', 30),
++          row('2026-11', 'Email', 'Complaint', 'Service', 5),
++          row('2026-11', 'Email', 'Inquiry', 'Service', 7),
++        ],
++      },
++      previous: { volume: [] },
++      scopes: { volume: okScope },
++    },
++    callcenter: {
++      queue: {
++        ok: true,
++        daily: [
++          {
++            day: '2026-11-03',
++            offered: n,
++            answered: 20,
++            misdial: 2,
++            aht_seconds: n,
++            wh_offered: 10,
++            wh_answered: 8,
++            wh_answered_within_target: 6,
++            wh_answered_within_target_pct: 60,
++            wh_abandoned: 1,
++            wh_avg_queue_seconds: 15,
++            rsa: {
++              offered: 4,
++              answered: 3,
++              abandoned: 1,
++              answered_within_target_pct: 50,
++              aht_seconds: 300,
++            },
++          },
++        ],
++      },
++    },
++    dealer: {
++      by_dealer: [
++        {
++          dealer: `${tag}-Dealer`,
++          cases_escalated: 4,
++          avg_turnaround_days: 2.5,
++          p50_turnaround_days: 2,
++          p90_turnaround_days: 4,
++        },
++      ],
++      slowest_cases: [{ conversation_id: 9, turnaround_days: 8 }],
++    },
++    aging: {
++      cases: [
++        { division: `${tag}-Div`, bucket_label: '0-3 days', age_days: 1 },
++      ],
++    },
++    control: {
++      items: [
++        {
++          number: 1,
++          label: `${tag}-Total incoming contact`,
++          measurable: true,
++          blocking_reason: null,
++          status: 'met',
++          actual: 120,
++          target: 100,
++          variance: 20,
++          unit: 'contacts',
++          ytd: {
++            status: 'missed',
++            actual: 910,
++            target: 1000,
++            variance: -90,
++            unit: 'contacts',
++          },
++        },
++        {
++          number: 2,
++          label: 'AHT under 5 min',
++          measurable: false,
++          blocking_reason: 'No talk time stored',
++          status: 'no_data',
++          actual: null,
++          target: 300,
++          variance: null,
++          unit: 'seconds',
++        },
++      ],
++    },
++  };
++}
++
++function respond(tag = 'NEW', n = 222) {
++  const f = fixtures(tag, n);
++  getVolumeByType.mockResolvedValue(f.volume);
++  getCallCentre.mockResolvedValue(f.callcenter);
++  getDealerEscalation.mockResolvedValue(f.dealer);
++  getCaseAging.mockResolvedValue(f.aging);
++  getControlItems.mockResolvedValue(f.control);
++  fetchAllCases.mockResolvedValue({
++    rows: [
++      {
++        id: 41,
++        status: 'open',
++        channel: 'WhatsApp',
++        contactName: 'Aina',
++        delayReason: 'Waiting for parts',
++        createdAt: Math.floor(new Date(2026, 10, 8, 10).getTime() / 1000),
++      },
++      {
++        id: 42,
++        status: 'resolved',
++        createdAt: Math.floor(new Date(2026, 10, 9, 10).getTime() / 1000),
++      },
++    ],
++    truncated: false,
++    fetchedCount: 2,
++    totalCount: 2,
++  });
++  listRsaIncidents.mockResolvedValue([
++    { id: 1, incident_date: '2026-11-12', vehicle_no: 'WA1', cause: 'Battery' },
++    { id: 2, incident_date: '2026-10-12', vehicle_no: 'OCT9', cause: 'Tyre' },
++  ]);
++}
++
++const ALL_MOCKS = [
++  getVolumeByType,
++  getCallCentre,
++  getDealerEscalation,
++  getCaseAging,
++  getControlItems,
++  fetchAllCases,
++  listRsaIncidents,
++];
++
++const STUBS = {
++  ReportHeader: true,
++  ReportFilterBar: true,
++  V4Button: true,
++  'woot-loading-state': true,
++  'router-link': { template: '<a><slot /></a>' },
++};
++
++// Every page mounted by a test, unmounted after it: the period bar state is
++// module-level, so a leftover page would keep reloading on every step.
++const mounted = [];
++
++const mountPage = async () => {
++  const { state } = useReportFilters();
++  // The page defaults to last month: with the clock on 11 Dec 2026 that is
++  // November 2026.
++  state.preset = 'this_week';
++  const wrapper = mount(ProtonMonthlyReport, {
++    global: { mocks: { $route: { params: { accountId: 1 } } }, stubs: STUBS },
++  });
++  mounted.push(wrapper);
++  await flushPromises();
++  return wrapper;
++};
++
++describe('ProtonMonthlyReport (Appendix C1)', () => {
++  beforeEach(() => {
++    vi.useFakeTimers({ toFake: ['Date'] });
++    vi.setSystemTime(new Date(2026, 11, 11, 12));
++    ALL_MOCKS.forEach(mock => mock.mockReset());
++    respond();
++  });
++
++  afterEach(() => {
++    mounted.splice(0).forEach(wrapper => wrapper.unmount());
++    vi.useRealTimers();
++  });
++
++  it('defaults to last month, a calendar month', async () => {
++    await mountPage();
++    expect(useReportFilters().state.preset).toBe('last_month');
++    expect(useReportFilters().appliedPeriod.value).toEqual({
++      from: '2026-11-01',
++      to: '2026-11-30',
++      granularity: 'month',
++    });
++  });
++
++  it('monthly report renders every C1 section title', async () => {
++    const wrapper = await mountPage();
++    [
++      ['c1-channel-summary', 'Channel Analysis Summary'],
++      ['c1-channel-matrix', 'Channel × Case Type'],
++      ['c1-incoming-calls', 'Incoming Calls'],
++      ['c1-aqt-aht', 'AQT and AHT Trends'],
++      ['c1-concern-trend', 'Inquiry / Complaint / Feedback Trend'],
++      ['c1-concern-analysis', 'Inquiry / Complaint / Feedback Analysis'],
++      ['c1-escalated', 'Escalated to Dealer / HQ / N/A'],
++      ['c1-dealer-trend', 'Dealer Complaint Escalation Trend'],
++      ['c1-dealer-turnaround', 'Dealer Turnaround'],
++      ['c1-wip', 'WIP Cases'],
++      ['c1-temp-close', 'Temporary Close Cases'],
++      ['c1-rsa-calls', 'RSA Call Analysis'],
++      ['c1-rsa-cases', 'RSA Case Table'],
++      ['c1-scorecard', 'Control Item Scorecard'],
++    ].forEach(([id, title]) => {
++      const block = wrapper.find(`[data-test="${id}"]`);
++      expect(block.exists(), id).toBe(true);
++      expect(block.find('h3').text(), id).toBe(title);
++    });
++    // C1 order.
++    const ids = wrapper
++      .findAll('[data-test^="c1-"]')
++      .map(el => el.attributes('data-test'))
++      .filter(id =>
++        [
++          'c1-channel-summary',
++          'c1-channel-matrix',
++          'c1-incoming-calls',
++          'c1-aqt-aht',
++          'c1-concern-trend',
++          'c1-concern-analysis',
++          'c1-escalated',
++          'c1-dealer-trend',
++          'c1-dealer-turnaround',
++          'c1-wip',
++          'c1-temp-close',
++          'c1-rsa-calls',
++          'c1-rsa-cases',
++          'c1-scorecard',
++        ].includes(id)
++      );
++    expect(ids[0]).toBe('c1-channel-summary');
++    expect(ids[ids.length - 1]).toBe('c1-scorecard');
++  });
++
++  it('shows the data the backend has today', async () => {
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="c1-channel-summary"]').text()).toContain(
++      'NEW-WhatsApp'
++    );
++    // Matrix: WhatsApp x Inquiry.
++    expect(wrapper.find('[data-test="c1-channel-matrix"]').text()).toContain(
++      'Inquiry'
++    );
++    const calls = wrapper.find('[data-test="c1-incoming-calls"]').text();
++    expect(calls).toContain('222');
++    expect(calls).toContain('60.0%');
++    expect(wrapper.find('[data-test="c1-dealer-trend"]').text()).toContain(
++      'NEW-Dealer'
++    );
++    // RSA cases are windowed to the month.
++    const rsa = wrapper.find('[data-test="c1-rsa-cases"]').text();
++    expect(rsa).toContain('WA1');
++    expect(rsa).not.toContain('OCT9');
++    // WIP is open/pending cases only.
++    const wip = wrapper.find('[data-test="c1-wip"]').text();
++    expect(wip).toContain('#41');
++    expect(wip).not.toContain('#42');
++    expect(wip).toContain('Waiting for parts');
++  });
++
++  it('scorecard shows YTD when the backend sends it and — when not', async () => {
++    const wrapper = await mountPage();
++    const rows = wrapper.findAll('[data-test="scorecard-row"]');
++    expect(rows).toHaveLength(2);
++    expect(rows[0].find('[data-test="ytd-actual"]').text()).toContain('910');
++    expect(rows[0].text()).toContain('120');
++    expect(rows[1].find('[data-test="ytd-actual"]').text()).toBe('—');
++    expect(rows[1].find('[data-test="ytd-status"]').text()).toBe('—');
++    // A row with no source says why, never a zero.
++    expect(rows[1].text()).toContain('No talk time stored');
++    expect(rows[1].find('[data-test="month-actual"]').text()).toBe('—');
++  });
++
++  it('scorecard renders whatever rows come back, not a fixed count', async () => {
++    const f = fixtures();
++    getControlItems.mockResolvedValue({
++      items: Array.from({ length: 15 }, (_, i) => ({
++        ...f.control.items[1],
++        number: i + 1,
++        label: `Row ${i + 1}`,
++      })),
++    });
++    const wrapper = await mountPage();
++    expect(wrapper.findAll('[data-test="scorecard-row"]')).toHaveLength(15);
++  });
++
++  it('uncaptured sections say Not captured yet', async () => {
++    const wrapper = await mountPage();
++    const expectNot = (selector, task) => {
++      const el = wrapper.find(selector);
++      expect(el.exists(), selector).toBe(true);
++      expect(el.text(), selector).toContain(
++        `Not captured yet — see Task ${task}`
++      );
++    };
++    expectNot('[data-test="c1-concern-analysis"]', 27);
++    expectNot('[data-test="escalated-hq"]', 29);
++    expectNot('[data-test="escalated-na"]', 29);
++    expectNot('[data-test="turnaround-reasons"]', 28);
++    expectNot('[data-test="dealer-ranking"]', 28);
++    expectNot('[data-test="c1-temp-close"]', 29);
++    expectNot('[data-test="call-survey"]', 31);
++    // Never a zero in their place.
++    expect(wrapper.find('[data-test="c1-temp-close"]').text()).not.toMatch(
++      /\b0\b/
++    );
++  });
++
++  const dailyRow = (day, over = {}) => ({
++    day,
++    offered: 10,
++    answered: 10,
++    misdial: 0,
++    aht_seconds: 0,
++    wh_offered: 10,
++    wh_answered: 10,
++    wh_answered_within_target: 10,
++    wh_abandoned: 0,
++    wh_avg_queue_seconds: 5,
++    rsa: { offered: 0, answered: 0, abandoned: 0, aht_seconds: 0 },
++    ...over,
++  });
++  const withDaily = daily => {
++    const f = fixtures();
++    getCallCentre.mockResolvedValue({ queue: { ok: true, daily } });
++    return f;
++  };
++  const chartData = (wrapper, index) =>
++    JSON.parse(
++      wrapper
++        .find('[data-test="c1-aqt-aht"]')
++        .findAll('[data-test="bar-chart"]')
++        [index].text()
++    ).datasets[0].data;
++
++  it('a day with answered calls but no talk time is a gap, not a zero', async () => {
++    withDaily([
++      dailyRow('2026-11-02', { aht_seconds: 0 }),
++      dailyRow('2026-11-03', { aht_seconds: 300 }),
++    ]);
++    const wrapper = await mountPage();
++    // Older backend (no aht_calls): the zero day is excluded, not averaged in.
++    expect(chartData(wrapper, 1)).toEqual([null, 300]);
++    const text = wrapper.find('[data-test="c1-aqt-aht"]').text();
++    expect(text).toContain('5m 00s');
++    expect(text).toContain('(approximate)');
++    expect(text).not.toContain('2m 30s');
++  });
++
++  it('with no talk time at all AHT is a dash, never 0m 00s', async () => {
++    withDaily([dailyRow('2026-11-02')]);
++    const wrapper = await mountPage();
++    const block = wrapper.find('[data-test="c1-aqt-aht"]');
++    expect(block.text()).toContain('No talk time recorded');
++    expect(block.text()).not.toContain('0m 00s');
++    expect(wrapper.find('[data-test="c1-rsa-calls"]').text()).not.toContain(
++      '0m 00s'
++    );
++  });
++
++  it('AHT is weighted by aht_calls', async () => {
++    withDaily([
++      dailyRow('2026-11-02', { aht_seconds: 100, aht_calls: 1 }),
++      dailyRow('2026-11-03', { aht_seconds: 400, aht_calls: 3 }),
++    ]);
++    const wrapper = await mountPage();
++    // (100*1 + 400*3) / 4 = 325 s = 5m 25s; weighting by answered (10 each)
++    // would give 250 s.
++    const text = wrapper.find('[data-test="c1-aqt-aht"]').text();
++    expect(text).toContain('5m 25s');
++    expect(text).not.toContain('(approximate)');
++  });
++
++  it('unavailable dealer block shows its scope, not 0', async () => {
++    getDealerEscalation.mockResolvedValue({
++      by_dealer: [],
++      slowest_cases: [],
++      scopes: { by_dealer: { current: { status: 'unavailable' } } },
++    });
++    const wrapper = await mountPage();
++    const block = wrapper.find('[data-test="c1-escalated"]');
++    expect(block.text()).toContain('Temporarily unavailable');
++    expect(block.text()).not.toContain('Escalated to a dealer');
++    expect(block.text()).not.toContain('Selected period');
++    expect(wrapper.find('[data-test="c1-dealer-trend"]').text()).toContain(
++      'Temporarily unavailable'
++    );
++  });
++
++  it('a no_data row always says why, with a fallback', async () => {
++    const f = fixtures();
++    getControlItems.mockResolvedValue({
++      items: [
++        { ...f.control.items[1], blocking_reason: null },
++        { ...f.control.items[1], number: 3, measurable: true },
++      ],
++    });
++    const wrapper = await mountPage();
++    const reasons = wrapper.findAll('[data-test="blocking-reason"]');
++    expect(reasons).toHaveLength(2);
++    expect(reasons[0].text()).toBe('Not measured this run');
++  });
++
++  it('division table has its own heading and badge', async () => {
++    const wrapper = await mountPage();
++    const block = wrapper.find('[data-test="division-by-type"]');
++    expect(block.find('h4').text()).toContain('Division');
++    expect(block.text()).toContain('Selected period');
++  });
++
++  it('every loader ignores a stale response', async () => {
++    // The first load of each endpoint stays pending; it lands after a newer
++    // load (the bar stepped a month back) already filled the page.
++    let release;
++    const gate = new Promise(resolve => {
++      release = resolve;
++    });
++    const gated = (mock, key, count = 1) => {
++      let calls = 0;
++      mock.mockImplementation(async () => {
++        calls += 1;
++        if (calls <= count) {
++          await gate;
++          return fixtures('OLD', 111)[key];
++        }
++        return fixtures('NEW', 222)[key];
++      });
++    };
++    gated(getVolumeByType, 'volume', 2); // summary + 6-month trend
++    gated(getCallCentre, 'callcenter');
++    gated(getDealerEscalation, 'dealer');
++    gated(getCaseAging, 'aging');
++    gated(getControlItems, 'control');
++
++    const wrapper = await mountPage();
++    useReportFilters().step(-1);
++    await flushPromises();
++    release();
++    await flushPromises();
++
++    const text = wrapper.text() + wrapper.html();
++    expect(text).not.toContain('OLD-');
++    expect(text).not.toContain('111');
++    expect(text).toContain('NEW-WhatsApp');
++    expect(text).toContain('NEW-Dealer');
++    expect(text).toContain('NEW-Div');
++    expect(text).toContain('NEW-Total incoming contact');
++    expect(text).toContain('222');
++  });
++});
++
++describe('ReportFilterBar month picker', () => {
++  it('month picker sets from/to to the calendar month', async () => {
++    const wrapper = mount(ReportFilterBar, {
++      props: { endpoints: ['volume-by-type'], monthPicker: true },
++      global: { stubs: { Select: true, V4Button: true } },
++    });
++    const { appliedPeriod, state } = useReportFilters();
++    await wrapper.find('[data-test="month-picker"]').setValue('2026-02');
++    expect(appliedPeriod.value).toEqual({
++      from: '2026-02-01',
++      to: '2026-02-28',
++      granularity: 'month',
++    });
++    await wrapper.find('[data-test="month-picker"]').setValue('2028-02');
++    expect(appliedPeriod.value).toEqual({
++      from: '2028-02-01',
++      to: '2028-02-29',
++      granularity: 'month',
++    });
++    // Stepping from a picked month still works.
++    useReportFilters().step(-1);
++    expect(appliedPeriod.value.from).toBe('2028-01-01');
++    expect(state.preset).toBe('this_month');
++  });
++});

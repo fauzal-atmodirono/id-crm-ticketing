@@ -1,0 +1,709 @@
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+index 985c84e..5a7465c 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+@@ -59,7 +59,8 @@ import {
+   rsaTotals,
+   dailyCollection,
+   windowRsaIncidents,
+-  ahtWeight,
++  callKeys,
++  breakdownLines,
+   wipCases,
+   statusLabel,
+   fmtValue,
+@@ -304,6 +305,9 @@ const queueMessage = computed(() =>
+ );
+ const calls = computed(() => queueTotals(daily.value));
+ const rsaCalls = computed(() => rsaTotals(daily.value));
++const careSuffix = computed(() =>
++  calls.value.careline ? ' (careline, excl. RSA)' : ''
++);
+ const whWithinText = computed(() =>
+   calls.value.whWithinPct == null
+     ? '—'
+@@ -328,8 +332,8 @@ const aqtCollection = computed(() =>
+   dailyCollection(
+     daily.value,
+     'AQT, working hours (s)',
+-    r => r.wh_avg_queue_seconds,
+-    r => r.wh_answered,
++    callKeys(calls.value.careline).aqt,
++    callKeys(calls.value.careline).answered,
+     '#3b82f6'
+   )
+ );
+@@ -337,8 +341,8 @@ const ahtCollection = computed(() =>
+   dailyCollection(
+     daily.value,
+     'AHT (s)',
+-    r => r.aht_seconds,
+-    ahtWeight,
++    callKeys(calls.value.careline).aht,
++    callKeys(calls.value.careline).ahtWeight,
+     '#f59e0b'
+   )
+ );
+@@ -544,11 +548,20 @@ const scorecard = computed(() => control.value?.items ?? []);
+     <div class="flex items-center gap-2 mb-1">
+       <h3 class="text-sm font-semibold text-n-slate-12">Incoming Calls</h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
++      <span
++        v-if="!calls.careline"
++        data-test="all-calls-hint"
++        class="text-xs text-n-slate-10"
++      >
++        all calls (older backend)
++      </span>
+       <ReportFilterNote endpoint="callcenter" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+-      Working hours (WH) against outside working hours; misdials are left out.
+-      The percentage answered in the target time is of calls offered.
++      Misdials are left out. Where the backend sends careline figures, the
++      working-hours rows are careline (RSA calls excluded) and the outside-hours
++      row counts all calls including RSA. The percentage answered in the target
++      time is of calls offered.
+     </p>
+     <woot-loading-state
+       v-if="callLoader.loading.value"
+@@ -565,15 +578,29 @@ const scorecard = computed(() => control.value?.items ?? []);
+       <tbody>
+         <tr class="border-b border-n-container">
+           <td class="py-2 pr-4 text-n-slate-11">
+-            Calls offered, working hours
++            Calls offered, working hours{{ careSuffix }}
+           </td>
+           <td class="py-2 text-n-slate-12 text-right tabular-nums">
+             {{ fmtNum(calls.whOffered, 0) }}
+           </td>
+         </tr>
++        <tr
++          v-if="calls.careline"
++          data-test="rsa-wh-row"
++          class="border-b border-n-container"
++        >
++          <td class="py-2 pr-4 text-n-slate-11">RSA calls, working hours</td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{
++              calls.rsaWhOffered == null ? '—' : fmtNum(calls.rsaWhOffered, 0)
++            }}
++          </td>
++        </tr>
+         <tr class="border-b border-n-container">
+           <td class="py-2 pr-4 text-n-slate-11">
+-            Calls offered, outside working hours
++            Calls offered, outside working hours{{
++              calls.careline ? ' (all calls incl. RSA)' : ''
++            }}
+           </td>
+           <td class="py-2 text-n-slate-12 text-right tabular-nums">
+             {{ fmtNum(calls.nonWhOffered, 0) }}
+@@ -589,7 +616,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+         </tr>
+         <tr class="border-b border-n-container">
+           <td class="py-2 pr-4 text-n-slate-11">
+-            Answered in the target time, working hours
++            Answered in the target time, working hours{{ careSuffix }}
+           </td>
+           <td class="py-2 text-n-slate-12 text-right tabular-nums">
+             {{ fmtNum(calls.whWithin, 0) }}
+@@ -597,7 +624,9 @@ const scorecard = computed(() => control.value?.items ?? []);
+           </td>
+         </tr>
+         <tr>
+-          <td class="py-2 pr-4 text-n-slate-11">Abandoned, working hours</td>
++          <td class="py-2 pr-4 text-n-slate-11">
++            Abandoned, working hours{{ careSuffix }}
++          </td>
+           <td class="py-2 text-n-slate-12 text-right tabular-nums">
+             {{ fmtNum(calls.whAbandoned, 0) }}
+           </td>
+@@ -617,6 +646,13 @@ const scorecard = computed(() => control.value?.items ?? []);
+     <div class="flex items-center gap-2 mb-1">
+       <h3 class="text-sm font-semibold text-n-slate-12">AQT and AHT Trends</h3>
+       <ProtonScopeBadge :status="IN_PERIOD" />
++      <span
++        v-if="!calls.careline"
++        data-test="all-calls-hint"
++        class="text-xs text-n-slate-10"
++      >
++        all calls (older backend)
++      </span>
+       <ReportFilterNote endpoint="callcenter" />
+     </div>
+     <p class="text-xs text-n-slate-10 mb-4">
+@@ -1102,7 +1138,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+             }}
+           </td>
+         </tr>
+-        <tr>
++        <tr :class="{ 'border-b border-n-container': rsaCalls.hasWithin10 }">
+           <td class="py-2 pr-4 text-n-slate-11">AHT</td>
+           <td class="py-2 text-n-slate-12 text-right tabular-nums">
+             {{ rsaAhtText }}
+@@ -1111,6 +1147,18 @@ const scorecard = computed(() => control.value?.items ?? []);
+             </span>
+           </td>
+         </tr>
++        <tr v-if="rsaCalls.hasWithin10" data-test="rsa-within-10min">
++          <td class="py-2 pr-4 text-n-slate-11">
++            % within 10 min (of timed RSA calls)
++          </td>
++          <td class="py-2 text-n-slate-12 text-right tabular-nums">
++            {{
++              rsaCalls.within10Pct == null
++                ? '—'
++                : `${rsaCalls.within10Pct.toFixed(1)}%`
++            }}
++          </td>
++        </tr>
+       </tbody>
+     </table>
+   </div>
+@@ -1285,6 +1333,20 @@ const scorecard = computed(() => control.value?.items ?? []);
+               >
+                 {{ item.blocking_reason || 'Not measured this run' }}
+               </span>
++              <span
++                v-for="line in breakdownLines(
++                  item.breakdown,
++                  item.breakdown_unmeasured,
++                  item.unit
++                )"
++                :key="line.key"
++                :data-test="
++                  line.measured ? 'breakdown-line' : 'breakdown-unmeasured'
++                "
++                class="block text-xs text-n-slate-10"
++              >
++                {{ line.text }}
++              </span>
+             </td>
+             <td
+               class="py-2 pr-4 text-n-slate-12 text-right tabular-nums whitespace-nowrap"
+@@ -1309,11 +1371,27 @@ const scorecard = computed(() => control.value?.items ?? []);
+               data-test="ytd-actual"
+               class="py-2 pr-4 text-n-slate-12 text-right tabular-nums whitespace-nowrap"
+             >
+-              {{
++              <span data-test="ytd-value">{{
+                 item.ytd
+                   ? fmtValue(item.ytd.actual, item.ytd.unit ?? item.unit)
+                   : '—'
+-              }}
++              }}</span>
++              <span
++                v-for="line in item.ytd
++                  ? breakdownLines(
++                      item.ytd.breakdown,
++                      item.ytd.breakdown_unmeasured,
++                      item.ytd.unit ?? item.unit
++                    )
++                  : []"
++                :key="line.key"
++                :data-test="
++                  line.measured ? 'breakdown-line' : 'breakdown-unmeasured'
++                "
++                class="block text-xs text-n-slate-10"
++              >
++                {{ line.text }}
++              </span>
+             </td>
+             <td
+               data-test="ytd-variance"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
+index c1cc112..bd59f74 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
+@@ -98,6 +98,9 @@ const byType = computed(() => ({
+   department: rowsFor('department'),
+ }));
+ const visible = computed(() => byType.value[tab.value]);
++const anyMeasured = computed(() =>
++  visible.value.some(r => r.reply_measured != null)
++);
+ 
+ const nameOf = row =>
+   row.target_type === 'dealer'
+@@ -106,6 +109,22 @@ const nameOf = row =>
+ 
+ const withShare = (count, rate) => `${fmtNum(count, 0)} (${fmtPct(rate)})`;
+ const NULL_TIP = 'No rate — nothing notified in this period';
++// "5 / 8 (62.5%)" when the backend says how many notified targets could be
++// attributed (`reply_measured`); the old "5 (62.5%)" without it.
++const onTimeText = row => {
++  if (row.reply_measured == null)
++    return withShare(row.replied_on_time, row.on_time_rate);
++  // Nothing attributable: a dash, not "0 / 0 (—)".
++  if (!row.reply_measured) return '—';
++  return `${fmtNum(row.replied_on_time, 0)} / ${fmtNum(row.reply_measured, 0)} (${fmtPct(row.on_time_rate)})`;
++};
++const onTimeTip = row => {
++  if (row.on_time_rate == null) return NULL_TIP;
++  if (row.reply_measured != null && row.reply_measured < row.notified) {
++    return `${row.notified - row.reply_measured} of ${row.notified} not measured (window still open, reply tracking off, or reply not attributable)`;
++  }
++  return undefined;
++};
+ 
+ function pickCaseType(value) {
+   if (caseType.value === value) return;
+@@ -195,7 +214,9 @@ onMounted(() => {
+             <th
+               class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
+             >
+-              Replied within 2 working hrs
++              Replied within 2 working hrs{{
++                anyMeasured ? ' (of measured)' : ''
++              }}
+             </th>
+             <th
+               class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
+@@ -220,9 +241,9 @@ onMounted(() => {
+             </td>
+             <td
+               class="py-2 pr-4 text-right tabular-nums"
+-              :title="row.on_time_rate == null ? NULL_TIP : undefined"
++              :title="onTimeTip(row)"
+             >
+-              {{ withShare(row.replied_on_time, row.on_time_rate) }}
++              {{ onTimeText(row) }}
+             </td>
+             <td
+               class="py-2 pr-4 text-right tabular-nums"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
+index 43536eb..860c5f0 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/monthlyC1.js
+@@ -115,40 +115,83 @@ export function ahtSummary(rows) {
+   };
+ }
+ 
++// Careline = working hours, RSA calls and misdials left out: the definition
++// behind Proton's monthly call figures (scorecard rows 4, 5 and 10). An older
++// backend sends none of the `careline_*` keys.
++export const hasCareline = daily =>
++  (daily ?? []).some(r => r?.careline_offered != null);
++
++// Per-day readers for the two call modes, so totals and charts agree.
++export const callKeys = careline =>
++  careline
++    ? {
++        offered: r => r.careline_offered,
++        answered: r => r.careline_answered,
++        within: r => r.careline_answered_within_target,
++        abandoned: r => r.careline_abandoned,
++        aqt: r => r.careline_avg_queue_seconds,
++        aht: r => r.careline_aht_seconds,
++        ahtWeight: r => Number(r.careline_aht_calls) || 0,
++      }
++    : {
++        offered: r => r.wh_offered,
++        answered: r => r.wh_answered,
++        within: r => r.wh_answered_within_target,
++        abandoned: r => r.wh_abandoned,
++        aqt: r => r.wh_avg_queue_seconds,
++        aht: r => r.aht_seconds,
++        ahtWeight,
++      };
++
+ // call-queue daily rows -> the Incoming Calls block. Outside working hours =
+-// real (non-misdial) offered calls minus the working-hours ones.
++// real (non-misdial) offered calls minus the working-hours ones. The
++// working-hours figures read the careline keys when the backend has them
++// (`careline: true`), else the all-call `wh_*` ones. AQT is weighted by
++// answered calls and AHT by the calls it was averaged over; a zero
++// denominator is null (a dash), never 0.
+ export function queueTotals(daily) {
+   const rows = daily ?? [];
++  const careline = hasCareline(rows);
++  const k = callKeys(careline);
+   const offered = sum(rows, r => r.offered);
+   const misdial = sum(rows, r => r.misdial);
+-  const whOffered = sum(rows, r => r.wh_offered);
+-  const whWithin = sum(rows, r => r.wh_answered_within_target);
++  const whOffered = sum(rows, k.offered);
++  const whWithin = sum(rows, k.within);
++  const ahtWeightSum = sum(rows, k.ahtWeight);
+   return {
++    careline,
+     offered,
+     misdial,
+     whOffered,
+-    nonWhOffered: Math.max(0, offered - misdial - whOffered),
+-    whAnswered: sum(rows, r => r.wh_answered),
++    nonWhOffered: Math.max(0, offered - misdial - sum(rows, r => r.wh_offered)),
++    // Working-hours RSA calls = all-call WH offered minus careline offered.
++    // Only knowable in careline mode with wh_offered on every row, and never
++    // negative.
++    rsaWhOffered: (() => {
++      if (!careline || rows.some(r => r.wh_offered == null)) return null;
++      const gap = sum(rows, r => r.wh_offered) - whOffered;
++      return gap < 0 ? null : gap;
++    })(),
++    whAnswered: sum(rows, k.answered),
+     whWithin,
+     whWithinPct: whOffered ? (100 * whWithin) / whOffered : null,
+-    whAbandoned: sum(rows, r => r.wh_abandoned),
+-    whAqt: weighted(
+-      rows,
+-      r => r.wh_avg_queue_seconds,
+-      r => r.wh_answered
+-    ),
+-    ...(() => {
+-      const { value, approximate } = ahtSummary(rows);
+-      return { aht: value, ahtApproximate: approximate };
+-    })(),
++    whAbandoned: sum(rows, k.abandoned),
++    whAqt: weighted(rows, k.aqt, k.answered),
++    aht: ahtWeightSum ? weighted(rows, k.aht, k.ahtWeight) : null,
++    ahtApproximate: careline
++      ? false
++      : rows.some(r => ahtWeight(r) > 0 && r.aht_calls == null),
+   };
+ }
+ 
+-// RSA calls: the `rsa` object of each daily row.
++// RSA calls: the `rsa` object of each daily row. `within10Pct` needs the
++// backend's `within_10min` (out of `aht_calls`).
+ export function rsaTotals(daily) {
+   const rows = (daily ?? []).map(r => r.rsa ?? {});
+   const offered = sum(rows, r => r.offered);
+   const within = sum(rows, r => r.answered_within_target);
++  const timed = sum(rows, r => r.aht_calls);
++  const within10 = sum(rows, r => r.within_10min);
+   return {
+     offered,
+     answered: sum(rows, r => r.answered),
+@@ -159,6 +202,8 @@ export function rsaTotals(daily) {
+       return { aht: value, ahtApproximate: approximate };
+     })(),
+     whOffered: sum(rows, r => r.wh_offered),
++    hasWithin10: rows.some(r => r.within_10min != null),
++    within10Pct: timed ? (100 * within10) / timed : null,
+   };
+ }
+ 
+@@ -222,3 +267,17 @@ export function fmtSeconds(value) {
+   const total = Math.round(Number(value));
+   return `${Math.floor(total / 60)}m ${pad2(total % 60)}s`;
+ }
++
++// A scorecard row's breakdown (key -> number) as sub-lines, then each key the
++// backend could not measure.
++export function breakdownLines(breakdown, unmeasured, unit) {
++  const lines = Object.entries(breakdown ?? {}).map(([key, value]) => ({
++    key,
++    text: `${key}: ${fmtValue(value, unit)}`,
++    measured: true,
++  }));
++  (unmeasured ?? []).forEach(key =>
++    lines.push({ key, text: `${key} — not measured`, measured: false })
++  );
++  return lines;
++}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js
+index 2bf9760..af783fd 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js
+@@ -107,6 +107,66 @@ describe('EscalationResponseTable', () => {
+     expect(wrapper.html()).toContain('nothing notified in this period');
+   });
+ 
++  it('ranking shows replied over measured', async () => {
++    getEscalationResponse.mockResolvedValue(
++      ok([row('dealer', 'a', 1, { reply_measured: 8, on_time_rate: 0.625 })])
++    );
++    const wrapper = await mountTable();
++    const c = cells(wrapper.find('[data-test="dealer-rows"] tbody tr'));
++    expect(c[3]).toBe('5 / 8 (62.5%)');
++  });
++
++  it('ranking without reply_measured renders as before', async () => {
++    getEscalationResponse.mockResolvedValue(ok([row('dealer', 'a', 1)]));
++    const wrapper = await mountTable();
++    const td = wrapper
++      .find('[data-test="dealer-rows"] tbody tr')
++      .findAll('td')[3];
++    expect(td.text()).toBe('5 (50.0%)');
++    expect(td.attributes('title')).toBeUndefined();
++  });
++
++  it('not-measured tooltip when measured is below notified', async () => {
++    getEscalationResponse.mockResolvedValue(
++      ok([
++        row('dealer', 'a', 1, { reply_measured: 8, on_time_rate: 0.625 }),
++        row('dealer', 'b', 2, { reply_measured: 10 }),
++      ])
++    );
++    const wrapper = await mountTable();
++    const trs = wrapper.findAll('[data-test="dealer-rows"] tbody tr');
++    expect(trs[0].findAll('td')[3].attributes('title')).toBe(
++      '2 of 10 not measured (window still open, reply tracking off, or reply not attributable)'
++    );
++    expect(trs[1].findAll('td')[3].attributes('title')).toBeUndefined();
++  });
++
++  it('reply header says of measured only when reply_measured is present', async () => {
++    getEscalationResponse.mockResolvedValue(
++      ok([row('dealer', 'a', 1, { reply_measured: 8 })])
++    );
++    const withIt = await mountTable();
++    expect(withIt.find('thead').text()).toContain('(of measured)');
++    getEscalationResponse.mockResolvedValue(ok([row('dealer', 'a', 1)]));
++    const without = await mountTable();
++    expect(without.find('thead').text()).not.toContain('(of measured)');
++  });
++
++  it('reply_measured of 0 renders a dash, not 0 / 0', async () => {
++    getEscalationResponse.mockResolvedValue(
++      ok([
++        row('dealer', 'a', 1, {
++          reply_measured: 0,
++          replied_on_time: 0,
++          on_time_rate: null,
++        }),
++      ])
++    );
++    const wrapper = await mountTable();
++    const c = cells(wrapper.find('[data-test="dealer-rows"] tbody tr'));
++    expect(c[3]).toBe('—');
++  });
++
+   it('case type switch sends case_type', async () => {
+     getEscalationResponse.mockResolvedValue(ok([]));
+     const wrapper = await mountTable();
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+index f1700c7..a1f6f50 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+@@ -454,6 +454,228 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+     expect(text).not.toContain('(approximate)');
+   });
+ 
++  const careRow = (day, over = {}) =>
++    dailyRow(day, {
++      careline_offered: 10,
++      careline_answered: 8,
++      careline_answered_within_target: 6,
++      careline_abandoned: 2,
++      careline_avg_queue_seconds: 10,
++      careline_aht_seconds: 120,
++      careline_aht_calls: 8,
++      ...over,
++    });
++  const callsText = wrapper =>
++    wrapper.find('[data-test="c1-incoming-calls"]').text();
++
++  it('monthly calls use careline keys', async () => {
++    withDaily([
++      careRow('2026-11-02', { wh_offered: 99, wh_abandoned: 77 }),
++      careRow('2026-11-03', { wh_offered: 99, wh_abandoned: 77 }),
++    ]);
++    const wrapper = await mountPage();
++    const text = callsText(wrapper);
++    // offered 20, within 12 (60.0%), abandoned 4; not the wh_* 198 / 154.
++    expect(text).toMatch(
++      /Calls offered, working hours \(careline, excl\. RSA\)\s*20(?!\d)/
++    );
++    expect(text).toContain('12 (60.0%)');
++    expect(text).toMatch(
++      /Abandoned, working hours \(careline, excl\. RSA\)\s*4(?!\d)/
++    );
++    expect(text).not.toContain('198');
++    expect(text).not.toContain('older backend');
++    const trends = wrapper.find('[data-test="c1-aqt-aht"]').text();
++    expect(trends).toContain('2m 00s');
++  });
++
++  it('careline AQT is weighted by answered calls', async () => {
++    withDaily([
++      careRow('2026-11-02', {
++        careline_answered: 1,
++        careline_avg_queue_seconds: 10,
++      }),
++      careRow('2026-11-03', {
++        careline_answered: 3,
++        careline_avg_queue_seconds: 50,
++      }),
++    ]);
++    const wrapper = await mountPage();
++    // (10*1 + 50*3) / 4 = 40 s; a plain mean would be 30 s.
++    const text = wrapper.find('[data-test="c1-aqt-aht"]').text();
++    expect(text).toContain('0m 40s');
++    expect(text).not.toContain('0m 30s');
++  });
++
++  it('careline figures show a dash when nothing was offered', async () => {
++    withDaily([
++      careRow('2026-11-02', {
++        careline_offered: 0,
++        careline_answered: 0,
++        careline_answered_within_target: 0,
++        careline_abandoned: 0,
++        careline_aht_calls: 0,
++        careline_aht_seconds: 0,
++        careline_avg_queue_seconds: 0,
++      }),
++    ]);
++    const wrapper = await mountPage();
++    expect(callsText(wrapper)).toContain('0 (—)');
++    const block = wrapper.find('[data-test="c1-aqt-aht"]').text();
++    expect(block).toContain('AQT (WH):—');
++    expect(block).toContain('AHT:—');
++    expect(block).not.toContain('0m 00s');
++  });
++
++  it('older backend falls back to all-call figures with a hint', async () => {
++    withDaily([dailyRow('2026-11-02', { wh_abandoned: 3 })]);
++    const wrapper = await mountPage();
++    const text = callsText(wrapper);
++    expect(text).toContain('all calls (older backend)');
++    expect(text).toMatch(/Abandoned, working hours\s*3(?!\d)/);
++    expect(wrapper.find('[data-test="c1-aqt-aht"]').text()).toContain(
++      'all calls (older backend)'
++    );
++  });
++
++  it('careline rows reconcile with the RSA row and outside hours to all non-misdial calls', async () => {
++    // 30 recorded, 2 misdials: 28 real calls = 10 careline + 2 RSA in
++    // working hours + 16 outside working hours.
++    withDaily([
++      careRow('2026-11-02', {
++        offered: 30,
++        misdial: 2,
++        wh_offered: 12,
++        careline_offered: 10,
++      }),
++    ]);
++    const wrapper = await mountPage();
++    const text = callsText(wrapper);
++    expect(text).toMatch(
++      /Calls offered, working hours \(careline, excl\. RSA\)\s*10(?!\d)/
++    );
++    expect(text).toMatch(/RSA calls, working hours\s*2(?!\d)/);
++    expect(text).toMatch(
++      /Calls offered, outside working hours \(all calls incl\. RSA\)\s*16(?!\d)/
++    );
++    expect(text).not.toContain('misdials are left out');
++  });
++
++  it('RSA working-hours row is a dash when it would be negative', async () => {
++    withDaily([careRow('2026-11-02', { wh_offered: 5, careline_offered: 10 })]);
++    const wrapper = await mountPage();
++    expect(callsText(wrapper)).toMatch(/RSA calls, working hours\s*—/);
++  });
++
++  it('RSA within 10 min label says of timed RSA calls', async () => {
++    withDaily([
++      careRow('2026-11-02', {
++        rsa: { offered: 4, aht_seconds: 300, aht_calls: 4, within_10min: 3 },
++      }),
++    ]);
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="rsa-within-10min"]').text()).toContain(
++      '% within 10 min (of timed RSA calls)'
++    );
++  });
++
++  it('YTD value stays in its own element beside the breakdown', async () => {
++    getControlItems.mockResolvedValue({
++      items: [
++        {
++          number: 2,
++          label: 'Escalation',
++          measurable: true,
++          status: 'met',
++          target: 80,
++          actual: 85,
++          unit: '%',
++          ytd: { actual: 82, status: 'met', breakdown: { Service: 88 } },
++        },
++      ],
++    });
++    const wrapper = await mountPage();
++    const cell = wrapper.find('[data-test="ytd-actual"]');
++    expect(cell.find('[data-test="ytd-value"]').text()).toBe('82%');
++    expect(cell.find('[data-test="breakdown-line"]').text()).toBe(
++      'Service: 88%'
++    );
++  });
++
++  it('RSA within 10 min percentage', async () => {
++    withDaily([
++      careRow('2026-11-02', {
++        rsa: { offered: 4, aht_seconds: 300, aht_calls: 4, within_10min: 3 },
++      }),
++      careRow('2026-11-03', {
++        rsa: { offered: 4, aht_seconds: 300, aht_calls: 4, within_10min: 2 },
++      }),
++    ]);
++    const wrapper = await mountPage();
++    const within10 = wrapper.find('[data-test="rsa-within-10min"]');
++    expect(within10.text()).toContain('62.5%');
++  });
++
++  it('RSA within 10 min is a dash with no timed calls', async () => {
++    withDaily([
++      careRow('2026-11-02', {
++        rsa: { offered: 0, aht_seconds: 0, aht_calls: 0, within_10min: 0 },
++      }),
++    ]);
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="rsa-within-10min"]').text()).toContain(
++      '—'
++    );
++  });
++
++  it('scorecard row renders breakdown sub-lines', async () => {
++    getControlItems.mockResolvedValue({
++      items: [
++        {
++          number: 2,
++          label: 'Escalation',
++          measurable: true,
++          status: 'met',
++          target: 80,
++          actual: 85,
++          unit: '%',
++          breakdown: { Service: 90, Parts: 70 },
++          ytd: { actual: 82, status: 'met', breakdown: { Service: 88 } },
++        },
++      ],
++    });
++    const wrapper = await mountPage();
++    const scoreRow = wrapper.find('[data-test="scorecard-row"]');
++    const lines = scoreRow.findAll('[data-test="breakdown-line"]');
++    expect(lines.map(l => l.text())).toEqual([
++      'Service: 90%',
++      'Parts: 70%',
++      'Service: 88%',
++    ]);
++  });
++
++  it('HQ renders as not measured', async () => {
++    getControlItems.mockResolvedValue({
++      items: [
++        {
++          number: 2,
++          label: 'Escalation',
++          measurable: true,
++          status: 'met',
++          target: 80,
++          actual: 85,
++          unit: '%',
++          breakdown: { Service: 90 },
++          breakdown_unmeasured: ['HQ'],
++        },
++      ],
++    });
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="breakdown-unmeasured"]').text()).toBe(
++      'HQ — not measured'
++    );
++  });
++
+   it('unavailable dealer block shows its scope, not 0', async () => {
+     getDealerEscalation.mockResolvedValue({
+       by_dealer: [],

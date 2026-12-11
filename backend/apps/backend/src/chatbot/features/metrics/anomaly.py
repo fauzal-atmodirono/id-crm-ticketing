@@ -18,7 +18,8 @@ is switch it off -- taking the daily detections with it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -73,6 +74,10 @@ HOURLY_STATUS_INSUFFICIENT_VOLUME = "insufficient_volume"
 # No usable baseline: a NULL or zero standard deviation, i.e. fewer than two
 # days of same-hour history or every one of them identical. Also not "normal".
 HOURLY_STATUS_NO_BASELINE = "no_baseline"
+# Task 35 B: the reference hour is not (wholly) in the warehouse yet -- the last
+# completed sync ended before the hour did. Its volume is unknown, not 0, and
+# nothing about it was concluded. See `mark_not_synced`.
+HOURLY_STATUS_NOT_SYNCED = "not_synced"
 
 
 @dataclass(frozen=True)
@@ -83,11 +88,13 @@ class HourlyAnomaly:
     divide by, and 0.0 would read as "dead average" rather than "unknown".
     `min_baseline` travels on the result so the page can say *which* floor
     suppressed the hour rather than printing a hardcoded number.
+    `current_volume` (and `z_score`) are None when `status` is `not_synced`:
+    the hour has not been loaded, so its volume is unknown, never 0.
     """
 
     channel: str
     hour_of_day: int
-    current_volume: int
+    current_volume: int | None
     baseline_mean: float | None
     baseline_stddev: float | None
     baseline_days: int
@@ -166,4 +173,52 @@ def flag_hourly_anomalies(
         h
         for h in evaluate_hourly_anomalies(rows, k, min_baseline)
         if h.status == HOURLY_STATUS_FLAGGED
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Task 35 B -- is the reference hour actually in the warehouse?
+# ---------------------------------------------------------------------------
+
+
+def reference_hour_start(now: datetime) -> datetime:
+    """The start (UTC) of the hour `v_channel_anomaly_hourly` evaluates.
+
+    The same expression as the view's
+    `TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR), HOUR)`:
+    the last COMPLETE hour, truncated in UTC. That truncation agrees with the
+    reporting zone's for every zone in SUPPORTED_REPORTING_TIMEZONES (all
+    whole-hour offsets), so converting the result to the zone names the same
+    hour the view's `hour_of_day` does.
+    """
+    at = now if now.tzinfo else now.replace(tzinfo=UTC)
+    return (at.astimezone(UTC) - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+
+
+def reference_hour_synced(reference_start: datetime, synced_at: datetime | None) -> bool | None:
+    """Whether the last completed sync covered the WHOLE reference hour.
+
+    None when the sync time is not known: "unknown" is not "unsynced" (the
+    freshness contract's rule 3), so nothing is asserted either way. A sync
+    that finished during the hour loaded only part of it, and a part-hour
+    under-counts against the complete same-hour baseline -- the reason the view
+    evaluates the last complete hour at all -- so it does not count.
+    """
+    if synced_at is None:
+        return None
+    synced = synced_at if synced_at.tzinfo else synced_at.replace(tzinfo=UTC)
+    return synced >= reference_start + timedelta(hours=1)
+
+
+def mark_not_synced(evaluated: list[HourlyAnomaly]) -> list[HourlyAnomaly]:
+    """Every hour relabelled `not_synced`, its volume and z-score unknown.
+
+    The view COALESCEs a missing hour to 0 cases, and 0 against a normal
+    baseline evaluates `normal`, so an hour the sync has not reached would read
+    "0 / within expected". The baseline columns are kept: they come from
+    earlier days that were synced, and are still true.
+    """
+    return [
+        replace(h, current_volume=None, z_score=None, status=HOURLY_STATUS_NOT_SYNCED)
+        for h in evaluated
     ]

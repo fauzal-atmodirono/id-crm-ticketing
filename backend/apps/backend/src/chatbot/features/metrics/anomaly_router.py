@@ -20,21 +20,35 @@ baseline and z-score -- so an edit needs no view rebuild. The hourly view still
 prints the ENV tunables on its rows, but those columns never reach this
 response: every `hours[]` row carries the floor actually applied, which is the
 echoed one. Flag off: the store is never read and neither response gains a key.
+
+Task 35 B (hourly only, behind the same `anomaly_hourly_enabled` gate, no flag
+of its own): the response also says `reporting_timezone`, `reference_hour` (ISO,
+in that zone) and `synced_at` (the last completed metrics sync, from the
+freshness module; null when this process has not run one). When the last sync
+ended before the reference hour did, `status` is `not_synced` and every hour's
+`current_volume`/`z_score` is null with status `not_synced` -- the view
+COALESCEs an unloaded hour to 0 cases, and 0 evaluates `normal`.
 """
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from chatbot.features.authz.data_scope import build_unscoped_only_dependency
 from chatbot.features.metrics.anomaly import (
     HOURLY_STATUS_FLAGGED,
+    HOURLY_STATUS_NOT_SYNCED,
     evaluate_hourly_anomalies,
     flag_anomalies,
+    mark_not_synced,
+    reference_hour_start,
+    reference_hour_synced,
 )
 from chatbot.features.metrics.anomaly_thresholds_store import (
     GRAIN_DAILY,
@@ -42,12 +56,29 @@ from chatbot.features.metrics.anomaly_thresholds_store import (
     AnomalyThresholdsStore,
     build_anomaly_thresholds_store,
 )
-from chatbot.features.metrics.freshness import batch_freshness, stamp_freshness
+from chatbot.features.metrics.freshness import (
+    batch_freshness,
+    last_sync_completed_at,
+    stamp_freshness,
+)
 from chatbot.features.metrics.freshness_router import build_metrics_freshness_router
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from chatbot.features.metrics.query_port import MetricsQueryPort
     from chatbot.platform.config import Settings
+
+
+def _reporting_zone(settings: Settings) -> tuple[str, ZoneInfo]:
+    """The zone the hour is named in, and its name AS USED -- an unparseable
+    setting falls back to UTC and says "UTC", never the name it could not use
+    (`bigquery_schema` refuses such a zone before any view exists anyway)."""
+    name = (getattr(settings, "reporting_timezone", "") or "UTC").strip() or "UTC"
+    try:
+        return name, ZoneInfo(name)
+    except Exception:
+        return "UTC", ZoneInfo("UTC")
 
 
 def build_metrics_anomaly_router(
@@ -55,6 +86,7 @@ def build_metrics_anomaly_router(
     settings: Settings,
     *,
     thresholds_store: AnomalyThresholdsStore | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> APIRouter:
     # Wave 2 Task 28: no view behind this router carries a scope dimension
     # on every block, so a data-scoped caller is refused (data_scope.py rule
@@ -79,6 +111,8 @@ def build_metrics_anomaly_router(
     store: AnomalyThresholdsStore | None = None
     if getattr(settings, "anomaly_thresholds_admin_enabled", False):
         store = thresholds_store or build_anomaly_thresholds_store(settings)
+    # Task 35 B: injectable so a test can pin "now" against a recorded sync.
+    now: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
 
     @router.get("/metrics/anomalies")
     async def anomalies() -> dict[str, Any]:
@@ -120,9 +154,22 @@ def build_metrics_anomaly_router(
             k, floor = used.zscore_k, used.min_baseline
             source = {"thresholds_source": used.source}
         evaluated = evaluate_hourly_anomalies(rows, k, floor)
+        status = "ok" if ok else "unavailable"
+
+        # Task 35 B: which hour, in which zone, as of which sync -- and an hour
+        # the last sync did not cover is `not_synced` with null volumes, never
+        # the view's COALESCEd zeros evaluated as "normal". `unavailable` wins:
+        # nothing was read at all.
+        zone_name, zone = _reporting_zone(settings)
+        reference_start = reference_hour_start(now())
+        synced_at = last_sync_completed_at()
+        if ok and reference_hour_synced(reference_start, synced_at) is False:
+            status = HOURLY_STATUS_NOT_SYNCED
+            evaluated = mark_not_synced(evaluated)
+
         return _stamp(
             {
-                "status": "ok" if ok else "unavailable",
+                "status": status,
                 "hours": [asdict(h) for h in evaluated],
                 "anomalies": [asdict(h) for h in evaluated if h.status == HOURLY_STATUS_FLAGGED],
                 # The configuration in force for THIS answer, so the page renders
@@ -131,6 +178,9 @@ def build_metrics_anomaly_router(
                 "zscore_k": k,
                 "min_baseline": floor,
                 **source,
+                "reporting_timezone": zone_name,
+                "reference_hour": reference_start.astimezone(zone).isoformat(),
+                "synced_at": synced_at.isoformat() if synced_at else None,
             }
         )
 

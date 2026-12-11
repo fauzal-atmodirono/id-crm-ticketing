@@ -51,6 +51,7 @@ from chatbot.features.metrics.anomaly_thresholds_store import (
     Thresholds,
     validate_thresholds,
 )
+from chatbot.features.metrics.freshness import reset_sync_clock
 from chatbot.features.metrics.query_port import MockMetricsQuery
 from chatbot.platform.config import Settings
 
@@ -122,6 +123,15 @@ def fs(monkeypatch: pytest.MonkeyPatch) -> _FakeFirestore:
     fake = _FakeFirestore()
     monkeypatch.setattr(STORE_CLIENT, lambda *_a, **_k: fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _no_inherited_sync_clock() -> Any:
+    """The hourly verdicts here must not turn `not_synced` because another
+    test left a sync time behind (Task 35 B; test_anomaly_hourly_freshness)."""
+    reset_sync_clock()
+    yield
+    reset_sync_clock()
 
 
 def _settings(*, admin: bool = True, **extra: Any) -> Settings:

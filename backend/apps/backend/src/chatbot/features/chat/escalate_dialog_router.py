@@ -125,13 +125,17 @@ if TYPE_CHECKING:
     from chatbot.features.authz.repository import AuthzRepository
     from chatbot.features.chat.escalation_notifier import EscalationNotifier
     from chatbot.features.chat.escalation_router import _AddLabel, _CWRequest, _MergeAttrs
-    from chatbot.features.chat.pic_store import DealerStore, PicStore
+    from chatbot.features.chat.pic_store import CustomerDealerStore, DealerStore, PicStore
     from chatbot.platform.config import Settings
 
 _log = structlog.get_logger(__name__)
 
 _LABEL_PREFIX = {"dept": "dept_", "dealer": "dealer_"}
 _KIND_WORD = {"dept": "department", "dealer": "dealer"}
+
+# The dialog opens on an agent's click: the customer-records lookup (one or two
+# Firestore reads) may take at most this long, then the dialog opens without it.
+_MAPPING_LOOKUP_SECONDS = 1.5
 
 
 class EscalateIn(BaseModel):
@@ -259,6 +263,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
     pic_store: PicStore | None,
     dealer_store: DealerStore | None,
     merge_attributes: _MergeAttrs,
+    customer_dealer_store: CustomerDealerStore | None = None,
     add_label: _AddLabel,
     post_private_note: Callable[[str, str], Awaitable[Any]],
     repo: AuthzRepository | None = None,
@@ -390,6 +395,31 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
         # said (dealer_ask.py, AI_ASK_DEALER_ENABLED). Same rule as the
         # department: only an option the dialog can actually send to.
         suggested_dealer = _slug(attrs.get("suggested_dealer"))
+        suggested_dealer = suggested_dealer if suggested_dealer in options["dealer"] else ""
+        dealer_source = "ai" if suggested_dealer else None
+        if not suggested_dealer and customer_dealer_store is not None:
+            # Task 17: no AI dealer -> the dealer Proton's own customer records
+            # give for this phone / plate. Fail-open and bounded: any error or
+            # timeout simply means no suggestion.
+            try:
+                mapped = _slug(
+                    await asyncio.wait_for(
+                        customer_dealer_store.find_dealer(
+                            content.customer_phone, content.vehicle_plate
+                        ),
+                        timeout=_MAPPING_LOOKUP_SECONDS,
+                    )
+                )
+            except Exception as exc:
+                _log.warning(
+                    "escalate_dialog_customer_dealer_lookup_failed",
+                    conv_id=conv_id,
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                mapped = ""
+            if mapped in options["dealer"]:
+                suggested_dealer, dealer_source = mapped, "mapping"
         customer_dealer = _slug(attrs.get("caller_dealer"))
         customer_dealer_or_none = customer_dealer if customer_dealer in options["dealer"] else None
         labels = conv.get("labels")
@@ -410,9 +440,10 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
             "departments": _listed(options["dept"]),
             "dealers": _listed(options["dealer"], first=customer_dealer_or_none),
             "suggested_department": suggested if suggested in options["dept"] else None,
-            "suggested_dealer": (
-                suggested_dealer if suggested_dealer in options["dealer"] else None
-            ),
+            "suggested_dealer": suggested_dealer or None,
+            # "ai" | "mapping" | null: the dialog shows "AI suggests" or
+            # "From customer records" next to the pre-selected dealer.
+            "suggested_dealer_source": dealer_source if suggested_dealer else None,
             "customer_dealer": customer_dealer_or_none,
             # A label counted by R29 on a case with no stamp has no time:
             # null, which the dialog shows as a plain "Notified".

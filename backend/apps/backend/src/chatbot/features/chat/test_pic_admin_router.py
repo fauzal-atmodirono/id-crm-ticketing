@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -15,7 +16,7 @@ from chatbot.features.authz.identity import TokenValidator
 from chatbot.features.authz.repository import AuthzRepository
 from chatbot.features.authz.seed import seed_defaults
 from chatbot.features.chat.pic_admin_router import build_pic_admin_router
-from chatbot.features.chat.pic_store import DealerStore, PicStore
+from chatbot.features.chat.pic_store import CustomerDealerStore, DealerStore, PicStore
 from chatbot.platform.config import get_settings
 
 HEADERS = {
@@ -518,13 +519,13 @@ async def test_list_pics_returns_numbers_as_list(tmp_path):
 
 _DEPT_CSV = (
     "slug,pic_name,pic_email,whatsapp_numbers,cc_emails,tier2_email\n"
-    "sales,Ann,ann@example.com,+60123456789;+60198765432,c1@example.com;c2@example.com,boss@example.com\n"
-    "service,Bob,bob@example.com,,,\n"
+    "sales,Ann,ann@proton.test,+60123456789;+60198765432,c1@proton.test;c2@proton.test,boss@proton.test\n"
+    "service,Bob,bob@proton.test,,,\n"
 )
 _DEALER_CSV = (
     "slug,name,emails,whatsapp_numbers,region\n"
-    "acme,Acme Motors,a@example.com;b@example.com,+60123456789,north\n"
-    "zeta,Zeta,z@example.com,,south\n"
+    "acme,Acme Motors,a@proton.test;b@proton.test,+60123456789,north\n"
+    "zeta,Zeta,z@proton.test,,south\n"
 )
 
 
@@ -549,8 +550,8 @@ async def test_bulk_imports_two_departments(tmp_path):
         assert await pic_store.get("service") is not None
     assert sales is not None
     assert sales.pic_whatsapp == ["+60123456789", "+60198765432"]
-    assert sales.cc_emails == ["c1@example.com", "c2@example.com"]
-    assert sales.escalation_manager_email == "boss@example.com"
+    assert sales.cc_emails == ["c1@proton.test", "c2@proton.test"]
+    assert sales.escalation_manager_email == "boss@proton.test"
 
 
 @pytest.mark.asyncio
@@ -558,8 +559,8 @@ async def test_bulk_upserts_and_keeps_absent_rows(tmp_path):
     client, pic_store, _ = _wa_client(tmp_path)
     with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
         MockClient.return_value = _FakeFirestoreClient()
-        await pic_store.set("legacy", "L", "l@example.com", [])
-        await pic_store.set("sales", "Old", "old@example.com", [])
+        await pic_store.set("legacy", "L", "l@proton.test", [])
+        await pic_store.set("sales", "Old", "old@proton.test", [])
         assert _upload(client, "/admin/escalation/departments/bulk", _DEPT_CSV).status_code == 200
         assert (await pic_store.get("sales")).pic_name == "Ann"
         assert await pic_store.get("legacy") is not None
@@ -617,7 +618,7 @@ async def test_bulk_dealers_import(tmp_path):
         assert res.json()["created"] == 2
         acme = await dealer_store.get("acme")
     assert acme is not None
-    assert acme.emails == ["a@example.com", "b@example.com"]
+    assert acme.emails == ["a@proton.test", "b@proton.test"]
     assert acme.region == "north"
     assert acme.whatsapp == {"cre": ["+60123456789"]}
 
@@ -625,7 +626,7 @@ async def test_bulk_dealers_import(tmp_path):
 @pytest.mark.asyncio
 async def test_bulk_dealers_bad_number_and_slug_rejected(tmp_path):
     client, _, dealer_store = _wa_client(tmp_path)
-    bad = _DEALER_CSV + "q,Q,q@example.com,12abc,\nBad Slug,B,b@example.com,,\n"
+    bad = _DEALER_CSV + "q,Q,q@proton.test,12abc,\nBad Slug,B,b@proton.test,,\n"
     with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
         MockClient.return_value = _FakeFirestoreClient()
         res = _upload(client, "/admin/escalation/dealers/bulk", bad)
@@ -663,7 +664,7 @@ async def test_department_reimport_keeps_tier2_whatsapp(tmp_path):
     with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
         MockClient.return_value = _FakeFirestoreClient()
         await pic_store.set(
-            "sales", "Old", "old@example.com", [], escalation_manager_whatsapp="+60111111111"
+            "sales", "Old", "old@proton.test", [], escalation_manager_whatsapp="+60111111111"
         )
         assert _upload(client, "/admin/escalation/departments/bulk", _DEPT_CSV).status_code == 200
         rec = await pic_store.get("sales")
@@ -677,22 +678,166 @@ async def test_department_empty_cells_keep_stored_values(tmp_path):
     client, pic_store, _ = _wa_client(tmp_path)
     csv_text = (
         "slug,pic_name,pic_email,whatsapp_numbers,cc_emails,tier2_email\n"
-        "sales,Ann,ann@example.com,,,\n"
+        "sales,Ann,ann@proton.test,,,\n"
     )
     with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
         MockClient.return_value = _FakeFirestoreClient()
         await pic_store.set(
             "sales",
             "Old",
-            "old@example.com",
+            "old@proton.test",
             ["+60123456789"],
-            cc_emails=["cc@example.com"],
-            escalation_manager_email="boss@example.com",
+            cc_emails=["cc@proton.test"],
+            escalation_manager_email="boss@proton.test",
         )
         assert _upload(client, "/admin/escalation/departments/bulk", csv_text).status_code == 200
         rec = await pic_store.get("sales")
     assert rec is not None
     assert rec.pic_name == "Ann"
     assert rec.pic_whatsapp == ["+60123456789"]
-    assert rec.cc_emails == ["cc@example.com"]
-    assert rec.escalation_manager_email == "boss@example.com"
+    assert rec.cc_emails == ["cc@proton.test"]
+    assert rec.escalation_manager_email == "boss@proton.test"
+
+
+# --- Customer-to-dealer mapping bulk import (Task 17) -------------------------
+
+_CD_CSV = (
+    "phone,plate,dealer_slug\n"
+    "012-345 6789,,acme\n"
+    ",dmo 1101,acme\n"
+    "+60198765432,bmt-5518,zeta\n"
+)
+_TEMPLATES = Path(__file__).resolve().parents[7] / "docs" / "client-materials" / "templates"
+
+
+def _cd_client(tmp_path):
+    settings = get_settings().model_copy(
+        update={"rbac_enabled": False, "faq_admin_api_key": "secret123"}
+    )
+    authz_repo = AuthzRepository(
+        build_authz_session_maker(build_authz_engine(f"sqlite+aiosqlite:///{tmp_path}/cd.db"))
+    )
+    pic_store, dealer_store = _build_stores(settings)
+    cd_store = CustomerDealerStore(settings)
+    router = build_pic_admin_router(
+        pic_store,
+        dealer_store,
+        authz_repo,
+        TokenValidator(settings),
+        settings,
+        customer_dealer_store=cd_store,
+    )
+    return _app_with_router(router), dealer_store, cd_store
+
+
+async def _seed_dealers(dealer_store) -> None:
+    await dealer_store.set("acme", ["a@proton.test"])
+    await dealer_store.set("zeta", ["z@proton.test"])
+
+
+@pytest.mark.asyncio
+async def test_customer_dealers_bulk_imports_phone_and_plate_rows(tmp_path):
+    client, dealer_store, cd_store = _cd_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        await _seed_dealers(dealer_store)
+        res = _upload(client, "/admin/escalation/customer-dealers/bulk", _CD_CSV)
+        assert res.status_code == 200
+        assert res.json() == {"imported": True, "created": 3, "errors": []}
+        # Local, spaced and hyphenated spellings all find the same record.
+        assert await cd_store.find_dealer("+60123456789", None) == "acme"
+        assert await cd_store.find_dealer("0123456789", None) == "acme"
+        assert await cd_store.find_dealer(None, "DMO1101") == "acme"
+        assert await cd_store.find_dealer(None, "BMT 5518") == "zeta"
+        assert await cd_store.find_dealer("+60111111111", "XYZ9") is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_dealer_slug_in_the_csv_is_rejected(tmp_path):
+    client, dealer_store, cd_store = _cd_client(tmp_path)
+    bad = _CD_CSV + "0122222222,,nowhere\n,,acme\n"
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        await _seed_dealers(dealer_store)
+        res = _upload(client, "/admin/escalation/customer-dealers/bulk", bad)
+        assert res.status_code == 422
+        errors = res.json()["detail"]["errors"]
+        assert [e["row"] for e in errors] == [5, 6]
+        assert "nowhere" in errors[0]["reason"]
+        assert "phone or a plate" in errors[1]["reason"]
+        assert await cd_store.list_all() == []
+        # partial keeps the valid rows
+        res = _upload(client, "/admin/escalation/customer-dealers/bulk", bad, partial=True)
+        assert res.status_code == 200
+        assert res.json()["created"] == 3
+        assert [e["row"] for e in res.json()["errors"]] == [5, 6]
+
+
+@pytest.mark.asyncio
+async def test_customer_dealers_csv_variants_import_identically(tmp_path):
+    variant = "﻿" + _CD_CSV.replace("\n", "\r\n") + "\r\n,,\r\n"
+    results = []
+    for payload in (_CD_CSV, variant.encode("utf-8")):
+        client, dealer_store, cd_store = _cd_client(tmp_path)
+        with patch(
+            "chatbot.features.chat.pic_store.firestore.Client", autospec=True
+        ) as MockClient:
+            MockClient.return_value = _FakeFirestoreClient()
+            await _seed_dealers(dealer_store)
+            res = _upload(client, "/admin/escalation/customer-dealers/bulk", payload)
+            assert res.status_code == 200
+            stored = sorted(repr(r.__dict__) for r in await cd_store.list_all())
+            results.append((res.json(), stored))
+    assert results[0] == results[1]
+
+
+@pytest.mark.asyncio
+async def test_example_rows_in_a_template_are_refused(tmp_path):
+    client, dealer_store, cd_store = _cd_client(tmp_path)
+    with patch("chatbot.features.chat.pic_store.firestore.Client", autospec=True) as MockClient:
+        MockClient.return_value = _FakeFirestoreClient()
+        # The dealer exists, so only the example guard can refuse the row.
+        await dealer_store.set("example-dealer", ["real@proton.test"])
+        for path, name in (
+            ("departments", "escalation-departments.csv"),
+            ("dealers", "escalation-dealers.csv"),
+            ("customer-dealers", "customer-dealers.csv"),
+        ):
+            res = _upload(client, f"/admin/escalation/{path}/bulk", (_TEMPLATES / name).read_bytes())
+            assert res.status_code == 422, name
+            assert res.json()["detail"]["errors"][0]["row"] == 2, name
+        assert await cd_store.list_all() == []
+        assert [d.dealer for d in await dealer_store.list_all()] == ["example-dealer"]
+        # An @example.com address is refused even under a real slug.
+        res = _upload(
+            client,
+            "/admin/escalation/departments/bulk",
+            "slug,pic_name,pic_email\nsales,Ann,ann@example.com\n",
+        )
+        assert res.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_customer_dealers_bulk_requires_escalation_manage(tmp_path, respx_mock):
+    settings = get_settings().model_copy(update={"rbac_enabled": True})
+    authz_repo = await _build_authz_repo(tmp_path, "cd_no_perm")
+    await seed_defaults(authz_repo)
+    await authz_repo.assign_role(chatwoot_user_id=9, role_id="agent")
+    respx_mock.get(f"{settings.chatwoot_api_url}/api/v1/profile").mock(
+        return_value=httpx.Response(200, json={"id": 9})
+    )
+    pic_store, dealer_store = _build_stores(settings)
+    router = build_pic_admin_router(
+        pic_store,
+        dealer_store,
+        authz_repo,
+        TokenValidator(settings),
+        settings,
+        customer_dealer_store=CustomerDealerStore(settings),
+    )
+    res = _app_with_router(router).post(
+        "/admin/escalation/customer-dealers/bulk",
+        files={"file": ("x.csv", b"phone,plate,dealer_slug\n", "text/csv")},
+        headers=HEADERS,
+    )
+    assert res.status_code == 403

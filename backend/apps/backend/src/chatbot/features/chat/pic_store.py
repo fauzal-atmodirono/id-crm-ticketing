@@ -7,12 +7,14 @@ exactly: one document per key, asyncio.to_thread for I/O, fail-open.
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import structlog
 from google.cloud import firestore
 
+from chatbot.features.chat.phone_number import normalise_phone_number
 from chatbot.features.chat.whatsapp_numbers import split_numbers
 
 if TYPE_CHECKING:
@@ -23,6 +25,7 @@ _log = structlog.get_logger(__name__)
 _PIC_COLLECTION = "escalation_pics"
 _DEALER_COLLECTION = "escalation_dealers"
 _PRONET_COLLECTION = "escalation_pronet"
+_CUSTOMER_DEALER_COLLECTION = "escalation_customer_dealers"
 
 # The four dealer-side roles Proton's escalation matrix addresses, in the
 # order the ladder climbs them: steps 1-2 reach the CRE and the Sales/
@@ -524,3 +527,102 @@ class ProtonNetStore:
         except Exception as e:
             _log.error("pronet_store_list_failed", error=str(e))
             return []
+
+
+@dataclass
+class CustomerDealerRecord:
+    """One customer identifier (normalised phone or plate) -> dealer slug."""
+
+    key: str  # "phone:+60123456789" or "plate:DMO1101"
+    dealer: str
+
+
+def customer_phone_key(raw: str | None) -> str | None:
+    """Store key for a phone, via the CRM's Malaysian normaliser, or None."""
+    number = normalise_phone_number(raw)
+    return f"phone:{number}" if number else None
+
+
+def customer_plate_key(raw: str | None) -> str | None:
+    """Store key for a plate: upper-case, spaces/hyphens/punctuation removed
+    (Customer 360's ``_plate_key`` rule), or None when nothing is left."""
+    plate = re.sub(r"[^0-9A-Z]", "", (raw or "").upper())
+    return f"plate:{plate}" if plate else None
+
+
+class CustomerDealerStore:
+    """Customer phone / vehicle plate -> dealer slug (Proton's own records,
+    uploaded as CSV). Same one-document-per-key, to_thread, fail-open shape as
+    the stores above; a read failure means "no mapping", never an error."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    def _client(self) -> firestore.Client:
+        client = getattr(self, "_cached_client", None)
+        if client is None:
+            client = firestore.Client(
+                project=self._settings.firestore_project_id,
+                database=self._settings.firestore_database_id,
+            )
+            self._cached_client = client
+        return client
+
+    def _doc_ref(self, key: str) -> firestore.DocumentReference:
+        return self._client().collection(_CUSTOMER_DEALER_COLLECTION).document(key)
+
+    async def get(self, key: str) -> CustomerDealerRecord | None:
+        try:
+            snap = await asyncio.to_thread(self._doc_ref(key).get)
+            if not snap.exists:
+                return None
+            data = snap.to_dict() or {}
+            return CustomerDealerRecord(
+                key=str(data.get("key", key)), dealer=str(data.get("dealer", ""))
+            )
+        except Exception as e:
+            _log.error("customer_dealer_store_get_failed", error=str(e))
+            return None
+
+    async def set(self, key: str, dealer: str) -> None:
+        try:
+            await asyncio.to_thread(self._doc_ref(key).set, {"key": key, "dealer": dealer})
+        except Exception as e:
+            _log.error("customer_dealer_store_set_failed", error=str(e))
+
+    async def delete(self, key: str) -> None:
+        try:
+            await asyncio.to_thread(self._doc_ref(key).delete)
+        except Exception as e:
+            _log.error("customer_dealer_store_delete_failed", error=str(e))
+
+    async def list_all(self) -> list[CustomerDealerRecord]:
+        try:
+            client = self._client()
+            snaps = await asyncio.to_thread(
+                lambda: list(client.collection(_CUSTOMER_DEALER_COLLECTION).stream())
+            )
+            out: list[CustomerDealerRecord] = []
+            for snap in snaps:
+                data = snap.to_dict() or {}
+                if data.get("key"):
+                    out.append(
+                        CustomerDealerRecord(
+                            key=str(data["key"]), dealer=str(data.get("dealer", ""))
+                        )
+                    )
+            return out
+        except Exception as e:
+            _log.error("customer_dealer_store_list_failed", error=str(e))
+            return []
+
+    async def find_dealer(self, phone: str | None, plate: str | None) -> str | None:
+        """The mapped dealer slug: phone first, then plate; None when neither
+        is on file. Raw values are accepted; they are normalised here."""
+        for key in (customer_phone_key(phone), customer_plate_key(plate)):
+            if key is None:
+                continue
+            rec = await self.get(key)
+            if rec is not None and rec.dealer:
+                return rec.dealer
+        return None

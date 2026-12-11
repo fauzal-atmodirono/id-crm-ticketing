@@ -51,7 +51,12 @@ from chatbot.features.chat.phone.handoff_target import validate_handoff_target_s
 from chatbot.features.chat.phone.retention import start_recording_retention_job
 from chatbot.features.chat.pic_registry import build_pic_registry
 from chatbot.features.chat.escalation_ladder import start_ladder_scheduler
-from chatbot.features.chat.pic_store import DealerStore, PicStore, ProtonNetStore
+from chatbot.features.chat.pic_store import (
+    CustomerDealerStore,
+    DealerStore,
+    PicStore,
+    ProtonNetStore,
+)
 from chatbot.features.chat.ports import (
     ChatPort,
     ConversationLogPort,
@@ -553,6 +558,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
 
     pic_store = PicStore(settings)
     dealer_store = DealerStore(settings)
+    customer_dealer_store = CustomerDealerStore(settings)
     # Shared so the admin router's writes invalidate the escalation router's cache.
     from chatbot.features.chat.escalation_router import ContactsCache  # noqa: PLC0415
 
@@ -1253,6 +1259,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
                 settings,
                 # The ladder's regional CC list. Same permission, same page.
                 pronet_store=ProtonNetStore(settings),
+                customer_dealer_store=customer_dealer_store,
                 on_write=escalation_contacts_cache.invalidate,
                 audit=audit_log,
             )
@@ -1408,6 +1415,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
                 settings=settings,
                 pic_store=pic_store,
                 dealer_store=dealer_store,
+                customer_dealer_store=customer_dealer_store,
                 # Merge-safe writers: a bare POST would replace every other
                 # attribute / label on the conversation.
                 merge_attributes=chatwoot_client._merge_custom_attributes,

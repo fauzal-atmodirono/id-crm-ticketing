@@ -206,6 +206,7 @@ def _app(
     pic_store: Any = "default",
     dealer_store: Any = "default",
     scope: Scope | None = None,
+    customer_dealer_store: Any = None,
 ) -> FastAPI:
     validator = AsyncMock()
     validator.resolve_identity.return_value = (17, False)
@@ -221,6 +222,7 @@ def _app(
             settings=settings or _settings(),
             pic_store=_pics() if pic_store == "default" else pic_store,
             dealer_store=_dealers() if dealer_store == "default" else dealer_store,
+            customer_dealer_store=customer_dealer_store,
             merge_attributes=cw.merge,
             add_label=cw.add_label,
             post_private_note=cw.note,
@@ -262,6 +264,7 @@ def test_state_lists_departments_with_pic_and_dealers_with_email() -> None:
         ],
         "suggested_department": None,
         "suggested_dealer": None,
+        "suggested_dealer_source": None,
         "customer_dealer": None,
         "notified": [],
         "attachments": [{"name": "dashboard.jpg", "size": 1200000}],
@@ -936,3 +939,90 @@ def test_a_reopened_child_the_agent_unlinked_escalates_like_any_case() -> None:
     assert res.status_code == 200
     assert [s["key"] for s in res.json()["sent"]] == ["dept:aftersales"]
     assert len(notifier.calls) == 1
+
+
+# --- Task 17: the customer-to-dealer mapping fills a missing AI suggestion ----
+
+
+class FakeCustomerDealerStore:
+    def __init__(self, found: str | None = None, *, boom: bool = False, slow: bool = False) -> None:
+        self.found = found
+        self.boom = boom
+        self.slow = slow
+        self.asked: list[tuple[str | None, str | None]] = []
+
+    async def find_dealer(self, phone: str | None, plate: str | None) -> str | None:
+        self.asked.append((phone, plate))
+        if self.boom:
+            raise RuntimeError("firestore is down")
+        if self.slow:
+            await asyncio.sleep(30)
+        return self.found
+
+
+def _mapped_client(conv: dict[str, Any], store: Any) -> TestClient:
+    return TestClient(_app(FakeChatwoot(conv), FakeNotifier(), customer_dealer_store=store))
+
+
+def _conv_with_phone(**attrs: Any) -> dict[str, Any]:
+    conv = _conv(attrs=attrs)
+    conv["meta"]["sender"]["phone_number"] = "+60123456789"
+    return conv
+
+
+def test_mapping_pre_selects_the_dealer_when_the_ai_has_none() -> None:
+    store = FakeCustomerDealerStore("bangsar")
+    body = _mapped_client(_conv_with_phone(), store).get(_URL, headers=_AUTH).json()
+    assert body["suggested_dealer"] == "bangsar"
+    assert body["suggested_dealer_source"] == "mapping"
+    # Both identifiers are handed over: the contact's phone and the plate.
+    assert store.asked == [("+60123456789", "DMO 1101")]
+
+
+def test_ai_suggestion_wins_over_the_mapping() -> None:
+    store = FakeCustomerDealerStore("shah_alam")
+    body = (
+        _mapped_client(_conv_with_phone(suggested_dealer="bangsar"), store)
+        .get(_URL, headers=_AUTH)
+        .json()
+    )
+    assert body["suggested_dealer"] == "bangsar"
+    assert body["suggested_dealer_source"] == "ai"
+    assert store.asked == []  # no lookup needed
+
+
+def test_no_suggestion_has_a_null_source() -> None:
+    body = (
+        _mapped_client(_conv_with_phone(), FakeCustomerDealerStore(None))
+        .get(_URL, headers=_AUTH)
+        .json()
+    )
+    assert body["suggested_dealer"] is None
+    assert body["suggested_dealer_source"] is None
+    # A dealer nobody can be emailed at is not suggested either.
+    body = (
+        _mapped_client(_conv_with_phone(), FakeCustomerDealerStore("ampang"))
+        .get(_URL, headers=_AUTH)
+        .json()
+    )
+    assert body["suggested_dealer"] is None
+    assert body["suggested_dealer_source"] is None
+
+
+def test_mapping_lookup_failure_leaves_no_suggestion(monkeypatch: pytest.MonkeyPatch) -> None:
+    resp = _mapped_client(_conv_with_phone(), FakeCustomerDealerStore("bangsar", boom=True)).get(
+        _URL, headers=_AUTH
+    )
+    assert resp.status_code == 200
+    assert resp.json()["suggested_dealer"] is None
+    assert resp.json()["suggested_dealer_source"] is None
+
+    # A hung store is cut off, so the dialog still opens promptly.
+    monkeypatch.setattr(
+        "chatbot.features.chat.escalate_dialog_router._MAPPING_LOOKUP_SECONDS", 0.05
+    )
+    resp = _mapped_client(_conv_with_phone(), FakeCustomerDealerStore("bangsar", slow=True)).get(
+        _URL, headers=_AUTH
+    )
+    assert resp.status_code == 200
+    assert resp.json()["suggested_dealer_source"] is None

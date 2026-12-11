@@ -22,7 +22,11 @@ from chatbot.features.chat.audit_events import (
     changed_fields,
     record_event,
 )
-from chatbot.features.chat.pic_store import DEALER_ROLES
+from chatbot.features.chat.pic_store import (
+    DEALER_ROLES,
+    customer_phone_key,
+    customer_plate_key,
+)
 from chatbot.features.chat.whatsapp_numbers import (
     invalid_numbers,
     normalize_e164,
@@ -35,7 +39,12 @@ if TYPE_CHECKING:
 
     from chatbot.features.authz.identity import TokenValidator
     from chatbot.features.authz.repository import AuthzRepository
-    from chatbot.features.chat.pic_store import DealerStore, PicStore, ProtonNetStore
+    from chatbot.features.chat.pic_store import (
+        CustomerDealerStore,
+        DealerStore,
+        PicStore,
+        ProtonNetStore,
+    )
     from chatbot.features.chat.ports import AuditLogPort
     from chatbot.platform.config import Settings
 
@@ -137,6 +146,12 @@ def _row_problem(slug: str, addresses: list[str], numbers: list[str], settings: 
     """First reason a CSV row cannot be saved, or None (same rules as the PUTs)."""
     if not _SLUG_RE.match(slug):
         return "slug must be lowercase letters, digits, - or _ (no spaces)"
+    # The example row of docs/client-materials/templates/*.csv: an upload that
+    # still carries it must not create a junk routing record.
+    if slug.startswith("example-") or any(
+        (a or "").strip().lower().endswith("@example.com") for a in addresses
+    ):
+        return "this is the template's example row; replace or delete it"
     problem = _first_bad_address(addresses, settings)
     if problem:
         return problem
@@ -245,6 +260,7 @@ def build_pic_admin_router(
     pronet_store: ProtonNetStore | None = None,
     on_write: Callable[[], None] | None = None,
     audit: AuditLogPort | None = None,
+    customer_dealer_store: CustomerDealerStore | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/admin/escalation", tags=["escalation-admin"])
 
@@ -559,6 +575,72 @@ def build_pic_admin_router(
         if valid:
             _changed()
         return _bulk_result(len(valid), errors, partial)
+
+    if customer_dealer_store is not None:
+
+        @router.post("/customer-dealers/bulk", dependencies=[Depends(manage_escalation)])
+        async def bulk_import_customer_dealers(
+            file: UploadFile = File(...),
+            partial: bool = False,
+            actor: Actor = Depends(caller),
+            scope: Scope = Depends(data_scope),
+        ) -> dict:
+            """CSV import of the customer -> dealer mapping:
+            `phone,plate,dealer_slug`. A row needs a phone or a plate (or
+            both; each becomes one lookup key) and a `dealer_slug` that exists
+            in the dealer list. UPSERT: a key already mapped is repointed;
+            keys absent from the CSV are NOT deleted. Same all-or-nothing /
+            `?partial=true` semantics and response shape as the other bulk
+            imports.
+            """
+            rows = _read_csv_rows(
+                await file.read(), ("dealer_slug",), settings.kb_max_upload_bytes
+            )
+            errors: list[dict[str, Any]] = []
+            valid: list[tuple[str, str]] = []
+            known: dict[str, bool] = {}
+            accepted_rows = 0
+            for i, row in rows:
+                slug = _cell(row, "dealer_slug").lower()
+                phone, plate = _cell(row, "phone"), _cell(row, "plate")
+                reason = _row_problem(slug, [], [], settings)
+                if reason is None and not phone and not plate:
+                    reason = "a phone or a plate is required"
+                if reason is None and phone and customer_phone_key(phone) is None:
+                    reason = f"{phone}: not a valid phone number"
+                if reason is None and plate and customer_plate_key(plate) is None:
+                    reason = f"{plate}: not a valid plate"
+                if reason is None:
+                    if slug not in known:
+                        known[slug] = await dealer_store.get(slug) is not None
+                    if not known[slug]:
+                        reason = f"unknown dealer slug '{slug}'"
+                if reason is None and not scope.allows("dealer_slugs", slug):
+                    reason = f"{slug} is outside your data scope"
+                if reason:
+                    errors.append({"row": i, "reason": reason})
+                    continue
+                accepted_rows += 1
+                for key in (customer_phone_key(phone), customer_plate_key(plate)):
+                    if key:
+                        valid.append((key, slug))
+            if errors and not partial:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"message": "nothing imported: fix these rows", "errors": errors},
+                )
+            for key, slug in valid:
+                before = await _current(customer_dealer_store, key)
+                await customer_dealer_store.set(key, slug)
+                await _audit(
+                    actor,
+                    "customer-dealer",
+                    key,
+                    before,
+                    await _current(customer_dealer_store, key),
+                    "imported",
+                )
+            return _bulk_result(accepted_rows, errors, partial)
 
     # --- PRO-NET regional contacts ------------------------------------------
     # Their own resource rather than fields on a dealer: the same Area/

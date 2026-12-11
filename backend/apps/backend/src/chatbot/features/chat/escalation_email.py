@@ -61,6 +61,7 @@ class EscalationContent:
     agent_message: str | None = None
     escalated_at: str | None = None  # "10 Dec 2026, 09:12"
     customer_in_reply_to: str | None = None
+    vehicle_plate: str | None = None  # "DMO 1101" alone, for lookups
 
 
 @dataclass(frozen=True)

@@ -312,6 +312,7 @@ async def _assemble(
         customer_email=str(sender.get("email") or "") or None,
         vehicle=vehicle,
         vehicle_model=model,
+        vehicle_plate=plate,
         channel=await _channel(request, conv_id, conv),
         priority=priority.capitalize() or None,
         agent_name=agent_name,

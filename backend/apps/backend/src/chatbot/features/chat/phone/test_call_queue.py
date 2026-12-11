@@ -337,6 +337,7 @@ async def test_misdial_excluded_from_aqt(store: CallQueueStore) -> None:
     assert row["misdial"] == 1
     assert row["wh_avg_queue_seconds"] == 10.0
     assert row["aht_seconds"] == 120.0
+    assert row["aht_calls"] == 1  # the misdial is not averaged over
     # Existing keys keep their meaning (misdials were always in them).
     assert row["answered"] == 2 and row["avg_queue_seconds"] == 30.0
 
@@ -360,6 +361,7 @@ async def test_working_hours_and_rsa_kpis(store: CallQueueStore) -> None:
     assert row["abandoned"] == 2  # existing key: all hours
     rsa = row["rsa"]
     assert rsa["offered"] == 1 and rsa["answered"] == 1 and rsa["aht_seconds"] == 200.0
+    assert rsa["aht_calls"] == 1 and row["aht_calls"] == 1
     assert rsa["avg_queue_seconds"] == 5.0 and rsa["answered_within_target_pct"] == 100.0
 
 
@@ -386,6 +388,7 @@ async def test_old_rows_without_the_new_columns_still_aggregate(tmp_path) -> Non
     [row] = await s.daily_stats(date(2026, 11, 10), date(2026, 11, 10), now=T0)
     assert row["answered"] == 1 and row["wh_offered"] == 1
     assert row["wh_avg_queue_seconds"] == 12.0 and row["aht_seconds"] == 0.0
+    assert row["aht_calls"] == 0 and row["rsa"]["aht_calls"] == 0
     assert row["misdial"] == 0
     # And the write path works on the migrated table.
     assert await s.mark_misdial("OLD") is True

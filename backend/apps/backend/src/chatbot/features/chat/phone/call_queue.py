@@ -487,10 +487,15 @@ class CallQueueStore:
             # Task 30 keys (only ever added; the keys above are unchanged).
             row["misdial"] = sum(1 for v, _o in items if v.misdial)
             row["aht_seconds"] = self._aht(real)
+            # How many calls `aht_seconds` averaged over (additive). Months
+            # must weight days by this, not by `answered`, which also counts
+            # answered calls with no recorded talk time.
+            row["aht_calls"] = self._aht_calls(real)
             row.update(self._kpis(wh, "wh_"))
             row["rsa"] = {
                 **self._kpis(rsa, ""),
                 "aht_seconds": self._aht(rsa),
+                "aht_calls": self._aht_calls(rsa),
                 **self._kpis(rsa_wh, "wh_"),
             }
             out.append(row)
@@ -501,6 +506,11 @@ class CallQueueStore:
         """Average talk time of answered calls that recorded one (0.0 = none)."""
         talks = [v.talk_seconds for v, o in items if o == "answered" and v.talk_seconds is not None]
         return round(sum(talks) / len(talks), 1) if talks else 0.0
+
+    @staticmethod
+    def _aht_calls(items: list[tuple[QueueVisit, str | None]]) -> int:
+        """The count `_aht` averages over: answered calls with a talk time."""
+        return sum(1 for v, o in items if o == "answered" and v.talk_seconds is not None)
 
     def _kpis(self, items: list[tuple[QueueVisit, str | None]], prefix: str) -> dict[str, Any]:
         """Queue KPIs over `items` (already misdial-free).

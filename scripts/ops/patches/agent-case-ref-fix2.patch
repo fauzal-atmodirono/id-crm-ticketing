@@ -1,0 +1,122 @@
+diff --git a/agent/app/db/models.py b/agent/app/db/models.py
+index ef62ced1..d5831bbd 100644
+--- a/agent/app/db/models.py
++++ b/agent/app/db/models.py
+@@ -74,6 +74,24 @@ class CaseRefCounter(Base):
+     last: Mapped[int] = mapped_column(Integer, nullable=False)
+ 
+ 
++class CaseRefAssignment(Base):
++    """One row per conversation that has drawn a case reference.
++
++    The primary key is the claim: an insert-or-skip taken before the counter is
++    drawn (same pattern as `processed_deliveries`), with the ref stored in the
++    same transaction, so concurrent or repeated deliveries for one conversation
++    can only ever produce one ref.
++    """
++
++    __tablename__ = "case_ref_assignments"
++
++    conversation_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
++    ref: Mapped[str | None] = mapped_column(Text)
++    created_at: Mapped[datetime] = mapped_column(
++        DateTime(timezone=True), server_default=func.now(), nullable=False
++    )
++
++
+ class ConversationLifecycle(Base):
+     """Per-conversation lifecycle state for the auto-close / survey flow.
+ 
+diff --git a/agent/app/services/case_ref.py b/agent/app/services/case_ref.py
+index 7a217b53..6882f73d 100644
+--- a/agent/app/services/case_ref.py
++++ b/agent/app/services/case_ref.py
+@@ -47,6 +47,8 @@ _SIMPLE_TOKENS = {"yyyy", "yy", "mm"}
+ 
+ # Patterns already warned about, so a bad config logs once, not per webhook.
+ _warned_patterns: set[str] = set()
++# Same for an unknown CASE_REF_TIMEZONE (separate set so names never collide).
++_warned_zones: set[str] = set()
+ 
+ _INCREMENT_SQL = text(
+     "INSERT INTO case_ref_counters (period, last) VALUES (:period, 1) "
+@@ -88,8 +90,8 @@ def _zone() -> ZoneInfo | timezone:
+     try:
+         return ZoneInfo(name)
+     except Exception:
+-        if name not in _warned_patterns:
+-            _warned_patterns.add(name)
++        if name not in _warned_zones:
++            _warned_zones.add(name)
+             logger.warning("assign_case_ref: unknown case_ref_timezone %r, using UTC", name)
+         return timezone.utc
+ 
+@@ -100,12 +102,41 @@ def _period_key(pattern: str, now: datetime) -> str:
+     return f"{now.year:04d}"
+ 
+ 
+-async def _next_seq(period: str) -> int:
++_CLAIM_SQL = text(
++    "INSERT INTO case_ref_assignments (conversation_id) VALUES (:cid) "
++    "ON CONFLICT (conversation_id) DO NOTHING RETURNING conversation_id"
++)
++
++
++async def _claim_and_draw(conversation_id: int, pattern: str, now: datetime) -> str | None:
++    """Return the conversation's ref, drawing a number only on first claim.
++
++    Claim, counter increment and ref storage share one transaction, so a crash
++    leaves neither a claim without a ref nor a ref without a claim, and a
++    concurrent delivery blocks on the primary key until this one commits and
++    then reads the stored ref instead of drawing again.
++    """
+     async with async_session_maker() as session:
+-        result = await session.execute(_INCREMENT_SQL, {"period": period})
+-        value = result.scalar_one()
+-        await session.commit()
+-    return int(value)
++        claimed = (await session.execute(_CLAIM_SQL, {"cid": conversation_id})).first()
++        if claimed is not None:
++            seq = (
++                await session.execute(_INCREMENT_SQL, {"period": _period_key(pattern, now)})
++            ).scalar_one()
++            ref = format_case_ref(pattern, int(seq), now)
++            await session.execute(
++                text("UPDATE case_ref_assignments SET ref = :ref WHERE conversation_id = :cid"),
++                {"ref": ref, "cid": conversation_id},
++            )
++            await session.commit()
++            return ref
++        await session.rollback()
++        row = (
++            await session.execute(
++                text("SELECT ref FROM case_ref_assignments WHERE conversation_id = :cid"),
++                {"cid": conversation_id},
++            )
++        ).first()
++        return row[0] if row else None
+ 
+ 
+ async def assign_case_ref(payload: dict) -> None:
+@@ -135,16 +166,14 @@ async def assign_case_ref(payload: dict) -> None:
+ 
+         now = _arrival_time(payload.get("created_at")).astimezone(_zone())
+ 
+-        seq = await _next_seq(_period_key(pattern, now))
++        ref = await _claim_and_draw(conversation_id, pattern, now)
++        if not ref:
++            return
+ 
+-        # Close the redelivery race: a second delivery may have stamped a ref
+-        # while we drew our number. Re-read and keep theirs (our number
+-        # becomes a harmless gap).
++        # Cheap extra guard: someone may have stamped a ref while we drew.
+         latest = await chatwoot.get_conversation(conversation_id)
+         if ((latest or {}).get("custom_attributes") or {}).get(_ATTR):
+             return
+-        await chatwoot.set_custom_attributes(
+-            conversation_id, {_ATTR: format_case_ref(pattern, seq, now)}
+-        )
++        await chatwoot.set_custom_attributes(conversation_id, {_ATTR: ref})
+     except Exception:
+         logger.exception("assign_case_ref: failed for conversation %s", conversation_id)

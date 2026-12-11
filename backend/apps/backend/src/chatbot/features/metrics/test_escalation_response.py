@@ -9,6 +9,7 @@ endpoint.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -220,6 +221,50 @@ def test_legacy_stamp_attributed_only_with_a_single_prior_target():
     assert all(t["replied_on_time"] is None for t in _targets(two).values())
 
 
+def test_a_staff_reply_on_a_new_single_target_case_does_not_credit_the_dealer():
+    # The agent could not attribute the first linked reply (staff reply-all), so
+    # it wrote an empty record: the attribute's presence marks the case post-fix
+    # and the single-target legacy rule must NOT run.
+    notified = _iso(2026, 12, 7, 10, 0)
+    row = _mapped(
+        _INBOX,
+        escalation_notified_at=notified,
+        escalation_notified_targets={"dealer:kl": notified},
+        escalation_replied_at=_iso(2026, 12, 7, 10, 20),
+        escalation_replied_targets={},
+    )
+    t = _targets(row)["dealer:kl"]
+    assert t["replied_on_time"] is False  # nobody credited, window closed
+    assert t["reply_working_minutes"] is None
+
+
+def test_a_post_fix_case_with_an_empty_record_measures_by_window():
+    first = _iso(2026, 12, 7, 10, 0)
+    recent = _iso(2026, 12, 8, 11, 0)  # an hour before the sync
+    row = _mapped(
+        _INBOX,
+        escalation_notified_at=first,
+        escalation_notified_targets={"dealer:kl": first, "dept:fakedept": recent},
+        escalation_replied_at=_iso(2026, 12, 7, 10, 20),
+        escalation_replied_targets={},
+    )
+    got = _targets(row)
+    assert got["dealer:kl"]["replied_on_time"] is False  # window closed
+    assert got["department:fakedept"]["replied_on_time"] is None  # window open
+
+
+def test_a_legacy_case_without_the_attribute_keeps_the_single_target_rule():
+    notified = _iso(2026, 12, 7, 10, 0)
+    row = _mapped(
+        _INBOX,
+        escalation_notified_at=notified,
+        escalation_notified_targets={"dealer:kl": notified},
+        escalation_replied_at=_iso(2026, 12, 7, 10, 20),
+    )
+    assert row.escalation_replied_targets is None
+    assert _targets(row)["dealer:kl"]["replied_on_time"] is True
+
+
 def test_an_inbox_with_no_hours_falls_back_to_calendar_minutes():
     notified = _iso(2026, 12, 7, 1, 0)
     row = _mapped(
@@ -417,6 +462,37 @@ async def test_on_time_rate_uses_reply_measured():
     assert rows["kl"].rank == 1 and rows["pj"].rank == 2  # ranked on the measured rate
 
 
+async def test_a_1_of_1_row_ranks_below_a_38_of_40_row_and_is_flagged_low_sample():
+    client = _Client(
+        [
+            _vrow("dealer", "lucky", 1, 1),  # 100% of 1: below the minimum sample
+            _vrow("dealer", "steady", 40, 38),  # 95% of 40
+            _vrow("dealer", "idle", 3, 0, measured=0),  # nothing measured: null, last
+        ]
+    )
+    metrics = await _adapter(client).fetch_escalation_response(_PERIOD)
+    got = [(r.target, r.rank, r.low_sample) for r in metrics.rows]
+    assert got == [("steady", 1, False), ("lucky", 2, True), ("idle", 3, True)]
+
+
+async def test_the_minimum_sample_is_configurable():
+    client = _Client([_vrow("dealer", "lucky", 1, 1), _vrow("dealer", "steady", 40, 38)])
+    adapter = BigQueryMetricsQuery(
+        Settings(
+            bigquery_project_id="proj", bigquery_dataset="ds", escalation_ranking_min_measured=1
+        ),
+        client=client,
+    )
+    rows = (await adapter.fetch_escalation_response(_PERIOD)).rows
+    assert [(r.target, r.low_sample) for r in rows] == [("lucky", False), ("steady", False)]
+
+
+def test_the_mock_port_is_internally_consistent():
+
+    (row,) = asyncio.run(MockMetricsQuery().fetch_escalation_response()).rows
+    assert row.on_time_rate == row.replied_on_time / row.reply_measured
+
+
 async def test_nothing_measured_gives_a_null_rate_not_zero():
     client = _Client([_vrow("dealer", "kl", 5, 0, measured=0), _vrow("dealer", "pj", 2, 1)])
     rows = {r.target: r for r in (await _adapter(client).fetch_escalation_response(_PERIOD)).rows}
@@ -537,7 +613,7 @@ def test_endpoint_needs_the_key_and_serialises_the_pinned_shape():
         async def fetch_escalation_response(self, period=None, filters=None, case_type=None):
             self.seen = case_type
             metrics = EscalationResponseMetrics(
-                rows=[EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1, 4)]
+                rows=[EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1, 4, True)]
             )
             metrics.attach_scopes(
                 {"rows": BlockScope(status="ok", period=period, supported_granularity=None)}
@@ -563,6 +639,7 @@ def test_endpoint_needs_the_key_and_serialises_the_pinned_shape():
             "avg_resolution_hours": 12.5,
             "rank": 1,
             "reply_measured": 4,
+            "low_sample": True,
         }
     ]
     assert r.json()["scopes"]["rows"]["status"] == "ok"

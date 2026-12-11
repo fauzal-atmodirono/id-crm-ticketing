@@ -699,8 +699,11 @@ def map_chatwoot_conversation_to_row(
             json.dumps(raw_targets, sort_keys=True) if isinstance(raw_targets, dict) else None
         ),
         escalation_targets=esc_targets,
+        # An empty dict is kept ("{}"): the attribute's PRESENCE marks a post-fix
+        # case (the agent writes it on the first linked reply), see
+        # `_measure_escalation_targets`. Only a non-dict value reads as absent.
         escalation_replied_targets=json.dumps(replied_targets, sort_keys=True)
-        if replied_targets
+        if isinstance(raw_replied, dict)
         else None,
     )
 
@@ -719,6 +722,9 @@ def _measure_escalation_targets(
     * the target has its own reply stamp (`escalation_replied_targets`): on time
       iff the working minutes from ITS notified time to ITS reply are <= 120. A
       stamp from before the target was notified is ignored (None);
+    * the attribute `escalation_replied_targets` is PRESENT on the case (even
+      empty) -> post-fix: only per-target stamps and the window decide, never the
+      case-level stamp (a staff reply-all must not credit the dealer);
     * no stamp and the 120 working minutes since it was notified have passed
       (measured to sync time): a miss, False -- but only when the case has a
       per-target record and reply tracking is on (the agent that stamps replies
@@ -728,7 +734,7 @@ def _measure_escalation_targets(
     * a case with no per-target record, whose targets are only its labels:
       None (a label is not proof anyone was emailed);
     * a case answered before per-target stamps existed (a case-level
-      `escalation_replied_at`, no `escalation_replied_targets`): the stamp is
+      `escalation_replied_at`, the attribute ABSENT): the stamp is
       credited only when exactly ONE target had been notified by then; with
       several, nobody can be credited and all are None.
     """
@@ -739,7 +745,12 @@ def _measure_escalation_targets(
         return list(row.escalation_targets)
 
     sync_time = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
-    per_target = _replied_targets(_loads(row.escalation_replied_targets))
+    loaded = _loads(row.escalation_replied_targets)
+    # The attribute present (even `{}`) means the agent that attributes replies
+    # handled this case: a missing stamp is then "did not answer", measured by
+    # window. Absent means the case was answered before that agent shipped.
+    post_fix = isinstance(loaded, dict)
+    per_target = _replied_targets(loaded)
     case_stamp = row.escalation_replied_at
     case_stamp_dt = datetime.fromisoformat(case_stamp) if case_stamp else None
 
@@ -747,7 +758,7 @@ def _measure_escalation_targets(
         return f"{_KEY_KIND[t['target_type']]}:{t['target']}"
 
     legacy_pick: str | None = None
-    if not per_target and case_stamp_dt is not None:
+    if not post_fix and case_stamp_dt is not None:
         before = [
             _key(t)
             for t in row.escalation_targets
@@ -779,7 +790,7 @@ def _measure_escalation_targets(
                 }
             )
             continue
-        if not per_target and case_stamp_dt is not None:
+        if not post_fix and case_stamp_dt is not None:
             out.append(dict(t))  # legacy case with several candidates: unmeasurable
             continue
         waited = minutes(t["notified_at"], sync_time)

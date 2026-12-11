@@ -105,6 +105,10 @@ class Settings(BaseSettings):
     # whether a missing per-target reply stamp means "did not answer" (agent
     # stamps replies) or "nobody is recording replies" (Task 28 fix 1).
     escalation_reply_linking_enabled: bool = False
+    # Task 28: the response ranking shows a row measured on fewer replies than
+    # this, but ranks it after every qualifying row (and flags `low_sample`), so
+    # a 1-of-1 never outranks a 38-of-40. Same idea as csat_ranking_min_samples.
+    escalation_ranking_min_measured: int = 5
     # Let an explicit ACKNOWLEDGED audit transition (recorded by the escalation
     # reply linker via POST /escalation/acknowledge) satisfy the first-response
     # SLA, so "acknowledge the customer" and "update the customer" are two

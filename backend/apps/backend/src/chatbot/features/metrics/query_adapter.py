@@ -949,8 +949,14 @@ class BigQueryMetricsQuery:
             )
             for (ttype, target), (n, measured, on_time, resolved, hours, timed) in sums.items()
         ]
-        # Rate descending, then volume descending; a null rate goes last.
-        built.sort(key=lambda b: (b[0], b[4] is None, -(b[4] or 0.0), -b[2], b[1]))
+        # A row measured on fewer replies than the minimum sample is shown but
+        # ranked after every qualifying row of its type (a 1-of-1 must not beat
+        # a 38-of-40); within each group: rate descending, then volume
+        # descending, a null rate last.
+        floor = int(self._settings.escalation_ranking_min_measured)
+        built.sort(
+            key=lambda b: (b[0], b[8] < floor, b[4] is None, -(b[4] or 0.0), -b[2], b[1])
+        )
         ranks: dict[str, int] = {}
         out: list[EscalationResponseRow] = []
         for ttype, target, n, on_time, rate, resolved, res_rate, avg_hours, measured in built:
@@ -967,6 +973,7 @@ class BigQueryMetricsQuery:
                     avg_hours,
                     ranks[ttype],
                     measured,
+                    measured < floor,
                 )
             )
         metrics = EscalationResponseMetrics(rows=out)
@@ -990,6 +997,14 @@ class BigQueryMetricsQuery:
         target). Re-arming an escalation (the `escalate` label removed) clears
         its notified stamp and targets record, and every sync is a full reload,
         so a re-armed case drops out of past periods on the next sync.
+
+        Known limits, all in the safe direction: a target re-escalated after it
+        was notified is not re-measured (its first notified time stands);
+        label-only targets (no targets record) count in `notified`, volume and
+        resolution, but never in the on-time rate; reply tracking is read from
+        today's `ESCALATION_REPLY_LINKING_ENABLED`, not per period: every sync
+        re-decides every case by the flag as it is now. Rows measured on fewer than `ESCALATION_RANKING_MIN_MEASURED`
+        replies rank after the qualifying rows and carry `low_sample: true`.
 
         Ranking: `on_time_rate` descending, then `notified` descending, null
         rates last; `rank` is 1-based within each `target_type` and ties are

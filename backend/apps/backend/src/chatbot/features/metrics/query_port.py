@@ -705,6 +705,9 @@ class EscalationResponseRow:
     # row can read "notified 10, measured 4". Added last: every other key of
     # the response is unchanged.
     reply_measured: int = 0
+    # True when reply_measured is below ESCALATION_RANKING_MIN_MEASURED: the
+    # rate is shown but such a row is ranked after every qualifying row.
+    low_sample: bool = False
 
 
 @dataclass(frozen=True)
@@ -1096,7 +1099,7 @@ class MockMetricsQuery:
         metrics = EscalationResponseMetrics(
             rows=[]
             if self._degraded
-            else [EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1)]
+            else [EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1, 4, True)]
         )
         metrics.attach_scopes({"rows": self._scope})
         return metrics

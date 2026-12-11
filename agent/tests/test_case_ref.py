@@ -7,7 +7,10 @@ from datetime import datetime, timezone
 import httpx
 import respx
 
+from sqlalchemy import text
+
 from app.config import get_settings
+from app.db.session import async_session_maker
 from app.services import case_ref
 from app.services.case_ref import assign_case_ref, format_case_ref
 
@@ -96,3 +99,56 @@ async def test_concurrent_refs_are_unique(monkeypatch):
     ]
     assert len(set(refs)) == 8
     assert sorted(refs) == [f"PRT-2612-{n:05d}" for n in range(1, 9)]
+
+
+def _sent_ref(post):
+    return json.loads(post.calls[0].request.content)["custom_attributes"]["case_ref"]
+
+
+@respx.mock
+async def test_a_case_at_0200_myt_on_1_jan_gets_the_january_period(monkeypatch):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    # 2026-12-31 18:00 UTC == 2027-01-01 02:00 MYT
+    created = int(datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc).timestamp())
+    post = _mock_conversation(30, {})
+    await assign_case_ref({"id": 30, "created_at": created})
+    assert _sent_ref(post) == "PRT-2701-00001"
+    async with async_session_maker() as s:
+        rows = (await s.execute(text("SELECT period, last FROM case_ref_counters"))).all()
+    assert [tuple(r) for r in rows] == [("202701", 1)]
+
+
+@respx.mock
+async def test_case_ref_timezone_utc_keeps_utc(monkeypatch):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    monkeypatch.setattr(get_settings(), "case_ref_timezone", "UTC")
+    created = int(datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc).timestamp())
+    post = _mock_conversation(31, {})
+    await assign_case_ref({"id": 31, "created_at": created})
+    assert _sent_ref(post) == "PRT-2612-00001"
+
+
+@respx.mock
+async def test_iso_created_at_is_honoured(monkeypatch):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    post = _mock_conversation(32, {})
+    await assign_case_ref({"id": 32, "created_at": "2026-03-15T07:42:22.004Z"})
+    assert _sent_ref(post) == "PRT-2603-00001"
+
+
+@respx.mock
+async def test_a_ref_that_appears_between_draw_and_write_is_not_overwritten(monkeypatch):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    respx.get(_conv_url(33)).mock(
+        side_effect=[
+            httpx.Response(200, json={"id": 33, "custom_attributes": {}}),
+            httpx.Response(
+                200, json={"id": 33, "custom_attributes": {"case_ref": "PRT-2612-00099"}}
+            ),
+        ]
+    )
+    post = respx.post(f"{_conv_url(33)}/custom_attributes").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    await assign_case_ref(_payload(33))
+    assert not post.called

@@ -157,6 +157,8 @@ class Settings(BaseSettings):
     # conversation_created, e.g. "PRT-{yy}{mm}-{seq:5}" -> PRT-2612-00042.
     # Empty = off. See services/case_ref.py.
     case_ref_pattern: str = ""
+    # Timezone that decides {yy}/{mm} and the counter period of a case_ref.
+    case_ref_timezone: str = "Asia/Kuala_Lumpur"
 
     # Link an emailed reply (dealer/PIC/customer) back onto the conversation
     # it was escalated from. Requires the backend's

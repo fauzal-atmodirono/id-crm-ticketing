@@ -15,8 +15,10 @@ so two simultaneous conversations can never draw the same number. A number is
 consumed even if the later Chatwoot write fails: gaps are acceptable,
 duplicates are not.
 
-Time: the period comes from the conversation's own `created_at` (UTC), not the
-wall clock, so a delayed webhook still lands in the right month.
+Time: the period comes from the conversation's own `created_at` (epoch or
+ISO, read by `sync._arrival_time`), converted to `CASE_REF_TIMEZONE` (default
+Asia/Kuala_Lumpur, so staff see the month they live in), not the wall clock,
+so a delayed webhook still lands in the right month.
 
 Like every background task here it never raises for expected "nothing to do"
 cases; the "already has a case_ref" check also covers redelivery under a new
@@ -27,11 +29,14 @@ import logging
 import re
 from datetime import datetime, timezone
 
+from zoneinfo import ZoneInfo
+
 from sqlalchemy import text
 
 from app.clients.deps import get_chatwoot_client
 from app.config import get_settings
 from app.db.session import async_session_maker
+from app.services.sync import _arrival_time
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +83,17 @@ def format_case_ref(pattern: str, seq: int, now: datetime) -> str:
     return _TOKEN.sub(_sub, pattern)
 
 
+def _zone() -> ZoneInfo | timezone:
+    name = get_settings().case_ref_timezone or "UTC"
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        if name not in _warned_patterns:
+            _warned_patterns.add(name)
+            logger.warning("assign_case_ref: unknown case_ref_timezone %r, using UTC", name)
+        return timezone.utc
+
+
 def _period_key(pattern: str, now: datetime) -> str:
     if "{mm}" in pattern:
         return f"{now.year:04d}{now.month:02d}"
@@ -117,13 +133,16 @@ async def assign_case_ref(payload: dict) -> None:
         if existing.get(_ATTR):
             return  # never overwrite
 
-        created = payload.get("created_at")
-        try:
-            now = datetime.fromtimestamp(int(created), tz=timezone.utc)
-        except (TypeError, ValueError, OverflowError, OSError):
-            now = datetime.now(timezone.utc)
+        now = _arrival_time(payload.get("created_at")).astimezone(_zone())
 
         seq = await _next_seq(_period_key(pattern, now))
+
+        # Close the redelivery race: a second delivery may have stamped a ref
+        # while we drew our number. Re-read and keep theirs (our number
+        # becomes a harmless gap).
+        latest = await chatwoot.get_conversation(conversation_id)
+        if ((latest or {}).get("custom_attributes") or {}).get(_ATTR):
+            return
         await chatwoot.set_custom_attributes(
             conversation_id, {_ATTR: format_case_ref(pattern, seq, now)}
         )

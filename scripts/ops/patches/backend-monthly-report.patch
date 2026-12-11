@@ -1,0 +1,940 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py b/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py
+index 15ecaec1..71b2395f 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py
+@@ -487,10 +487,15 @@ class CallQueueStore:
+             # Task 30 keys (only ever added; the keys above are unchanged).
+             row["misdial"] = sum(1 for v, _o in items if v.misdial)
+             row["aht_seconds"] = self._aht(real)
++            # How many calls `aht_seconds` averaged over (additive). Months
++            # must weight days by this, not by `answered`, which also counts
++            # answered calls with no recorded talk time.
++            row["aht_calls"] = self._aht_calls(real)
+             row.update(self._kpis(wh, "wh_"))
+             row["rsa"] = {
+                 **self._kpis(rsa, ""),
+                 "aht_seconds": self._aht(rsa),
++                "aht_calls": self._aht_calls(rsa),
+                 **self._kpis(rsa_wh, "wh_"),
+             }
+             out.append(row)
+@@ -502,6 +507,11 @@ class CallQueueStore:
+         talks = [v.talk_seconds for v, o in items if o == "answered" and v.talk_seconds is not None]
+         return round(sum(talks) / len(talks), 1) if talks else 0.0
+ 
++    @staticmethod
++    def _aht_calls(items: list[tuple[QueueVisit, str | None]]) -> int:
++        """The count `_aht` averages over: answered calls with a talk time."""
++        return sum(1 for v, o in items if o == "answered" and v.talk_seconds is not None)
++
+     def _kpis(self, items: list[tuple[QueueVisit, str | None]], prefix: str) -> dict[str, Any]:
+         """Queue KPIs over `items` (already misdial-free).
+         `answered_within_target_pct` is answered-within-target divided by
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/control_items.py b/backend/apps/backend/src/chatbot/features/metrics/control_items.py
+index 20b2bcd9..0a6931af 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/control_items.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/control_items.py
+@@ -1,17 +1,17 @@
+-"""The fourteen rows of PRO-NET's control-item page (C1 p48).
++"""The fifteen scorecard rows of the Monthly Report (Appendix C1, "S" rows).
+ 
+-This is the slide the client reads first, so what it does with a metric it
++This is the scorecard the client reads first, so what it does with a metric it
+ cannot measure matters more than what it does with one it can.
+ 
+-**Nine rows have a source. Five do not.** The five report `no_data` with a
+-client-facing reason, never `0`, and never `missed`. The abandon-rate row is
+-the specific case worth stating: there is no call queue instrumented, so there
+-is nothing to abandon and nothing to count. Rendering `0%` would claim we
+-abandon no calls -- excellent performance, and false. `no_data` says "not
++**Eight rows have a source. Seven do not.** The seven report `no_data` with a
++client-facing reason that names the task that will supply them, never `0`, and
++never `missed`. Rendering `0` for, say, "WhatsApp response" would claim we
++respond instantly -- excellent performance, and false. `no_data` says "not
+ measured", which is what is true.
+ 
+-Each spec names its source view and target key, or -- where absent -- the
+-reason, in the sentence the client should read rather than a code reference.
++Order and labels are C1's (the report is read row by row against the printed
++original). Each row is reported for the month AND year-to-date, with the same
++target (`scorecard.py`).
+ """
+ 
+ from __future__ import annotations
+@@ -35,73 +35,68 @@ class ControlItemSpec:
+         return self.source_view is not None
+ 
+ 
+-# Order is the client's, not ours -- the slide is read row by row against the
+-# printed original.
++def _gap(number: int, label: str, reason: str) -> ControlItemSpec:
++    return ControlItemSpec(number, label, None, None, None, blocking_reason=reason)
++
++
++# `daily_stats` is the call-queue visit store (Task 30); the "v_" names are
++# BigQuery views. Rows 4-6, 11 and 13 are all `daily_stats`. A target key on a
++# row with no source is deliberately absent: there is nothing to compare yet.
+ CONTROL_ITEMS: list[ControlItemSpec] = [
+-    ControlItemSpec(1, "Total cases received", "v_volume_by_month_channel", "volume", None),
+-    ControlItemSpec(2, "Cases resolved", "v_resolution_split", "total", None),
+-    ControlItemSpec(
+-        3, "First response within target", "v_first_response_by_channel",
+-        "avg_first_response_min", "first_response",
++    ControlItemSpec(1, "Total incoming contact", "v_volume_by_type_division", "volume", None),
++    _gap(
++        2, "Cases per channel",
++        "A single per-channel case figure needs the HQ and temp-closed case states "
++        "to be modelled first; this is not a zero result. It is supplied by Task 29.",
+     ),
+-    ControlItemSpec(
+-        4, "Resolution within target", "v_resolution_sla_buckets", "cases", "resolution",
++    _gap(
++        3, "QA calls against the 85% target",
++        "Call quality scoring is not captured yet, so there is nothing to score; "
++        "this is not a zero result. It is supplied by Task 31.",
+     ),
+     ControlItemSpec(
+-        5, "Reopen rate", "v_reopen_rate", "reopen_rate", "reopen_rate",
++        4, "Calls answered within 20 seconds (working hours)", "daily_stats",
++        "wh_answered_within_target", None,
+     ),
+     ControlItemSpec(
+-        6, "CSAT", "v_csat", "avg_score", "csat",
++        5, "Average queue time (working hours)", "daily_stats", "wh_avg_queue_seconds", "aqt_wh",
+     ),
+-    ControlItemSpec(
+-        7, "Complaint resolution attainment", "v_resolution_sla_buckets", "cases",
+-        "resolution_complaint",
++    ControlItemSpec(6, "Average handling time (AHT)", "daily_stats", "aht_seconds", "aht"),
++    _gap(
++        7, "WhatsApp response within 4 minutes",
++        "Human first-reply time on WhatsApp is not separated from the bot's reply "
++        "yet, so there is no attainment to compute. It is supplied by Task 32.",
+     ),
+     ControlItemSpec(
+-        8, "Inquiry resolution attainment", "v_resolution_sla_buckets", "cases",
+-        "resolution_inquiry",
++        8, "Complaint resolution (cases in resolution buckets)",
++        "v_resolution_sla_buckets", "cases", None,
+     ),
+-    ControlItemSpec(
+-        9, "Dealer escalation turnaround", "v_dealer_escalation",
+-        "avg_turnaround_days", "dealer_turnaround",
++    _gap(
++        9, "Percentage resolved within target",
++        "The percentage is not computed from the resolution buckets yet; "
++        "this is not a zero result. It is supplied by Task 32.",
+     ),
+-    # --- the five with no source -------------------------------------------
++    ControlItemSpec(10, "Work in progress (open cases)", "v_case_aging", "cases", None),
+     ControlItemSpec(
+-        10, "Call abandon rate", None, None, "abandon_rate",
+-        blocking_reason=(
+-            "No call queue is instrumented, so there is no queue to abandon and "
+-            "nothing to count. This is not a zero-abandon result; it is not "
+-            "measured (gap R9)."
+-        ),
++        11, "Call abandon rate (working hours)", "daily_stats", "wh_abandoned", "abandon_rate_wh",
+     ),
+-    ControlItemSpec(
+-        11, "Average speed of answer", None, None, "speed_of_answer",
+-        blocking_reason=(
+-            "Answer time is a call-queue measurement and no queue exists yet "
+-            "(gap R9)."
+-        ),
++    _gap(
++        12, "RSA arrival within 60 minutes",
++        "RSA arrival timestamps are captured but nothing computes the arrival "
++        "time yet; this is not a zero result. It is supplied by Task 32.",
+     ),
+     ControlItemSpec(
+-        12, "Service level (calls answered in N seconds)", None, None, "service_level",
+-        blocking_reason=(
+-            "Service level is measured against a call queue, which is not yet "
+-            "instrumented (gap R9)."
+-        ),
++        13, "RSA average handling time", "daily_stats", "rsa.aht_seconds", "rsa_aht",
+     ),
+-    ControlItemSpec(
+-        13, "Calls offered", None, None, None,
+-        blocking_reason=(
+-            "Offered-call volume comes from the telephony platform's queue "
+-            "statistics, which are not yet integrated (gap R9)."
+-        ),
++    _gap(
++        14, "Social media response within 2 working hours",
++        "Per-channel response attainment is not built yet, so social media "
++        "response time is not measured. It is supplied by Task 32.",
+     ),
+-    ControlItemSpec(
+-        14, "Escalations to HQ", None, None, None,
+-        blocking_reason=(
+-            "What counts as an HQ escalation is not yet defined in the case "
+-            "model (client question Q5), so this is unclassified rather than "
+-            "zero."
+-        ),
++    _gap(
++        15, "Email response within 2 working days",
++        "Per-channel response attainment is not built yet, so email response "
++        "time is not measured. It is supplied by Task 32.",
+     ),
+ ]
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/control_items_actuals.py b/backend/apps/backend/src/chatbot/features/metrics/control_items_actuals.py
+new file mode 100644
+index 00000000..ae3ff235
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/metrics/control_items_actuals.py
+@@ -0,0 +1,88 @@
++"""The scorecard's actuals provider: `provider(period, scope) -> {row: value}`.
++
++Call-centre rows (4, 5, 6, 11, 13) come from the call-queue store's
++`daily_stats` (Task 30); the others from the BigQuery reads that already exist.
++Each source is read independently: one failing leaves ITS rows out (reported
++`no_data`), never zero and never missed.
++
++Combining days is where averages go wrong, so every average is weighted by the
++count it was averaged over, and a total of 0 is `None` (no data), not 0:
++
++- AQT (row 5): `wh_avg_queue_seconds` weighted by `wh_answered`.
++- AHT (rows 6, 13): `aht_seconds` weighted by `aht_calls` -- NOT `answered`,
++  which also counts answered calls with no recorded talk time.
++- Percentages (rows 4, 11) are summed counts over summed offered calls.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Callable
++from typing import Any
++
++import structlog
++
++from chatbot.features.metrics.period import PeriodRange
++
++_log = structlog.get_logger(__name__)
++
++
++def _weighted(rows: list[dict[str, Any]], value: str, weight: str) -> float | None:
++    total = sum(r.get(weight) or 0 for r in rows)
++    if not total:
++        return None
++    return sum((r.get(value) or 0.0) * (r.get(weight) or 0) for r in rows) / total
++
++
++def _pct(rows: list[dict[str, Any]], part: str) -> float | None:
++    offered = sum(r.get("wh_offered") or 0 for r in rows)
++    if not offered:
++        return None
++    return 100.0 * sum(r.get(part) or 0 for r in rows) / offered
++
++
++def combine_call_days(days: list[dict[str, Any]]) -> dict[int, float | None]:
++    rsa = [d.get("rsa") or {} for d in days]
++    return {
++        4: _pct(days, "wh_answered_within_target"),
++        5: _weighted(days, "wh_avg_queue_seconds", "wh_answered"),
++        6: _weighted(days, "aht_seconds", "aht_calls"),
++        11: _pct(days, "wh_abandoned"),
++        13: _weighted(rsa, "aht_seconds", "aht_calls"),
++    }
++
++
++def build_actuals_provider(port: Any, queue_getter: Callable[[], Any]) -> Any:
++    """`queue_getter()` returns the call-queue store or None (flag off)."""
++
++    async def provider(period: PeriodRange | None, scope: str) -> dict[int, float | None]:  # noqa: ARG001
++        out: dict[int, float | None] = {}
++        if period is None:
++            return out
++
++        queue = queue_getter()
++        if queue is not None:
++            try:
++                out.update(combine_call_days(await queue.daily_stats(period.start, period.end)))
++            except Exception as exc:
++                _log.warning("scorecard_call_stats_failed", error=str(exc))
++
++        try:
++            vol = await port.fetch_volume_by_type_division(period)
++            out[1] = float(sum(r.volume for r in vol.volume))
++        except Exception as exc:
++            _log.warning("scorecard_volume_failed", error=str(exc))
++        try:
++            sla = await port.fetch_sla_buckets(period)
++            out[8] = float(sum(b.cases for b in sla.buckets if b.case_type.lower() == "complaint"))
++        except Exception as exc:
++            _log.warning("scorecard_sla_failed", error=str(exc))
++        try:
++            aging = await port.fetch_case_aging(period)
++            out[10] = float(
++                sum(1 for c in aging.cases if c.status.lower() not in ("resolved", "closed"))
++            )
++        except Exception as exc:
++            _log.warning("scorecard_wip_failed", error=str(exc))
++        return out
++
++    return provider
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/control_items_router.py b/backend/apps/backend/src/chatbot/features/metrics/control_items_router.py
+index 6e569d23..622db757 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/control_items_router.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/control_items_router.py
+@@ -1,6 +1,6 @@
+-"""GET /metrics/control-items — the fourteen-row slide, evaluated.
++"""GET /metrics/control-items — the fifteen-row C1 scorecard, month + YTD.
+ 
+-Always fourteen rows. A row with no source reports `no_data` and its reason;
++Always fifteen rows. A row with no source reports `no_data` and its reason;
+ it is never omitted and never rendered as zero. Omitting it would be its own
+ kind of dishonesty -- the client counts the rows against the printed page.
+ """
+@@ -8,30 +8,25 @@ kind of dishonesty -- the client counts the rows against the printed page.
+ from __future__ import annotations
+ 
+ import hmac
+-from dataclasses import asdict
+ from typing import TYPE_CHECKING, Any
+ 
+-import structlog
+ from fastapi import APIRouter, Depends, Header, HTTPException
+ 
+ from chatbot.features.authz.data_scope import build_unscoped_only_dependency
+-from chatbot.features.metrics.attainment import evaluate
+-from chatbot.features.metrics.control_items import CONTROL_ITEMS
+ from chatbot.features.metrics.period_query import PeriodQuery, parse_period_or_400
++from chatbot.features.metrics.scorecard import build_scorecard
+ 
+ if TYPE_CHECKING:
+     from chatbot.features.metrics.targets_store import TargetsStore
+     from chatbot.platform.config import Settings
+ 
+-_log = structlog.get_logger(__name__)
+-
+ 
+ def build_control_items_router(
+     targets_store: TargetsStore,
+     settings: Settings,
+     actuals_provider: Any | None = None,
+ ) -> APIRouter:
+-    """`actuals_provider(period) -> dict[str, float | None]` supplies measured
++    """`actuals_provider(period, scope) -> dict[str, float | None]` supplies measured
+     values keyed by control-item number. Absent, or returning None for a key,
+     means "not measured" -- which is a legitimate answer here, not an error."""
+     # Wave 2 Task 28: no view behind this router carries a scope dimension
+@@ -60,33 +55,7 @@ def build_control_items_router(
+         _require_key(x_api_key)
+         period = parse_period_or_400(period_query)
+ 
+-        actuals: dict[int, float | None] = {}
+-        if actuals_provider is not None:
+-            try:
+-                actuals = await actuals_provider(period, scope)
+-            except Exception as exc:
+-                # Every row degrades to no_data, which is the honest outcome
+-                # of "we could not measure anything this run" -- and is still
+-                # never reported as missed.
+-                _log.warning("control_items_actuals_failed", error=str(exc))
+-                actuals = {}
+-
+-        rows: list[dict[str, Any]] = []
+-        for item in CONTROL_ITEMS:
+-            target = (
+-                await targets_store.resolve(item.target_key, scope)
+-                if item.target_key
+-                else None
+-            )
+-            actual = actuals.get(item.number) if item.measurable else None
+-            attainment = evaluate(actual, target)
+-            rows.append({
+-                "number": item.number,
+-                "label": item.label,
+-                "measurable": item.measurable,
+-                "blocking_reason": item.blocking_reason,
+-                **asdict(attainment),
+-            })
++        rows = await build_scorecard(period, scope, targets_store, actuals_provider)
+ 
+         measured = sum(1 for r in rows if r["status"] in ("met", "missed"))
+         return {
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/email_port.py b/backend/apps/backend/src/chatbot/features/metrics/email_port.py
+index b792a343..56d148a5 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/email_port.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/email_port.py
+@@ -53,6 +53,13 @@ def build_email_report_port(settings: Settings) -> EmailReportPort:
+     return MockEmailReport()
+ 
+ 
++def build_monthly_email_port(settings: Settings) -> EmailReportPort:
++    """Port for the monthly report: same SMTP host/credentials; mock unless enabled."""
++    if settings.monthly_report_email_enabled and settings.smtp_host:
++        return SmtpEmailReport(settings)
++    return MockEmailReport()
++
++
+ def build_weekly_email_port(settings: Settings) -> EmailReportPort:
+     """Port for the weekly report: same SMTP host/credentials, optional From override."""
+     if settings.weekly_report_email_enabled and settings.smtp_host:
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/export_router.py b/backend/apps/backend/src/chatbot/features/metrics/export_router.py
+index 6a0eb01b..8716ef2e 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/export_router.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/export_router.py
+@@ -27,6 +27,11 @@ from chatbot.features.authz.data_scope import (
+     build_unscoped_only_dependency,
+ )
+ from chatbot.features.metrics.export import render_csv, render_pdf, render_xlsx
++from chatbot.features.metrics.monthly_report import (
++    fetch_monthly_report,
++    month_period,
++    render_monthly_xlsx,
++)
+ from chatbot.features.metrics.period import PeriodRange
+ from chatbot.features.metrics.weekly_report import (
+     fetch_weekly_report,
+@@ -45,7 +50,11 @@ _MAX_WINDOW_DAYS = 31
+ _XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+ 
+ 
+-def build_metrics_export_router(port: MetricsQueryPort, settings: Settings) -> APIRouter:
++def build_metrics_export_router(  # noqa: PLR0915
++    port: MetricsQueryPort,
++    settings: Settings,
++    scorecard: Callable[[PeriodRange], Awaitable[list[dict[str, Any]]]] | None = None,
++) -> APIRouter:
+     # Wave 2 Task 28: every route declares a data-scope stance, the same one
+     # as its JSON twin in insights_router.py. `unscoped_only`: no scope
+     # dimension on every block, so a data-scoped caller is refused
+@@ -130,6 +139,36 @@ def build_metrics_export_router(port: MetricsQueryPort, settings: Settings) -> A
+             headers={"Content-Disposition": f"attachment; filename={stem}.xlsx"},
+         )
+ 
++    @router.get("/metrics/monthly-report/export", dependencies=unscoped_only)
++    async def export_monthly(
++        month: str,
++        format: str = "xlsx",
++        x_api_key: str | None = Header(default=None),
++    ) -> Response:
++        """The Monthly Report bundle (Appendix C1) for calendar month YYYY-MM."""
++        _require_key(x_api_key)
++        if format != "xlsx":
++            raise HTTPException(status_code=400, detail="format must be xlsx")
++        try:
++            year, mon = (int(x) for x in month.split("-"))
++            period = month_period(year, mon)
++        except (ValueError, TypeError):
++            raise HTTPException(status_code=400, detail="month must be YYYY-MM") from None
++        try:
++            rows = await scorecard(period) if scorecard else []
++        except Exception:
++            rows = []  # the scorecard sheet degrades; the sections still export
++        report = await fetch_monthly_report(port, period, rows)
++        return Response(
++            content=render_monthly_xlsx(
++                report, tz_name=getattr(settings, "reporting_timezone", "UTC")
++            ),
++            media_type=_XLSX,
++            headers={
++                "Content-Disposition": f"attachment; filename=monthly-report-{period.start:%Y-%m}.xlsx"
++            },
++        )
++
+     def _csv_route(
+         path: str, filename: str, fetch: Callable[[], Awaitable[Any]], dependencies: list[Any]
+     ) -> None:
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+index 76a87b86..021d8e6b 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+@@ -121,6 +121,20 @@ async def _ai_cost_payload(
+     )
+ 
+ 
++def _with_scopes(payload: dict[str, Any], metrics: Any) -> dict[str, Any]:
++    """Add a flat top-level `scopes` ({block: BlockScope}) next to the blocks.
++
++    `_ScopedMetrics._scopes` is deliberately not a dataclass field, so a bare
++    `asdict()` drops it and a failed read (`unavailable`) reached the page as
++    an empty block under an ok badge. Existing keys are untouched; the key is
++    only added when the adapter attached scopes.
++    """
++    scopes = getattr(metrics, "scopes", None)
++    if scopes:
++        payload["scopes"] = {name: asdict(scope) for name, scope in scopes.items()}
++    return payload
++
++
+ def _stamp_batch_freshness(payload: dict[str, Any], settings: Settings) -> dict[str, Any]:
+     """P9 task 5: every response here says what it is as-of and where it is from.
+ 
+@@ -218,9 +232,8 @@ def build_metrics_insights_router(
+     ) -> dict[str, Any]:
+         _require_key(x_api_key)
+         period = parse_period_or_400(period_query)
+-        payload = _stamp_batch_freshness(
+-            asdict(await port.fetch_callcenter(period, filters)), settings
+-        )
++        metrics = await port.fetch_callcenter(period, filters)
++        payload = _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+         if abandon_reader is not None:
+             # FIX-16: abandoned-call rate per day. Fail-open: a store problem
+             # must not take the rest of the call-centre report down.
+@@ -271,9 +284,8 @@ def build_metrics_insights_router(
+     ) -> dict[str, Any]:
+         _require_key(x_api_key)
+         period = parse_period_or_400(period_query)
+-        return _stamp_batch_freshness(
+-            asdict(await port.fetch_dealer_escalation(period, filters)), settings
+-        )
++        metrics = await port.fetch_dealer_escalation(period, filters)
++        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+ 
+     @router.get("/metrics/sla-buckets", dependencies=unscoped_only)
+     async def sla_buckets(
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/monthly_report.py b/backend/apps/backend/src/chatbot/features/metrics/monthly_report.py
+new file mode 100644
+index 00000000..3210a03c
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/metrics/monthly_report.py
+@@ -0,0 +1,81 @@
++"""Monthly report bundle (Task 25, Appendix C1): the scorecard plus the sections.
++
++The sections are exactly the Weekly Report's (`fetch_weekly_report` is
++period-generic and already isolates a failing section), fetched for a calendar
++month. This module adds the month arithmetic and the C1 scorecard as the first
++sheet. XLSX only: the existing renderer is reused, and no PDF library is added.
++"""
++
++from __future__ import annotations
++
++import io
++from calendar import monthrange
++from dataclasses import dataclass
++from datetime import date
++from typing import TYPE_CHECKING, Any
++
++from openpyxl import load_workbook  # type: ignore[import-untyped]
++
++from chatbot.features.metrics.export import spreadsheet_safe
++from chatbot.features.metrics.period import PeriodRange
++from chatbot.features.metrics.weekly_report import (
++    WeeklyReport,
++    fetch_weekly_report,
++    render_weekly_xlsx,
++)
++
++if TYPE_CHECKING:
++    from chatbot.features.metrics.query_port import MetricsQueryPort
++
++_SCORE_COLUMNS = ["number", "label", "measurable", "status", "actual", "target", "unit"]
++
++
++@dataclass
++class MonthlyReport:
++    period: PeriodRange
++    scorecard: list[dict[str, Any]]
++    sections: WeeklyReport
++
++
++def month_period(year: int, month: int) -> PeriodRange:
++    return PeriodRange(date(year, month, 1), date(year, month, monthrange(year, month)[1]), "month")
++
++
++def last_full_month(today: date) -> PeriodRange:
++    """The calendar month before the one containing `today`."""
++    if today.month == 1:
++        return month_period(today.year - 1, 12)
++    return month_period(today.year, today.month - 1)
++
++
++async def fetch_monthly_report(
++    port: MetricsQueryPort, period: PeriodRange, scorecard: list[dict[str, Any]]
++) -> MonthlyReport:
++    return MonthlyReport(period, scorecard, await fetch_weekly_report(port, period))
++
++
++def render_monthly_xlsx(report: MonthlyReport, *, tz_name: str = "UTC") -> bytes:
++    """The Weekly workbook for the month, plus a leading `scorecard` sheet
++    (month and YTD per C1 row). Unmeasured rows show their reason, not 0."""
++    wb = load_workbook(io.BytesIO(render_weekly_xlsx(report.sections, tz_name=tz_name)))
++    summary = wb["summary"]
++    summary["A1"] = "Monthly Report"
++    ws = wb.create_sheet("scorecard", 0)
++    ws.append(["Monthly scorecard", f"{report.period.start} to {report.period.end}"])
++    ws.append(
++        [*_SCORE_COLUMNS, "ytd_status", "ytd_actual", "ytd_target", "blocking_reason"]
++    )
++    for r in report.scorecard:
++        ytd = r.get("ytd") or {}
++        ws.append(
++            [spreadsheet_safe(r.get(c)) for c in _SCORE_COLUMNS]
++            + [
++                ytd.get("status"),
++                ytd.get("actual"),
++                ytd.get("target"),
++                spreadsheet_safe(r.get("blocking_reason")),
++            ]
++        )
++    out = io.BytesIO()
++    wb.save(out)
++    return out.getvalue()
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/scheduler.py b/backend/apps/backend/src/chatbot/features/metrics/scheduler.py
+index f705b7aa..d4ea7dec 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/scheduler.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/scheduler.py
+@@ -3,7 +3,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
+-from collections.abc import Callable
++from collections.abc import Awaitable, Callable
+ from datetime import UTC, date, datetime
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -13,6 +13,11 @@ from apscheduler.schedulers.background import BackgroundScheduler
+ from chatbot.features.metrics.anomaly import flag_anomalies
+ from chatbot.features.metrics.export import render_pdf, render_xlsx
+ from chatbot.features.metrics.freshness import record_sync_completed
++from chatbot.features.metrics.monthly_report import (
++    fetch_monthly_report,
++    last_full_month,
++    render_monthly_xlsx,
++)
+ from chatbot.features.metrics.sync import ensure_views, run_sync
+ from chatbot.features.metrics.weekly_report import (
+     fetch_weekly_report,
+@@ -24,6 +29,7 @@ from chatbot.features.metrics.weekly_report import (
+ 
+ if TYPE_CHECKING:
+     from chatbot.features.metrics.email_port import EmailReportPort
++    from chatbot.features.metrics.period import PeriodRange
+     from chatbot.features.metrics.query_port import MetricsQueryPort
+     from chatbot.platform.config import Settings
+ 
+@@ -232,3 +238,87 @@ def start_weekly_report_scheduler(
+         hour=settings.weekly_report_email_hour,
+     )
+     return sched
++
++
++_MONTHLY_TZ = "Asia/Kuala_Lumpur"  # the 1st at 08:00 here, whatever REPORTING_TIMEZONE is
++
++
++def run_monthly_report_job(
++    settings: Settings,
++    query_port: MetricsQueryPort,
++    email_port: EmailReportPort,
++    scorecard: Callable[[PeriodRange], Awaitable[list[dict[str, Any]]]],
++    *,
++    today: date | None = None,
++) -> None:
++    """Email the previous calendar month's bundle (XLSX). Never raises.
++
++    Sends only when `monthly_report_email_enabled` AND recipients are set; with
++    either missing nothing is queried and nothing is sent. `scorecard(period)`
++    returns the C1 rows (month + YTD); a failing scorecard degrades to no rows
++    in the sheet rather than losing the whole report.
++    """
++    try:
++        recipients = settings.monthly_report_recipient_list()
++        if not settings.monthly_report_email_enabled or not recipients:
++            _log.info("monthly_report_skipped", enabled=settings.monthly_report_email_enabled)
++            return
++        period = last_full_month(today or local_today(_MONTHLY_TZ))
++
++        async def _build() -> Any:
++            try:
++                rows = await scorecard(period)
++            except Exception as exc:
++                _log.warning("monthly_report_scorecard_failed", error=str(exc))
++                rows = []
++            return await fetch_monthly_report(query_port, period, rows)
++
++        report = asyncio.run(_build())
++        name = f"monthly-report-{period.start:%Y-%m}.xlsx"
++        data = render_monthly_xlsx(report, tz_name=settings.reporting_timezone)
++        body = "Attached: the monthly report (scorecard with month and year-to-date, then the report sections)."
++        attachments = [(name, data, _XLSX_MIME)]
++        if len(data) > _MAX_ATTACHMENT_BYTES:
++            attachments = []
++            body += (
++                f"\n\nNot attached: {name} is over the 20 MB limit. "
++                "Download it from the Monthly Report page."
++            )
++        email_port.send_report(
++            recipients,
++            f"Monthly Report {period.start.isoformat()} to {period.end.isoformat()}",
++            body,
++            attachments,
++        )
++    except Exception as e:  # a scheduled report must never crash the app
++        _log.error("monthly_report_job_failed", error=str(e))
++
++
++def start_monthly_report_scheduler(
++    settings: Settings,
++    query_port: MetricsQueryPort,
++    email_port: EmailReportPort,
++    scorecard: Callable[[PeriodRange], Awaitable[list[dict[str, Any]]]],
++    *,
++    scheduler: Any | None = None,
++) -> Any | None:
++    """Start the monthly cron (1st, 08:00 Asia/Kuala_Lumpur) when enabled; else None."""
++    if not settings.monthly_report_email_enabled:
++        return None
++    try:
++        sched = scheduler or BackgroundScheduler(timezone=_MONTHLY_TZ)
++        sched.add_job(
++            lambda: run_monthly_report_job(settings, query_port, email_port, scorecard),
++            trigger="cron",
++            day=1,
++            hour=8,
++            minute=0,
++            id="monthly_report_email",
++            replace_existing=True,
++        )
++        sched.start()
++    except Exception as e:  # a bad schedule must never crash-loop the backend
++        _log.warning("monthly_report_scheduler_not_started", error=str(e))
++        return None
++    _log.info("monthly_report_scheduler_started")
++    return sched
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/scorecard.py b/backend/apps/backend/src/chatbot/features/metrics/scorecard.py
+new file mode 100644
+index 00000000..6550c33f
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/metrics/scorecard.py
+@@ -0,0 +1,61 @@
++"""The scorecard: every C1 row evaluated for the month and for year-to-date.
++
++One code path. YTD is the SAME actuals provider called on a second period
++(1 Jan of the period's end year -> the period's end), compared with the SAME
++target. Shared by `GET /metrics/control-items` and the monthly bundle, so the
++page and the emailed workbook cannot disagree.
++"""
++
++from __future__ import annotations
++
++from dataclasses import asdict
++from datetime import date
++from typing import Any
++
++import structlog
++
++from chatbot.features.metrics.attainment import evaluate
++from chatbot.features.metrics.control_items import CONTROL_ITEMS
++from chatbot.features.metrics.period import PeriodRange
++
++_log = structlog.get_logger(__name__)
++
++
++def ytd_period(period: PeriodRange) -> PeriodRange:
++    return PeriodRange(date(period.end.year, 1, 1), period.end, "month")
++
++
++async def _actuals(provider: Any, period: PeriodRange | None, scope: str) -> dict[int, float | None]:
++    if provider is None:
++        return {}
++    try:
++        return dict(await provider(period, scope))
++    except Exception as exc:
++        # Every row degrades to no_data -- the honest outcome of "we could not
++        # measure anything this run", and never reported as missed.
++        _log.warning("control_items_actuals_failed", error=str(exc))
++        return {}
++
++
++async def build_scorecard(
++    period: PeriodRange | None, scope: str, targets_store: Any, actuals_provider: Any | None
++) -> list[dict[str, Any]]:
++    month = await _actuals(actuals_provider, period, scope)
++    ytd = await _actuals(actuals_provider, ytd_period(period), scope) if period else {}
++
++    rows: list[dict[str, Any]] = []
++    for item in CONTROL_ITEMS:
++        target = (
++            await targets_store.resolve(item.target_key, scope) if item.target_key else None
++        )
++        actual = month.get(item.number) if item.measurable else None
++        ytd_actual = ytd.get(item.number) if item.measurable else None
++        rows.append({
++            "number": item.number,
++            "label": item.label,
++            "measurable": item.measurable,
++            "blocking_reason": item.blocking_reason,
++            **asdict(evaluate(actual, target)),
++            "ytd": asdict(evaluate(ytd_actual, target)),
++        })
++    return rows
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/targets_store.py b/backend/apps/backend/src/chatbot/features/metrics/targets_store.py
+index b75a718d..1c99406d 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/targets_store.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/targets_store.py
+@@ -36,7 +36,7 @@ _COLLECTION = "report_targets"
+ # silently stored: a target in an unknown unit is a number the slide will
+ # print with the wrong label, which is worse than a rejected edit.
+ SUPPORTED_UNITS = frozenset(
+-    {"minutes", "working_minutes", "hours", "working_hours", "days", "working_days",
++    {"seconds", "minutes", "working_minutes", "hours", "working_hours", "days", "working_days",
+      "percent", "count", "score"}
+ )
+ 
+@@ -73,6 +73,23 @@ class Target:
+         return self
+ 
+ 
++# Proton's RFP thresholds for the Monthly Report scorecard rows that have a
++# stated target (Appendix C1: AQT < 20 s, AHT < 5 min, abandon in working
++# hours < 5 %, RSA AHT < 10 min). `resolve()` falls back to these ONLY when the
++# store has no document for the key, so an operator edit always wins and no
++# Firestore write is needed at boot. Rows the RFP gives no target for have
++# no entry here and report the actual only.
++RFP_DEFAULT_TARGETS: dict[str, Target] = {
++    t.key: t
++    for t in (
++        Target("aqt_wh", "lte", 20, "seconds"),
++        Target("aht", "lte", 300, "seconds"),
++        Target("abandon_rate_wh", "lte", 5, "percent"),
++        Target("rsa_aht", "lte", 600, "seconds"),
++    )
++}
++
++
+ def _doc_id(key: str, scope: str) -> str:
+     return f"{key}::{scope}" if scope else key
+ 
+@@ -110,7 +127,8 @@ class TargetsStore:
+             scoped = await self.get(key, scope)
+             if scoped is not None:
+                 return scoped
+-        return await self.get(key, "")
++        stored = await self.get(key, "")
++        return stored if stored is not None else RFP_DEFAULT_TARGETS.get(key)
+ 
+     async def set(self, target: Target) -> None:
+         target.validate()
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index 9ce05a7f..303feaac 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -81,7 +81,11 @@ from chatbot.features.chat.sla import start_sla_scheduler
+ from chatbot.features.health_enrichment import build_health_router
+ from chatbot.features.metrics.anomaly_router import build_metrics_anomaly_router
+ from chatbot.features.metrics.dashboard_router import build_metrics_query_router
+-from chatbot.features.metrics.email_port import build_email_report_port, build_weekly_email_port
++from chatbot.features.metrics.email_port import (
++    build_email_report_port,
++    build_monthly_email_port,
++    build_weekly_email_port,
++)
+ from chatbot.features.metrics.email_sender import SmtpEmailSender
+ from chatbot.features.metrics.export_router import build_metrics_export_router
+ from chatbot.features.metrics.faq_feedback_adapter import build_faq_feedback_port
+@@ -93,6 +97,7 @@ from chatbot.features.metrics.query_adapter import build_metrics_query_port
+ from chatbot.features.metrics.scheduler import (
+     start_metrics_scheduler,
+     start_report_scheduler,
++    start_monthly_report_scheduler,
+     start_weekly_report_scheduler,
+ )
+ from chatbot.features.routing.acw import build_acw_controller, start_acw_sweeper
+@@ -430,7 +435,22 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
+     # It reads the same BigQuery views the reporting endpoints do, so an unstamped
+     # figure here is the one most likely to be quoted as live in a meeting.
+     app.include_router(build_metrics_query_router(query_port, settings))
+-    app.include_router(build_metrics_export_router(query_port, settings))
++    # Task 25 (Appendix C1): the scorecard's actuals provider reads the call
++    # queue (daily_stats) plus the BigQuery views; one scorecard function feeds
++    # the control-items page, the monthly export and the monthly cron.
++    from chatbot.features.metrics.control_items_actuals import build_actuals_provider
++    from chatbot.features.metrics.scorecard import build_scorecard
++    from chatbot.features.metrics.targets_store import build_targets_store
++
++    targets_store = build_targets_store(settings)
++    actuals_provider = build_actuals_provider(
++        query_port, lambda: _call_queue_store_for(app, settings)
++    )
++
++    async def monthly_scorecard(period):
++        return await build_scorecard(period, "", targets_store, actuals_provider)
++
++    app.include_router(build_metrics_export_router(query_port, settings, monthly_scorecard))
+     app.include_router(build_metrics_anomaly_router(query_port, settings))
+     app.include_router(
+         build_metrics_insights_router(
+@@ -441,14 +461,11 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
+         )
+     )
+ 
+-    # P5: the fourteen-row control-item slide. The actuals provider is
+-    # deliberately not wired yet -- every row then reports `no_data` with its
+-    # reason, which is the honest state until the per-row queries land, and is
+-    # never rendered as a missed target.
++    # C1 scorecard (15 rows, month + YTD). Rows with no source report `no_data`
++    # with the task that will supply them, never zero.
+     from chatbot.features.metrics.control_items_router import build_control_items_router
+-    from chatbot.features.metrics.targets_store import build_targets_store
+ 
+-    app.include_router(build_control_items_router(build_targets_store(settings), settings))
++    app.include_router(build_control_items_router(targets_store, settings, actuals_provider))
+ 
+     report_scheduler = start_report_scheduler(
+         settings, query_port, build_email_report_port(settings)
+@@ -468,6 +485,15 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
+         def _stop_weekly_scheduler() -> None:
+             weekly_scheduler.shutdown(wait=False)
+ 
++    monthly_scheduler = start_monthly_report_scheduler(
++        settings, query_port, build_monthly_email_port(settings), monthly_scorecard
++    )
++    if monthly_scheduler is not None:
++
++        @app.on_event("shutdown")
++        def _stop_monthly_scheduler() -> None:
++            monthly_scheduler.shutdown(wait=False)
++
+     metrics_scheduler = start_metrics_scheduler(settings)
+     if metrics_scheduler is not None:
+ 
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index ce2ba951..7d2c2916 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -418,6 +418,13 @@ class Settings(BaseSettings):
+     # empty = smtp_from. Gmail requires it to match the authenticated mailbox.
+     weekly_report_smtp_from: str = ""
+ 
++    # Task 25 (Appendix C1): monthly report (scorecard + sections, XLSX) emailed
++    # on the 1st at 08:00 Asia/Kuala_Lumpur for the previous calendar month.
++    # Default OFF and no recipients: nothing is sent until both are set.
++    monthly_report_email_enabled: bool = False
++    # Comma-separated.
++    monthly_report_recipients: str = ""
++
+     # Bot-metrics anomaly detection thresholds
+     # Z-score multiplier for channel-volume anomaly detection
+     anomaly_zscore_k: float = 3.0
+@@ -444,6 +451,9 @@ class Settings(BaseSettings):
+             return 8
+         return hour if 0 <= hour <= 23 else 8
+ 
++    def monthly_report_recipient_list(self) -> list[str]:
++        return [r.strip() for r in self.monthly_report_recipients.split(",") if r.strip()]
++
+     def weekly_report_recipient_list(self) -> list[str]:
+         return [r.strip() for r in self.weekly_report_email_recipients.split(",") if r.strip()]
+ 
+diff --git a/deploy/tenants/example.env b/deploy/tenants/example.env
+index 75a22c74..5953ed06 100644
+--- a/deploy/tenants/example.env
++++ b/deploy/tenants/example.env
+@@ -1884,6 +1884,12 @@ AUDIT_LOG_RETENTION_DAYS=2557
+ # WEEKLY_REPORT_EMAIL_DAY=mon         # mon..sun
+ # WEEKLY_REPORT_EMAIL_HOUR=8          # 0-23
+ # WEEKLY_REPORT_SMTP_FROM=            # optional From override; Gmail needs it to equal SMTP_USER
++# Monthly Report (Appendix C1): scorecard + sections as XLSX, emailed on the 1st at
++# 08:00 Asia/Kuala_Lumpur for the previous month. Sends only when enabled AND
++# recipients are set (needs SMTP_HOST like the weekly mail). Also downloadable:
++# GET /metrics/monthly-report/export?month=YYYY-MM (x-api-key = METRICS_API_KEY).
++# MONTHLY_REPORT_EMAIL_ENABLED=false
++# MONTHLY_REPORT_RECIPIENTS=          # comma-separated
+ # ANOMALY_ZSCORE_K=3.0            # the DAILY detector; hourly is separate above
+ # ANOMALY_MIN_BASELINE=20
+ 

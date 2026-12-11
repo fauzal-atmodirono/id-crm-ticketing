@@ -1,0 +1,1758 @@
+diff --git a/app/javascript/dashboard/App.vue b/app/javascript/dashboard/App.vue
+index 99aebfd..708809d 100644
+--- a/app/javascript/dashboard/App.vue
++++ b/app/javascript/dashboard/App.vue
+@@ -20,6 +20,7 @@ import {
+ } from './helper/pushHelper';
+ import ReconnectService from 'dashboard/helper/ReconnectService';
+ import { useUISettings } from 'dashboard/composables/useUISettings';
++import { recordAgentLogin } from 'dashboard/helper/protonAgentSession';
+ 
+ export default {
+   name: 'App',
+@@ -116,6 +117,9 @@ export default {
+       this.setLocale(this.uiSettings?.locale || locale);
+       this.latestChatwootVersion = latestChatwootVersion;
+       vueActionCable.init(this.store, pubsubToken);
++      // Proton Workforce history: the agent's sign-in, once per fresh session
++      // (a reload or an account switch posts nothing). Fire-and-forget.
++      recordAgentLogin();
+       this.reconnectService = new ReconnectService(this.store, this.router);
+       window.reconnectService = this.reconnectService;
+ 
+diff --git a/app/javascript/dashboard/api/auth.js b/app/javascript/dashboard/api/auth.js
+index b9dc599..7cb81f1 100644
+--- a/app/javascript/dashboard/api/auth.js
++++ b/app/javascript/dashboard/api/auth.js
+@@ -14,9 +14,18 @@ export default {
+   },
+   logout() {
+     const urlData = endPoints('logout');
++    // Proton: record the agent's sign-out for the Workforce history BEFORE the
++    // session is destroyed (the backend identifies the agent from it). Never
++    // rejects and is time-bounded, so signing out always proceeds. A dynamic
++    // import: the helper reaches this module through protonAdmin.js, and a
++    // static import here would make that a load-order cycle. No `this`: the
++    // profile menu passes `Auth.logout` around unbound.
++    const recorded = import('dashboard/helper/protonAgentSession')
++      .then(m => m.recordAgentLogout())
++      .catch(() => false);
+     const fetchPromise = new Promise((resolve, reject) => {
+-      axios
+-        .delete(urlData.url)
++      recorded
++        .then(() => axios.delete(urlData.url))
+         .then(response => {
+           deleteIndexedDBOnLogout();
+           clearCookiesOnLogout();
+diff --git a/app/javascript/dashboard/api/protonAdmin.js b/app/javascript/dashboard/api/protonAdmin.js
+index d01f14f..632ad70 100644
+--- a/app/javascript/dashboard/api/protonAdmin.js
++++ b/app/javascript/dashboard/api/protonAdmin.js
+@@ -288,6 +288,28 @@ export function getWorkforceDashboard() {
+   return adminRequest('/admin/workforce');
+ }
+ 
++// The History tab (workforce_history.py, `workforce.view`): per agent and
++// Kuala Lumpur day -- worked, first login, last logout, minutes per status,
++// ACW minutes -- for `from`..`to` (YYYY-MM-DD, both inclusive, at most 92
++// days). 404 while WORKFORCE_HISTORY_ENABLED is off: the page hides the tab.
++export function getWorkforceHistory(from, to) {
++  const query = `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
++  return adminRequest(`/admin/workforce/history?${query}`);
++}
++
++// The signed-in agent's own sign-in / sign-out, for the History tab's first
++// login and last logout (`presence.set_own_status`). Sends NO agent id: the
++// backend records the caller resolved from the session triplet adminRequest
++// forwards. Callers fire and forget (helper/protonAgentSession.js); `signal`
++// bounds the sign-out wait.
++export function recordAgentSession(event, { signal } = {}) {
++  return adminRequest('/routing/presence/session', {
++    method: 'POST',
++    body: { event },
++    signal,
++  });
++}
++
+ // ── Availability statuses (the My status page) ───────────────────────────
+ // Backs status_router.py. getPresenceStatuses is the catalogue an agent picks
+ // from, gated by `presence.set_own_status` -- the one permission the default
+diff --git a/app/javascript/dashboard/api/specs/authLogout.spec.js b/app/javascript/dashboard/api/specs/authLogout.spec.js
+new file mode 100644
+index 0000000..555243b
+--- /dev/null
++++ b/app/javascript/dashboard/api/specs/authLogout.spec.js
+@@ -0,0 +1,51 @@
++import Auth from '../auth';
++import { recordAgentLogout } from 'dashboard/helper/protonAgentSession';
++
++vi.mock('dashboard/helper/protonAgentSession', () => ({
++  recordAgentLogout: vi.fn(),
++}));
++vi.mock('dashboard/store/utils/api', () => ({
++  clearCookiesOnLogout: vi.fn(),
++  deleteIndexedDBOnLogout: vi.fn(),
++}));
++
++describe('Auth.logout records the sign-out first', () => {
++  const originalAxios = window.axios;
++  let order;
++
++  beforeEach(() => {
++    order = [];
++    window.axios = {
++      delete: vi.fn(() => {
++        order.push('sign_out');
++        return Promise.resolve({ data: {} });
++      }),
++    };
++    recordAgentLogout.mockImplementation(async () => {
++      order.push('record');
++      return true;
++    });
++  });
++
++  afterEach(() => {
++    window.axios = originalAxios;
++  });
++
++  it('posts the sign-out before the sign-out request is sent', async () => {
++    await Auth.logout();
++    expect(order).toEqual(['record', 'sign_out']);
++    expect(window.axios.delete).toHaveBeenCalledWith('auth/sign_out');
++  });
++
++  it('still signs out when recording fails', async () => {
++    recordAgentLogout.mockRejectedValue(new Error('backend down'));
++    await Auth.logout();
++    expect(window.axios.delete).toHaveBeenCalledTimes(1);
++  });
++
++  it('is safe to pass around unbound, as the profile menu does', async () => {
++    const { logout } = Auth;
++    await logout();
++    expect(order).toEqual(['record', 'sign_out']);
++  });
++});
+diff --git a/app/javascript/dashboard/composables/idleMonitor.js b/app/javascript/dashboard/composables/idleMonitor.js
+index d32196e..178f3ab 100644
+--- a/app/javascript/dashboard/composables/idleMonitor.js
++++ b/app/javascript/dashboard/composables/idleMonitor.js
+@@ -16,6 +16,16 @@
+ export const ACTIVITY_KEY = 'proton_last_activity_ms';
+ const CHECK_EVERY_MS = 15000;
+ 
++// How long after the idle window ran out a fire still counts as "on time".
++// onIdle gets { lastActivityMs, onTime }: a fire is late when the browser was
++// reopened after the window ran out (the install-time fire) or the laptop
++// slept through it (timers stop during sleep, so the first check after waking
++// fires hours late). A caller that stamps the sign-out with "now" (the
++// Workforce history) must skip a late one, or it lands on the wrong day. Two
++// minutes, not two checks: Chrome wakes timers in a tab hidden for 5+ minutes
++// only once a minute, and an idle tab is usually a hidden one.
++const ON_TIME_GRACE_MS = 2 * 60 * 1000;
++
+ // Same test DashboardController#set_application_pack uses to serve the v3
+ // (login / auth) bundle. The monitor is never armed on those pages.
+ export function isAuthPath(pathname) {
+@@ -106,7 +116,7 @@ export function createIdleMonitor({
+       return false;
+     }
+   };
+-  const fire = () => {
++  const fire = lastActivityMs => {
+     fired = true; // fire once; the logout navigates away
+     try {
+       // Clear the shared stamp so the login page (and the next session) does
+@@ -115,7 +125,8 @@ export function createIdleMonitor({
+     } catch (e) {
+       /* ignore */
+     }
+-    onIdle();
++    const overdueMs = now() - (lastActivityMs + timeoutMs);
++    onIdle({ lastActivityMs, onTime: overdueMs <= ON_TIME_GRACE_MS });
+     return true;
+   };
+   const stop = () => {
+@@ -147,7 +158,7 @@ export function createIdleMonitor({
+     }
+     const latest = Math.max(last, read());
+     if (now() - latest >= timeoutMs) {
+-      return fire();
++      return fire(latest);
+     }
+     return false;
+   };
+@@ -157,7 +168,7 @@ export function createIdleMonitor({
+   // never signed out by the previous session's last activity.
+   const previous = read();
+   if (previous > 0 && now() - previous >= timeoutMs && !isHeld()) {
+-    fire();
++    fire(previous);
+   } else {
+     touch();
+   }
+diff --git a/app/javascript/dashboard/composables/spec/idleMonitor.spec.js b/app/javascript/dashboard/composables/spec/idleMonitor.spec.js
+new file mode 100644
+index 0000000..793fa6e
+--- /dev/null
++++ b/app/javascript/dashboard/composables/spec/idleMonitor.spec.js
+@@ -0,0 +1,82 @@
++import { ACTIVITY_KEY, createIdleMonitor } from '../idleMonitor';
++
++// Every side effect is injected: a hand-driven clock, an in-memory storage and
++// an interval that never runs on its own (the tests call check() instead).
++const MINUTE = 60 * 1000;
++const HOUR = 60 * MINUTE;
++const T0 = Date.UTC(2026, 11, 7, 10, 0, 0); // Mon 18:00 in Kuala Lumpur
++
++const memoryStorage = () => {
++  const items = new Map();
++  return {
++    getItem: key => (items.has(key) ? items.get(key) : null),
++    setItem: (key, value) => items.set(key, String(value)),
++    removeItem: key => items.delete(key),
++  };
++};
++
++const start = ({ stamp = null } = {}) => {
++  let clock = T0;
++  const storage = memoryStorage();
++  if (stamp !== null) storage.setItem(ACTIVITY_KEY, `${stamp}|session-1`);
++  const onIdle = vi.fn();
++  const monitor = createIdleMonitor({
++    timeoutMinutes: 30,
++    now: () => clock,
++    storage,
++    onIdle,
++    session: () => 'session-1',
++    setIntervalFn: () => 1,
++    clearIntervalFn: () => {},
++  });
++  return {
++    monitor,
++    onIdle,
++    advance: ms => {
++      clock += ms;
++    },
++  };
++};
++
++describe('idleMonitor tells onIdle whether it fired on time', () => {
++  it('a fire on the regular check is on time', () => {
++    const { monitor, onIdle, advance } = start();
++    advance(30 * MINUTE + 10 * 1000);
++    expect(monitor.check()).toBe(true);
++    expect(onIdle).toHaveBeenCalledWith({ lastActivityMs: T0, onTime: true });
++  });
++
++  it('a background tab whose timer runs up to a minute late is still on time', () => {
++    // Chrome wakes timers in a tab hidden for 5+ minutes once a minute.
++    const { monitor, onIdle, advance } = start();
++    advance(30 * MINUTE + 75 * 1000);
++    monitor.check();
++    expect(onIdle).toHaveBeenCalledWith({ lastActivityMs: T0, onTime: true });
++  });
++
++  it('the first check after the laptop wakes from sleep is late', () => {
++    const { monitor, onIdle, advance } = start();
++    advance(14 * HOUR); // timers do not run while the laptop sleeps
++    monitor.check();
++    expect(onIdle).toHaveBeenCalledWith({ lastActivityMs: T0, onTime: false });
++  });
++
++  it('the fire at install on reopening the browser hours later is late', () => {
++    const stamp = T0 - 14 * HOUR; // the browser was closed last evening
++    const { onIdle } = start({ stamp });
++    expect(onIdle).toHaveBeenCalledTimes(1);
++    expect(onIdle).toHaveBeenCalledWith({
++      lastActivityMs: stamp,
++      onTime: false,
++    });
++  });
++
++  it('a reload just as the timeout runs out fires on time', () => {
++    const stamp = T0 - 30 * MINUTE - 5 * 1000;
++    const { onIdle } = start({ stamp });
++    expect(onIdle).toHaveBeenCalledWith({
++      lastActivityMs: stamp,
++      onTime: true,
++    });
++  });
++});
+diff --git a/app/javascript/dashboard/composables/spec/useProtonIdleTimeout.spec.js b/app/javascript/dashboard/composables/spec/useProtonIdleTimeout.spec.js
+new file mode 100644
+index 0000000..f96d9fb
+--- /dev/null
++++ b/app/javascript/dashboard/composables/spec/useProtonIdleTimeout.spec.js
+@@ -0,0 +1,94 @@
++/* eslint-disable no-underscore-dangle */
++// The idle timeout is configured through window.__PROTON_IDLE_TIMEOUT_MINUTES__.
++import { installProtonIdleTimeout } from '../useProtonIdleTimeout';
++import { createIdleMonitor } from '../idleMonitor';
++import Auth from 'dashboard/api/auth';
++import { recordAgentLogout } from 'dashboard/helper/protonAgentSession';
++
++vi.mock('../idleMonitor', async importOriginal => ({
++  ...(await importOriginal()),
++  createIdleMonitor: vi.fn(),
++}));
++vi.mock('dashboard/api/auth', () => ({
++  default: { hasAuthCookie: vi.fn(), getAuthData: vi.fn() },
++}));
++vi.mock('dashboard/helper/protonAgentSession', () => ({
++  recordAgentLogout: vi.fn(),
++}));
++vi.mock('dashboard/store/utils/api', () => ({
++  clearCookiesOnLogout: vi.fn(),
++  deleteIndexedDBOnLogout: vi.fn(),
++}));
++
++// installProtonIdleTimeout arms once per page, so the first test installs and
++// every test drives the captured onIdle (the module's sign-out) directly.
++let onIdle = null;
++const signOutHandler = () => {
++  if (!onIdle) {
++    createIdleMonitor.mockImplementation(options => {
++      onIdle = options.onIdle;
++      return { touch() {} };
++    });
++    installProtonIdleTimeout();
++  }
++  return onIdle;
++};
++
++describe('idle sign-out', () => {
++  const originalFetch = global.fetch;
++  let order;
++
++  beforeEach(() => {
++    window.__PROTON_IDLE_TIMEOUT_MINUTES__ = 30;
++    Auth.hasAuthCookie.mockReturnValue(true);
++    Auth.getAuthData.mockReturnValue({
++      'access-token': 'tok-1',
++      client: 'client-1',
++      uid: 'nurul@example.com',
++    });
++    order = [];
++    recordAgentLogout.mockImplementation(async () => {
++      order.push('record');
++      return true;
++    });
++    global.fetch = vi.fn(async () => {
++      order.push('sign_out');
++      return { ok: true };
++    });
++  });
++
++  afterEach(() => {
++    global.fetch = originalFetch;
++    delete window.__PROTON_IDLE_TIMEOUT_MINUTES__;
++  });
++
++  it('an on-time fire records the sign-out before the sign-out request, and signs out if that fails', async () => {
++    recordAgentLogout.mockImplementation(async () => {
++      order.push('record');
++      throw new Error('backend down');
++    });
++    await signOutHandler()({ lastActivityMs: 1, onTime: true });
++
++    expect(order).toEqual(['record', 'sign_out']);
++    expect(global.fetch).toHaveBeenCalledWith(
++      '/auth/sign_out',
++      expect.objectContaining({ method: 'DELETE' })
++    );
++  });
++
++  it('a late fire (reopened browser, laptop woken from sleep) signs out but records nothing', async () => {
++    // The agent left hours ago; a sign-out stamped now would land on the
++    // wrong day, possibly before that day's first login.
++    await signOutHandler()({ lastActivityMs: 1, onTime: false });
++
++    expect(recordAgentLogout).not.toHaveBeenCalled();
++    expect(order).toEqual(['sign_out']);
++  });
++
++  it('a fire that does not say when it fired records nothing', async () => {
++    await signOutHandler()();
++
++    expect(recordAgentLogout).not.toHaveBeenCalled();
++    expect(order).toEqual(['sign_out']);
++  });
++});
+diff --git a/app/javascript/dashboard/composables/useProtonIdleTimeout.js b/app/javascript/dashboard/composables/useProtonIdleTimeout.js
+index fb5fe0b..c22ea58 100644
+--- a/app/javascript/dashboard/composables/useProtonIdleTimeout.js
++++ b/app/javascript/dashboard/composables/useProtonIdleTimeout.js
+@@ -13,7 +13,9 @@ import { createIdleMonitor, isAuthPath, sessionKey } from './idleMonitor';
+ 
+ let installed = false;
+ 
+-async function signOut() {
++// `onTime` comes from the idle monitor: false when the fire is late (the
++// browser reopened, or the laptop woke, long after the window ran out).
++async function signOut({ onTime = false } = {}) {
+   // Best effort: invalidate the token server-side, but never let a hung network
+   // block the local sign-out -- 3 s abort, and cookie removal + redirect always
+   // run in finally.
+@@ -22,6 +24,22 @@ async function signOut() {
+   try {
+     if (Auth.hasAuthCookie()) {
+       const a = Auth.getAuthData();
++      // Workforce history: record the sign-out while the session still
++      // exists (bounded, never throws; see helper/protonAgentSession.js) --
++      // but only for an on-time fire. A late one would be stamped now, on a
++      // later day than the agent actually left (possibly before that day's
++      // first login), so it records nothing and the day shows no logout.
++      // Dynamic import: protonAdmin.js -> useProtonConfig.js -> this file.
++      if (onTime) {
++        try {
++          const { recordAgentLogout } = await import(
++            'dashboard/helper/protonAgentSession'
++          );
++          await recordAgentLogout();
++        } catch (e) {
++          /* never hold up the sign-out */
++        }
++      }
+       await fetch('/auth/sign_out', {
+         method: 'DELETE',
+         signal: ctrl.signal,
+diff --git a/app/javascript/dashboard/helper/protonAgentSession.js b/app/javascript/dashboard/helper/protonAgentSession.js
+new file mode 100644
+index 0000000..6833c21
+--- /dev/null
++++ b/app/javascript/dashboard/helper/protonAgentSession.js
+@@ -0,0 +1,107 @@
++// protonAgentSession.js — OUR file. Records the signed-in agent's own sign-in
++// and sign-out for the Workforce page's History tab (first login / last
++// logout per day). Chatwoot keeps no sign-in history, so the SPA tells the
++// Proton backend, through the same adminRequest path the My status page uses.
++//
++// Both calls are fire-and-forget: they never reject, and nothing here may
++// hold up signing in or out.
++//
++//  - Sign-in: once per FRESH session, not per page load. The session is the
++//    idle monitor's non-secret key (uid|client|expiry hash, never the token);
++//    a reload of the same session posts nothing. The key is stored before the
++//    post, so a failed post is not retried on a later reload -- that would
++//    record the reload's time as the sign-in. The one exception is a 404: the
++//    history is not switched on yet (the CRM ships before the backend flag is
++//    turned on), so nothing was refused, and the key is cleared to let the
++//    next page load try again once it is on.
++//  - Sign-out: posted BEFORE the sign-out request, because the backend
++//    identifies the caller from the session, and that session is gone once
++//    the sign-out request lands. The wait is bounded (LOGOUT_WAIT_MS); a slow
++//    or failed post just goes unrecorded.
++//
++// Every failure, 404 included, is swallowed: nothing is shown to the agent.
++import Auth from 'dashboard/api/auth';
++import { recordAgentSession } from 'dashboard/api/protonAdmin';
++import { sessionKey } from 'dashboard/composables/idleMonitor';
++
++export const LOGIN_RECORDED_KEY = 'proton_login_recorded_session';
++export const LOGOUT_WAIT_MS = 1500;
++
++function browserStorage() {
++  try {
++    return window.localStorage;
++  } catch (e) {
++    return null;
++  }
++}
++
++function currentSessionKey() {
++  try {
++    return Auth.hasAuthCookie() ? sessionKey(Auth.getAuthData()) : null;
++  } catch (e) {
++    return null;
++  }
++}
++
++// Clear the stored key, but only if it is still this session's: another tab
++// may have stored a newer session's key while the post was in flight.
++function forgetLogin(storage, key) {
++  try {
++    if (storage && storage.getItem(LOGIN_RECORDED_KEY) === key) {
++      storage.removeItem(LOGIN_RECORDED_KEY);
++    }
++  } catch (e) {
++    /* storage refused: nothing to clear */
++  }
++}
++
++// Resolves true when a sign-in was posted and accepted, false otherwise.
++export function recordAgentLogin({ storage = browserStorage() } = {}) {
++  const key = currentSessionKey();
++  if (!key) return Promise.resolve(false);
++  try {
++    if (storage) {
++      if (storage.getItem(LOGIN_RECORDED_KEY) === key) {
++        return Promise.resolve(false);
++      }
++      storage.setItem(LOGIN_RECORDED_KEY, key);
++    }
++  } catch (e) {
++    // Storage refused: post anyway. The day's first login is the earliest
++    // one recorded, so an extra post cannot move it later.
++  }
++  return recordAgentSession('login').then(
++    () => true,
++    error => {
++      if (error?.status === 404) forgetLogin(storage, key);
++      return false;
++    }
++  );
++}
++
++// Resolves (never rejects) within `timeoutMs`: true when the sign-out was
++// accepted, false when it failed, timed out, or there was no session.
++export async function recordAgentLogout({ timeoutMs = LOGOUT_WAIT_MS } = {}) {
++  if (!currentSessionKey()) return false;
++  const controller = new AbortController();
++  let timer;
++  const timeout = new Promise(resolve => {
++    timer = setTimeout(() => {
++      controller.abort();
++      resolve(false);
++    }, timeoutMs);
++  });
++  try {
++    const post = recordAgentSession('logout', {
++      signal: controller.signal,
++    }).then(
++      () => true,
++      () => false
++    );
++    return await Promise.race([post, timeout]);
++  } catch (e) {
++    return false;
++  } finally {
++    clearTimeout(timer);
++  }
++}
+diff --git a/app/javascript/dashboard/helper/specs/protonAgentSession.spec.js b/app/javascript/dashboard/helper/specs/protonAgentSession.spec.js
+new file mode 100644
+index 0000000..990e118
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/protonAgentSession.spec.js
+@@ -0,0 +1,146 @@
++import {
++  LOGIN_RECORDED_KEY,
++  recordAgentLogin,
++  recordAgentLogout,
++} from '../protonAgentSession';
++import Auth from 'dashboard/api/auth';
++import { recordAgentSession } from 'dashboard/api/protonAdmin';
++import { httpFailure } from 'dashboard/helper/protonError';
++
++vi.mock('dashboard/api/auth', () => ({
++  default: { hasAuthCookie: vi.fn(), getAuthData: vi.fn() },
++}));
++vi.mock('dashboard/api/protonAdmin', () => ({ recordAgentSession: vi.fn() }));
++
++const SESSION = {
++  'access-token': 'tok-1',
++  client: 'client-1',
++  uid: 'nurul@example.com',
++  expiry: '1900000000',
++};
++
++const memoryStorage = () => {
++  const items = new Map();
++  return {
++    getItem: key => (items.has(key) ? items.get(key) : null),
++    setItem: (key, value) => items.set(key, String(value)),
++    removeItem: key => items.delete(key),
++  };
++};
++
++const posted = () => recordAgentSession.mock.calls.map(call => call[0]);
++
++describe('protonAgentSession', () => {
++  beforeEach(() => {
++    Auth.hasAuthCookie.mockReturnValue(true);
++    Auth.getAuthData.mockReturnValue(SESSION);
++    recordAgentSession.mockResolvedValue({ status: 'ok' });
++  });
++
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++
++  it('login and logout recorded', async () => {
++    const storage = memoryStorage();
++    await expect(recordAgentLogin({ storage })).resolves.toBe(true);
++    await expect(recordAgentLogout()).resolves.toBe(true);
++    expect(posted()).toEqual(['login', 'logout']);
++  });
++
++  it('records the sign-in once per session, and again for a new session', async () => {
++    const storage = memoryStorage();
++    await recordAgentLogin({ storage });
++    await recordAgentLogin({ storage }); // a reload of the same session
++    expect(posted()).toEqual(['login']);
++    expect(storage.getItem(LOGIN_RECORDED_KEY)).toBeTruthy();
++    expect(storage.getItem(LOGIN_RECORDED_KEY)).not.toContain('tok-1');
++
++    Auth.getAuthData.mockReturnValue({ ...SESSION, client: 'client-2' });
++    await recordAgentLogin({ storage }); // signed in again
++    expect(posted()).toEqual(['login', 'login']);
++  });
++
++  it('a sign-in whose post failed is not posted again on reload', async () => {
++    // "Once" means once: a reload later in the day must not be recorded as
++    // the sign-in time.
++    const storage = memoryStorage();
++    recordAgentSession.mockRejectedValue(httpFailure(503, '{}'));
++    await expect(recordAgentLogin({ storage })).resolves.toBe(false);
++    expect(storage.getItem(LOGIN_RECORDED_KEY)).toBeTruthy();
++    await recordAgentLogin({ storage });
++    expect(posted()).toEqual(['login']);
++  });
++
++  it('a network failure also keeps the key, so a reload does not retry', async () => {
++    const storage = memoryStorage();
++    recordAgentSession.mockRejectedValue(new TypeError('Failed to fetch'));
++    await recordAgentLogin({ storage });
++    await recordAgentLogin({ storage });
++    expect(posted()).toEqual(['login']);
++  });
++
++  it('a 404 (history not switched on yet) clears the key, so the next page load tries again', async () => {
++    // The CRM ships before the backend flag is turned on: an agent who loads
++    // it in between must still get a sign-in once the history is on.
++    const storage = memoryStorage();
++    recordAgentSession.mockRejectedValueOnce(httpFailure(404, '{}'));
++    await expect(recordAgentLogin({ storage })).resolves.toBe(false);
++    expect(storage.getItem(LOGIN_RECORDED_KEY)).toBeNull();
++
++    await expect(recordAgentLogin({ storage })).resolves.toBe(true);
++    expect(posted()).toEqual(['login', 'login']);
++    expect(storage.getItem(LOGIN_RECORDED_KEY)).toBeTruthy();
++  });
++
++  it('a 404 never clears a newer session key', async () => {
++    // Another tab signed in again while this post was in flight.
++    const storage = memoryStorage();
++    let rejectPost;
++    recordAgentSession.mockReturnValueOnce(
++      new Promise((_resolve, reject) => {
++        rejectPost = reject;
++      })
++    );
++    const pending = recordAgentLogin({ storage });
++    storage.setItem(LOGIN_RECORDED_KEY, 'newer-session');
++    rejectPost(httpFailure(404, '{}'));
++    await pending;
++    expect(storage.getItem(LOGIN_RECORDED_KEY)).toBe('newer-session');
++  });
++
++  it('posts nothing without a signed-in session', async () => {
++    Auth.hasAuthCookie.mockReturnValue(false);
++    await expect(recordAgentLogin({ storage: memoryStorage() })).resolves.toBe(
++      false
++    );
++    await expect(recordAgentLogout()).resolves.toBe(false);
++    expect(recordAgentSession).not.toHaveBeenCalled();
++  });
++
++  it('a failed post never rejects (the history switched off answers 404)', async () => {
++    recordAgentSession.mockRejectedValue(httpFailure(404, '{}'));
++    await expect(recordAgentLogin({ storage: memoryStorage() })).resolves.toBe(
++      false
++    );
++    await expect(recordAgentLogout()).resolves.toBe(false);
++  });
++
++  it('the sign-out never waits longer than its limit', async () => {
++    vi.useFakeTimers();
++    let signal;
++    recordAgentSession.mockImplementation((_event, opts) => {
++      signal = opts.signal;
++      return new Promise(() => {});
++    });
++    const result = recordAgentLogout({ timeoutMs: 1500 });
++    await vi.advanceTimersByTimeAsync(1500);
++    await expect(result).resolves.toBe(false);
++    expect(signal.aborted).toBe(true);
++  });
++
++  it('works when the browser blocks storage', async () => {
++    await expect(recordAgentLogin({ storage: null })).resolves.toBe(true);
++    expect(posted()).toEqual(['login']);
++  });
++});
+diff --git a/app/javascript/dashboard/helper/specs/workforceHistory.spec.js b/app/javascript/dashboard/helper/specs/workforceHistory.spec.js
+new file mode 100644
+index 0000000..290998b
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/workforceHistory.spec.js
+@@ -0,0 +1,144 @@
++import {
++  MAX_HISTORY_DAYS,
++  formatKlTime,
++  historyCsv,
++  historyRows,
++  klWeek,
++  periodProblem,
++  statusColumns,
++  statusMinutes,
++} from '../workforceHistory';
++import { CSV_BOM } from '../csvExport';
++
++// Instants are UTC; the expectations are Kuala Lumpur (UTC+8) days.
++const at = iso => Date.parse(iso);
++
++const HISTORY = {
++  from: '2026-12-07',
++  to: '2026-12-08',
++  timezone: 'Asia/Kuala_Lumpur',
++  statuses: [
++    { key: 'acw', label: 'After-Call Work', color: '#f59e0b' },
++    { key: 'available', label: 'Available', color: '#22c55e' },
++    { key: 'lunch', label: 'Lunch', color: null },
++  ],
++  agents: [
++    {
++      agent_id: 1,
++      name: 'Ahmad',
++      email: 'ahmad@example.com',
++      working_days: 1,
++      minutes_by_status: { available: 400, acw: 15.5 },
++      acw_minutes: 15.5,
++      days: [
++        {
++          date: '2026-12-07',
++          worked: true,
++          first_login: '2026-12-07T09:02:00+08:00',
++          last_logout: null,
++          minutes_by_status: { available: 400, acw: 15.5 },
++          acw_minutes: 15.5,
++        },
++        {
++          date: '2026-12-08',
++          worked: false,
++          first_login: null,
++          last_logout: null,
++          minutes_by_status: null,
++          acw_minutes: null,
++        },
++      ],
++    },
++    {
++      agent_id: 2,
++      name: '=Bea',
++      email: 'bea@example.com',
++      working_days: null,
++      minutes_by_status: null,
++      acw_minutes: null,
++      days: [
++        {
++          date: '2026-12-07',
++          worked: false,
++          first_login: null,
++          last_logout: null,
++          minutes_by_status: null,
++          acw_minutes: null,
++        },
++      ],
++    },
++  ],
++};
++
++describe('workforceHistory', () => {
++  it('this week is Monday to Sunday on the Kuala Lumpur calendar', () => {
++    // Fri 11 Dec 02:00 KL is still Thu 10 Dec in UTC.
++    expect(klWeek(at('2026-12-10T18:00:00Z'))).toEqual({
++      from: '2026-12-07',
++      to: '2026-12-13',
++    });
++    // Sun 13 Dec 23:30 KL: same week.
++    expect(klWeek(at('2026-12-13T15:30:00Z'))).toEqual({
++      from: '2026-12-07',
++      to: '2026-12-13',
++    });
++    // Mon 14 Dec 00:10 KL, still Sunday in UTC: the new week.
++    expect(klWeek(at('2026-12-13T16:10:00Z'))).toEqual({
++      from: '2026-12-14',
++      to: '2026-12-20',
++    });
++    expect(klWeek(at('2026-12-10T18:00:00Z'), -1)).toEqual({
++      from: '2026-11-30',
++      to: '2026-12-06',
++    });
++  });
++
++  it('a period the backend would refuse is caught before asking', () => {
++    expect(periodProblem('2026-12-07', '2026-12-13')).toBeNull();
++    expect(periodProblem('2026-12-09', '2026-12-08')).toMatch(/after/);
++    expect(periodProblem('', '2026-12-08')).toBeTruthy();
++    expect(MAX_HISTORY_DAYS).toBe(92);
++    expect(periodProblem('2026-09-02', '2026-12-02')).toBeNull(); // 92 days
++    expect(periodProblem('2026-09-01', '2026-12-02')).toMatch(/92/);
++  });
++
++  it('times read in Kuala Lumpur, and a missing time stays missing', () => {
++    expect(formatKlTime('2026-12-07T01:02:00Z')).toBe('09:02');
++    expect(formatKlTime('2026-12-07T09:02:00+08:00')).toBe('09:02');
++    expect(formatKlTime(null)).toBeNull();
++  });
++
++  it('ACW has its own column, so it is not repeated as a status', () => {
++    expect(statusColumns(HISTORY).map(s => s.key)).toEqual([
++      'available',
++      'lunch',
++    ]);
++  });
++
++  it('an unmeasured day is null, a measured day without the status is 0', () => {
++    const [ahmad] = HISTORY.agents;
++    expect(statusMinutes(ahmad.days[0], 'lunch')).toBe(0);
++    expect(statusMinutes(ahmad.days[0], 'available')).toBe(400);
++    expect(statusMinutes(ahmad.days[1], 'available')).toBeNull();
++  });
++
++  it('rows list the days with something recorded, and one row for an agent with nothing', () => {
++    const rows = historyRows(HISTORY);
++    expect(rows.map(r => [r.agent.agent_id, r.day?.date ?? null])).toEqual([
++      [1, '2026-12-07'],
++      [2, null],
++    ]);
++  });
++
++  it('the CSV matches the table: blanks for nulls, zeros only when measured', () => {
++    const lines = historyCsv(HISTORY).replace(CSV_BOM, '').split('\r\n');
++    expect(lines[0]).toBe(
++      'Agent,Email,Working days in period,Date,Worked,First login,Last logout,Available (min),Lunch (min),ACW (min)'
++    );
++    expect(lines[1]).toBe(
++      'Ahmad,ahmad@example.com,1,2026-12-07,yes,09:02,,400,0,15.5'
++    );
++    // A formula-looking name is neutralised; nothing recorded is blank.
++    expect(lines[2]).toBe("'=Bea,bea@example.com,,,,,,,,");
++  });
++});
+diff --git a/app/javascript/dashboard/helper/workforceHistory.js b/app/javascript/dashboard/helper/workforceHistory.js
+new file mode 100644
+index 0000000..f79d9fc
+--- /dev/null
++++ b/app/javascript/dashboard/helper/workforceHistory.js
+@@ -0,0 +1,128 @@
++// workforceHistory.js — OUR file. Pure helpers behind the Workforce page's
++// History tab (GET /admin/workforce/history, see workforce_history.py).
++//
++// The backend answers one row per agent per Kuala Lumpur day. Its null rules
++// carry through to the screen and the CSV unchanged:
++//  - a day's minutes are null when no status was known that day -> "—" on
++//    screen, blank in the CSV; a measured day without a given status is 0;
++//  - first login / last logout are null when none was recorded -> "—" / blank.
++//    A sign-out is never made up from a status.
++// Period bounds and times are read on the Kuala Lumpur calendar, never the
++// browser's (reportTimezone.js).
++import { REPORT_TIMEZONE } from 'dashboard/helper/reportTimezone';
++import { buildCsv, klDate } from 'dashboard/helper/csvExport';
++
++export const MAX_HISTORY_DAYS = 92;
++const ACW_KEY = 'acw';
++const DAY_MS = 24 * 60 * 60 * 1000;
++
++const dayMs = iso => {
++  const [y, m, d] = String(iso).split('-').map(Number);
++  return Date.UTC(y, m - 1, d);
++};
++const addDays = (iso, n) =>
++  new Date(dayMs(iso) + n * DAY_MS).toISOString().slice(0, 10);
++
++// Monday..Sunday of the KL week holding `nowMs`, shifted by `offsetWeeks`.
++export function klWeek(nowMs = Date.now(), offsetWeeks = 0) {
++  const today = klDate(nowMs);
++  const sinceMonday = (new Date(dayMs(today)).getUTCDay() + 6) % 7;
++  const monday = addDays(today, offsetWeeks * 7 - sinceMonday);
++  return { from: monday, to: addDays(monday, 6) };
++}
++
++// Why the backend would refuse this period (a 400), or null when it is fine.
++export function periodProblem(from, to) {
++  if (!from || !to) return 'Choose a start and an end date.';
++  if (from > to) return 'The start date is after the end date.';
++  const days = Math.round((dayMs(to) - dayMs(from)) / DAY_MS) + 1;
++  if (days > MAX_HISTORY_DAYS) {
++    return `Choose a period of at most ${MAX_HISTORY_DAYS} days.`;
++  }
++  return null;
++}
++
++const klTime = new Intl.DateTimeFormat('en-GB', {
++  timeZone: REPORT_TIMEZONE,
++  hour: '2-digit',
++  minute: '2-digit',
++  hourCycle: 'h23',
++});
++
++// "HH:mm" in Kuala Lumpur, or null.
++export function formatKlTime(iso) {
++  if (!iso) return null;
++  const date = new Date(iso);
++  return Number.isNaN(date.getTime()) ? null : klTime.format(date);
++}
++
++const dayLabel = new Intl.DateTimeFormat('en-GB', {
++  timeZone: 'UTC',
++  weekday: 'short',
++  day: '2-digit',
++  month: 'short',
++});
++
++// "Mon 07 Dec" for "2026-12-07" (a calendar date, so no zone shift).
++export function formatDay(iso) {
++  return dayLabel.format(new Date(dayMs(iso))).replace(',', '');
++}
++
++// Status columns, in the backend's order. ACW has its own column.
++export function statusColumns(data) {
++  return (data?.statuses || []).filter(status => status.key !== ACW_KEY);
++}
++
++// Minutes in one status from a day (or an agent's totals): null when
++// unmeasured, 0 when measured but never in that status.
++export function statusMinutes(entry, key) {
++  if (!entry || entry.minutes_by_status == null) return null;
++  return entry.minutes_by_status[key] ?? 0;
++}
++
++const hasSomething = day =>
++  day.worked ||
++  day.minutes_by_status != null ||
++  day.first_login != null ||
++  day.last_logout != null;
++
++// One row per agent per day with anything recorded; an agent with nothing
++// at all in the period keeps a single row (day: null) so they still show.
++export function historyRows(data) {
++  const rows = [];
++  (data?.agents || []).forEach(agent => {
++    const days = (agent.days || []).filter(hasSomething);
++    if (!days.length) {
++      rows.push({ key: `${agent.agent_id}-none`, agent, day: null });
++      return;
++    }
++    days.forEach(day => {
++      rows.push({ key: `${agent.agent_id}-${day.date}`, agent, day });
++    });
++  });
++  return rows;
++}
++
++const workedText = day => {
++  if (!day) return null;
++  return day.worked ? 'yes' : 'no';
++};
++
++// The day table as CSV: the same rows and columns as the screen.
++export function historyCsv(data) {
++  const columns = [
++    { header: 'Agent', value: row => row.agent.name },
++    { header: 'Email', value: row => row.agent.email },
++    { header: 'Working days in period', value: row => row.agent.working_days },
++    { header: 'Date', value: row => row.day?.date ?? null },
++    { header: 'Worked', value: row => workedText(row.day) },
++    { header: 'First login', value: row => formatKlTime(row.day?.first_login) },
++    { header: 'Last logout', value: row => formatKlTime(row.day?.last_logout) },
++    ...statusColumns(data).map(status => ({
++      header: `${status.label} (min)`,
++      value: row => statusMinutes(row.day, status.key),
++    })),
++    { header: 'ACW (min)', value: row => row.day?.acw_minutes ?? null },
++  ];
++  return buildCsv(columns, historyRows(data));
++}
+diff --git a/app/javascript/dashboard/views/ProtonWorkforceDashboardPage.vue b/app/javascript/dashboard/views/ProtonWorkforceDashboardPage.vue
+index 015f11d..fcb4495 100644
+--- a/app/javascript/dashboard/views/ProtonWorkforceDashboardPage.vue
++++ b/app/javascript/dashboard/views/ProtonWorkforceDashboardPage.vue
+@@ -18,15 +18,25 @@
+ 
+      "Cases closed today" renders as "—" (not "0") whenever the backend
+      returns null for it — a null is a statement about instrumentation,
+-     a fabricated 0 would be a false claim about performance. -->
++     a fabricated 0 would be a false claim about performance.
++
++     A second tab, "History", holds the period view (WorkforceHistoryPanel:
++     working days, first login / last logout, minutes per status and ACW per
++     agent and day). The panel is mounted with the page and its first load
++     says whether the history is switched on; until it does -- and for good
++     when the backend answers 404 -- the tab is not shown. -->
+ <script>
+ import { useAlert } from 'dashboard/composables';
+ import { getWorkforceDashboard } from 'dashboard/api/protonAdmin';
++import WorkforceHistoryPanel from './workforce/WorkforceHistoryPanel.vue';
+ 
+ export default {
+   name: 'ProtonWorkforceDashboardPage',
++  components: { WorkforceHistoryPanel },
+   data() {
+     return {
++      tab: 'live',
++      historyAvailable: false,
+       generatedAt: null,
+       refreshNote: '',
+       recommendedIntervalSeconds: 30,
+@@ -38,6 +48,16 @@ export default {
+       pollHandle: null,
+     };
+   },
++  computed: {
++    // Shown only once the history answered: with it switched off the page
++    // has no tab strip at all, exactly as before.
++    tabs() {
++      return [
++        { id: 'live', label: 'Live' },
++        { id: 'history', label: 'History' },
++      ];
++    },
++  },
+   async mounted() {
+     await this.load();
+     this.schedulePoll();
+@@ -48,6 +68,13 @@ export default {
+     }
+   },
+   methods: {
++    selectTab(id) {
++      this.tab = id;
++    },
++    onHistoryAvailability(available) {
++      this.historyAvailable = available;
++      if (!available && this.tab === 'history') this.tab = 'live';
++    },
+     async load() {
+       this.errored = false;
+       try {
+@@ -89,9 +116,7 @@ export default {
+     formatTimeInStatus(map) {
+       const entries = Object.entries(map || {});
+       if (!entries.length) return '—';
+-      return entries
+-        .map(([key, minutes]) => `${key}: ${minutes}m`)
+-        .join(', ');
++      return entries.map(([key, minutes]) => `${key}: ${minutes}m`).join(', ');
+     },
+     formatHistoryEntry(entry) {
+       const label = entry.direction === 'went_offline' ? 'Offline' : 'Online';
+@@ -111,103 +136,148 @@ export default {
+     <h1 class="mb-1 text-lg font-medium text-n-slate-12">
+       Workforce dashboard
+     </h1>
+-    <p class="mb-2 text-sm text-n-slate-11">
+-      Live working-day view: current status, today's time per status, an
+-      availability percentage over the configured working day, assigned
+-      open cases, and an availability history per agent.
+-    </p>
+-    <p v-if="generatedAt" class="mb-1 text-xs text-n-slate-11">
+-      Last updated {{ new Date(generatedAt).toLocaleString() }} —
+-      {{ refreshNote }}
+-    </p>
+-    <p
+-      v-if="availabilityHistoryDisclaimer"
+-      class="mb-1 text-xs text-n-slate-11"
++    <div
++      v-if="historyAvailable"
++      role="tablist"
++      aria-label="Workforce views"
++      class="flex gap-1 mb-4 border-b border-n-weak"
+     >
+-      Availability history: {{ availabilityHistoryDisclaimer }}
+-    </p>
+-    <p v-if="casesClosedTodayCaveat" class="mb-6 text-xs text-n-slate-11">
+-      Cases closed today: {{ casesClosedTodayCaveat }}
+-    </p>
+-
+-    <div v-if="loading" class="py-10 text-sm text-center text-n-slate-11">
+-      Loading…
++      <button
++        v-for="item in tabs"
++        :id="`workforce-tab-${item.id}`"
++        :key="item.id"
++        type="button"
++        role="tab"
++        :aria-selected="tab === item.id"
++        :aria-controls="`workforce-panel-${item.id}`"
++        class="px-3.5 py-2.5 -mb-px text-sm border-b-2"
++        :class="
++          tab === item.id
++            ? 'font-medium text-n-slate-12 border-n-brand'
++            : 'text-n-slate-11 border-transparent hover:text-n-slate-12'
++        "
++        @click="selectTab(item.id)"
++      >
++        {{ item.label }}
++      </button>
+     </div>
+-    <div v-else-if="errored" class="py-10 text-sm text-center text-n-slate-11">
+-      Could not load the workforce dashboard.
++    <div
++      v-show="tab === 'history'"
++      id="workforce-panel-history"
++      role="tabpanel"
++      aria-labelledby="workforce-tab-history"
++    >
++      <WorkforceHistoryPanel @availability="onHistoryAvailability" />
+     </div>
+-    <div v-else class="overflow-x-auto border rounded-lg border-n-weak">
+-      <table class="w-full text-sm border-collapse text-n-slate-11">
+-        <thead>
+-          <tr class="text-left border-b border-n-weak text-n-slate-12">
+-            <th class="px-3 py-2 font-medium whitespace-nowrap">Agent</th>
+-            <th class="px-3 py-2 font-medium whitespace-nowrap">
+-              Current status
+-            </th>
+-            <th class="px-3 py-2 font-medium whitespace-nowrap">
+-              Elapsed in status
+-            </th>
+-            <th class="px-3 py-2 font-medium whitespace-nowrap">
+-              Time in status today
+-            </th>
+-            <th class="px-3 py-2 font-medium whitespace-nowrap">
+-              Availability % (working day)
+-            </th>
+-            <th class="px-3 py-2 font-medium whitespace-nowrap">
+-              Open cases
+-            </th>
+-            <th class="px-3 py-2 font-medium whitespace-nowrap">
+-              Cases closed today
+-            </th>
+-            <th class="px-3 py-2 font-medium whitespace-nowrap">
+-              Availability history
+-            </th>
+-          </tr>
+-        </thead>
+-        <tbody>
+-          <tr
+-            v-for="agent in agents"
+-            :key="agent.agent_id"
+-            class="border-b border-n-weak last:border-b-0"
+-          >
+-            <td class="px-3 py-2 whitespace-nowrap">{{ agent.name }}</td>
+-            <td class="px-3 py-2 whitespace-nowrap">
+-              <span
+-                class="inline-block w-2 h-2 mr-1 rounded-full"
+-                :style="{ backgroundColor: agent.current_status.color || '#94a3b8' }"
+-              />
+-              {{ agent.current_status.label }}
+-            </td>
+-            <td class="px-3 py-2 whitespace-nowrap">
+-              {{ formatMinutes(agent.current_status.elapsed_minutes) }}
+-            </td>
+-            <td class="px-3 py-2 whitespace-nowrap">
+-              {{ formatTimeInStatus(agent.time_in_status_today_minutes) }}
+-            </td>
+-            <td class="px-3 py-2 whitespace-nowrap">
+-              {{ formatPercent(agent.availability_percent_of_working_day) }}
+-            </td>
+-            <td class="px-3 py-2 whitespace-nowrap">
+-              {{ agent.open_case_count }}
+-            </td>
+-            <td class="px-3 py-2 whitespace-nowrap">
+-              {{
+-                agent.cases_closed_today === null
+-                  ? '—'
+-                  : agent.cases_closed_today
+-              }}
+-            </td>
+-            <td class="px-3 py-2 whitespace-nowrap">
+-              {{ formatHistory(agent.availability_history) }}
+-            </td>
+-          </tr>
+-          <tr v-if="!agents.length">
+-            <td colspan="8" class="px-3 py-6 text-center text-n-slate-11">
+-              No agents found.
+-            </td>
+-          </tr>
+-        </tbody>
+-      </table>
++    <div
++      v-show="tab === 'live'"
++      id="workforce-panel-live"
++      role="tabpanel"
++      aria-labelledby="workforce-tab-live"
++    >
++      <p class="mb-2 text-sm text-n-slate-11">
++        Live working-day view: current status, today's time per status, an
++        availability percentage over the configured working day, assigned open
++        cases, and an availability history per agent.
++      </p>
++      <p v-if="generatedAt" class="mb-1 text-xs text-n-slate-11">
++        Last updated {{ new Date(generatedAt).toLocaleString() }} —
++        {{ refreshNote }}
++      </p>
++      <p
++        v-if="availabilityHistoryDisclaimer"
++        class="mb-1 text-xs text-n-slate-11"
++      >
++        Availability history: {{ availabilityHistoryDisclaimer }}
++      </p>
++      <p v-if="casesClosedTodayCaveat" class="mb-6 text-xs text-n-slate-11">
++        Cases closed today: {{ casesClosedTodayCaveat }}
++      </p>
++
++      <div v-if="loading" class="py-10 text-sm text-center text-n-slate-11">
++        Loading…
++      </div>
++      <div
++        v-else-if="errored"
++        class="py-10 text-sm text-center text-n-slate-11"
++      >
++        Could not load the workforce dashboard.
++      </div>
++      <div v-else class="overflow-x-auto border rounded-lg border-n-weak">
++        <table class="w-full text-sm border-collapse text-n-slate-11">
++          <thead>
++            <tr class="text-left border-b border-n-weak text-n-slate-12">
++              <th class="px-3 py-2 font-medium whitespace-nowrap">Agent</th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                Current status
++              </th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                Elapsed in status
++              </th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                Time in status today
++              </th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                Availability % (working day)
++              </th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                Open cases
++              </th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                Cases closed today
++              </th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                Availability history
++              </th>
++            </tr>
++          </thead>
++          <tbody>
++            <tr
++              v-for="agent in agents"
++              :key="agent.agent_id"
++              class="border-b border-n-weak last:border-b-0"
++            >
++              <td class="px-3 py-2 whitespace-nowrap">{{ agent.name }}</td>
++              <td class="px-3 py-2 whitespace-nowrap">
++                <span
++                  class="inline-block w-2 h-2 mr-1 rounded-full"
++                  :style="{
++                    backgroundColor: agent.current_status.color || '#94a3b8',
++                  }"
++                />
++                {{ agent.current_status.label }}
++              </td>
++              <td class="px-3 py-2 whitespace-nowrap">
++                {{ formatMinutes(agent.current_status.elapsed_minutes) }}
++              </td>
++              <td class="px-3 py-2 whitespace-nowrap">
++                {{ formatTimeInStatus(agent.time_in_status_today_minutes) }}
++              </td>
++              <td class="px-3 py-2 whitespace-nowrap">
++                {{ formatPercent(agent.availability_percent_of_working_day) }}
++              </td>
++              <td class="px-3 py-2 whitespace-nowrap">
++                {{ agent.open_case_count }}
++              </td>
++              <td class="px-3 py-2 whitespace-nowrap">
++                {{
++                  agent.cases_closed_today === null
++                    ? '—'
++                    : agent.cases_closed_today
++                }}
++              </td>
++              <td class="px-3 py-2 whitespace-nowrap">
++                {{ formatHistory(agent.availability_history) }}
++              </td>
++            </tr>
++            <tr v-if="!agents.length">
++              <td colspan="8" class="px-3 py-6 text-center text-n-slate-11">
++                No agents found.
++              </td>
++            </tr>
++          </tbody>
++        </table>
++      </div>
+     </div>
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/views/specs/ProtonWorkforceDashboardPage.spec.js b/app/javascript/dashboard/views/specs/ProtonWorkforceDashboardPage.spec.js
+new file mode 100644
+index 0000000..2dda3a1
+--- /dev/null
++++ b/app/javascript/dashboard/views/specs/ProtonWorkforceDashboardPage.spec.js
+@@ -0,0 +1,184 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonWorkforceDashboardPage from '../ProtonWorkforceDashboardPage.vue';
++import {
++  getWorkforceDashboard,
++  getWorkforceHistory,
++} from 'dashboard/api/protonAdmin';
++import { downloadCsv } from 'dashboard/helper/csvExport';
++import { httpFailure } from 'dashboard/helper/protonError';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/api/protonAdmin', () => ({
++  getWorkforceDashboard: vi.fn(),
++  getWorkforceHistory: vi.fn(),
++}));
++vi.mock('dashboard/helper/csvExport', async importOriginal => ({
++  ...(await importOriginal()),
++  downloadCsv: vi.fn(),
++}));
++
++const history = (name, overrides = {}) => ({
++  from: '2026-12-07',
++  to: '2026-12-13',
++  timezone: 'Asia/Kuala_Lumpur',
++  statuses: [
++    { key: 'acw', label: 'After-Call Work', color: '#f59e0b' },
++    { key: 'available', label: 'Available', color: '#22c55e' },
++  ],
++  agents: [
++    {
++      agent_id: 1,
++      name,
++      email: 'agent@example.com',
++      working_days: 1,
++      minutes_by_status: { available: 400, acw: 15.5 },
++      acw_minutes: 15.5,
++      days: [
++        {
++          date: '2026-12-07',
++          worked: true,
++          first_login: '2026-12-07T09:02:00+08:00',
++          last_logout: null,
++          minutes_by_status: { available: 400, acw: 15.5 },
++          acw_minutes: 15.5,
++        },
++      ],
++    },
++  ],
++  ...overrides,
++});
++
++const deferred = () => {
++  let resolve;
++  const promise = new Promise(r => {
++    resolve = r;
++  });
++  return { promise, resolve };
++};
++
++let wrapper;
++const mountPage = async () => {
++  wrapper = mount(ProtonWorkforceDashboardPage);
++  await flushPromises();
++  return wrapper;
++};
++const historyTab = () => wrapper.find('#workforce-tab-history');
++const openHistory = async () => {
++  await historyTab().trigger('click');
++  await flushPromises();
++};
++
++describe('ProtonWorkforceDashboardPage History tab', () => {
++  beforeEach(() => {
++    // Fri 11 Dec 2026, 10:00 in Kuala Lumpur. Only Date is faked: the live
++    // tab's poll timer stays real and is cleared on unmount.
++    vi.useFakeTimers({ toFake: ['Date'] });
++    vi.setSystemTime(new Date('2026-12-11T02:00:00Z'));
++    getWorkforceDashboard.mockResolvedValue({
++      agents: [],
++      refresh: { note: 'polled', recommended_interval_seconds: 30 },
++    });
++    getWorkforceHistory.mockResolvedValue(history('Ahmad'));
++  });
++
++  afterEach(() => {
++    wrapper?.unmount();
++    vi.useRealTimers();
++  });
++
++  it('stays hidden while the history is switched off', async () => {
++    getWorkforceHistory.mockRejectedValue(httpFailure(404, '{}'));
++    await mountPage();
++    expect(historyTab().exists()).toBe(false);
++    // No lone "Live" tab either: the page looks exactly as it did before.
++    expect(wrapper.find('[role="tablist"]').exists()).toBe(false);
++    expect(wrapper.find('#workforce-panel-live').isVisible()).toBe(true);
++  });
++
++  it('asks for this week in Kuala Lumpur and shows a row per agent and day', async () => {
++    await mountPage();
++    expect(getWorkforceHistory).toHaveBeenCalledWith(
++      '2026-12-07',
++      '2026-12-13'
++    );
++    expect(historyTab().exists()).toBe(true);
++
++    await openHistory();
++    const text = wrapper.find('#workforce-panel-history').text();
++    expect(text).toContain('Ahmad');
++    expect(text).toContain('09:02');
++    expect(text).toContain('15.5');
++    expect(text).toContain('Available');
++    // No recorded sign-out is a dash, never a time made up from a status.
++    const dayRow = wrapper.find('[data-history-day="1-2026-12-07"]');
++    expect(dayRow.findAll('td').map(td => td.text())).toContain('—');
++  });
++
++  it('a slow answer for an earlier period never replaces the newer one', async () => {
++    await mountPage();
++    await openHistory();
++    const slow = deferred();
++    getWorkforceHistory.mockReturnValueOnce(slow.promise);
++    getWorkforceHistory.mockResolvedValueOnce(history('Newer'));
++
++    await wrapper.find('input[name="history-from"]').setValue('2026-12-01');
++    await flushPromises();
++    await wrapper.find('input[name="history-from"]').setValue('2026-12-02');
++    await flushPromises();
++    slow.resolve(history('Stale'));
++    await flushPromises();
++
++    const text = wrapper.find('#workforce-panel-history').text();
++    expect(text).toContain('Newer');
++    expect(text).not.toContain('Stale');
++  });
++
++  it('a failed load says so instead of showing an empty table', async () => {
++    getWorkforceHistory.mockRejectedValue(
++      httpFailure(503, '{"detail": "The attendance history could not be read"}')
++    );
++    await mountPage();
++    await openHistory();
++    const text = wrapper.find('#workforce-panel-history').text();
++    expect(text).toContain('Could not load the history');
++    // protonError's sentence for a 5xx (it never renders the raw body).
++    expect(text).toContain('HTTP 503');
++    expect(wrapper.find('#workforce-panel-history table').exists()).toBe(false);
++  });
++
++  it('a period longer than 92 days is refused before asking', async () => {
++    await mountPage();
++    await openHistory();
++    getWorkforceHistory.mockClear();
++    await wrapper.find('input[name="history-from"]').setValue('2026-09-01');
++    await flushPromises();
++    expect(getWorkforceHistory).not.toHaveBeenCalled();
++    expect(wrapper.find('#workforce-panel-history').text()).toMatch(/92 days/);
++  });
++
++  it('downloads the rows on screen as CSV', async () => {
++    await mountPage();
++    await openHistory();
++    await wrapper.find('#workforce-history-csv').trigger('click');
++    expect(downloadCsv).toHaveBeenCalledTimes(1);
++    const [filename, csv] = downloadCsv.mock.calls[0];
++    expect(filename).toBe('agent-attendance_2026-12-07_2026-12-13.csv');
++    expect(csv).toContain('Ahmad');
++    expect(csv).toContain('09:02');
++  });
++
++  it('shows the empty state when the period has no agents', async () => {
++    getWorkforceHistory.mockResolvedValue(history('x', { agents: [] }));
++    await mountPage();
++    await openHistory();
++    expect(wrapper.find('#workforce-panel-history').text()).toContain(
++      'No agents found'
++    );
++  });
++
++  it('carries no task or requirement numbers in its copy', async () => {
++    await mountPage();
++    await openHistory();
++    expect(wrapper.text()).not.toMatch(/\bTask\b|\bRFP\b|4\.73|4\.69/);
++  });
++});
+diff --git a/app/javascript/dashboard/views/workforce/WorkforceHistoryPanel.vue b/app/javascript/dashboard/views/workforce/WorkforceHistoryPanel.vue
+new file mode 100644
+index 0000000..5f51657
+--- /dev/null
++++ b/app/javascript/dashboard/views/workforce/WorkforceHistoryPanel.vue
+@@ -0,0 +1,276 @@
++<!-- WorkforceHistoryPanel.vue — OUR file. The Workforce page's History tab:
++     for a chosen period (default this week, Kuala Lumpur), each agent's
++     working days, and per day the first login, last logout, minutes per
++     status and After-Call Work minutes. Reads GET /admin/workforce/history.
++
++     Mounted with the page (hidden until its tab is picked) so its first load
++     doubles as the "is the history switched on?" probe: a 404 emits
++     availability=false and the page never shows the tab; any answer, or any
++     other failure, emits true.
++
++     "—" means nothing was recorded (no sign-in / sign-out, or no status known
++     that day), never zero. A sign-out is the one the CRM recorded, never one
++     guessed from a status. Every load is behind useLatestRequest, so a slow
++     answer for an old period cannot replace the current one. -->
++<script setup>
++import { ref, computed, watch, onMounted } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { getWorkforceHistory } from 'dashboard/api/protonAdmin';
++import { csvFilename, downloadCsv } from 'dashboard/helper/csvExport';
++import {
++  formatDay,
++  formatKlTime,
++  historyCsv,
++  historyRows,
++  klWeek,
++  periodProblem,
++  statusColumns,
++  statusMinutes,
++} from 'dashboard/helper/workforceHistory';
++
++const emit = defineEmits(['availability']);
++
++const week = klWeek();
++const from = ref(week.from);
++const to = ref(week.to);
++const data = ref(null);
++const loading = ref(false);
++const error = ref('');
++const nextLoad = useLatestRequest();
++
++const problem = computed(() => periodProblem(from.value, to.value));
++const agents = computed(() => data.value?.agents || []);
++const columns = computed(() => statusColumns(data.value));
++const rows = computed(() => historyRows(data.value));
++
++const dash = value => (value === null || value === undefined ? '—' : value);
++const time = iso => formatKlTime(iso) ?? '—';
++
++async function load() {
++  const isLatest = nextLoad();
++  if (problem.value) {
++    loading.value = false;
++    return;
++  }
++  loading.value = true;
++  error.value = '';
++  try {
++    const result = await getWorkforceHistory(from.value, to.value);
++    if (!isLatest()) return;
++    data.value = result;
++    emit('availability', true);
++  } catch (e) {
++    if (!isLatest()) return;
++    data.value = null;
++    if (e?.status === 404) {
++      emit('availability', false);
++    } else {
++      error.value = e?.message || String(e);
++      emit('availability', true);
++    }
++  } finally {
++    if (isLatest()) loading.value = false;
++  }
++}
++
++function setWeek(offset) {
++  const range = klWeek(Date.now(), offset);
++  from.value = range.from;
++  to.value = range.to;
++}
++
++function exportCsv() {
++  if (!data.value) return;
++  downloadCsv(
++    csvFilename('agent-attendance', {
++      from: data.value.from,
++      to: data.value.to,
++    }),
++    historyCsv(data.value)
++  );
++}
++
++watch([from, to], load);
++onMounted(load);
++</script>
++
++<template>
++  <div class="flex flex-col gap-4">
++    <div class="flex flex-wrap items-end gap-3">
++      <label class="flex flex-col gap-1 text-xs text-n-slate-11">
++        From
++        <input
++          v-model="from"
++          name="history-from"
++          type="date"
++          class="px-2 py-1 text-sm border rounded-md border-n-weak bg-n-solid-1 text-n-slate-12"
++        />
++      </label>
++      <label class="flex flex-col gap-1 text-xs text-n-slate-11">
++        To
++        <input
++          v-model="to"
++          name="history-to"
++          type="date"
++          class="px-2 py-1 text-sm border rounded-md border-n-weak bg-n-solid-1 text-n-slate-12"
++        />
++      </label>
++      <button
++        type="button"
++        class="px-3 py-1.5 text-sm border rounded-md border-n-weak text-n-slate-12 hover:bg-n-alpha-2"
++        @click="setWeek(0)"
++      >
++        This week
++      </button>
++      <button
++        type="button"
++        class="px-3 py-1.5 text-sm border rounded-md border-n-weak text-n-slate-12 hover:bg-n-alpha-2"
++        @click="setWeek(-1)"
++      >
++        Last week
++      </button>
++      <button
++        id="workforce-history-csv"
++        type="button"
++        class="px-3 py-1.5 text-sm border rounded-md border-n-weak text-n-slate-12 hover:bg-n-alpha-2 disabled:opacity-50"
++        :disabled="!data || loading || !!problem"
++        @click="exportCsv"
++      >
++        Download CSV
++      </button>
++    </div>
++    <p class="text-xs text-n-slate-11">
++      Days are Kuala Lumpur days. First login and last logout are the sign-ins
++      and sign-outs the CRM recorded; "—" means none was recorded (closing the
++      browser records no sign-out). Minutes come from each agent's status
++      history; "—" means no status was known that day. A working day is a day
++      with a sign-in or a status change.
++    </p>
++
++    <p v-if="problem" class="py-6 text-sm text-center text-n-slate-11">
++      {{ problem }}
++    </p>
++    <div v-else-if="loading" class="py-10 text-sm text-center text-n-slate-11">
++      Loading history…
++    </div>
++    <div v-else-if="error" class="py-10 text-sm text-center text-n-slate-11">
++      Could not load the history. {{ error }}
++    </div>
++    <div
++      v-else-if="!agents.length"
++      class="py-10 text-sm text-center text-n-slate-11"
++    >
++      No agents found for this period.
++    </div>
++    <template v-else>
++      <div class="overflow-x-auto border rounded-lg border-n-weak">
++        <table class="w-full text-sm border-collapse text-n-slate-11">
++          <thead>
++            <tr class="text-left border-b border-n-weak text-n-slate-12">
++              <th class="px-3 py-2 font-medium whitespace-nowrap">Agent</th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                Working days
++              </th>
++              <th
++                v-for="status in columns"
++                :key="status.key"
++                class="px-3 py-2 font-medium whitespace-nowrap"
++              >
++                {{ status.label }} (min)
++              </th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">ACW (min)</th>
++            </tr>
++          </thead>
++          <tbody>
++            <tr
++              v-for="agent in agents"
++              :key="agent.agent_id"
++              class="border-b border-n-weak last:border-b-0"
++            >
++              <td class="px-3 py-2 whitespace-nowrap">{{ agent.name }}</td>
++              <td class="px-3 py-2 whitespace-nowrap">
++                {{ dash(agent.working_days) }}
++              </td>
++              <td
++                v-for="status in columns"
++                :key="status.key"
++                class="px-3 py-2 whitespace-nowrap"
++              >
++                {{ dash(statusMinutes(agent, status.key)) }}
++              </td>
++              <td class="px-3 py-2 whitespace-nowrap">
++                {{ dash(agent.acw_minutes) }}
++              </td>
++            </tr>
++          </tbody>
++        </table>
++      </div>
++
++      <div class="overflow-x-auto border rounded-lg border-n-weak">
++        <table class="w-full text-sm border-collapse text-n-slate-11">
++          <thead>
++            <tr class="text-left border-b border-n-weak text-n-slate-12">
++              <th class="px-3 py-2 font-medium whitespace-nowrap">Agent</th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">Day</th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                First login
++              </th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">
++                Last logout
++              </th>
++              <th
++                v-for="status in columns"
++                :key="status.key"
++                class="px-3 py-2 font-medium whitespace-nowrap"
++              >
++                {{ status.label }} (min)
++              </th>
++              <th class="px-3 py-2 font-medium whitespace-nowrap">ACW (min)</th>
++            </tr>
++          </thead>
++          <tbody>
++            <tr
++              v-for="row in rows"
++              :key="row.key"
++              :data-history-day="row.key"
++              class="border-b border-n-weak last:border-b-0"
++            >
++              <td class="px-3 py-2 whitespace-nowrap">{{ row.agent.name }}</td>
++              <template v-if="row.day">
++                <td class="px-3 py-2 whitespace-nowrap">
++                  {{ formatDay(row.day.date) }}
++                  <span v-if="!row.day.worked" class="text-xs">
++                    (not worked)
++                  </span>
++                </td>
++                <td class="px-3 py-2 whitespace-nowrap">
++                  {{ time(row.day.first_login) }}
++                </td>
++                <td class="px-3 py-2 whitespace-nowrap">
++                  {{ time(row.day.last_logout) }}
++                </td>
++                <td
++                  v-for="status in columns"
++                  :key="status.key"
++                  class="px-3 py-2 whitespace-nowrap"
++                >
++                  {{ dash(statusMinutes(row.day, status.key)) }}
++                </td>
++                <td class="px-3 py-2 whitespace-nowrap">
++                  {{ dash(row.day.acw_minutes) }}
++                </td>
++              </template>
++              <td
++                v-else
++                :colspan="columns.length + 4"
++                class="px-3 py-2 text-n-slate-11"
++              >
++                Nothing recorded in this period.
++              </td>
++            </tr>
++          </tbody>
++        </table>
++      </div>
++    </template>
++  </div>
++</template>

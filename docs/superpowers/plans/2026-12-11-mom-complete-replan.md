@@ -316,6 +316,10 @@ Source: `docs/analysis/2026-12-11-rfp-reporting-audit.md` (87 rows: 25 met, 56 p
 **Files:** fork patch 0143: a shared `ReportFilterBar` (period: this week / last week / this month / last month / custom range; channel; division; agent; dealer) used by Weekly, Departments, Case lifecycle, Agents, Bot, RSA; every `/metrics/*` call passes `from`/`to` and the chosen filters (backend already accepts them, `filter_query.py`).
 - [ ] Failing specs: `every report request carries from and to`; `changing the period refetches`; `filters appear in the query string`. Implement; PASS.
 
+### Task 24b: Channel and agent filters on reports (4.51) — added from the T24 review
+**Files:** `bigquery_schema.py` (add `channel` / `agent_id` to the views that can carry them: case aging, department/PIC performance, dealer escalation, SLA, lifecycle), `metrics/filter_query.py` `VIEW_COLUMNS`, fork `reportQuery.js` accepted-filter map (the bar shows a control only where an endpoint accepts it).
+- [ ] Failing tests: `case aging filters by channel`; `department performance filters by agent`; `an endpoint without the column still answers 400`. Implement; PASS; the fork map gains the new entries and the controls appear.
+
 ### Task 25: Monthly Report page (Appendix C1, 4.78)
 **Files:** fork patch 0144 `ProtonMonthlyReport.vue` + sidebar entry "Monthly Report"; backend: `/metrics/control-items` rows redefined to C1's 15 summary rows with actuals and YTD; monthly bundle (PDF/XLSX) in `export_router.py` and a monthly cron in `scheduler.py` (flag `MONTHLY_REPORT_EMAIL_ENABLED=false`).
 Sections, in C1 order: channel summary + channel × type matrix; incoming calls (WH / non-WH, % in 20 s); AQT and AHT trends (AHT after T30); inquiry / complaint / feedback trend and analysis tables (after T27); escalated to dealer / HQ / N/A; dealer complaint trend; dealer turnaround with slowest cases and reasons; WIP list with delay reason; temp-close list (after T29); RSA call + case tables; the 15-row scorecard (month + YTD vs target).

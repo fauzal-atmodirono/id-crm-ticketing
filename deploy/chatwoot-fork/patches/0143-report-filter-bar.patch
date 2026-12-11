@@ -1,0 +1,3174 @@
+diff --git a/app/javascript/dashboard/api/protonMetrics.js b/app/javascript/dashboard/api/protonMetrics.js
+index d4eaf7f..8bcb243 100644
+--- a/app/javascript/dashboard/api/protonMetrics.js
++++ b/app/javascript/dashboard/api/protonMetrics.js
+@@ -1,5 +1,6 @@
+ import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
+ import { httpFailure } from 'dashboard/helper/protonError';
++import { reportQueryString } from 'dashboard/helper/reportQuery';
+ import Auth from './auth';
+ 
+ // Thin client for the Proton backend Metrics endpoints (/metrics/*). Auth is
+@@ -51,22 +52,13 @@ async function metricsRequest(path) {
+   return text ? JSON.parse(text) : {};
+ }
+ 
+-// Builds the `?from=&to=&granularity=` suffix Task 3's insights endpoints
+-// read (see backend chatbot/features/metrics/insights_router.py). Omitted
+-// entirely (empty string) unless all three are present -- a partial set is
+-// rejected server-side as a 400, so there is no useful partial query to send,
+-// and every existing no-arg caller below keeps hitting the byte-identical
+-// no-period path.
+-function periodQuery(period) {
+-  if (!period || !period.from || !period.to || !period.granularity) return '';
+-  const params = new URLSearchParams({
+-    from: period.from,
+-    to: period.to,
+-    granularity: period.granularity,
+-  });
+-  return `?${params.toString()}`;
+-}
+-
++// Patch 0143: every report call takes one `query` -- { period, filters } from
++// the shared report bar (useReportFilters) -- and `reportQueryString` turns it
++// into the query string for THAT endpoint: from/to/granularity when a period is
++// set, plus only the filters the endpoint's views can honour (a filter one of
++// them lacks is a 400 from the backend, so it is never sent). A bare
++// { from, to, granularity } is still read as a period. With no query the URL is
++// the byte-identical no-period one.
+ // GET /metrics/dashboard -> summary metrics for the overview panel, with no
+ // `period`, or { current, previous, deltas, scopes } when `period` is given
+ // -- a later backend wave wired from/to/granularity into dashboard_router.py
+@@ -78,8 +70,10 @@ function periodQuery(period) {
+ // rows already carry `channel` alongside `case_type`/`division`, so that one
+ // endpoint covers the same ground without also wiring up dashboard's
+ // overlapping `volume` block.
+-export function getDashboard(period) {
+-  return metricsRequest(`/metrics/dashboard${periodQuery(period)}`);
++export function getDashboard(query) {
++  return metricsRequest(
++    `/metrics/dashboard${reportQueryString('dashboard', query)}`
++  );
+ }
+ 
+ // GET /metrics/anomalies -> detected anomaly list
+@@ -88,52 +82,79 @@ export function getAnomalies() {
+ }
+ 
+ // GET /metrics/departments -> { dept_pic: [], reopen: [],
+-//   category_by_vehicle_model: [] } -- no period support (400 if given one).
+-export function getDepartments() {
+-  return metricsRequest('/metrics/departments');
++//   category_by_vehicle_model: [] } -- period + `department` filter (P4 gave
++//   the views a day column; category_by_vehicle_model stays all-time).
++export function getDepartments(query) {
++  return metricsRequest(
++    `/metrics/departments${reportQueryString('departments', query)}`
++  );
+ }
+ 
+ // GET /metrics/callcenter -> { sla: [], tasks_per_agent: [],
+ //   first_response: [], resolution_time: [], complaint_types: [],
+-//   peak_hours: [], nps_by_agent: [] } -- no period support.
+-export function getCallCentre() {
+-  return metricsRequest('/metrics/callcenter');
++//   peak_hours: [], nps_by_agent: [] } -- period-capable; no filter (its views
++//   share no dimension). complaint_types / peak_hours stay all-time.
++export function getCallCentre(query) {
++  return metricsRequest(
++    `/metrics/callcenter${reportQueryString('callcenter', query)}`
++  );
+ }
+ 
+ // GET /metrics/lifecycle -> { cases: [], state_trend: [] } with no `period`,
+ // or { current, previous, deltas, scopes } when `period` ({ from, to,
+ // granularity }) is given.
+-export function getLifecycle(period) {
+-  return metricsRequest(`/metrics/lifecycle${periodQuery(period)}`);
++export function getLifecycle(query) {
++  return metricsRequest(
++    `/metrics/lifecycle${reportQueryString('lifecycle', query)}`
++  );
++}
++
++// GET /metrics/lifecycle (NO period) -> { cases: [], state_trend: [] }. With a
++// period the backend returns an empty `cases` list on purpose (it will not
++// full-scan v_case_lifecycle per week change), so the Case lifecycle page
++// reads the per-case rows once, here, and windows them by created_at itself;
++// only state_trend goes through getLifecycle(query).
++export function getLifecycleCases() {
++  return metricsRequest('/metrics/lifecycle');
+ }
+ 
+ // GET /metrics/volume-by-type -> { volume: [] } with no `period`, or
+ // { current, previous, deltas, scopes } when `period` is given.
+-export function getVolumeByType(period) {
+-  return metricsRequest(`/metrics/volume-by-type${periodQuery(period)}`);
++export function getVolumeByType(query) {
++  return metricsRequest(
++    `/metrics/volume-by-type${reportQueryString('volume-by-type', query)}`
++  );
+ }
+ 
+ // GET /metrics/dealer-escalation -> { by_dealer: [], slowest_cases: [] }
+-export function getDealerEscalation() {
+-  return metricsRequest('/metrics/dealer-escalation');
++export function getDealerEscalation(query) {
++  return metricsRequest(
++    `/metrics/dealer-escalation${reportQueryString('dealer-escalation', query)}`
++  );
+ }
+ 
+ // GET /metrics/sla-buckets -> { buckets: [] }
+-export function getSlaBuckets() {
+-  return metricsRequest('/metrics/sla-buckets');
++export function getSlaBuckets(query) {
++  return metricsRequest(
++    `/metrics/sla-buckets${reportQueryString('sla-buckets', query)}`
++  );
+ }
+ 
+ // GET /metrics/case-aging -> { cases: [] }
+-export function getCaseAging() {
+-  return metricsRequest('/metrics/case-aging');
++export function getCaseAging(query) {
++  return metricsRequest(
++    `/metrics/case-aging${reportQueryString('case-aging', query)}`
++  );
+ }
+ 
+ // GET /metrics/ai-performance -> { blocks: { resolution, ai_vs_human, csat,
+ // escalation_reasons, accuracy, deflection, root_cause, kb_improvement },
+ // scopes } -- the eight RFP 4.56 AI performance reports. Rows keep their own
+ // definition/basis text; a block whose scope is 'unavailable' failed.
+-export function getAiPerformance(period) {
+-  return metricsRequest(`/metrics/ai-performance${periodQuery(period)}`);
++export function getAiPerformance(query) {
++  return metricsRequest(
++    `/metrics/ai-performance${reportQueryString('ai-performance', query)}`
++  );
+ }
+ 
+ // Returns a URL string for opening /metrics/export in a new tab.
+diff --git a/app/javascript/dashboard/api/specs/protonMetrics.spec.js b/app/javascript/dashboard/api/specs/protonMetrics.spec.js
+new file mode 100644
+index 0000000..0d17996
+--- /dev/null
++++ b/app/javascript/dashboard/api/specs/protonMetrics.spec.js
+@@ -0,0 +1,97 @@
++import {
++  getDashboard,
++  getDepartments,
++  getCallCentre,
++  getLifecycle,
++  getVolumeByType,
++  getDealerEscalation,
++  getSlaBuckets,
++  getCaseAging,
++  getAiPerformance,
++} from '../protonMetrics';
++
++vi.mock('dashboard/composables/useProtonConfig', () => ({
++  useProtonConfig: () => ({
++    backendUrl: 'http://backend.test',
++    backendKey: 'k',
++  }),
++}));
++vi.mock('../auth', () => ({
++  default: { hasAuthCookie: () => false, getAuthData: () => null },
++}));
++
++const query = {
++  period: { from: '2026-12-07', to: '2026-12-13', granularity: 'week' },
++  filters: {
++    department: 'After Sales',
++    dealer: 'Acme',
++    channel: 'Email',
++    agent_id: '7',
++  },
++};
++
++let fetchMock;
++beforeEach(() => {
++  fetchMock = vi.fn().mockResolvedValue({
++    ok: true,
++    text: () => Promise.resolve('{}'),
++  });
++  global.fetch = fetchMock;
++});
++afterEach(() => {
++  vi.restoreAllMocks();
++});
++
++const urlOf = () => new URL(fetchMock.mock.calls.at(-1)[0]);
++
++const everyReportCall = {
++  dashboard: getDashboard,
++  departments: getDepartments,
++  callcenter: getCallCentre,
++  lifecycle: getLifecycle,
++  'volume-by-type': getVolumeByType,
++  'dealer-escalation': getDealerEscalation,
++  'sla-buckets': getSlaBuckets,
++  'case-aging': getCaseAging,
++  'ai-performance': getAiPerformance,
++};
++
++describe('protonMetrics report requests', () => {
++  it('every report request carries from and to', async () => {
++    for (const [name, call] of Object.entries(everyReportCall)) {
++      // eslint-disable-next-line no-await-in-loop
++      await call(query);
++      const url = urlOf();
++      expect(url.pathname).toBe(`/metrics/${name}`);
++      expect(url.searchParams.get('from')).toBe('2026-12-07');
++      expect(url.searchParams.get('to')).toBe('2026-12-13');
++      expect(url.searchParams.get('granularity')).toBe('week');
++    }
++  });
++
++  it('filters appear in the query string, only where the endpoint takes them', async () => {
++    await getDepartments(query);
++    expect(urlOf().searchParams.get('department')).toBe('After Sales');
++    expect(urlOf().searchParams.has('dealer')).toBe(false);
++
++    await getDealerEscalation(query);
++    expect(urlOf().searchParams.get('dealer')).toBe('Acme');
++    expect(urlOf().searchParams.has('department')).toBe(false);
++
++    await getCaseAging(query);
++    expect(urlOf().searchParams.get('dealer')).toBe('Acme');
++
++    // callcenter's views share no dimension: any filter would be a 400.
++    await getCallCentre(query);
++    ['department', 'dealer', 'channel', 'agent_id'].forEach(k =>
++      expect(urlOf().searchParams.has(k)).toBe(false)
++    );
++  });
++
++  it('a call with no query keeps the old no-period URL', async () => {
++    await getDepartments();
++    expect(fetchMock.mock.calls.at(-1)[0]).toBe(
++      'http://backend.test/metrics/departments'
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/composables/spec/useReportFilters.spec.js b/app/javascript/dashboard/composables/spec/useReportFilters.spec.js
+new file mode 100644
+index 0000000..953c6df
+--- /dev/null
++++ b/app/javascript/dashboard/composables/spec/useReportFilters.spec.js
+@@ -0,0 +1,139 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import { defineComponent, h, watch } from 'vue';
++import { useReportFilters } from '../useReportFilters';
++import ProtonDepartments from '../../routes/dashboard/settings/reports/ProtonDepartments.vue';
++import { getDepartments, getCallCentre } from 'dashboard/api/protonMetrics';
++
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getDepartments: vi.fn(),
++  getCallCentre: vi.fn(),
++}));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: k => k }),
++}));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: { render: () => null },
++}));
++vi.mock(
++  '../../routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue',
++  () => ({ default: { render: () => null } })
++);
++
++describe('report period state', () => {
++  beforeEach(() => {
++    useReportFilters().resetReportFilters();
++    getDepartments.mockReset().mockResolvedValue({ dept_pic: [] });
++    getCallCentre.mockReset().mockResolvedValue({});
++  });
++
++  it('defaults to this week and exposes filters', () => {
++    const { period, reportQuery } = useReportFilters();
++    expect(period.value.granularity).toBe('week');
++    expect(reportQuery.value.filters.department).toBe('');
++  });
++
++  it('changing the period refetches', async () => {
++    mount(ProtonDepartments, {
++      global: { stubs: { 'woot-loading-state': true } },
++    });
++    await flushPromises();
++    expect(getDepartments).toHaveBeenCalledTimes(1);
++    const first = getDepartments.mock.calls[0][0];
++    expect(first.period.from).toBeTruthy();
++    expect(first.period.to).toBeTruthy();
++
++    useReportFilters().state.preset = 'last_month';
++    await flushPromises();
++    expect(getDepartments).toHaveBeenCalledTimes(2);
++    expect(getDepartments.mock.calls[1][0].period.granularity).toBe('month');
++    expect(getCallCentre).toHaveBeenCalledTimes(2);
++  });
++
++  it('changing a filter refetches with it', async () => {
++    mount(ProtonDepartments, {
++      global: { stubs: { 'woot-loading-state': true } },
++    });
++    await flushPromises();
++    useReportFilters().state.filters.department = 'Sales';
++    await flushPromises();
++    expect(getDepartments.mock.calls.at(-1)[0].filters.department).toBe(
++      'Sales'
++    );
++  });
++
++  it('reportQuery changes once per edit', async () => {
++    const seen = [];
++    const probe = defineComponent({
++      setup() {
++        const { reportQuery } = useReportFilters();
++        watch(reportQuery, q => seen.push(q));
++        return () => h('div');
++      },
++    });
++    mount(probe);
++    useReportFilters().state.preset = 'last_week';
++    await flushPromises();
++    expect(seen).toHaveLength(1);
++  });
++
++  it('previous arrow moves the week back by seven days', () => {
++    const { period, step } = useReportFilters();
++    const before = new Date(`${period.value.from}T00:00:00`);
++    step(-1);
++    const after = new Date(`${period.value.from}T00:00:00`);
++    expect(Math.round((before - after) / 86400000)).toBe(7);
++    expect(period.value.granularity).toBe('week');
++    step(1);
++    expect(new Date(`${period.value.from}T00:00:00`)).toEqual(before);
++  });
++
++  it('arrows step a month on a month preset and do nothing on custom', () => {
++    const { state, period, step } = useReportFilters();
++    state.preset = 'this_month';
++    const first = period.value.from;
++    step(-1);
++    expect(period.value.from < first).toBe(true);
++    expect(period.value.from.endsWith('-01')).toBe(true);
++    state.preset = 'custom';
++    state.customFrom = '2026-07-17';
++    state.customTo = '2026-07-23';
++    step(-1);
++    expect(period.value.from).toBe('2026-07-17');
++  });
++
++  it('a half-typed custom range keeps the last applied period', () => {
++    const { state, appliedPeriod, reportQuery } = useReportFilters();
++    const week = appliedPeriod.value;
++    state.preset = 'custom';
++    state.customFrom = '2026-07-17';
++    expect(appliedPeriod.value).toEqual(week);
++    expect(reportQuery.value.period).toEqual(week);
++    state.customTo = '2026-07-23';
++    expect(reportQuery.value.period.from).toBe('2026-07-17');
++  });
++
++  it('a slow older response does not overwrite a newer period', async () => {
++    let releaseOld;
++    getDepartments
++      .mockReset()
++      .mockImplementationOnce(
++        () =>
++          new Promise(resolve => {
++            releaseOld = () =>
++              resolve({ dept_pic: [{ department: 'OLDDEPT', cases: 1 }] });
++          })
++      )
++      .mockResolvedValue({ dept_pic: [{ department: 'NEWDEPT', cases: 1 }] });
++    const wrapper = mount(ProtonDepartments, {
++      global: { stubs: { 'woot-loading-state': true } },
++    });
++    await flushPromises();
++    useReportFilters().state.preset = 'last_month';
++    await flushPromises();
++    expect(wrapper.text()).toContain('NEWDEPT');
++    releaseOld();
++    await flushPromises();
++    expect(wrapper.text()).toContain('NEWDEPT');
++    expect(wrapper.text()).not.toContain('OLDDEPT');
++  });
++});
+diff --git a/app/javascript/dashboard/composables/useLatestRequest.js b/app/javascript/dashboard/composables/useLatestRequest.js
+new file mode 100644
+index 0000000..db13f07
+--- /dev/null
++++ b/app/javascript/dashboard/composables/useLatestRequest.js
+@@ -0,0 +1,20 @@
++// useLatestRequest.js — OUR file (patch 0143b). Stale-response guard for the
++// report loaders: each load takes a ticket, and only the newest ticket may
++// apply its result. Without it a slow request for the OLD period can land
++// after the new one and show last week's numbers under this month's bar.
++//
++//   const nextRequest = useLatestRequest();
++//   async function load() {
++//     const isLatest = nextRequest();
++//     const data = await fetchIt();
++//     if (!isLatest()) return;   // a newer load has started; drop this one
++//     rows.value = data;
++//   }
++export function useLatestRequest() {
++  let sequence = 0;
++  return () => {
++    sequence += 1;
++    const mine = sequence;
++    return () => mine === sequence;
++  };
++}
+diff --git a/app/javascript/dashboard/composables/useReportFilters.js b/app/javascript/dashboard/composables/useReportFilters.js
+new file mode 100644
+index 0000000..3fea370
+--- /dev/null
++++ b/app/javascript/dashboard/composables/useReportFilters.js
+@@ -0,0 +1,88 @@
++// useReportFilters.js — OUR file (patch 0143). The one period + filter state
++// every report page shares, so the choice survives moving between report
++// tabs and each section re-reads the same `reportQuery`.
++//
++// Module-level on purpose: the Weekly page, the Agents/Bot sections and the
++// rest are separate route components; a per-component ref would reset the bar
++// on every navigation. Default is this week (Mon-Sun, local days) -- what the
++// Weekly report always showed.
++import { reactive, computed, ref, watch } from 'vue';
++import { periodForPreset } from 'dashboard/helper/reportQuery';
++
++const blankFilters = () => ({
++  channel: '',
++  department: '',
++  agent_id: '',
++  dealer: '',
++});
++
++const state = reactive({
++  preset: 'this_week',
++  customFrom: '',
++  customTo: '',
++  // Weeks / months stepped away from the preset (Weekly page arrows).
++  offset: 0,
++  filters: blankFilters(),
++});
++
++export function resetReportFilters() {
++  state.preset = 'this_week';
++  state.customFrom = '';
++  state.customTo = '';
++  state.offset = 0;
++  state.filters = blankFilters();
++  appliedPeriod.value = period.value;
++}
++
++const period = computed(() =>
++  periodForPreset(
++    state.preset,
++    { from: state.customFrom, to: state.customTo },
++    new Date(),
++    state.offset
++  )
++);
++
++// The last VALID period. While a custom range is half-typed `period` is null;
++// everything that fetches or labels reads `appliedPeriod`, so the page keeps
++// showing the last applied numbers together with that same period's badge.
++const appliedPeriod = ref(period.value);
++watch(
++  period,
++  value => {
++    if (value) appliedPeriod.value = value;
++  },
++  { flush: 'sync' }
++);
++// A new preset starts from its own base period.
++watch(
++  () => state.preset,
++  () => {
++    state.offset = 0;
++  },
++  { flush: 'sync' }
++);
++
++// A fresh object per change: watchers on it fire once per real edit.
++const reportQuery = computed(() => ({
++  period: appliedPeriod.value,
++  filters: { ...state.filters },
++}));
++
++// dir: -1 back, +1 forward. Week presets move by a week, month presets by a
++// month; a custom range has no stepping.
++function step(dir) {
++  if (state.preset === 'custom') return;
++  state.offset += dir;
++}
++
++export function useReportFilters() {
++  return {
++    state,
++    period,
++    appliedPeriod,
++    reportQuery,
++    step,
++    resetReportFilters,
++  };
++}
+diff --git a/app/javascript/dashboard/helper/protonAlerts.js b/app/javascript/dashboard/helper/protonAlerts.js
+index b11233c..515b880 100644
+--- a/app/javascript/dashboard/helper/protonAlerts.js
++++ b/app/javascript/dashboard/helper/protonAlerts.js
+@@ -46,10 +46,18 @@ export const ALERT_EVENTS = [
+ // default. If someone later "improves" this to include sound, the patch's
+ // tests fail and they have to read this paragraph.
+ export const DEFAULT_ALERT_RULES = {
+-  assigned_to_me: { scope: 'mine', modalities: ['sound', 'desktop', 'toast'], enabled: true },
++  assigned_to_me: {
++    scope: 'mine',
++    modalities: ['sound', 'desktop', 'toast'],
++    enabled: true,
++  },
+   new_inbound: { scope: 'my_inbox', modalities: ['toast'], enabled: true },
+   sla_warn: { scope: 'mine', modalities: ['toast'], enabled: true },
+-  sla_breach: { scope: 'mine', modalities: ['sound', 'desktop', 'toast'], enabled: true },
++  sla_breach: {
++    scope: 'mine',
++    modalities: ['sound', 'desktop', 'toast'],
++    enabled: true,
++  },
+   escalated: { scope: 'my_team', modalities: ['toast'], enabled: true },
+   anomaly: { scope: 'all', modalities: ['desktop'], enabled: true },
+ };
+@@ -112,7 +120,9 @@ export function isConversationInScope(scope, conversation, viewer) {
+     case 'all':
+       return true;
+     case 'mine':
+-      return Boolean(v.id) && Boolean(meta.assignee) && meta.assignee.id === v.id;
++      return (
++        Boolean(v.id) && Boolean(meta.assignee) && meta.assignee.id === v.id
++      );
+     case 'my_inbox': {
+       const ids = Array.isArray(v.inboxIds) ? v.inboxIds : [];
+       return ids.length ? ids.includes(conv.inbox_id) : true;
+@@ -157,7 +167,9 @@ export function mergeAlertRules(payload) {
+     if (!rule || typeof rule !== 'object') continue;
+     merged[event] = {
+       scope: SCOPES.includes(rule.scope) ? rule.scope : merged[event].scope,
+-      modalities: Array.isArray(rule.modalities) ? rule.modalities : merged[event].modalities,
++      modalities: Array.isArray(rule.modalities)
++        ? rule.modalities
++        : merged[event].modalities,
+       enabled: rule.enabled !== false,
+     };
+   }
+@@ -265,7 +277,8 @@ export function readConversations(store) {
+   // agent needs alerting on, so it counts as 'selected' — degraded, not
+   // healthy.
+   const selected = getters.getSelectedChat;
+-  if (selected && selected.id) return { conversations: [selected], coverage: 'selected' };
++  if (selected && selected.id)
++    return { conversations: [selected], coverage: 'selected' };
+   return { conversations: [], coverage: 'none' };
+ }
+ 
+@@ -274,7 +287,9 @@ export function readInboxIds(store) {
+   for (const name of INBOX_GETTER_CANDIDATES) {
+     const value = getters[name];
+     if (Array.isArray(value)) {
+-      return value.map(inbox => inbox && inbox.id).filter(id => typeof id === 'number');
++      return value
++        .map(inbox => inbox && inbox.id)
++        .filter(id => typeof id === 'number');
+     }
+   }
+   return [];
+@@ -356,7 +371,10 @@ function playTone(ctx, freq, durationMs) {
+   osc.frequency.value = freq;
+   osc.type = 'sine';
+   gain.gain.setValueAtTime(0.3, ctx.currentTime);
+-  gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + durationMs / 1000);
++  gain.gain.exponentialRampToValueAtTime(
++    0.0001,
++    ctx.currentTime + durationMs / 1000
++  );
+   osc.start(ctx.currentTime);
+   osc.stop(ctx.currentTime + durationMs / 1000);
+ }
+@@ -372,7 +390,10 @@ export function beep(freq, durationMs) {
+     const askedAt = Date.now();
+     Promise.resolve(ctx.resume())
+       .then(() => {
+-        if (ctx.state === 'running' && Date.now() - askedAt <= AUDIO_RESUME_GRACE_MS) {
++        if (
++          ctx.state === 'running' &&
++          Date.now() - askedAt <= AUDIO_RESUME_GRACE_MS
++        ) {
+           playTone(ctx, freq, durationMs);
+         }
+       })
+@@ -499,7 +520,10 @@ export function toast(kind, message) {
+ // everything you think it is doing, and here is the fix." Silent failure in an
+ // alerting system is the worst outcome available, so this strip is the one
+ // piece of UI in this patch that must never be optional.
+-export function showAlertStatus({ reason = null, permissionDenied = false } = {}) {
++export function showAlertStatus({
++  reason = null,
++  permissionDenied = false,
++} = {}) {
+   if (!reason && !permissionDenied) return hideAlertStatus();
+   ensureStyles();
+   let strip = document.getElementById(STATUS_STRIP_ID);
+@@ -511,7 +535,8 @@ export function showAlertStatus({ reason = null, permissionDenied = false } = {}
+   strip.textContent = '';
+   const label = document.createElement('span');
+   const parts = [];
+-  if (reason) parts.push(DEGRADED_TEXT[reason] || DEGRADED_TEXT['no-stream-source']);
++  if (reason)
++    parts.push(DEGRADED_TEXT[reason] || DEGRADED_TEXT['no-stream-source']);
+   if (permissionDenied) parts.push('Desktop notifications are blocked');
+   label.textContent = parts.join(' · ');
+   strip.appendChild(label);
+@@ -548,7 +573,9 @@ export const SETUP_DISMISSED_KEY = 'proton-alert-setup-dismissed';
+ // has not been asked yet, and the agent has not said "Not now".
+ export function shouldOfferAlertSetup(rules, permission, dismissed) {
+   if (dismissed || permission !== 'default') return false;
+-  return ALERT_EVENTS.some(event => resolveModalities(rules, event).includes('desktop'));
++  return ALERT_EVENTS.some(event =>
++    resolveModalities(rules, event).includes('desktop')
++  );
+ }
+ 
+ function setupDismissed() {
+@@ -577,7 +604,8 @@ export function showAlertSetup() {
+     'background:#e8f0fe;border:1px solid #1a73e8;color:#174ea6;',
+   ].join('');
+   const label = document.createElement('span');
+-  label.textContent = 'Get a sound and a desktop notification when a customer writes.';
++  label.textContent =
++    'Get a sound and a desktop notification when a customer writes.';
+   const enable = document.createElement('button');
+   enable.type = 'button';
+   enable.textContent = 'Turn on sound and desktop alerts';
+@@ -610,7 +638,9 @@ export function showAlertSetup() {
+ }
+ 
+ export function maybeOfferAlertSetup(rules) {
+-  if (shouldOfferAlertSetup(rules, notificationPermission(), setupDismissed())) {
++  if (
++    shouldOfferAlertSetup(rules, notificationPermission(), setupDismissed())
++  ) {
+     return showAlertSetup();
+   }
+   return null;
+@@ -619,7 +649,12 @@ export function maybeOfferAlertSetup(rules) {
+ // The single entry point every event goes through. Returns the modalities that
+ // actually fired, so the caller can log what happened rather than what it
+ // asked for.
+-export function raiseAlert({ modalities = [], title = '', body = '', kind = 'info' } = {}) {
++export function raiseAlert({
++  modalities = [],
++  title = '',
++  body = '',
++  kind = 'info',
++} = {}) {
+   const fired = [];
+   if (modalities.includes('toast')) {
+     toast(kind, title ? `${title} — ${body}` : body);
+diff --git a/app/javascript/dashboard/helper/protonError.js b/app/javascript/dashboard/helper/protonError.js
+index 975b424..f837ec7 100644
+--- a/app/javascript/dashboard/helper/protonError.js
++++ b/app/javascript/dashboard/helper/protonError.js
+@@ -24,7 +24,11 @@
+ // can tell anyone, and the one case the old message obscured completely.
+ function looksLikeHtml(text) {
+   const head = (text || '').trimStart().slice(0, 200).toLowerCase();
+-  return head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<');
++  return (
++    head.startsWith('<!doctype') ||
++    head.startsWith('<html') ||
++    head.startsWith('<')
++  );
+ }
+ 
+ // FastAPI puts its message in `detail`; some routers answer {"reason": …}.
+@@ -40,7 +44,13 @@ function jsonDetail(text) {
+     // Found", which tells an operator nothing and hides the real cause (the
+     // router is gated behind a flag). Treat them as no detail at all so the
+     // status-specific sentence below wins.
+-    const GENERIC = ['not found', 'internal server error', 'unauthorized', 'forbidden', 'bad request'];
++    const GENERIC = [
++      'not found',
++      'internal server error',
++      'unauthorized',
++      'forbidden',
++      'bad request',
++    ];
+     if (GENERIC.includes(value.trim().toLowerCase())) return null;
+     return value.trim();
+   } catch (_e) {
+@@ -51,7 +61,11 @@ function jsonDetail(text) {
+ // `what` names the thing the caller was doing, lowercase and without a
+ // trailing period — e.g. 'load alert preferences'. It is used only when the
+ // backend gave us nothing better to say.
+-export function describeHttpFailure(status, bodyText, what = 'complete that request') {
++export function describeHttpFailure(
++  status,
++  bodyText,
++  what = 'complete that request'
++) {
+   if (looksLikeHtml(bodyText)) {
+     return (
+       `The CRM could not reach the Proton backend for this page (HTTP ${status}). ` +
+@@ -83,7 +97,10 @@ export function describeHttpFailure(status, bodyText, what = 'complete that requ
+     );
+   }
+   if (status === 422) {
+-    return detail || 'The backend rejected that as invalid. Check the values and try again.';
++    return (
++      detail ||
++      'The backend rejected that as invalid. Check the values and try again.'
++    );
+   }
+   if (status >= 500) {
+     return (
+diff --git a/app/javascript/dashboard/helper/protonLabelGroups.js b/app/javascript/dashboard/helper/protonLabelGroups.js
+index c7b151e..0c2e221 100644
+--- a/app/javascript/dashboard/helper/protonLabelGroups.js
++++ b/app/javascript/dashboard/helper/protonLabelGroups.js
+@@ -42,7 +42,8 @@ export function labelGroupKey(label) {
+ export function groupLabels(labels, query = '') {
+   const buckets = Object.fromEntries(LABEL_GROUPS.map(g => [g.key, []]));
+   (labels || []).forEach(label => {
+-    if (matchesLabelQuery(label, query)) buckets[labelGroupKey(label)].push(label);
++    if (matchesLabelQuery(label, query))
++      buckets[labelGroupKey(label)].push(label);
+   });
+   return LABEL_GROUPS.filter(g => buckets[g.key].length).map(g => ({
+     key: g.key,
+diff --git a/app/javascript/dashboard/helper/protonNoteMarker.js b/app/javascript/dashboard/helper/protonNoteMarker.js
+index 9893195..fe7bbee 100644
+--- a/app/javascript/dashboard/helper/protonNoteMarker.js
++++ b/app/javascript/dashboard/helper/protonNoteMarker.js
+@@ -42,8 +42,7 @@ export function parseProtonNote(content, contentAttributes) {
+         : {};
+     const lines = content.split('\n');
+     const first = lines[0].replace(/[ \r]+$/, '');
+-    const markerKind =
+-      KINDS.find(kind => MARKER_LINES[kind] === first) ?? null;
++    const markerKind = KINDS.find(kind => MARKER_LINES[kind] === first) ?? null;
+ 
+     const attrKind = attrs.protonKind ?? attrs.proton_kind;
+     const kind =
+diff --git a/app/javascript/dashboard/helper/reportQuery.js b/app/javascript/dashboard/helper/reportQuery.js
+new file mode 100644
+index 0000000..e2d36be
+--- /dev/null
++++ b/app/javascript/dashboard/helper/reportQuery.js
+@@ -0,0 +1,171 @@
++// reportQuery.js — OUR file (patch 0143). Pure helper behind the shared report
++// period + filter bar: which period a preset means, which filters each
++// /metrics/* endpoint can honour, and the query string each request carries.
++//
++// WHY A PER-ENDPOINT MAP. The backend applies a filter to every view an
++// endpoint reads (query_adapter.py -> filter_query.py `predicates_for`), and a
++// filter ANY of those views has no column for is a loud 400
++// (`UnsupportedFilter`) -- it never degrades to an unfiltered answer. So an
++// endpoint accepts a filter only when ALL the views it filters carry that
++// column. This map is that intersection, derived from `VIEW_COLUMNS` in
++// backend .../metrics/filter_query.py and the fetch_* methods in
++// query_adapter.py. `team` and `department` both map to the `department`
++// column; the bar sends `department` only (the plan's "division").
++//
++//   departments        v_dept_pic_performance {department,pic}
++//                      v_reopen_rate {dealer,department,pic}        -> department
++//   callcenter         v_sla_achievement {channel,division}
++//                      v_tasks_per_agent {agent_id,pic}
++//                      v_first_response_by_channel {channel}
++//                      v_resolution_time {channel,division}
++//                      v_nps_by_agent {agent_id,channel}            -> none
++//   dealer-escalation  v_dealer_escalation {dealer}                 -> dealer
++//   sla-buckets        v_resolution_sla_buckets {case_type}         -> none
++//   case-aging         v_case_aging {case_type,division,dealer,..}  -> dealer
++//   lifecycle, volume-by-type, dashboard, ai-performance: no filter params
++//   declared at all (an undeclared param is silently dropped, so sending one
++//   would look filtered and not be).
++//
++// Keep this in step with the backend: when a view gains a column, add it here.
++
++export const FILTER_KEYS = ['channel', 'department', 'agent_id', 'dealer'];
++
++// endpoint -> filters it accepts. Every key here is period-capable.
++export const ENDPOINT_FILTERS = {
++  departments: ['department'],
++  callcenter: [],
++  lifecycle: [],
++  'dealer-escalation': ['dealer'],
++  'sla-buckets': [],
++  'case-aging': ['dealer'],
++  'volume-by-type': [],
++  dashboard: [],
++  'ai-performance': [],
++  // Not a backend endpoint: the RSA incident list is windowed and filtered in
++  // the browser (the aggregate endpoint takes neither), by incident_date and
++  // purchased_from.
++  'rsa-incidents': ['dealer'],
++};
++
++export const PERIOD_PRESETS = [
++  { value: 'this_week', label: 'This week' },
++  { value: 'last_week', label: 'Last week' },
++  { value: 'this_month', label: 'This month' },
++  { value: 'last_month', label: 'Last month' },
++  { value: 'custom', label: 'Custom range' },
++];
++
++const pad2 = n => String(n).padStart(2, '0');
++
++export function toISODate(d) {
++  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
++}
++
++function addDays(d, n) {
++  const date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
++  date.setDate(date.getDate() + n);
++  return date;
++}
++
++function mondayOf(d) {
++  const day = d.getDay(); // 0=Sun..6=Sat
++  return addDays(d, day === 0 ? -6 : 1 - day);
++}
++
++// The period a preset names, in the viewer's local days (the same days the
++// Weekly report always used). `custom` is { from, to } as ISO dates and gives
++// null until both are set and in order, so a half-typed range sends nothing
++// rather than a 400.
++export function periodForPreset(
++  preset,
++  custom = {},
++  now = new Date(),
++  offset = 0
++) {
++  if (preset === 'custom') {
++    const { from, to } = custom || {};
++    if (!from || !to || from > to) return null;
++    return { from, to, granularity: 'day' };
++  }
++  if (preset === 'last_week' || preset === 'this_week') {
++    const monday = mondayOf(now);
++    const base = preset === 'last_week' ? -7 : 0;
++    const start = addDays(monday, base + offset * 7);
++    return {
++      from: toISODate(start),
++      to: toISODate(addDays(start, 6)),
++      granularity: 'week',
++    };
++  }
++  if (preset === 'this_month' || preset === 'last_month') {
++    const base = preset === 'last_month' ? -1 : 0;
++    const first = new Date(
++      now.getFullYear(),
++      now.getMonth() + base + offset,
++      1
++    );
++    const last = new Date(first.getFullYear(), first.getMonth() + 1, 0);
++    return {
++      from: toISODate(first),
++      to: toISODate(last),
++      granularity: 'month',
++    };
++  }
++  return null;
++}
++
++// Only the non-blank filters this endpoint can honour.
++export function acceptedFilters(endpoint, filters) {
++  const allowed = ENDPOINT_FILTERS[endpoint] || [];
++  const out = {};
++  allowed.forEach(key => {
++    const value = filters?.[key];
++    if (typeof value === 'string' && value.trim()) out[key] = value.trim();
++  });
++  return out;
++}
++
++// A query is { period, filters }. A bare { from, to, granularity } (the shape
++// older callers pass) is read as a period alone.
++function normalise(query) {
++  if (!query || typeof query !== 'object') return {};
++  if ('period' in query || 'filters' in query) return query;
++  if (query.from || query.to) return { period: query };
++  return {};
++}
++
++// `?from=&to=&granularity=&<filters>` for one endpoint, or '' when there is
++// nothing to send. A partial period is dropped whole: the backend 400s on one.
++export function reportQueryString(endpoint, query) {
++  const { period, filters } = normalise(query);
++  const params = new URLSearchParams();
++  if (period?.from && period?.to && period?.granularity) {
++    params.set('from', period.from);
++    params.set('to', period.to);
++    params.set('granularity', period.granularity);
++  }
++  Object.entries(acceptedFilters(endpoint, filters)).forEach(([k, v]) =>
++    params.set(k, v)
++  );
++  const text = params.toString();
++  return text ? `?${text}` : '';
++}
++
++// Filters a page can offer: those at least one of its endpoints accepts.
++export function availableFilters(endpoints) {
++  const keys = new Set();
++  endpoints.forEach(e => (ENDPOINT_FILTERS[e] || []).forEach(k => keys.add(k)));
++  return FILTER_KEYS.filter(k => keys.has(k));
++}
++
++// With a period, /metrics/lifecycle, volume-by-type and dashboard wrap their
++// payload as { current, previous, deltas, scopes }; without one it is flat.
++export function currentOf(response) {
++  return response?.current ?? response;
++}
++
++// One wording for a period everywhere on the report pages ("7 Dec 2026 - ..."
++// would be locale-dependent; ISO dates read the same for every viewer).
++export function periodLabel(period) {
++  return period ? `${period.from} – ${period.to}` : '';
++}
+diff --git a/app/javascript/dashboard/helper/specs/protonAlertsSetup.spec.js b/app/javascript/dashboard/helper/specs/protonAlertsSetup.spec.js
+index 2de44fb..b36955c 100644
+--- a/app/javascript/dashboard/helper/specs/protonAlertsSetup.spec.js
++++ b/app/javascript/dashboard/helper/specs/protonAlertsSetup.spec.js
+@@ -50,14 +50,24 @@ function fakeAudio(initialState) {
+ 
+ describe('shouldOfferAlertSetup', () => {
+   it('offers when a rule wants desktop and the browser has not been asked', () => {
+-    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'default', false)).toBe(true);
++    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'default', false)).toBe(
++      true
++    );
+   });
+ 
+   it('does not offer once granted, denied, dismissed or unsupported', () => {
+-    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'granted', false)).toBe(false);
+-    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'denied', false)).toBe(false);
+-    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'unsupported', false)).toBe(false);
+-    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'default', true)).toBe(false);
++    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'granted', false)).toBe(
++      false
++    );
++    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'denied', false)).toBe(
++      false
++    );
++    expect(
++      shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'unsupported', false)
++    ).toBe(false);
++    expect(shouldOfferAlertSetup(DEFAULT_ALERT_RULES, 'default', true)).toBe(
++      false
++    );
+   });
+ 
+   it('does not offer when no enabled rule uses desktop', () => {
+@@ -163,7 +173,9 @@ describe('alert setup banner', () => {
+   it('"Not now" hides the banner and remembers the choice', async () => {
+     const { SETUP_DISMISSED_KEY, showAlertSetup } = await freshHelper();
+     const banner = showAlertSetup();
+-    const later = [...banner.querySelectorAll('button')].find(b => b.textContent === 'Not now');
++    const later = [...banner.querySelectorAll('button')].find(
++      b => b.textContent === 'Not now'
++    );
+     later.click();
+     expect(document.getElementById('proton-alert-setup')).toBeNull();
+     expect(stored.get(SETUP_DISMISSED_KEY)).toBe('1');
+diff --git a/app/javascript/dashboard/helper/specs/protonLabelGroups.spec.js b/app/javascript/dashboard/helper/specs/protonLabelGroups.spec.js
+index f325272..e940041 100644
+--- a/app/javascript/dashboard/helper/specs/protonLabelGroups.spec.js
++++ b/app/javascript/dashboard/helper/specs/protonLabelGroups.spec.js
+@@ -16,7 +16,9 @@ const LABELS = [
+ 
+ describe('protonLabelGroups', () => {
+   it('normalises underscores, hyphens and case', () => {
+-    expect(normaliseLabelText(' Dealer_Petaling-Jaya ')).toBe('dealer petaling jaya');
++    expect(normaliseLabelText(' Dealer_Petaling-Jaya ')).toBe(
++      'dealer petaling jaya'
++    );
+   });
+ 
+   it('groups by prefix in a fixed order, keeping label order', () => {
+diff --git a/app/javascript/dashboard/helper/specs/reportQuery.spec.js b/app/javascript/dashboard/helper/specs/reportQuery.spec.js
+new file mode 100644
+index 0000000..a4d0985
+--- /dev/null
++++ b/app/javascript/dashboard/helper/specs/reportQuery.spec.js
+@@ -0,0 +1,169 @@
++import {
++  ENDPOINT_FILTERS,
++  periodForPreset,
++  acceptedFilters,
++  reportQueryString,
++  availableFilters,
++  periodLabel,
++} from '../reportQuery';
++
++// Wednesday 2026-12-09, local time.
++const NOW = new Date(2026, 11, 9, 10, 30);
++
++describe('periodForPreset', () => {
++  it('this week is Monday to Sunday of the current local week', () => {
++    expect(periodForPreset('this_week', {}, NOW)).toEqual({
++      from: '2026-12-07',
++      to: '2026-12-13',
++      granularity: 'week',
++    });
++  });
++
++  it('last week is the Monday to Sunday before', () => {
++    expect(periodForPreset('last_week', {}, NOW)).toEqual({
++      from: '2026-11-30',
++      to: '2026-12-06',
++      granularity: 'week',
++    });
++  });
++
++  it('this month and last month are whole calendar months', () => {
++    expect(periodForPreset('this_month', {}, NOW)).toEqual({
++      from: '2026-12-01',
++      to: '2026-12-31',
++      granularity: 'month',
++    });
++    expect(periodForPreset('last_month', {}, NOW)).toEqual({
++      from: '2026-11-01',
++      to: '2026-11-30',
++      granularity: 'month',
++    });
++  });
++
++  it('last month across a year boundary', () => {
++    expect(periodForPreset('last_month', {}, new Date(2027, 0, 15))).toEqual({
++      from: '2026-12-01',
++      to: '2026-12-31',
++      granularity: 'month',
++    });
++  });
++
++  it('a Sunday belongs to the week that ends on it', () => {
++    expect(periodForPreset('this_week', {}, new Date(2026, 11, 13))).toEqual({
++      from: '2026-12-07',
++      to: '2026-12-13',
++      granularity: 'week',
++    });
++  });
++
++  it('custom uses the given dates at day granularity', () => {
++    expect(
++      periodForPreset('custom', { from: '2026-07-17', to: '2026-07-23' }, NOW)
++    ).toEqual({ from: '2026-07-17', to: '2026-07-23', granularity: 'day' });
++  });
++
++  it('custom with a missing or inverted end gives no period', () => {
++    expect(periodForPreset('custom', { from: '2026-07-17' }, NOW)).toBeNull();
++    expect(
++      periodForPreset('custom', { from: '2026-07-24', to: '2026-07-23' }, NOW)
++    ).toBeNull();
++  });
++});
++
++describe('acceptedFilters', () => {
++  it('keeps only the filters the endpoint can honour', () => {
++    const wanted = { department: 'Sales', dealer: 'Acme', channel: 'Email' };
++    expect(acceptedFilters('departments', wanted)).toEqual({
++      department: 'Sales',
++    });
++    expect(acceptedFilters('dealer-escalation', wanted)).toEqual({
++      dealer: 'Acme',
++    });
++    expect(acceptedFilters('callcenter', wanted)).toEqual({});
++  });
++
++  it('drops blank values', () => {
++    expect(acceptedFilters('departments', { department: '  ' })).toEqual({});
++    expect(acceptedFilters('departments', { department: '' })).toEqual({});
++  });
++
++  it('an endpoint that is not in the map accepts nothing', () => {
++    expect(acceptedFilters('nope', { department: 'Sales' })).toEqual({});
++  });
++
++  it('no endpoint accepts a filter its views lack (VIEW_COLUMNS)', () => {
++    // v_dept_pic_performance has no dealer; v_case_aging has no department.
++    expect(ENDPOINT_FILTERS.departments).not.toContain('dealer');
++    expect(ENDPOINT_FILTERS['case-aging']).not.toContain('department');
++    // callcenter views share no common dimension.
++    expect(ENDPOINT_FILTERS.callcenter).toEqual([]);
++  });
++});
++
++describe('reportQueryString', () => {
++  const period = { from: '2026-12-07', to: '2026-12-13', granularity: 'week' };
++
++  it('carries from, to and granularity', () => {
++    const qs = reportQueryString('lifecycle', { period });
++    const params = new URLSearchParams(qs);
++    expect(params.get('from')).toBe('2026-12-07');
++    expect(params.get('to')).toBe('2026-12-13');
++    expect(params.get('granularity')).toBe('week');
++  });
++
++  it('adds accepted filters and skips the rest', () => {
++    const qs = reportQueryString('departments', {
++      period,
++      filters: { department: 'After Sales', dealer: 'Acme' },
++    });
++    const params = new URLSearchParams(qs);
++    expect(params.get('department')).toBe('After Sales');
++    expect(params.has('dealer')).toBe(false);
++  });
++
++  it('is empty without a period or filters', () => {
++    expect(reportQueryString('departments', undefined)).toBe('');
++    expect(reportQueryString('departments', {})).toBe('');
++  });
++
++  it('accepts a bare legacy period object', () => {
++    const qs = reportQueryString('ai-performance', period);
++    expect(new URLSearchParams(qs).get('from')).toBe('2026-12-07');
++  });
++});
++
++describe('availableFilters', () => {
++  it('is the union of what a page endpoints accept', () => {
++    expect(availableFilters(['departments', 'callcenter'])).toEqual([
++      'department',
++    ]);
++    expect(
++      availableFilters([
++        'dealer-escalation',
++        'case-aging',
++        'departments',
++      ]).sort()
++    ).toEqual(['dealer', 'department']);
++    expect(availableFilters(['callcenter', 'lifecycle'])).toEqual([]);
++  });
++});
++
++describe('period stepping and labels', () => {
++  it('offset moves a week preset by whole weeks', () => {
++    expect(periodForPreset('this_week', {}, NOW, -1).from).toBe('2026-11-30');
++    expect(periodForPreset('this_week', {}, NOW, 1).from).toBe('2026-12-14');
++  });
++
++  it('offset moves a month preset by whole months', () => {
++    expect(periodForPreset('this_month', {}, NOW, -1)).toEqual(
++      periodForPreset('last_month', {}, NOW)
++    );
++  });
++
++  it('periodLabel is neutral and empty without a period', () => {
++    expect(
++      periodLabel({ from: '2026-12-07', to: '2026-12-13', granularity: 'week' })
++    ).toBe('2026-12-07 – 2026-12-13');
++    expect(periodLabel(null)).toBe('');
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+index c2468d7..4caef05 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+@@ -3,6 +3,7 @@ import { ref } from 'vue';
+ import ReportHeader from './components/ReportHeader.vue';
+ import SummaryReports from './components/SummaryReports.vue';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ProtonAgentsSection from './components/proton/ProtonAgentsSection.vue';
+ import ProtonCallCentrePlaceholder from './components/proton/ProtonCallCentrePlaceholder.vue';
+ import ProtonCallQueueSection from './components/proton/ProtonCallQueueSection.vue';
+@@ -36,6 +37,10 @@ const onDownloadClick = () => {
+     type="agent"
+   />
+ 
++  <ReportFilterBar
++    caption="Applies to the Proton sections below"
++    :endpoints="['callcenter']"
++  />
+   <ProtonAgentsSection />
+   <ProtonCallQueueSection />
+   <ProtonCallCentrePlaceholder />
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue
+index 76beaf3..5daa5b2 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue
+@@ -6,6 +6,7 @@ import { GROUP_BY_FILTER } from './constants';
+ import ReportContainer from './ReportContainer.vue';
+ import { REPORTS_EVENTS } from '../../../../helper/AnalyticsHelper/events';
+ import ReportHeader from './components/ReportHeader.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ProtonBotSection from './components/proton/ProtonBotSection.vue';
+ import ProtonAiPerformanceSection from './components/proton/ProtonAiPerformanceSection.vue';
+ 
+@@ -16,6 +17,7 @@ export default {
+     ReportHeader,
+     ReportFilters,
+     ReportContainer,
++    ReportFilterBar,
+     ProtonBotSection,
+     ProtonAiPerformanceSection,
+   },
+@@ -32,19 +34,6 @@ export default {
+     };
+   },
+   computed: {
+-    // ISO dates for the Proton AI section; null until a range is chosen.
+-    aiPeriod() {
+-      if (!this.from || !this.to) return null;
+-      // Local calendar date of the picked instant (same as the weekly
+-      // report's toISODate): a UTC formatter shifts a local
+-      // start-of-day to the previous date east of UTC (Malaysia, UTC+8).
+-      const pad = n => String(n).padStart(2, '0');
+-      const iso = sec => {
+-        const d = new Date(sec * 1000);
+-        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+-      };
+-      return { from: iso(this.from), to: iso(this.to), granularity: 'day' };
+-    },
+     requestPayload() {
+       return {
+         from: this.from,
+@@ -120,8 +109,13 @@ export default {
+       :report-keys="reportKeys"
+     />
+ 
++    <ReportFilterBar
++      caption="Applies to the Proton sections below"
++      :endpoints="['dashboard', 'callcenter', 'ai-performance']"
++    />
++
+     <ProtonBotSection />
+ 
+-    <ProtonAiPerformanceSection :period="aiPeriod" />
++    <ProtonAiPerformanceSection />
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/CsatResponses.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/CsatResponses.vue
+index d9892d3..fb7ed62 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/CsatResponses.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/CsatResponses.vue
+@@ -9,6 +9,7 @@ import { REPORTS_EVENTS } from '../../../../helper/AnalyticsHelper/events';
+ import { FEATURE_FLAGS } from '../../../../featureFlags';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
+ import ReportHeader from './components/ReportHeader.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ProtonCsatSection from './components/proton/ProtonCsatSection.vue';
+ 
+ export default {
+@@ -19,6 +20,7 @@ export default {
+     CsatFilters,
+     ReportHeader,
+     V4Button,
++    ReportFilterBar,
+     ProtonCsatSection,
+   },
+   data() {
+@@ -133,6 +135,7 @@ export default {
+     />
+     <CsatMetrics :filters="requestPayload" />
+     <CsatTable :page-index="pageIndex" @page-change="onPageNumberChange" />
++    <ReportFilterBar :endpoints="['dashboard', 'callcenter']" />
+     <ProtonCsatSection />
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+index 9f13b43..3fe170b 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+@@ -1,30 +1,65 @@
+ <script setup>
+-import { ref, computed, onMounted } from 'vue';
++import { ref, computed, onMounted, watch } from 'vue';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import LineChart from 'shared/components/charts/LineChart.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ProtonWipAgingSection from './components/proton/ProtonWipAgingSection.vue';
+-import { getLifecycle } from 'dashboard/api/protonMetrics';
++import { getLifecycle, getLifecycleCases } from 'dashboard/api/protonMetrics';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import { SCOPE_STATUS } from './components/proton/reportScope';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ 
+ const { t } = useCustomFeatures();
+ 
+ // ── Data ──────────────────────────────────────────────────────────────────────
+ 
+-const cases = ref([]);
++const allCases = ref([]);
+ const stateTrend = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
++const { reportQuery, appliedPeriod: period } = useReportFilters();
++const IN_PERIOD = SCOPE_STATUS.OK;
++const nextTrend = useLatestRequest();
++
++// Patch 0143. The state trend is period-scoped by the backend and refetched
++// on every bar change. The per-case rows are not: with a period the backend
++// returns none (see getLifecycleCases), so they load once and are windowed
++// here by created_at against the same period.
++async function loadTrend() {
++  const isLatest = nextTrend();
++  try {
++    const result = await getLifecycle(reportQuery.value);
++    if (!isLatest()) return;
++    stateTrend.value = result.current?.state_trend ?? result.state_trend ?? [];
++    error.value = null;
++  } catch (e) {
++    if (!isLatest()) return;
++    error.value = e.message || 'Failed to load lifecycle data';
++  }
++}
++
+ onMounted(async () => {
+   try {
+-    const result = await getLifecycle();
+-    cases.value = result.cases ?? [];
+-    stateTrend.value = result.state_trend ?? [];
++    const result = await getLifecycleCases();
++    allCases.value = result.cases ?? [];
+   } catch (e) {
+     error.value = e.message || 'Failed to load lifecycle data';
+-  } finally {
+-    loading.value = false;
+   }
++  await loadTrend();
++  loading.value = false;
++});
++watch(reportQuery, loadTrend);
++
++const cases = computed(() => {
++  const p = period.value;
++  if (!p) return allCases.value;
++  return allCases.value.filter(c => {
++    const day = String(c.created_at ?? '').slice(0, 10);
++    return day >= p.from && day <= p.to;
++  });
+ });
+ 
+ // ── Helpers ───────────────────────────────────────────────────────────────────
+@@ -153,6 +188,7 @@ const recentCases = computed(() => {
+ 
+ <template>
+   <div class="flex flex-col gap-6 px-6 py-5">
++    <ReportFilterBar :endpoints="['lifecycle', 'case-aging']" />
+     <!-- Loading state -->
+     <woot-loading-state
+       v-if="loading"
+@@ -174,7 +210,7 @@ const recentCases = computed(() => {
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Resolution-Time Distribution
++          Resolution-Time Distribution <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+ 
+         <div
+@@ -197,7 +233,7 @@ const recentCases = computed(() => {
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Case State Trend
++          Case State Trend <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+ 
+         <div
+@@ -219,7 +255,7 @@ const recentCases = computed(() => {
+       <div
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+-        <h3 class="text-sm font-semibold text-n-slate-12 mb-4">Recent Cases</h3>
++        <h3 class="text-sm font-semibold text-n-slate-12 mb-4">Recent Cases <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" /></h3>
+ 
+         <div
+           v-if="!recentCases.length"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+index 638bcab..7671e19 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+@@ -1,7 +1,12 @@
+ <script setup>
+-import { ref, computed, onMounted } from 'vue';
++import { ref, computed, onMounted, watch } from 'vue';
+ import BarChart from 'shared/components/charts/BarChart.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import { getDepartments, getCallCentre } from 'dashboard/api/protonMetrics';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
++import { SCOPE_STATUS } from './components/proton/reportScope';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ 
+ const { t } = useCustomFeatures();
+@@ -15,22 +20,37 @@ const complaintTypes = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+-onMounted(async () => {
++const { reportQuery } = useReportFilters();
++const IN_PERIOD = SCOPE_STATUS.OK;
++const ALL_TIME = SCOPE_STATUS.UNFILTERED;
++
++// Patch 0143: re-runs when the shared period / filter bar changes.
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
+   try {
+     const [deptResult, callCentreResult] = await Promise.all([
+-      getDepartments(),
+-      getCallCentre().catch(() => ({})),
++      getDepartments(reportQuery.value),
++      getCallCentre(reportQuery.value).catch(() => ({})),
+     ]);
++    if (!isLatest()) return;
+     deptPic.value = deptResult.dept_pic ?? [];
+     reopen.value = deptResult.reopen ?? [];
+     categoryByVehicleModel.value = deptResult.category_by_vehicle_model ?? [];
+     complaintTypes.value = callCentreResult.complaint_types ?? [];
+   } catch (e) {
++    if (!isLatest()) return;
+     error.value = e.message || 'Failed to load department data';
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+-});
++}
++
++onMounted(load);
++watch(reportQuery, load);
+ 
+ // ── Helpers ───────────────────────────────────────────────────────────────────
+ 
+@@ -110,6 +130,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+ 
+ <template>
+   <div class="flex flex-col gap-6 px-6 py-5">
++    <ReportFilterBar :endpoints="['departments', 'callcenter']" />
+     <!-- Loading state -->
+     <woot-loading-state
+       v-if="loading"
+@@ -131,7 +152,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Department / PIC Performance
++          Department / PIC Performance <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -214,7 +235,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Top Departments by Cases
++          Top Departments by Cases <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -238,7 +259,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Reopen / Case Reopen Rate (CRR)
++          Reopen / Case Reopen Rate (CRR) <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -321,7 +342,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Complaint-Type Ranking
++          Complaint-Type Ranking <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -396,7 +417,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Category × {{ t('asset_model') }}
++          Category × {{ t('asset_model') }} <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+         </h3>
+ 
+         <!-- Empty state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index 844e652..8dd7aa4 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -4,12 +4,10 @@
+      §2 "Weekly (16 slides)"), each carrying a week picker and a
+      week-over-week delta beside its headline number.
+ 
+-     The week picker defaults to the current ISO Monday-Sunday week but the
+-     window start is user-choosable to any day (Task 5 reconciliation
+-     finding: Proton's own weekly deck runs Friday-Thursday — 17-23 July
+-     2026 starts on a Friday — so a Monday-locked picker cannot select the
+-     window the deck reports on). See the "Week picker" comment block below
+-     for why this needed no backend change.
++     Patch 0143: the page's own week picker is replaced by the shared report
++     bar (ReportFilterBar + useReportFilters). It defaults to this week
++     (Monday-Sunday) exactly as before, and "Custom range" still reaches any
++     window, e.g. Proton's Friday-Thursday deck week (17-23 July 2026).
+ 
+      Composition, not new chart components: the dealer-escalation, SLA-
+      compliance, and WIP-aging sections below are patch 0034's
+@@ -23,22 +21,19 @@
+      per-case detail table rather than re-implementing pagination/row
+      mapping.
+ 
+-     Two of the endpoints this page reads are genuinely period-capable at
+-     the HTTP layer: /metrics/lifecycle and /metrics/volume-by-type (see
+-     insights_router.py). /metrics/departments, /metrics/callcenter,
+-     /metrics/dealer-escalation, /metrics/sla-buckets, and /metrics/case-aging
+-     all 400 if given period params -- their underlying views have no date
+-     column -- so they're fetched with no period at all and labelled "All
+-     time" throughout this page (reportScope.js's SCOPE_STATUS.UNFILTERED).
+-     /metrics/dashboard is ALSO period-capable now (a later backend wave
+-     wired from/to/granularity into dashboard_router.py -- see
+-     protonMetrics.js's getDashboard comment), but this page still doesn't
+-     call it: volume-by-type's rows already carry `channel` alongside
+-     `case_type`/`division`, so the channel-mix and type/division cuts below
+-     both come from the one endpoint rather than also wiring up dashboard's
+-     overlapping `volume` block for no new information. -->
++     Patch 0143: every endpoint this page reads is period-capable now (P4 gave
++     departments, callcenter, dealer-escalation, sla-buckets and case-aging a
++     day column), so all of them carry the bar's from/to; filters go only to
++     the endpoints whose views have that column (helper/reportQuery.js).
++     Blocks with no date dimension (category_by_vehicle_model, complaint types,
++     the dealer slowest-cases list) stay all-time inside their section.
++     /metrics/dashboard is still not called here: volume-by-type's rows already
++     carry `channel` alongside `case_type`/`division`. -->
+ <script setup>
+ import { ref, computed, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import { useAlert } from 'dashboard/composables';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
+@@ -69,138 +64,22 @@ const { t } = useCustomFeatures();
+ 
+ const TOP_N = 10;
+ 
+-// ── Week picker ──────────────────────────────────────────────────────────
+-// Defaults to the current ISO calendar week (Monday-Sunday), matching the
+-// backend's own `bucket_key` (period.py: `date.isocalendar()`, not
+-// `strftime("%Y-%W")`) — the sane default for most operators. But the window
+-// start is NOT locked to Monday: Proton's own weekly deck runs Friday-
+-// Thursday (17-23 July 2026 is a Friday-start week), and the reconciliation
+-// this page exists for is unreachable if the picker can't express that.
+-// `parse_period` imposes no alignment on `from`/`to` (see period.py) and the
+-// day-grain sibling views (query_adapter.py) accept any date range at any
+-// granularity, so this is purely a UI change: the date input below sets
+-// `weekStart` to exactly the day picked, no snapping, and `weekEnd` /
+-// `periodParams` follow whatever `weekStart` is — an operator can dial in
+-// Friday 17 Jul and step week-by-week from there with the same Friday start
+-// every time. `previous_period` (backend) already takes the immediately
+-// preceding window of equal length for a non-full-calendar-month range —
+-// exactly right for a Friday-start week — so the WoW delta compares against
+-// the 7 days before the *chosen* window, not a re-aligned ISO week, with no
+-// change needed here beyond not forcing ISO alignment in the first place.
+-
+-function pad2(n) {
+-  return String(n).padStart(2, '0');
+-}
+-
+-function toISODate(d) {
+-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+-}
+-
+-function mondayOf(d) {
+-  const date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+-  const day = date.getDay(); // 0=Sun..6=Sat
+-  const diff = day === 0 ? -6 : 1 - day;
+-  date.setDate(date.getDate() + diff);
+-  return date;
+-}
+-
+-function addDays(d, n) {
+-  const date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+-  date.setDate(date.getDate() + n);
+-  return date;
+-}
+-
+-const MONTH_ABBR = [
+-  'Jan',
+-  'Feb',
+-  'Mar',
+-  'Apr',
+-  'May',
+-  'Jun',
+-  'Jul',
+-  'Aug',
+-  'Sep',
+-  'Oct',
+-  'Nov',
+-  'Dec',
+-];
+-
+-const DAY_NAMES = [
+-  'Sunday',
+-  'Monday',
+-  'Tuesday',
+-  'Wednesday',
+-  'Thursday',
+-  'Friday',
+-  'Saturday',
+-];
+-
+-// Fixed "D Mon YYYY" formatting rather than `toLocaleDateString(undefined, …)`
+-// — a reader reconciling against the deck needs the exact same wording every
+-// time regardless of the browser's locale, and "17 Jul 2026" reads
+-// unambiguously as day-month-year everywhere, which a locale-dependent
+-// format does not guarantee.
+-function fmtDisplayDate(d, { withYear = true } = {}) {
+-  const day = d.getDate();
+-  const month = MONTH_ABBR[d.getMonth()];
+-  return withYear ? `${day} ${month} ${d.getFullYear()}` : `${day} ${month}`;
+-}
+-
+-const weekStart = ref(mondayOf(new Date()));
+-const weekEnd = computed(() => addDays(weekStart.value, 6));
+-
+-// Full dates on both ends, e.g. "17 Jul – 23 Jul 2026" — never "week of X".
+-// A reader comparing against Proton's deck needs to see the exact window
+-// and confirm it matches, not infer it from a single anchor date. The start
+-// date repeats its own year only when it differs from the end date's (a
+-// window spanning a year boundary), to avoid "1 Jan 2026 – 1 Jan 2026"-style
+-// redundancy on the common case.
+-const weekLabel = computed(() => {
+-  const start = weekStart.value;
+-  const end = weekEnd.value;
+-  const sameYear = start.getFullYear() === end.getFullYear();
+-  const startLabel = fmtDisplayDate(start, { withYear: !sameYear });
+-  const endLabel = fmtDisplayDate(end, { withYear: true });
+-  return `${startLabel} – ${endLabel}`;
+-});
+-
+-// States which 7 days of the week this window actually spans (e.g.
+-// "Friday–Thursday"), since it's no longer always "Monday–Sunday" once the
+-// start date is user-chosen.
+-const windowSpanLabel = computed(
+-  () =>
+-    `${DAY_NAMES[weekStart.value.getDay()]}–${DAY_NAMES[weekEnd.value.getDay()]}`
+-);
+-
+-const periodParams = computed(() => ({
+-  from: toISODate(weekStart.value),
+-  to: toISODate(weekEnd.value),
+-  granularity: 'week',
+-}));
+-
+-// Bound to a plain <input type="date"> — sets `weekStart` to exactly the day
+-// picked (no snapping to Monday), so the window can start on any day of the
+-// week. Stepping with prevWeek/nextWeek afterwards preserves that start day.
+-const weekStartInputValue = computed({
+-  get: () => toISODate(weekStart.value),
+-  set: val => {
+-    if (!val) return;
+-    const [y, m, day] = val.split('-').map(Number);
+-    weekStart.value = new Date(y, m - 1, day);
+-  },
+-});
+-
+-function prevWeek() {
+-  weekStart.value = addDays(weekStart.value, -7);
+-}
+-function nextWeek() {
+-  weekStart.value = addDays(weekStart.value, 7);
+-}
+-// Resets to the current ISO Monday-start week — the default, not the only
+-// option; a user reconciling against a Friday-start deck week uses the date
+-// input above instead.
+-function thisWeek() {
+-  weekStart.value = mondayOf(new Date());
++// ── Period ───────────────────────────────────────────────────────────────
++// Patch 0143: the period comes from the shared bar. Default this week
++// (Mon-Sun, local days); Last week / This month / Last month / Custom range
++// are the other choices. a half-typed custom range keeps
++// the last applied period.
++// `period` is the last VALID period: a half-typed custom range keeps showing
++// (and labelling) the previous one rather than a mix.
++const { reportQuery, appliedPeriod: period } = useReportFilters();
++const periodParams = computed(() => period.value);
++// Badge for blocks the backend scopes to the period.
++const periodScope = SCOPE_STATUS.OK;
++const ALL_TIME = SCOPE_STATUS.UNFILTERED;
++
++function localDate(iso) {
++  const [y, m, d] = iso.split('-').map(Number);
++  return new Date(y, m - 1, d);
+ }
+ 
+ // ── Formatting helpers (same convention as ProtonDepartments.vue /
+@@ -224,25 +103,31 @@ const lifecycleData = ref(null);
+ const loadingPeriod = ref(true);
+ const erroredPeriod = ref(null);
+ 
++const nextPeriodLoad = useLatestRequest();
++const nextDepartmentsLoad = useLatestRequest();
++const nextCallCentreLoad = useLatestRequest();
++
+ async function loadPeriodScoped() {
++  const isLatest = nextPeriodLoad();
+   loadingPeriod.value = true;
+   erroredPeriod.value = null;
+   try {
+     const [volumeResult, lifecycleResult] = await Promise.all([
+-      getVolumeByType(periodParams.value),
+-      getLifecycle(periodParams.value),
++      getVolumeByType(reportQuery.value),
++      getLifecycle(reportQuery.value),
+     ]);
++    if (!isLatest()) return;
+     volumeByType.value = volumeResult;
+     lifecycleData.value = lifecycleResult;
+   } catch (e) {
+-    erroredPeriod.value = e.message || 'Failed to load week-scoped data';
+-    useAlert('Failed to load week-scoped report data: ' + erroredPeriod.value);
++    if (!isLatest()) return;
++    erroredPeriod.value = e.message || 'Failed to load period data';
++    useAlert('Failed to load period report data: ' + erroredPeriod.value);
+   } finally {
+-    loadingPeriod.value = false;
++    if (isLatest()) loadingPeriod.value = false;
+   }
+ }
+ 
+-watch(weekStart, loadPeriodScoped);
+ 
+ // Missing `scopes.volume` (an old backend deployed ahead of Task 3/the SPA,
+ // or genuinely absent for any other reason) defaults to UNAVAILABLE, not OK
+@@ -275,8 +160,8 @@ const volumeDelta = computed(() =>
+ const volumeDeltaReason = computed(() => {
+   if (volumeDelta.value) return null;
+   return volumePreviousScopeStatus.value === SCOPE_STATUS.OK
+-    ? 'vs last week: no prior data (nothing recorded the week before)'
+-    : 'vs last week: unavailable (previous period could not be loaded)';
++    ? 'vs previous period: no prior data (nothing recorded before it)'
++    : 'vs previous period: unavailable (previous period could not be loaded)';
+ });
+ const volumeTotal = computed(() =>
+   volumeRows.value.reduce((sum, r) => sum + (r.volume ?? 0), 0)
+@@ -349,8 +234,8 @@ const stateTrendDelta = computed(() =>
+ const stateTrendDeltaReason = computed(() => {
+   if (stateTrendDelta.value) return null;
+   return stateTrendPreviousScopeStatus.value === SCOPE_STATUS.OK
+-    ? 'vs last week: no prior data (nothing recorded the week before)'
+-    : 'vs last week: unavailable (previous period could not be loaded)';
++    ? 'vs previous period: no prior data (nothing recorded before it)'
++    : 'vs previous period: unavailable (previous period could not be loaded)';
+ });
+ const stateTrendTotal = computed(() =>
+   stateTrendRows.value.reduce((sum, r) => sum + (r.cases ?? 0), 0)
+@@ -392,15 +277,19 @@ const loadingDepartments = ref(true);
+ const erroredDepartments = ref(null);
+ 
+ async function loadDepartments() {
++  const isLatest = nextDepartmentsLoad();
+   loadingDepartments.value = true;
+   erroredDepartments.value = null;
+   try {
+-    departments.value = await getDepartments();
++    const result = await getDepartments(reportQuery.value);
++    if (!isLatest()) return;
++    departments.value = result;
+   } catch (e) {
++    if (!isLatest()) return;
+     erroredDepartments.value = e.message || 'Failed to load department data';
+     useAlert('Failed to load department data: ' + erroredDepartments.value);
+   } finally {
+-    loadingDepartments.value = false;
++    if (isLatest()) loadingDepartments.value = false;
+   }
+ }
+ 
+@@ -409,15 +298,19 @@ const loadingCallCentre = ref(true);
+ const erroredCallCentre = ref(null);
+ 
+ async function loadCallCentre() {
++  const isLatest = nextCallCentreLoad();
+   loadingCallCentre.value = true;
+   erroredCallCentre.value = null;
+   try {
+-    callCentre.value = await getCallCentre();
++    const result = await getCallCentre(reportQuery.value);
++    if (!isLatest()) return;
++    callCentre.value = result;
+   } catch (e) {
++    if (!isLatest()) return;
+     erroredCallCentre.value = e.message || 'Failed to load call-centre data';
+     useAlert('Failed to load call-centre data: ' + erroredCallCentre.value);
+   } finally {
+-    loadingCallCentre.value = false;
++    if (isLatest()) loadingCallCentre.value = false;
+   }
+ }
+ 
+@@ -494,13 +387,15 @@ async function loadCases() {
+ }
+ 
+ const weekCases = computed(() => {
+-  const startSeconds = Math.floor(weekStart.value.getTime() / 1000);
+-  // Exclusive upper bound: start of the day *after* the window's last day,
+-  // minus one second. Not "end of Sunday" -- the window no longer always
+-  // ends on a Sunday now that its start date is user-chosen (see the "Week
+-  // picker" comment above).
+-  const endSeconds =
+-    Math.floor(addDays(weekStart.value, 7).getTime() / 1000) - 1;
++  if (!period.value) return allCases.value;
++  const startSeconds = Math.floor(
++    localDate(period.value.from).getTime() / 1000
++  );
++  // Exclusive upper bound: the start of the day after the window's last day,
++  // minus one second.
++  const end = localDate(period.value.to);
++  end.setDate(end.getDate() + 1);
++  const endSeconds = Math.floor(end.getTime() / 1000) - 1;
+   return allCases.value.filter(row => {
+     const created = Number(row.createdAt);
+     if (!row.createdAt || Number.isNaN(created)) return false;
+@@ -525,6 +420,10 @@ async function downloadReport(format) {
+   }
+   exportingFormat.value = format;
+   try {
++    if (!periodParams.value) {
++      useAlert('Pick both dates of the custom range first.');
++      return;
++    }
+     const { from, to } = periodParams.value;
+     const query = new URLSearchParams({ format, from, to });
+     const response = await fetch(
+@@ -547,6 +446,12 @@ async function downloadReport(format) {
+   }
+ }
+ 
++watch(reportQuery, () => {
++  loadPeriodScoped();
++  loadDepartments();
++  loadCallCentre();
++});
++
+ onMounted(() => {
+   loadPeriodScoped();
+   loadDepartments();
+@@ -561,72 +466,40 @@ onMounted(() => {
+     header-description="Every number in Proton's weekly deck, read off one screen instead of collated by hand."
+   />
+ 
+-  <!-- Week picker ─────────────────────────────────────────────────────── -->
+-  <div
+-    class="flex flex-wrap items-center gap-3 mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-4"
+-  >
++  <!-- Period + filter bar (shared, patch 0143) -->
++  <ReportFilterBar
++    stepper
++    :endpoints="[
++      'volume-by-type',
++      'lifecycle',
++      'departments',
++      'callcenter',
++      'dealer-escalation',
++      'sla-buckets',
++      'case-aging',
++    ]"
++  />
++  <div class="flex items-center gap-2 mb-6 justify-end">
+     <V4Button
+-      icon="i-lucide-chevron-left"
+-      variant="ghost"
++      label="Download PDF"
++      icon="i-lucide-file-text"
++      variant="faded"
+       color="slate"
+       size="sm"
+-      @click="prevWeek"
++      :is-loading="exportingFormat === 'pdf'"
++      :disabled="!!exportingFormat"
++      @click="downloadReport('pdf')"
+     />
+-    <div class="flex flex-col items-center min-w-48">
+-      <span class="text-sm font-semibold text-n-slate-12">{{ weekLabel }}</span>
+-      <span class="text-xs text-n-slate-10">{{ windowSpanLabel }}, 7 days</span>
+-    </div>
+     <V4Button
+-      icon="i-lucide-chevron-right"
+-      variant="ghost"
++      label="Download Excel"
++      icon="i-lucide-file-spreadsheet"
++      variant="faded"
+       color="slate"
+       size="sm"
+-      @click="nextWeek"
++      :is-loading="exportingFormat === 'xlsx'"
++      :disabled="!!exportingFormat"
++      @click="downloadReport('xlsx')"
+     />
+-    <button
+-      type="button"
+-      class="px-3 py-1.5 text-sm text-n-slate-11 hover:underline"
+-      @click="thisWeek"
+-    >
+-      This week (Mon–Sun)
+-    </button>
+-    <div class="flex items-center gap-2 ml-auto">
+-      <label class="text-xs text-n-slate-11" for="weekly-report-date">
+-        Window starts
+-      </label>
+-      <input
+-        id="weekly-report-date"
+-        v-model="weekStartInputValue"
+-        type="date"
+-        class="px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-      />
+-      <span class="text-xs text-n-slate-10">
+-        (picks the exact day — not snapped to Monday; e.g. set this to a Friday
+-        to match Proton's own weekly deck)
+-      </span>
+-    </div>
+-    <div class="flex items-center gap-2 w-full justify-end">
+-      <V4Button
+-        label="Download PDF"
+-        icon="i-lucide-file-text"
+-        variant="faded"
+-        color="slate"
+-        size="sm"
+-        :is-loading="exportingFormat === 'pdf'"
+-        :disabled="!!exportingFormat"
+-        @click="downloadReport('pdf')"
+-      />
+-      <V4Button
+-        label="Download Excel"
+-        icon="i-lucide-file-spreadsheet"
+-        variant="faded"
+-        color="slate"
+-        size="sm"
+-        :is-loading="exportingFormat === 'xlsx'"
+-        :disabled="!!exportingFormat"
+-        @click="downloadReport('xlsx')"
+-      />
+-    </div>
+   </div>
+ 
+   <!-- Definitions ─────────────────────────────────────────────────────── -->
+@@ -663,12 +536,11 @@ onMounted(() => {
+         now, in days since creation, bucketed 1–3 / 4–6 / 7+ days.
+       </li>
+       <li>
+-        <strong class="text-n-slate-12">A week</strong> is any 7-day window, not
+-        necessarily Monday through Sunday. The picker above defaults to the
+-        current ISO Monday–Sunday week, but its start date is user-chosen — set
+-        it to match a specific reporting window (Proton's own weekly deck runs
+-        Friday–Thursday). The window shown above the picker is the exact range
+-        every number on this page is queried against.
++        <strong class="text-n-slate-12">The period</strong> is whatever the bar
++        above selects: this week (Monday–Sunday, the default), last week, this
++        or last month, or a custom range — set it to a Friday–Thursday window
++        to match Proton's own weekly deck. The range shown in the bar is the
++        exact one every period-scoped number on this page is queried against.
+       </li>
+       <li>
+         <strong class="text-n-slate-12">"wh" in SLA buckets</strong> means
+@@ -685,7 +557,7 @@ onMounted(() => {
+     </ul>
+   </div>
+ 
+-  <!-- Section: Case Volume — This Week (volume-by-type) ─────────────────── -->
++  <!-- Section: Case Volume (volume-by-type) ─────────────────── -->
+   <div
+     class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+@@ -727,7 +599,7 @@ onMounted(() => {
+         </span>
+         <span class="text-sm text-n-slate-11">total cases</span>
+         <span v-if="volumeDelta" class="text-sm font-medium text-n-slate-11">
+-          {{ volumeDelta }} vs last week
++          {{ volumeDelta }} vs previous period
+         </span>
+         <span v-else class="text-sm text-n-slate-10">
+           {{ volumeDeltaReason }}
+@@ -812,7 +684,7 @@ onMounted(() => {
+     </template>
+   </div>
+ 
+-  <!-- Section: Case Status Trend — This Week (lifecycle state_trend) ────── -->
++  <!-- Section: Case Status Trend (lifecycle state_trend) ────── -->
+   <div
+     class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+@@ -847,7 +719,7 @@ onMounted(() => {
+           v-if="stateTrendDelta"
+           class="text-sm font-medium text-n-slate-11"
+         >
+-          {{ stateTrendDelta }} vs last week
++          {{ stateTrendDelta }} vs previous period
+         </span>
+         <span v-else class="text-sm text-n-slate-10">
+           {{ stateTrendDeltaReason }}
+@@ -900,7 +772,7 @@ onMounted(() => {
+       <h3 class="text-sm font-semibold text-n-slate-12">
+         Inquiry / Complaint / Feedback Detail — Departments &amp; PIC
+       </h3>
+-      <ProtonScopeBadge :status="SCOPE_STATUS.UNFILTERED" />
++      <ProtonScopeBadge :status="periodScope" />
+     </div>
+ 
+     <woot-loading-state
+@@ -1026,6 +898,7 @@ onMounted(() => {
+ 
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         Category × {{ t('asset_model', 'lower') }} (top {{ TOP_N }})
++        <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+       </h4>
+       <div v-if="categoryByVehicleModelRows.length" class="overflow-x-auto">
+         <table class="w-full text-sm text-left">
+@@ -1081,7 +954,7 @@ onMounted(() => {
+       <h3 class="text-sm font-semibold text-n-slate-12">
+         Call Centre &amp; SLA Performance
+       </h3>
+-      <ProtonScopeBadge :status="SCOPE_STATUS.UNFILTERED" />
++      <ProtonScopeBadge :status="periodScope" />
+     </div>
+ 
+     <woot-loading-state
+@@ -1257,6 +1130,7 @@ onMounted(() => {
+ 
+       <h4 class="text-xs font-semibold text-n-slate-11 mb-2">
+         Complaint types (top {{ TOP_N }})
++        <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+       </h4>
+       <div v-if="complaintTypeRows.length" class="overflow-x-auto mb-6">
+         <table class="w-full text-sm text-left">
+@@ -1359,12 +1233,12 @@ onMounted(() => {
+        an external wrapper badge the reader had to look away from the
+        numbers to notice. -->
+   <div class="mb-6">
+-    <ProtonDealerEscalationSection :scope-status="SCOPE_STATUS.UNFILTERED" />
++    <ProtonDealerEscalationSection :scope-status="periodScope" />
+   </div>
+ 
+   <!-- Section: SLA Compliance by Bucket (All Time, reused 0034) ─────────── -->
+   <div class="mb-6">
+-    <ProtonSlaComplianceSection :scope-status="SCOPE_STATUS.UNFILTERED" />
++    <ProtonSlaComplianceSection :scope-status="periodScope" />
+   </div>
+ 
+   <!-- Section: Work-in-Progress / Case Aging (All Time, reused 0034) ────── -->
+@@ -1373,10 +1247,10 @@ onMounted(() => {
+       Car plate, purchased-from dealer and delay reason are not yet columns on
+       this table — see per-case detail below for what's captured today.
+     </p>
+-    <ProtonWipAgingSection :scope-status="SCOPE_STATUS.UNFILTERED" />
++    <ProtonWipAgingSection :scope-status="periodScope" />
+   </div>
+ 
+-  <!-- Section: Per-Case Detail — This Week ───────────────────────────────── -->
++  <!-- Section: Per-Case Detail ───────────────────────────────── -->
+   <div
+     class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+@@ -1400,9 +1274,9 @@ onMounted(() => {
+         This table reads {{ fmtNum(weekCases.length, 0) }} case{{
+           weekCases.length === 1 ? '' : 's'
+         }}
+-        live from Chatwoot for the selected week. Case Volume above reports
++        live from Chatwoot for the selected period. Case Volume above reports
+         {{ fmtNum(volumeTotal, 0) }} from the BigQuery reporting warehouse for
+-        the same week — the two are different systems (sync lag, view-level
++        the same period — the two are different systems (sync lag, view-level
+         filtering, and differing <code>created_at</code> handling), so they can
+         legitimately disagree. Treat Case Volume as the reconciled deck figure
+         and this table as the live detail.
+@@ -1410,9 +1284,9 @@ onMounted(() => {
+       <p v-if="casesTruncated" class="text-xs text-n-amber-11 mb-3">
+         The underlying case list stopped loading after
+         {{ casesFetchedCount }} of {{ casesTotalCount }} conversations, so this
+-        week's figures may be incomplete if any of the
++        figures for this period may be incomplete if any of the
+         {{ casesTotalCount - casesFetchedCount }} not fetched fall in the
+-        selected week.
++        selected period.
+       </p>
+       <div
+         v-if="!weekCases.length"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/SLAReports.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/SLAReports.vue
+index 6eeceb7..69a9f25 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/SLAReports.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/SLAReports.vue
+@@ -7,6 +7,7 @@ import SLATable from './components/SLA/SLATable.vue';
+ import SLAReportFilters from './components/SLA/SLAReportFilters.vue';
+ import { generateFileName } from 'dashboard/helper/downloadHelper';
+ import ReportHeader from './components/ReportHeader.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ProtonSlaSection from './components/proton/ProtonSlaSection.vue';
+ import ProtonSlaComplianceSection from './components/proton/ProtonSlaComplianceSection.vue';
+ import ProtonDealerEscalationSection from './components/proton/ProtonDealerEscalationSection.vue';
+@@ -18,6 +19,7 @@ export default {
+     SLAMetrics,
+     SLATable,
+     SLAReportFilters,
++    ReportFilterBar,
+     ProtonSlaSection,
+     ProtonSlaComplianceSection,
+     ProtonDealerEscalationSection,
+@@ -110,6 +112,9 @@ export default {
+       :total-count="Number(slaMeta.count)"
+       @page-change="onPageChange"
+     />
++    <ReportFilterBar
++      :endpoints="['callcenter', 'sla-buckets', 'dealer-escalation']"
++    />
+     <ProtonSlaSection />
+     <ProtonSlaComplianceSection />
+     <ProtonDealerEscalationSection />
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
+index d749ba5..2cd6c32 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
+@@ -1,5 +1,9 @@
+ <script setup>
+-import { ref, computed, onMounted } from 'vue';
++import { ref, computed, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import { SCOPE_STATUS } from './reportScope';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getCallCentre } from 'dashboard/api/protonMetrics';
+ 
+ // ── State ──────────────────────────────────────────────────────────────────────
+@@ -8,16 +12,30 @@ const agents = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+-onMounted(async () => {
++const { reportQuery } = useReportFilters();
++const IN_PERIOD = SCOPE_STATUS.OK;
++
++// Patch 0143: re-runs when the shared period / filter bar changes.
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
+   try {
+-    const result = await getCallCentre();
++    const result = await getCallCentre(reportQuery.value);
++    if (!isLatest()) return;
+     agents.value = result.tasks_per_agent ?? [];
+   } catch (e) {
++    if (!isLatest()) return;
+     error.value = e.message || 'Failed to load agent task data';
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+-});
++}
++
++onMounted(load);
++watch(reportQuery, load);
+ 
+ // ── Computed ───────────────────────────────────────────────────────────────────
+ 
+@@ -36,7 +54,7 @@ function fmtMin(val) {
+     class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+     <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-      Tasks per Agent (Proton)
++      Tasks per Agent (Proton) <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+     </h3>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue
+index 1c5b2f4..7d59a65 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiPerformanceSection.vue
+@@ -2,6 +2,8 @@
+ import { ref, computed, onMounted, watch } from 'vue';
+ import ReportMetricCard from '../ReportMetricCard.vue';
+ import { getAiPerformance } from 'dashboard/api/protonMetrics';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ 
+ // RFP 2026_028 4.56: the eight AI performance reports, served by one backend
+ // call (/metrics/ai-performance). Every figure is computed from the view rows
+@@ -9,12 +11,10 @@ import { getAiPerformance } from 'dashboard/api/protonMetrics';
+ // shown under its card so a reader sees what the number does and does not
+ // measure (e.g. AI-resolved is inferred from assignment, not message author).
+ 
+-// `period` is { from, to, granularity } as ISO dates, or null for all time. It
+-// comes from the Bot page's date filter; the backend applies it per block and
+-// reports each block's scope, and a block it could not scope is captioned.
+-const props = defineProps({
+-  period: { type: Object, default: null },
+-});
++// Patch 0143: the period comes from the shared report bar (useReportFilters),
++// not a prop; the backend applies it per block and reports each block's scope,
++// and a block it could not scope is captioned.
++const { reportQuery, period } = useReportFilters();
+ 
+ const blocks = ref({});
+ const scopes = ref({});
+@@ -25,35 +25,37 @@ const loading = ref(true);
+ // error, so the whole section is hidden (same rule as patches 0069 and 0085).
+ const notAvailable = ref(false);
+ 
++const nextLoad = useLatestRequest();
++
+ const load = async () => {
++  const isLatest = nextLoad();
+   loading.value = true;
+   error.value = null;
+   try {
+-    const data = await getAiPerformance(props.period);
++    const data = await getAiPerformance(reportQuery.value);
++    if (!isLatest()) return;
+     blocks.value = data.blocks ?? {};
+     scopes.value = data.scopes ?? {};
+   } catch (e) {
++    if (!isLatest()) return;
+     if (e?.status === 404) {
+       notAvailable.value = true;
+       return;
+     }
+     error.value = e.message || 'Failed to load AI performance reports';
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+ };
+ 
+ onMounted(load);
+-watch(
+-  () => [props.period?.from, props.period?.to],
+-  () => load()
+-);
++watch(reportQuery, load);
+ 
+ const rows = key => blocks.value[key] ?? [];
+ const unavailable = key => scopes.value[key]?.status === 'unavailable';
+ // A block the backend could not scope to the selected dates is all-time.
+ const allTime = key =>
+-  !!props.period && scopes.value[key]?.status === 'unfiltered';
++  !!period.value && scopes.value[key]?.status === 'unfiltered';
+ const anyAllTime = computed(() =>
+   Object.keys(scopes.value).some(key => allTime(key))
+ );
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
+index 2bf0d28..e4da801 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
+@@ -1,5 +1,9 @@
+ <script setup>
+-import { ref, computed, onMounted } from 'vue';
++import { ref, computed, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import { SCOPE_STATUS } from './reportScope';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import DoughnutChart from 'shared/components/charts/DoughnutChart.vue';
+ import ReportMetricCard from '../ReportMetricCard.vue';
+@@ -19,12 +23,25 @@ const peakHours = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+-onMounted(async () => {
++const { reportQuery } = useReportFilters();
++const IN_PERIOD = SCOPE_STATUS.OK;
++const ALL_TIME = SCOPE_STATUS.UNFILTERED;
++
++// Patch 0143: re-runs when the shared period / filter bar changes.
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
+   try {
+-    const [dashboard, callCentre] = await Promise.all([
+-      getDashboard(),
+-      getCallCentre(),
++    const [dashboardResponse, callCentre] = await Promise.all([
++      getDashboard(reportQuery.value),
++      getCallCentre(reportQuery.value),
+     ]);
++    if (!isLatest()) return;
++    // With a period /metrics/dashboard wraps its payload as { current, ... }.
++    const dashboard = dashboardResponse.current ?? dashboardResponse;
+     volume.value = dashboard.volume ?? [];
+     resolution.value = dashboard.resolution ?? [];
+     speed.value = dashboard.speed ?? [];
+@@ -35,11 +52,15 @@ onMounted(async () => {
+     resolutionTime.value = callCentre.resolution_time ?? [];
+     peakHours.value = callCentre.peak_hours ?? [];
+   } catch (e) {
++    if (!isLatest()) return;
+     error.value = e.message || 'Failed to load AI & channel analytics';
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+-});
++}
++
++onMounted(load);
++watch(reportQuery, load);
+ 
+ // ── Chart palettes ─────────────────────────────────────────────────────────────
+ 
+@@ -403,7 +424,7 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Volume by Channel
++          Volume by Channel <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+         <div v-if="volumeCollection" class="h-72">
+           <BarChart
+@@ -424,7 +445,7 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Bot vs Agent Resolution Split
++          Bot vs Agent Resolution Split <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+         </h3>
+         <div v-if="resolutionCollection" class="h-64">
+           <DoughnutChart :collection="resolutionCollection" />
+@@ -442,7 +463,7 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Response Speed P99 by Channel (ms)
++          Response Speed P99 by Channel (ms) <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+         </h3>
+         <div v-if="speedCollection" class="h-64">
+           <BarChart
+@@ -465,7 +486,7 @@ const hasAnyData = computed(
+           class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+         >
+           <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-            Fallback Rate by Channel
++            Fallback Rate by Channel <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+           </h3>
+           <div v-if="fallbackCollection" class="h-64">
+             <BarChart
+@@ -486,7 +507,7 @@ const hasAnyData = computed(
+           class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+         >
+           <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-            Bounce Rate by Channel
++            Bounce Rate by Channel <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+           </h3>
+           <div v-if="bounceCollection" class="h-64">
+             <BarChart
+@@ -508,7 +529,7 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Quality by Channel
++          Quality by Channel <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+         </h3>
+         <div v-if="qualityCollection" class="h-64">
+           <BarChart
+@@ -529,7 +550,7 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          First Response Time by Channel (minutes)
++          First Response Time by Channel (minutes) <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+         <div v-if="firstResponseCollection" class="h-64">
+           <BarChart
+@@ -550,7 +571,7 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Resolution Time by Channel (minutes)
++          Resolution Time by Channel (minutes) <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+         </h3>
+         <div v-if="resolutionTimeCollection" class="h-64">
+           <BarChart
+@@ -571,7 +592,7 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Peak Hours (Volume by Hour of Day)
++          Peak Hours (Volume by Hour of Day) <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+         </h3>
+         <div v-if="peakHoursCollection" class="h-64">
+           <BarChart
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
+index 980727f..317d726 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCallQueueSection.vue
+@@ -1,5 +1,9 @@
+ <script setup>
+-import { ref, computed, onMounted } from 'vue';
++import { ref, computed, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import { SCOPE_STATUS } from './reportScope';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getCallCentre } from 'dashboard/api/protonMetrics';
+ 
+ // Call-queue KPIs from the optional `queue` block of /metrics/callcenter:
+@@ -16,16 +20,30 @@ const queue = ref(undefined);
+ const loading = ref(true);
+ const error = ref(null);
+ 
+-onMounted(async () => {
++const { reportQuery } = useReportFilters();
++const IN_PERIOD = SCOPE_STATUS.OK;
++
++// Patch 0143: re-runs when the shared period / filter bar changes.
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
+   try {
+-    const result = await getCallCentre();
++    const result = await getCallCentre(reportQuery.value);
++    if (!isLatest()) return;
+     queue.value = result?.queue;
+   } catch (e) {
++    if (!isLatest()) return;
+     error.value = e.message || 'Failed to load call queue figures';
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+-});
++}
++
++onMounted(load);
++watch(reportQuery, load);
+ 
+ const DASH = '—';
+ 
+@@ -118,7 +136,10 @@ const cards = computed(() => {
+   <div
+     class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+-    <h3 class="text-sm font-semibold text-n-slate-12 mb-4">Call Queue</h3>
++    <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
++      Call Queue
++      <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++    </h3>
+ 
+     <p v-if="loading" class="text-sm text-n-slate-10">Loading…</p>
+     <p v-else-if="error" class="text-sm text-n-ruby-11">{{ error }}</p>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
+index 579c6c3..6477193 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
+@@ -1,5 +1,9 @@
+ <script setup>
+-import { ref, computed, onMounted } from 'vue';
++import { ref, computed, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import { SCOPE_STATUS } from './reportScope';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import DoughnutChart from 'shared/components/charts/DoughnutChart.vue';
+ import ReportMetricCard from '../ReportMetricCard.vue';
+@@ -13,21 +17,37 @@ const npsByAgent = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+-onMounted(async () => {
++const { reportQuery } = useReportFilters();
++const ALL_TIME = SCOPE_STATUS.UNFILTERED;
++
++// Patch 0143: re-runs when the shared period / filter bar changes.
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
+   try {
+-    const [dashboard, callCentre] = await Promise.all([
+-      getDashboard(),
+-      getCallCentre(),
++    const [dashboardResponse, callCentre] = await Promise.all([
++      getDashboard(reportQuery.value),
++      getCallCentre(reportQuery.value),
+     ]);
++    if (!isLatest()) return;
++    // With a period /metrics/dashboard wraps its payload as { current, ... }.
++    const dashboard = dashboardResponse.current ?? dashboardResponse;
+     csat.value = dashboard.csat ?? [];
+     nps.value = dashboard.nps ?? [];
+     npsByAgent.value = callCentre.nps_by_agent ?? [];
+   } catch (e) {
++    if (!isLatest()) return;
+     error.value = e.message || 'Failed to load CSAT & NPS data';
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+-});
++}
++
++onMounted(load);
++watch(reportQuery, load);
+ 
+ // ── KPI: Blended CSAT (respondent-weighted avg of avg_score) ──────────────────
+ 
+@@ -147,7 +167,8 @@ const npsAgentChartCollection = computed(() => {
+     class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+     <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-      Cross-Channel CSAT & NPS
++      Cross-Channel CSAT & NPS <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++      <span class="ml-2 text-xs font-normal text-n-slate-10">NPS by agent follows the selected period</span>
+     </h3>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue
+index 57978bc..b0e11b6 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonDealerEscalationSection.vue
+@@ -1,5 +1,7 @@
+ <script setup>
+-import { ref, computed, onMounted } from 'vue';
++import { ref, computed, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getDealerEscalation } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+@@ -27,18 +29,31 @@ const slowestCases = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+-onMounted(async () => {
++const { reportQuery } = useReportFilters();
++
++// Patch 0143: re-runs when the shared period / filter bar changes.
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
+   try {
+-    const result = await getDealerEscalation();
++    const result = await getDealerEscalation(reportQuery.value);
++    if (!isLatest()) return;
+     byDealer.value = result.by_dealer ?? [];
+     slowestCases.value = result.slowest_cases ?? [];
+   } catch (e) {
++    if (!isLatest()) return;
+     error.value =
+       e.message || `Failed to load ${t('partner', 'lower')} escalation data`;
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+-});
++}
++
++onMounted(load);
++watch(reportQuery, load);
+ 
+ // ── Computed ───────────────────────────────────────────────────────────────────
+ 
+@@ -152,6 +167,7 @@ function fmtDays(val) {
+       <template v-if="slowestCases.length">
+         <h4 class="text-xs font-semibold text-n-slate-11 mt-6 mb-3">
+           Slowest cases
++          <ProtonScopeBadge class="ml-2 align-middle" status="unfiltered" />
+         </h4>
+         <div class="overflow-x-auto">
+           <table class="w-full text-sm text-left">
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
+index 7c28ef4..31234cf 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
+@@ -1,5 +1,7 @@
+ <script setup>
+-import { ref, computed, onMounted } from 'vue';
++import { ref, computed, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import { getSlaBuckets } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
+@@ -22,16 +24,29 @@ const buckets = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+-onMounted(async () => {
++const { reportQuery } = useReportFilters();
++
++// Patch 0143: re-runs when the shared period / filter bar changes.
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
+   try {
+-    const result = await getSlaBuckets();
++    const result = await getSlaBuckets(reportQuery.value);
++    if (!isLatest()) return;
+     buckets.value = result.buckets ?? [];
+   } catch (e) {
++    if (!isLatest()) return;
+     error.value = e.message || 'Failed to load SLA bucket data';
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+-});
++}
++
++onMounted(load);
++watch(reportQuery, load);
+ 
+ // ── Computed ───────────────────────────────────────────────────────────────────
+ 
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
+index b369c53..1722814 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
+@@ -1,5 +1,9 @@
+ <script setup>
+-import { ref, computed, onMounted } from 'vue';
++import { ref, computed, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import { SCOPE_STATUS } from './reportScope';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import ReportMetricCard from '../ReportMetricCard.vue';
+ import { getCallCentre } from 'dashboard/api/protonMetrics';
+@@ -10,16 +14,30 @@ const sla = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+-onMounted(async () => {
++const { reportQuery } = useReportFilters();
++const IN_PERIOD = SCOPE_STATUS.OK;
++
++// Patch 0143: re-runs when the shared period / filter bar changes.
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
+   try {
+-    const result = await getCallCentre();
++    const result = await getCallCentre(reportQuery.value);
++    if (!isLatest()) return;
+     sla.value = result.sla ?? [];
+   } catch (e) {
++    if (!isLatest()) return;
+     error.value = e.message || 'Failed to load SLA data';
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+-});
++}
++
++onMounted(load);
++watch(reportQuery, load);
+ 
+ // ── Computed ───────────────────────────────────────────────────────────────────
+ 
+@@ -60,7 +78,7 @@ const barChartOptions = {
+     class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+   >
+     <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-      Cross-Channel SLA Achievement
++      Cross-Channel SLA Achievement <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
+     </h3>
+ 
+     <!-- Loading state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue
+index d6027da..be84efb 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonWipAgingSection.vue
+@@ -1,5 +1,7 @@
+ <script setup>
+-import { ref, onMounted } from 'vue';
++import { ref, onMounted, watch } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getCaseAging } from 'dashboard/api/protonMetrics';
+ import ProtonScopeBadge from './ProtonScopeBadge.vue';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+@@ -26,16 +28,29 @@ const cases = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+-onMounted(async () => {
++const { reportQuery } = useReportFilters();
++
++// Patch 0143: re-runs when the shared period / filter bar changes.
++const nextLoad = useLatestRequest();
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  error.value = null;
+   try {
+-    const result = await getCaseAging();
++    const result = await getCaseAging(reportQuery.value);
++    if (!isLatest()) return;
+     cases.value = result.cases ?? [];
+   } catch (e) {
++    if (!isLatest()) return;
+     error.value = e.message || 'Failed to load case aging data';
+   } finally {
+-    loading.value = false;
++    if (isLatest()) loading.value = false;
+   }
+-});
++}
++
++onMounted(load);
++watch(reportQuery, load);
+ 
+ // ── Helpers ────────────────────────────────────────────────────────────────────
+ 
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue
+new file mode 100644
+index 0000000..279c654
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue
+@@ -0,0 +1,190 @@
++<!-- ReportFilterBar.vue — OUR file (patch 0143). The one period + filter bar
++     every Proton report page shows (RFP 4.81 period, 4.51 channel / division /
++     agent / dealer). It edits the shared state in useReportFilters; each
++     section on the page watches that state's `reportQuery` and refetches.
++
++     `endpoints` names the /metrics/* endpoints (reportQuery.js keys) the page
++     reads. A filter control is shown only when at least one of them accepts
++     that filter -- sending one that an endpoint's views lack is a 400, and on
++     an endpoint with no filter params it would silently do nothing under a
++     "filtered" label. (Channel and agent are accepted by no endpoint yet, a
++     backend gap, so no page shows them.) Each request still carries only what
++     its own endpoint accepts -- that is protonMetrics.js's job, not this
++     bar's.
++
++     Option sources: channel = account inboxes (Vuex), agent = account agents
++     (Vuex), division = the escalation routing departments (/admin/escalation/
++     pics), dealer = the escalation routing dealers. -->
++<script setup>
++import { computed, onMounted, ref } from 'vue';
++import { useStore } from 'vuex';
++import V4Button from 'dashboard/components-next/button/Button.vue';
++import Select from 'dashboard/components-next/select/Select.vue';
++import { listPics, listDealers } from 'dashboard/api/protonAdmin';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import {
++  PERIOD_PRESETS,
++  availableFilters,
++  periodLabel,
++  periodForPreset,
++  toISODate,
++} from 'dashboard/helper/reportQuery';
++
++const props = defineProps({
++  endpoints: { type: Array, required: true },
++  // Weekly page: arrows step a week (or a month) back / forward.
++  stepper: { type: Boolean, default: false },
++  // Shown above the controls, e.g. on pages that also keep Chatwoot's own
++  // date picker for its native reports.
++  caption: { type: String, default: '' },
++});
++
++const store = useStore();
++const { state, appliedPeriod, step } = useReportFilters();
++
++const enabled = computed(() => availableFilters(props.endpoints));
++const isOn = key => enabled.value.includes(key);
++
++const departments = ref([]);
++const dealers = ref([]);
++
++onMounted(async () => {
++  // Routing lists need the admin API; a failure just leaves the list empty.
++  if (isOn('department')) {
++    departments.value = await listPics().catch(() => []);
++  }
++  if (isOn('dealer')) {
++    dealers.value = await listDealers().catch(() => []);
++  }
++});
++
++const withAll = (label, options) => [{ value: '', label }, ...options];
++
++const channelOptions = computed(() => {
++  const inboxes = store?.getters?.['inboxes/getInboxes'] || [];
++  const names = [...new Set(inboxes.map(i => i.name).filter(Boolean))];
++  return withAll(
++    'All channels',
++    names.map(n => ({ value: n, label: n }))
++  );
++});
++const agentOptions = computed(() => {
++  const agents = store?.getters?.['agents/getAgents'] || [];
++  return withAll(
++    'All agents',
++    agents.map(a => ({ value: String(a.id), label: a.name }))
++  );
++});
++const departmentOptions = computed(() =>
++  withAll(
++    'All divisions',
++    departments.value.map(p => ({ value: p.department, label: p.department }))
++  )
++);
++const dealerOptions = computed(() =>
++  withAll(
++    'All dealers',
++    dealers.value.map(d => ({ value: d.dealer, label: d.dealer }))
++  )
++);
++
++const allControls = computed(() => [
++  { key: 'channel', label: 'Channel', options: channelOptions.value },
++  { key: 'department', label: 'Division', options: departmentOptions.value },
++  { key: 'agent_id', label: 'Agent', options: agentOptions.value },
++  { key: 'dealer', label: 'Dealer', options: dealerOptions.value },
++]);
++
++// Controls no endpoint on this page accepts are hidden, not disabled.
++const controls = computed(() =>
++  allControls.value.filter(control => isOn(control.key))
++);
++
++// The last applied period: while a custom range is half-typed this keeps
++// showing what the page is actually displaying.
++const periodText = computed(() => periodLabel(appliedPeriod.value));
++// No stepping into the future: the next period must start on or before today.
++const nextDisabled = computed(() => {
++  const next = periodForPreset(state.preset, {}, new Date(), state.offset + 1);
++  return !next || next.from > toISODate(new Date());
++});
++const showArrows = computed(() => props.stepper && state.preset !== 'custom');
++</script>
++
++<template>
++  <div
++    class="flex flex-wrap items-end gap-3 mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-4"
++    data-test="report-filter-bar"
++  >
++    <p
++      v-if="caption"
++      class="w-full text-xs text-n-slate-10 -mb-1"
++      data-test="bar-caption"
++    >
++      {{ caption }}
++    </p>
++    <div class="flex flex-col gap-1">
++      <span class="text-xs text-n-slate-11">Period</span>
++      <Select v-model="state.preset" :options="PERIOD_PRESETS" />
++    </div>
++    <V4Button
++      v-if="showArrows"
++      icon="i-lucide-chevron-left"
++      variant="ghost"
++      color="slate"
++      size="sm"
++      data-test="period-prev"
++      @click="step(-1)"
++    />
++
++    <template v-if="state.preset === 'custom'">
++      <div class="flex flex-col gap-1">
++        <label class="text-xs text-n-slate-11" for="report-filter-from">
++          From
++        </label>
++        <input
++          id="report-filter-from"
++          v-model="state.customFrom"
++          type="date"
++          class="px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 !mb-0"
++        />
++      </div>
++      <div class="flex flex-col gap-1">
++        <label class="text-xs text-n-slate-11" for="report-filter-to">To</label>
++        <input
++          id="report-filter-to"
++          v-model="state.customTo"
++          type="date"
++          class="px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 !mb-0"
++        />
++      </div>
++    </template>
++    <V4Button
++      v-if="showArrows"
++      icon="i-lucide-chevron-right"
++      variant="ghost"
++      color="slate"
++      size="sm"
++      data-test="period-next"
++      :disabled="nextDisabled"
++      @click="step(1)"
++    />
++    <span class="pb-2 text-sm text-n-slate-11" data-test="period-text">
++      {{ periodText }}
++    </span>
++
++    <div
++      v-for="control in controls"
++      :key="control.key"
++      class="flex flex-col gap-1"
++    >
++      <span class="text-xs text-n-slate-11">{{ control.label }}</span>
++      <Select
++        :model-value="state.filters[control.key]"
++        :options="control.options"
++        :data-test="`filter-${control.key}`"
++        @update:model-value="state.filters[control.key] = $event"
++      />
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportScope.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportScope.js
+index 92677e7..5447134 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportScope.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportScope.js
+@@ -6,7 +6,7 @@
+ // backend chatbot/features/metrics/query_port.py's BlockScope docstring).
+ // Those four states collapse what would otherwise look like the same thing
+ // (an empty or non-empty rows array) into four genuinely different situations
+-// a reader needs to tell apart -- a quiet week is not the same as a broken
++// a reader needs to tell apart -- a quiet period is not the same as a broken
+ // query, and neither is the same as a block that was never period-scoped in
+ // the first place. This module is the one place that maps each status to the
+ // label (always shown) and the empty-body message (shown only when a
+@@ -20,7 +20,7 @@
+ // period even though the HTTP route now supports one (/metrics/dashboard --
+ // see protonMetrics.js's getDashboard comment). Both are reported here as
+ // the literal status "unfiltered": the row data is real, it just is not
+-// scoped to the selected week, exactly the same as a genuine
++// scoped to the selected period, exactly the same as a genuine
+ // BlockScope("unfiltered") the backend would attach to a block with no date
+ // column.
+ export const SCOPE_STATUS = {
+@@ -31,9 +31,9 @@ export const SCOPE_STATUS = {
+ };
+ 
+ const LABELS = {
+-  [SCOPE_STATUS.OK]: 'This week',
++  [SCOPE_STATUS.OK]: 'Selected period',
+   [SCOPE_STATUS.UNAVAILABLE]: 'Temporarily unavailable',
+-  [SCOPE_STATUS.UNSUPPORTED_GRANULARITY]: 'Not available at week granularity',
++  [SCOPE_STATUS.UNSUPPORTED_GRANULARITY]: 'Not available at this granularity',
+   [SCOPE_STATUS.UNFILTERED]: 'All time',
+ };
+ 
+@@ -47,16 +47,16 @@ const COLORS = {
+ };
+ 
+ // The message shown in a section's body when its current rows are empty.
+-// "ok" with zero rows is a genuinely quiet week, never rendered as "0" or as
++// "ok" with zero rows is a genuinely quiet period, never rendered as "0" or as
+ // a bare blank table -- it says so explicitly.
+ const EMPTY_MESSAGES = {
+   [SCOPE_STATUS.OK]: 'No data for this period.',
+   [SCOPE_STATUS.UNAVAILABLE]:
+     'Temporarily unavailable — this data could not be loaded. Try again shortly.',
+   [SCOPE_STATUS.UNSUPPORTED_GRANULARITY]:
+-    'Not available at week granularity — the underlying data does not support a window this narrow.',
++    'Not available at this granularity — the underlying data does not support a window this narrow.',
+   [SCOPE_STATUS.UNFILTERED]:
+-    'No data available (all time — this section is not scoped to the selected week).',
++    'No data available (all time — this section is not scoped to the selected period).',
+ };
+ 
+ export function scopeLabel(status) {
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/reportScope.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/reportScope.spec.js
+new file mode 100644
+index 0000000..20113be
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/reportScope.spec.js
+@@ -0,0 +1,18 @@
++import { SCOPE_STATUS, scopeEmptyMessage, scopeLabel } from '../reportScope';
++
++describe('reportScope wording', () => {
++  it('weekly empty state does not mention a week on a month period', () => {
++    // Weekly renders scopeEmptyMessage(...) whatever period the bar selects,
++    // including a month, so no status text may say "week".
++    Object.values(SCOPE_STATUS).forEach(status => {
++      expect(scopeEmptyMessage(status)).not.toMatch(/week/i);
++      expect(scopeLabel(status)).not.toMatch(/week/i);
++    });
++    expect(scopeEmptyMessage(SCOPE_STATUS.UNFILTERED)).toContain(
++      'selected period'
++    );
++    expect(scopeLabel(SCOPE_STATUS.UNSUPPORTED_GRANULARITY)).toBe(
++      'Not available at this granularity'
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/views/ProtonRsaPage.vue b/app/javascript/dashboard/views/ProtonRsaPage.vue
+index f23e982..fe4fb46 100644
+--- a/app/javascript/dashboard/views/ProtonRsaPage.vue
++++ b/app/javascript/dashboard/views/ProtonRsaPage.vue
+@@ -1,7 +1,7 @@
+ <!-- ProtonRsaPage.vue — OUR file. Standalone roadside-assistance (RSA)
+      incident-log entry/report page. Three stacked sections sharing one page
+      shell: (a) an aggregate summary (cases by cause, cases by dealer, from
+-     GET /rsa/incidents/aggregate), (b) a data-entry form that POSTs a new
++     the incident list, windowed by the report bar), (b) a data-entry form that POSTs a new
+      incident, and (c) a table of existing incidents with per-row inline edit
+      (PATCH) and delete. Manual staff data entry only — no dispatch-system
+      integration. Mirrors ProtonSlaPoliciesPage.vue's shell (header, n-* tokens,
+@@ -9,9 +9,10 @@
+ <script>
+ import { useAlert } from 'dashboard/composables';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import ReportFilterBar from 'dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue';
+ import {
+   listRsaIncidents,
+-  getRsaAggregate,
+   createRsaIncident,
+   updateRsaIncident,
+   deleteRsaIncident,
+@@ -45,13 +46,14 @@ function toLocalInput(value) {
+ 
+ export default {
+   name: 'ProtonRsaPage',
++  components: { ReportFilterBar },
+   setup() {
+     const { t } = useCustomFeatures();
+-    return { t };
++    const { appliedPeriod: period, state } = useReportFilters();
++    return { t, period, reportState: state };
+   },
+   data() {
+     return {
+-      aggregate: { by_cause: [], by_dealer: [] },
+       incidents: [],
+       form: { ...EMPTY_FORM },
+       editingId: null,
+@@ -66,6 +68,44 @@ export default {
+       editError: '',
+     };
+   },
++  computed: {
++    // Patch 0143: the shared report bar's period and dealer filter. The RSA
++    // endpoints take neither (the aggregate is computed over every incident),
++    // so the list is windowed by incident_date / purchased_from here, and the
++    // two summaries are counted from what is shown, so they always agree with
++    // the table below. A half-typed custom range keeps the last applied period.
++    shownIncidents() {
++      const dealer = (this.reportState.filters.dealer || '').toLowerCase();
++      return this.incidents.filter(row => {
++        if (this.period) {
++          const day = String(row.incident_date ?? '').slice(0, 10);
++          if (day < this.period.from || day > this.period.to) return false;
++        }
++        if (dealer && String(row.purchased_from ?? '').toLowerCase() !== dealer)
++          return false;
++        return true;
++      });
++    },
++    aggregate() {
++      const count = (rows, key) => {
++        const tally = new Map();
++        rows.forEach(r => {
++          const k = r[key] || 'Unknown';
++          tally.set(k, (tally.get(k) ?? 0) + 1);
++        });
++        return [...tally.entries()]
++          .map(([name, n]) => ({
++            [key === 'cause' ? 'cause' : 'dealer']: name,
++            count: n,
++          }))
++          .sort((a, b) => b.count - a.count);
++      };
++      return {
++        by_cause: count(this.shownIncidents, 'cause'),
++        by_dealer: count(this.shownIncidents, 'purchased_from'),
++      };
++    },
++  },
+   async mounted() {
+     await this.load();
+   },
+@@ -97,17 +137,7 @@ export default {
+       this.loading = true;
+       this.errored = false;
+       try {
+-        const [incidents, aggregate] = await Promise.all([
+-          listRsaIncidents(),
+-          getRsaAggregate(),
+-        ]);
+-        this.incidents = incidents;
+-        this.aggregate = {
+-          by_cause: Array.isArray(aggregate.by_cause) ? aggregate.by_cause : [],
+-          by_dealer: Array.isArray(aggregate.by_dealer)
+-            ? aggregate.by_dealer
+-            : [],
+-        };
++        this.incidents = await listRsaIncidents();
+       } catch (err) {
+         this.errored = true;
+         useAlert(
+@@ -206,11 +236,13 @@ export default {
+       {{ t('field_incident') }} Log
+     </h1>
+     <p class="mb-6 text-sm text-n-slate-11">
+-      Log {{ t('field_incident', 'plural_lower') }} and review a
+-      running summary by cause and {{ t('partner', 'lower') }}. Manual staff
+-      data entry — this does not connect to any dispatch system.
++      Log {{ t('field_incident', 'plural_lower') }} and review a running summary
++      by cause and {{ t('partner', 'lower') }}. Manual staff data entry — this
++      does not connect to any dispatch system.
+     </p>
+ 
++    <ReportFilterBar :endpoints="['rsa-incidents']" />
++
+     <div v-if="loading" class="py-10 text-sm text-center text-n-slate-11">
+       Loading…
+     </div>
+@@ -436,7 +468,7 @@ export default {
+       <h2 class="mb-3 text-base font-medium text-n-slate-12">
+         {{ t('field_incident', 'plural') }}
+       </h2>
+-      <p v-if="!incidents.length" class="text-sm text-n-slate-11">
++      <p v-if="!shownIncidents.length" class="text-sm text-n-slate-11">
+         No {{ t('field_incident', 'plural_lower') }} logged yet.
+       </p>
+       <div v-else class="overflow-x-auto border rounded-lg border-n-weak">
+@@ -477,7 +509,7 @@ export default {
+           </thead>
+           <tbody>
+             <tr
+-              v-for="incident in incidents"
++              v-for="incident in shownIncidents"
+               :key="incident.id"
+               class="border-b border-n-weak last:border-b-0"
+             >

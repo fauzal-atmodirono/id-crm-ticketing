@@ -17,6 +17,7 @@ import structlog
 
 from chatbot.features.chat.case_fields import InvalidCaseField
 from chatbot.features.chat.case_fields import validate as validate_case_field
+from chatbot.features.chat.csat import UNATTRIBUTED_AGENT
 from chatbot.features.chat.escalation_targets import notified_targets, parse_targets
 from chatbot.features.metrics.business_hours import working_minutes_between
 
@@ -44,7 +45,8 @@ _NPS_AGENT_TAG = re.compile(r"^nps_agent_(.+)$")
 # Task 31: the CSAT sibling, `csat.record_csat_agent_attribution`. The survey
 # after a human-handled phone call stamps the agent who ANSWERED the call, who
 # need not be the assignee; a CSAT-bearing row is attributed to it the same
-# way. Nothing else writes it, so every other row is unchanged.
+# way. Nothing else writes it, so every other row is unchanged. Both agent
+# tags may carry `csat.UNATTRIBUTED_AGENT` (see `_rated_agent`).
 _CSAT_AGENT_TAG = re.compile(r"^csat_agent_(.+)$")
 
 CATEGORY_TO_DIVISION = {
@@ -191,6 +193,18 @@ def _first_tag(tags: list[str], pattern: re.Pattern[str]) -> str | None:
     return None
 
 
+def _rated_agent(tags: list[str], pattern: re.Pattern[str], assignee: str | None) -> str | None:
+    """The agent a rating is attributed to: its attribution tag when there is
+    one, else the assignee. Task 31 fix 1: the `unattributed` stamp means the
+    survey could not tell who answered, so the row gets NO agent (Unassigned
+    in the views) rather than falling back to an assignee who need not have
+    taken the call."""
+    tagged = _first_tag(tags, pattern)
+    if tagged is None:
+        return assignee
+    return None if tagged == UNATTRIBUTED_AGENT else tagged
+
+
 def _sla_deadline(created_at: str | None, sla_minutes: int | None) -> str | None:
     if not created_at or sla_minutes is None:
         return None
@@ -258,9 +272,9 @@ def map_ticket_to_row(ticket: dict[str, object]) -> ConversationRow | None:
     # SURVEY-ANSWER TIME (the nps_agent_<id> tag), not the ticket's current
     # assignee -- see _NPS_AGENT_TAG's comment above.
     if nps is not None:
-        agent_id = _first_tag(tags, _NPS_AGENT_TAG) or agent_id
+        agent_id = _rated_agent(tags, _NPS_AGENT_TAG, agent_id)
     elif csat is not None:
-        agent_id = _first_tag(tags, _CSAT_AGENT_TAG) or agent_id
+        agent_id = _rated_agent(tags, _CSAT_AGENT_TAG, agent_id)
     division = CATEGORY_TO_DIVISION.get(category.lower()) if category else None
 
     resolved_at, first_response_at, reopen_count = _timing_from_metric_set(
@@ -678,9 +692,9 @@ def map_chatwoot_conversation_to_row(
     # SURVEY-ANSWER TIME (the nps_agent_<id> label), not the conversation's
     # current assignee -- see _NPS_AGENT_TAG's comment above.
     if nps is not None:
-        agent_id = _first_tag(labels, _NPS_AGENT_TAG) or agent_id
+        agent_id = _rated_agent(labels, _NPS_AGENT_TAG, agent_id)
     elif csat is not None:
-        agent_id = _first_tag(labels, _CSAT_AGENT_TAG) or agent_id
+        agent_id = _rated_agent(labels, _CSAT_AGENT_TAG, agent_id)
     dealer = _first_tag(labels, _DEALER_TAG)
     dealer_escalated_at = custom_attrs.get("dealer_escalated_at")
     reopen_count = _chatwoot_reopen_count(conv)

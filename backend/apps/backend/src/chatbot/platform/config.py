@@ -811,7 +811,9 @@ class Settings(BaseSettings):
     # this call. Off (default) -> the completed callback hangs up exactly as
     # today. Inert without phone_handoff_enabled (no dial-status route);
     # attribution to the answering agent needs phone_agent_softphone_enabled
-    # (a PSTN leg has no agent behind it -- the score is still recorded).
+    # (a PSTN leg, the softphone off or a failed lookup: the score is still
+    # recorded, stamped unattributed -- Unassigned in the reports, never the
+    # assignee).
     phone_human_survey_enabled: bool = False
     # FIX-15 (RFP 4.6): Hold / Resume / Transfer buttons on the softphone.
     # Default off -> no hook in dial-status, /voice/agent/call/* 404, nothing

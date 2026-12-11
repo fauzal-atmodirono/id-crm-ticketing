@@ -201,6 +201,49 @@ def test_the_tag_alone_does_not_move_a_row_with_no_rating() -> None:
     assert row.agent_id == "7"
 
 
+def test_an_unattributed_survey_score_is_never_credited_to_the_assignee() -> None:
+    """Fix round 1: the survey could not tell who answered (PSTN leg,
+    softphone off, lookup failed). The row has no agent, so the view shows it
+    as Unassigned -- the assignee (7) did not necessarily take the call."""
+    csat = map_chatwoot_conversation_to_row(_phone_conv(["csat_4", "csat_agent_unattributed"]))
+    nps = map_chatwoot_conversation_to_row(_phone_conv(["nps_9", "nps_agent_unattributed"]))
+    assert csat is not None and nps is not None
+    assert csat.csat_score == 4 and csat.agent_id is None
+    assert nps.nps_score == 9 and nps.agent_id is None
+
+
+def test_chat_csat_still_uses_the_assignee() -> None:
+    """No regression: a chat CSAT carries no attribution tag and stays with
+    the conversation's assignee."""
+    row = map_chatwoot_conversation_to_row(
+        {
+            "id": 43,
+            "status": "resolved",
+            "labels": ["csat_5"],
+            "created_at": 1_780_000_000,
+            "meta": {"sender": {"identifier": "whatsapp-+60123"}, "assignee": {"id": 7}},
+        }
+    )
+    assert row is not None
+    assert row.channel == "WhatsApp"
+    assert (row.csat_score, row.agent_id) == (5, "7")
+
+
+def test_the_zendesk_mapping_honours_the_unattributed_stamp() -> None:
+    row = map_ticket_to_row(
+        {
+            "id": 1,
+            "external_id": "phone-CA1",
+            "status": "solved",
+            "tags": ["csat_5", "csat_agent_unattributed"],
+            "assignee_id": 7,
+            "created_at": "2026-12-01T00:00:00Z",
+        }
+    )
+    assert row is not None
+    assert row.agent_id is None
+
+
 def test_the_zendesk_mapping_honours_the_tag_too() -> None:
     row = map_ticket_to_row(
         {

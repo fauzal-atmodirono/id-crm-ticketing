@@ -12,9 +12,10 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -25,6 +26,7 @@ from fastapi import BackgroundTasks, FastAPI
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 from starlette.websockets import WebSocketDisconnect
+from structlog.testing import capture_logs
 
 import chatbot.features.chat.phone.human_survey as survey_module
 import chatbot.features.chat.router as router_module
@@ -42,6 +44,7 @@ from chatbot.features.chat.phone.human_survey import (
 from chatbot.features.chat.phone.live_events import AudioOut, LiveEvent, ToolCall, TurnComplete
 from chatbot.features.chat.ports import ConversationLogResult
 from chatbot.features.chat.router import ChatRouter, build_chat_router
+from chatbot.features.metrics.mapping import map_chatwoot_conversation_to_row
 from chatbot.platform.config import Settings
 
 _BASE_URL = "https://example.ngrok.app"
@@ -75,6 +78,8 @@ class _SurveyLog:
         self.assignee: str | None = "7"
         self.comments: list[tuple[str, str, str | None]] = []
         self.tags: list[tuple[str, str]] = []
+        # Every write, in order (comments and tags interleaved).
+        self.writes: list[tuple[str, str]] = []
 
     async def find_conversation_ticket(
         self, session_id: str, phone: str | None = None
@@ -89,10 +94,12 @@ class _SurveyLog:
         self, ticket_id: str, text: str, status: str | None = None
     ) -> ConversationLogResult:
         self.comments.append((ticket_id, text, status))
+        self.writes.append(("comment", text))
         return ConversationLogResult.OK
 
     async def add_ticket_tag(self, ticket_id: str, tag: str) -> None:
         self.tags.append((ticket_id, tag))
+        self.writes.append(("tag", tag))
 
     async def has_ticket_tag(self, ticket_id: str, tag: str) -> bool:
         return (ticket_id, tag) in self.tags
@@ -120,10 +127,10 @@ def _sign(url: str, params: dict[str, str]) -> str:
     return base64.b64encode(hmac.new(_TOKEN.encode(), s.encode(), hashlib.sha1).digest()).decode()
 
 
-def _dial_request(params: dict[str, str]) -> Request:
+def _dial_request(params: dict[str, str], path: str = "/webhooks/phone/dial-status") -> Request:
     """A signed Twilio `<Dial action>` post, so the handler can be called
     directly and its TwiML read as Twilio would."""
-    sig = _sign(f"{_BASE_URL}/webhooks/phone/dial-status", params)
+    sig = _sign(f"{_BASE_URL}{path}", params)
     body = urlencode(params).encode()
     scope = {
         "type": "http",
@@ -131,7 +138,7 @@ def _dial_request(params: dict[str, str]) -> Request:
         "method": "POST",
         "scheme": "https",
         "server": ("example.ngrok.app", 443),
-        "path": "/webhooks/phone/dial-status",
+        "path": path,
         "query_string": b"",
         "headers": [
             (b"content-type", b"application/x-www-form-urlencoded"),
@@ -185,12 +192,32 @@ async def test_human_handled_call_gets_the_survey_when_the_flag_is_on() -> None:
     url, params = _stream_parameters(twiml)
     assert url == "wss://example.ngrok.app/voice/phone/stream"
     assert "<Hangup/>" not in twiml
-    # Survey-only mode, on THIS call's conversation, signed so the
-    # unauthenticated websocket can trust it.
-    assert params == survey_parameters(_TOKEN, _CALL, "42", _DIAL)
+    # Survey-only mode, on THIS call's conversation, signed (with the time it
+    # was issued) so the unauthenticated websocket can trust it.
     assert params["mode"] == "human_survey"
+    assert params["survey_conversation"] == "42" and params["survey_dial"] == _DIAL
+    assert abs(int(params["survey_ts"]) - time.time()) < 5
+    assert params == survey_parameters(
+        _TOKEN, _CALL, "42", _DIAL, issued_at=int(params["survey_ts"])
+    )
     assert log.found_calls == ["phone-" + _CALL]
     assert log.comments == [] and log.tags == [], "nothing is recorded before a rating"
+
+
+async def test_a_fanout_answered_call_gets_the_survey_too() -> None:
+    """Stage 1's own `<Dial action>` (/dial-status/fanout) delegates
+    `completed` to the same handler, so a call the assigned agent took is
+    surveyed the same way."""
+    log = _SurveyLog()
+    router = ChatRouter(orchestrator=_orchestrator(log, _settings()))
+    res = await router.phone_dial_status_fanout_webhook(
+        _dial_request(_completed(), path="/webhooks/phone/dial-status/fanout"),
+        BackgroundTasks(),
+    )
+
+    url, params = _stream_parameters(bytes(res.body).decode())
+    assert url == "wss://example.ngrok.app/voice/phone/stream"
+    assert params["mode"] == "human_survey" and params["survey_conversation"] == "42"
 
 
 async def test_flag_off_keeps_todays_end_of_call_twiml() -> None:
@@ -241,7 +268,8 @@ async def test_a_slow_conversation_lookup_hangs_up_as_today(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
 
-    monkeypatch.setattr(router_module, "_QUEUE_LOOKUP_TIMEOUT_SECONDS", 0.05)
+    # The survey's own lookup cap (not the queue's).
+    monkeypatch.setattr(router_module, "_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS", 0.05)
 
     class _SlowLog(_SurveyLog):
         async def find_conversation_ticket(
@@ -304,6 +332,17 @@ async def test_the_ai_path_marks_a_call_it_already_surveyed() -> None:
     assert ("42", AI_SURVEYED_TAG) in log.tags
     # The AI's rating on a handed-off call is still not recorded, as before.
     assert not any(tag.startswith("csat_") for _tid, tag in log.tags)
+
+
+async def test_the_ai_surveyed_marker_is_written_before_the_closing_writes() -> None:
+    """The marker is what keeps the human-leg survey from asking again, and
+    the human leg is already ringing while finalize runs: it goes first,
+    right after the conversation is known, not after the closing comments."""
+    log = await _ai_call_that_rated_then_handed_off(_settings(phone_agent_softphone_enabled=False))
+
+    marker = log.writes.index(("tag", AI_SURVEYED_TAG))
+    first_comment = next(i for i, (kind, _v) in enumerate(log.writes) if kind == "comment")
+    assert marker < first_comment, log.writes
 
 
 async def test_flag_off_the_ai_path_writes_no_marker() -> None:
@@ -406,6 +445,49 @@ async def test_a_rating_then_the_thank_you_ends_the_session_once_it_has_played()
     assert live.tool_responses == [("s1", "submit_csat", {"status": "recorded"})]
 
 
+async def test_session_ends_shortly_after_the_score_when_the_model_stays_silent() -> None:
+    """A score, then no thank-you at all: the caller is let go after the
+    grace period, not left on the line until the hard cap."""
+    live = _SurveyLive([ToolCall(id="s1", name="submit_csat", args={"score": 4})], hold=True)
+    session = HumanSurveySession(
+        live, AsyncMock(), nps_mode=False, max_seconds=5, thank_you_grace_seconds=0.1
+    )
+    await session.handle_twilio({"event": "start", "start": {"streamSid": "MZ1", "callSid": _CALL}})
+    started = time.monotonic()
+    await asyncio.wait_for(session.run(_never_receive()), timeout=2)
+
+    assert time.monotonic() - started < 1
+    assert session.score == 4
+    assert session.timed_out is False
+
+
+def test_the_thank_you_grace_is_8_seconds() -> None:
+    assert survey_module.THANK_YOU_GRACE_SECONDS == 8.0
+
+
+async def test_a_failing_model_stream_is_logged_and_a_hang_up_is_not() -> None:
+    class _BrokenLive(_SurveyLive):
+        async def events(self) -> AsyncIterator[LiveEvent]:
+            raise RuntimeError("live socket died")
+            yield  # pragma: no cover
+
+    with capture_logs() as logs:
+        await HumanSurveySession(_BrokenLive([]), AsyncMock(), nps_mode=False, max_seconds=1).run(
+            _never_receive()
+        )
+    errors = [e for e in logs if e["event"] == "phone_human_survey_task_error"]
+    assert len(errors) == 1 and "live socket died" in errors[0]["error"]
+
+    async def hang_up() -> dict[str, Any]:
+        raise WebSocketDisconnect(code=1000)
+
+    with capture_logs() as logs:
+        await HumanSurveySession(
+            _SurveyLive([], hold=True), AsyncMock(), nps_mode=False, max_seconds=1
+        ).run(hang_up)
+    assert not [e for e in logs if e["event"] == "phone_human_survey_task_error"]
+
+
 async def test_only_the_survey_tool_is_honoured() -> None:
     live = _SurveyLive(
         [
@@ -449,7 +531,20 @@ def _stream_app(
     return TestClient(app), call_control
 
 
-def _run_survey_stream(client: TestClient, params: dict[str, str]) -> list[dict[str, Any]]:
+def _run_survey_stream(
+    client: TestClient,
+    params: dict[str, str],
+    *,
+    until: Callable[[], bool] | None = None,
+    on_close: threading.Event | None = None,
+) -> list[dict[str, Any]]:
+    """Drive one survey stream until the server closes it.
+
+    The score is written AFTER the stream closes (the caller is released
+    first), and leaving the TestClient context cancels the server task -- so
+    wait for `until` (the writes a test expects) before leaving, or briefly
+    when no write is expected. `on_close` is set the moment the close
+    arrives, for the ordering test."""
     frames: list[dict[str, Any]] = []
     with client.websocket_connect("/voice/phone/stream") as ws:
         ws.send_json({"event": "connected"})
@@ -464,7 +559,17 @@ def _run_survey_stream(client: TestClient, params: dict[str, str]) -> list[dict[
                 frames.append(ws.receive_json())
         except WebSocketDisconnect:
             pass  # the session closes the stream itself once it is done
+        if on_close is not None:
+            on_close.set()
+        deadline = time.monotonic() + (3.0 if until is not None else 0.2)
+        while time.monotonic() < deadline and not (until is not None and until()):
+            time.sleep(0.01)
     return frames
+
+
+def _agent_tagged(log: _SurveyLog) -> Callable[[], bool]:
+    """The attribution tag is the survey's last write."""
+    return lambda: any("_agent_" in tag for _tid, tag in log.tags)
 
 
 def _rated(tool: str, score: int) -> _SurveyLive:
@@ -482,7 +587,9 @@ def test_rating_is_attributed_to_the_agent_who_answered_not_the_assignee() -> No
     captured: dict[str, Any] = {}
     client, call_control = _stream_app(log, _settings(), _rated("submit_csat", 4), captured)
 
-    _run_survey_stream(client, survey_parameters(_TOKEN, _CALL, "42", _DIAL))
+    _run_survey_stream(
+        client, survey_parameters(_TOKEN, _CALL, "42", _DIAL), until=_agent_tagged(log)
+    )
 
     call_control.fetch_call_to.assert_awaited_once_with(_DIAL)
     assert ("42", "csat_4") in log.tags
@@ -501,7 +608,9 @@ def test_a_sampled_call_gets_the_nps_question_attributed_to_the_answering_agent(
         log, _settings(nps_sample_rate=1.0), _rated("submit_nps", 9), captured
     )
 
-    _run_survey_stream(client, survey_parameters(_TOKEN, _CALL, "42", _DIAL))
+    _run_survey_stream(
+        client, survey_parameters(_TOKEN, _CALL, "42", _DIAL), until=_agent_tagged(log)
+    )
 
     assert ("42", "nps_9") in log.tags
     assert ("42", "nps_agent_29") in log.tags
@@ -509,15 +618,109 @@ def test_a_sampled_call_gets_the_nps_question_attributed_to_the_answering_agent(
     assert NPS_QUESTION in captured["instruction"]
 
 
-def test_a_pstn_answered_leg_records_the_score_with_no_agent_tag() -> None:
+def test_a_pstn_answered_leg_records_the_score_as_unattributed() -> None:
+    """A hunt-group / PSTN leg has no agent behind it. The score is recorded
+    and stamped unattributed -- never left to fall back to the assignee."""
     log = _SurveyLog()
     captured: dict[str, Any] = {}
     client, call_control = _stream_app(log, _settings(), _rated("submit_csat", 5), captured)
     call_control.fetch_call_to.return_value = "+60388889999"
 
-    _run_survey_stream(client, survey_parameters(_TOKEN, _CALL, "42", _DIAL))
+    _run_survey_stream(
+        client, survey_parameters(_TOKEN, _CALL, "42", _DIAL), until=_agent_tagged(log)
+    )
 
-    assert log.tags == [("42", "csat_5")]
+    assert log.tags == [("42", "csat_5"), ("42", "csat_agent_unattributed")]
+
+
+def _mapped_agent(log: _SurveyLog) -> str | None:
+    """What the reporting row says, for this conversation (assignee 7)."""
+    row = map_chatwoot_conversation_to_row(
+        {
+            "id": 42,
+            "status": "open",
+            "labels": [tag for _tid, tag in log.tags],
+            "created_at": 1_780_000_000,
+            "meta": {"sender": {"identifier": "phone-" + _CALL}, "assignee": {"id": 7}},
+        }
+    )
+    assert row is not None
+    return row.agent_id
+
+
+def test_an_unknown_answerer_is_not_credited_to_the_assignee(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(router_module, "_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS", 0.05)
+    log = _SurveyLog()  # assignee 7
+    captured: dict[str, Any] = {}
+    client, call_control = _stream_app(log, _settings(), _rated("submit_csat", 4), captured)
+
+    async def twilio_never_answers(_sid: str) -> str:
+        await asyncio.sleep(5)
+        return "client:agent_29"
+
+    call_control.fetch_call_to.side_effect = twilio_never_answers
+
+    _run_survey_stream(
+        client, survey_parameters(_TOKEN, _CALL, "42", _DIAL), until=_agent_tagged(log)
+    )
+
+    assert ("42", "csat_4") in log.tags
+    assert ("42", "csat_agent_unattributed") in log.tags
+    assert _mapped_agent(log) is None  # Unassigned in v_csat_by_agent, never agent 7
+
+
+def test_softphone_off_is_unattributed_too() -> None:
+    log = _SurveyLog()
+    captured: dict[str, Any] = {}
+    client, call_control = _stream_app(
+        log,
+        _settings(phone_agent_softphone_enabled=False, nps_sample_rate=1.0),
+        _rated("submit_nps", 8),
+        captured,
+    )
+
+    _run_survey_stream(
+        client, survey_parameters(_TOKEN, _CALL, "42", _DIAL), until=_agent_tagged(log)
+    )
+
+    call_control.fetch_call_to.assert_not_awaited()
+    assert log.tags == [("42", "nps_8"), ("42", "nps_agent_unattributed")]
+    assert _mapped_agent(log) is None
+
+
+def test_the_call_is_released_before_the_score_is_written() -> None:
+    """After the thank-you, the caller hears the call end at once: the
+    stream closes BEFORE the agent lookup and the Chatwoot writes."""
+    closed = threading.Event()
+    seen: dict[str, bool] = {}
+
+    class _SlowLog(_SurveyLog):
+        async def append_conversation_comment(
+            self, ticket_id: str, text: str, status: str | None = None
+        ) -> ConversationLogResult:
+            # A slow Chatwoot: waits (up to 1 s) to see the caller released.
+            for _ in range(100):
+                if closed.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            seen["released_first"] = closed.is_set()
+            return await super().append_conversation_comment(ticket_id, text, status)
+
+    log = _SlowLog()
+    captured: dict[str, Any] = {}
+    client, _cc = _stream_app(log, _settings(), _rated("submit_csat", 4), captured)
+
+    _run_survey_stream(
+        client,
+        survey_parameters(_TOKEN, _CALL, "42", _DIAL),
+        until=_agent_tagged(log),
+        on_close=closed,
+    )
+
+    assert seen == {"released_first": True}
+    assert ("42", "csat_4") in log.tags  # and the score is still written
 
 
 def test_a_silent_caller_is_let_go_at_the_cap_and_nothing_is_recorded(
@@ -546,6 +749,55 @@ def test_a_forged_survey_stream_opens_no_session_and_records_nothing() -> None:
     _run_survey_stream(client, forged)
 
     assert captured == {}, "Gemini was opened for an unsigned survey"
+    assert log.tags == [] and log.comments == []
+
+
+def test_a_stale_survey_signature_is_refused_before_gemini_opens() -> None:
+    """Replay: a captured survey stream (signed 10+ minutes ago) cannot be
+    re-opened, and its issue time cannot be edited to look fresh."""
+    stale_at = int(time.time()) - 601
+    stale = survey_parameters(_TOKEN, _CALL, "42", _DIAL, issued_at=stale_at)
+    edited = {**stale, "survey_ts": str(int(time.time()))}
+    for params in (stale, edited):
+        log = _SurveyLog()
+        captured: dict[str, Any] = {}
+        client, _cc = _stream_app(log, _settings(), _rated("submit_csat", 5), captured)
+
+        _run_survey_stream(client, params)
+
+        assert captured == {}, "Gemini was opened for a stale survey"
+        assert log.tags == [] and log.comments == []
+
+
+def test_the_signature_age_limit_is_10_minutes() -> None:
+    assert survey_module.SURVEY_SIGNATURE_MAX_AGE_SECONDS == 600
+
+
+def test_the_cap_covers_opening_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 60 s cap is everything the caller hears: a slow Gemini connect
+    counts against it."""
+    monkeypatch.setattr(survey_module, "HUMAN_SURVEY_MAX_SECONDS", 0.3)
+    log = _SurveyLog()
+    call_control = AsyncMock()
+    call_control.fetch_call_to.return_value = "client:agent_29"
+
+    @asynccontextmanager
+    async def slow_factory(*_a: Any) -> AsyncIterator[_SurveyLive]:
+        await asyncio.sleep(5)
+        yield _rated("submit_csat", 5)
+
+    app = FastAPI()
+    app.include_router(
+        build_chat_router(
+            _orchestrator(log, _settings()),  # type: ignore[arg-type]
+            live_session_factory=slow_factory,
+            call_control=call_control,  # type: ignore[arg-type]
+        )
+    )
+    started = time.monotonic()
+    _run_survey_stream(TestClient(app), survey_parameters(_TOKEN, _CALL, "42", _DIAL))
+
+    assert time.monotonic() - started < 2
     assert log.tags == [] and log.comments == []
 
 

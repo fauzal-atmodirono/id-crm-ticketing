@@ -109,10 +109,16 @@ class CallControl:
         reached, so this is the one way to map the winning leg back to a
         Chatwoot user.
 
-        Safe to call here despite being a Twilio round trip: the only caller is
-        `_enter_acw_best_effort`, which Starlette runs as a background task
-        AFTER the TwiML response has been sent, so this is nowhere near the
-        live call's critical path -- unlike `redirect()` above.
+        A Twilio round trip, so neither caller puts it in front of TwiML:
+        - `_enter_acw_best_effort`, which Starlette runs as a background task
+          AFTER the TwiML response has been sent;
+        - (Task 31) `ChatRouter._survey_answering_agent`, during the survey
+          after a human-handled call. It runs concurrently with the survey
+          question, capped at `_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS`, and is
+          only awaited after the survey stream has closed -- so a slow Twilio
+          never delays what the caller hears; it only makes the score
+          unattributed.
+        Unlike `redirect()` above, neither is on the live call's critical path.
         """
         client = self._twilio()
         if client is None:

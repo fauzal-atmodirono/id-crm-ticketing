@@ -1097,8 +1097,10 @@ class BigQueryMetricsQuery:
             )
             for b in rows
         ]
-        # Per channel: rankable rows by average (ties share a rank, like the
-        # view's RANK()), then the unranked ones by volume.
+        # Per channel: the rankable rows first, then the unranked ones; within
+        # each group by average (best first), then by responses, then agent id.
+        # Only rankable rows get a rank, and ties on the average share it
+        # (like the view's RANK()).
         built.sort(
             key=lambda r: (
                 r.channel,

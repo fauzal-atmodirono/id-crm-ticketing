@@ -72,6 +72,7 @@ from chatbot.features.chat.phone.handoff_csat_tools import (
     SUBMIT_CSAT_TOOL,
     SUBMIT_NPS_TOOL,
 )
+from chatbot.features.chat.phone import human_survey as human_survey_module
 from chatbot.features.chat.phone.human_survey import (
     AI_SURVEYED_TAG,
     CSAT_QUESTION,
@@ -79,6 +80,7 @@ from chatbot.features.chat.phone.human_survey import (
     SURVEY_CONVERSATION_PARAM,
     SURVEY_DIAL_PARAM,
     SURVEY_SIG_PARAM,
+    SURVEY_TS_PARAM,
     HumanSurveySession,
     human_survey_twiml,
     is_survey_start,
@@ -179,6 +181,10 @@ _QUEUE_STATUS_PATH = "/webhooks/phone/queue/status"
 # Task 31: cap on writing the survey's score after the survey stream ended
 # (a couple of Chatwoot calls; nothing live is waiting on it any more).
 _HUMAN_SURVEY_RECORD_TIMEOUT_SECONDS = 30.0
+# Task 31 fix 1: the survey's own lookup cap -- the conversation + marker read
+# in front of the `completed` TwiML, and the answering-agent lookup. Same
+# value as the queue's, but its own knob.
+_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS = 3.0
 # A dial ends `canceled` when the caller hung up while it rang: nobody is
 # left to put into the queue (an already-open visit just keeps its loop; the
 # status callback closes it as abandoned).
@@ -2436,12 +2442,17 @@ class ChatRouter:
         """Task 31: the survey-only stream (see phone/human_survey.py).
 
         Refuses -- no Gemini session, nothing recorded -- a stream whose
-        parameters were not signed by `_human_survey_twiml` for this CallSid.
-        The answering agent is looked up (Twilio) while the question is asked,
-        and the score is written only after the session ended, on the
-        conversation the signed parameters name. Closes the stream itself:
-        with no TwiML verb after `<Connect>`, that hangs the call up. Never
-        raises."""
+        parameters were not signed by `_human_survey_twiml` for this CallSid,
+        or were signed too long ago (replay). The answering agent is looked up
+        (Twilio) while the question is asked.
+
+        Fix 1: `HUMAN_SURVEY_MAX_SECONDS` caps everything the caller hears --
+        the Gemini connect, the question and the session -- and the stream is
+        closed (with no TwiML verb after `<Connect>`, that hangs the call up)
+        the moment it ends, on every path. Only then is the agent lookup
+        awaited and the score written, on the conversation the signed
+        parameters name, so a slow Chatwoot never holds the caller on dead
+        air. Never raises."""
         settings = self.orchestrator._settings
         conversation_id = str(custom.get(SURVEY_CONVERSATION_PARAM) or "")
         dial_call_sid = str(custom.get(SURVEY_DIAL_PARAM) or "")
@@ -2450,6 +2461,7 @@ class ChatRouter:
             call_sid,
             conversation_id,
             dial_call_sid,
+            str(custom.get(SURVEY_TS_PARAM) or ""),
             str(custom.get(SURVEY_SIG_PARAM) or ""),
         ):
             _log.warning("phone_human_survey_param_rejected", call_sid=call_sid)
@@ -2460,22 +2472,41 @@ class ChatRouter:
         nps_mode = should_survey_nps(f"phone-{call_sid}", settings.nps_sample_rate)
         agent_task = asyncio.create_task(self._survey_answering_agent(call_sid, dial_call_sid))
         session: HumanSurveySession | None = None
+        capped = False
+        loop = asyncio.get_running_loop()
+        # Read at call time (module attribute), so a test can shrink it.
+        deadline = loop.time() + human_survey_module.HUMAN_SURVEY_MAX_SECONDS
         try:
-            async with self._live_session_factory(
-                settings,
-                survey_instruction(nps_mode, settings.gemini_live_language),
-                [SUBMIT_NPS_TOOL if nps_mode else SUBMIT_CSAT_TOOL],
-            ) as live:
-                session = HumanSurveySession(live, websocket.send_json, nps_mode=nps_mode)
-                await session.handle_twilio(start_msg)
+            async with asyncio.timeout_at(deadline):
+                async with self._live_session_factory(
+                    settings,
+                    survey_instruction(nps_mode, settings.gemini_live_language),
+                    [SUBMIT_NPS_TOOL if nps_mode else SUBMIT_CSAT_TOOL],
+                ) as live:
+                    # The session's own cap (and its goodbye nudge) is what is
+                    # left of the budget once Gemini is connected.
+                    session = HumanSurveySession(
+                        live,
+                        websocket.send_json,
+                        nps_mode=nps_mode,
+                        max_seconds=max(0.0, deadline - loop.time()),
+                    )
+                    await session.handle_twilio(start_msg)
 
-                async def receive() -> dict[str, Any]:
-                    raw = json.loads(await websocket.receive_text())
-                    return raw if isinstance(raw, dict) else {}
+                    async def receive() -> dict[str, Any]:
+                        raw = json.loads(await websocket.receive_text())
+                        return raw if isinstance(raw, dict) else {}
 
-                await session.run(receive)
+                    await session.run(receive)
+        except TimeoutError:
+            capped = True
+            _log.info("phone_human_survey_capped", call_sid=call_sid)
         except Exception as e:
             _log.error("phone_human_survey_failed", call_sid=call_sid, error=str(e))
+        finally:
+            # Release the caller FIRST: everything below is bookkeeping.
+            with contextlib.suppress(Exception):
+                await websocket.close()
         agent_id = await agent_task
         score = session.score if session is not None else None
         _log.info(
@@ -2483,7 +2514,7 @@ class ChatRouter:
             call_sid=call_sid,
             nps=nps_mode,
             rated=score is not None,
-            timed_out=bool(session and session.timed_out),
+            timed_out=capped or bool(session and session.timed_out),
             agent_known=agent_id is not None,
         )
         if score is not None:
@@ -2500,18 +2531,18 @@ class ChatRouter:
                 )
             except Exception as e:
                 _log.error("phone_human_survey_record_failed", call_sid=call_sid, error=str(e))
-        with contextlib.suppress(Exception):
-            await websocket.close()
 
     async def _survey_answering_agent(self, call_sid: str, dial_call_sid: str) -> int | None:
         """The agent who answered the human leg (its `client:agent_<id>`), or
-        None: softphone off, no leg sid, a PSTN leg, or a failed lookup. The
-        same lookup ACW uses, bounded; never raises."""
+        None: softphone off, no leg sid, a PSTN leg, or a failed lookup (the
+        score is then stamped unattributed). The same lookup ACW uses,
+        bounded; never raises."""
         if not self.orchestrator._settings.phone_agent_softphone_enabled or not dial_call_sid:
             return None
         try:
             return await asyncio.wait_for(
-                self._answering_agent_id(dial_call_sid), timeout=_QUEUE_LOOKUP_TIMEOUT_SECONDS
+                self._answering_agent_id(dial_call_sid),
+                timeout=_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS,
             )
         except Exception as e:
             _log.warning("phone_human_survey_agent_lookup_failed", call_sid=call_sid, error=str(e))
@@ -2972,7 +3003,7 @@ class ChatRouter:
         try:
             ticket_id, ai_surveyed = await asyncio.wait_for(
                 self._survey_conversation(call_sid, params),
-                timeout=_QUEUE_LOOKUP_TIMEOUT_SECONDS,
+                timeout=_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS,
             )
         except Exception as e:
             _log.warning("phone_human_survey_lookup_failed", call_sid=call_sid, error=str(e))

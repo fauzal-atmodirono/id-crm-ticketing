@@ -2343,6 +2343,22 @@ class PhoneBridge:
             if ticket_id is None:
                 return
 
+            if (
+                self.handoff is not None
+                and self._settings.phone_human_survey_enabled
+                and (self.nps_score is not None or self.csat_score is not None)
+            ):
+                # Task 31: the AI took a rating and THEN handed off. The score
+                # stays unrecorded (as before), but the caller was asked: the
+                # survey after the human leg must not ask them again. Written
+                # FIRST (fix 1) -- the human leg is already ringing while this
+                # finalize runs, so every write ahead of it widens the window
+                # for a second survey. Its own failure stops nothing else.
+                try:
+                    await self._log_port.add_ticket_tag(ticket_id, AI_SURVEYED_TAG)
+                except Exception as e:
+                    _log.error("phone_ai_surveyed_marker_failed", ticket_id=ticket_id, error=str(e))
+
             if self._settings.phone_transcript_classification_enabled:
                 status = await self._classify_and_apply(ticket_id, body, status)
 
@@ -2411,14 +2427,6 @@ class PhoneBridge:
                     await record_nps_agent_attribution(self._log_port, ticket_id, agent_id)
             elif self.handoff is None and self.csat_score is not None:
                 await record_csat_on_ticket(self._log_port, ticket_id, self.csat_score, "phone")
-            elif (
-                self._settings.phone_human_survey_enabled
-                and (self.nps_score is not None or self.csat_score is not None)
-            ):
-                # Task 31: the AI took a rating and THEN handed off. The score
-                # stays unrecorded (as before), but the caller was asked: the
-                # survey after the human leg must not ask them again.
-                await self._log_port.add_ticket_tag(ticket_id, AI_SURVEYED_TAG)
         except Exception as e:
             _log.error(
                 "phone_finalize_failed",

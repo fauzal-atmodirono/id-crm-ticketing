@@ -55,6 +55,7 @@ from chatbot.features.chat.customer_update import (
     CUSTOMER_UPDATE_WARNING_STATE,
     compute_customer_update_clock,
 )
+from chatbot.features.chat.master_child import is_child_case
 from chatbot.features.chat.ports import AuditEntry, AuditLogPort
 from chatbot.features.chat.sla_clock import InboxCache, elapsed_minutes
 from chatbot.features.chat import whatsapp_templates
@@ -283,6 +284,13 @@ async def scan_conversations(  # noqa: PLR0912, PLR0915
             continue
         ticket_id = str(conv_id)
         status = str(conv.get("status") or "")
+
+        # A child case is handled under its master (master_child.py): the
+        # master's SLA clock is the one that counts, so the child fires no
+        # breach, reminder or alert. Unlinking removes the attribute and the
+        # next scan picks the case up again. Flag off: never a child.
+        if is_child_case(conv, settings):
+            continue
 
         # Resolve the operator-configured policy store scoped to this
         # conversation's inbox (tenant-default merged under inbox-specific).

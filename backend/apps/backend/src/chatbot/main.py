@@ -1405,6 +1405,26 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             )
         )
 
+        # Master and child cases (GET /case-links/{id}, POST/DELETE
+        # /case-links/{id}/master). Same authz pair and the same merge-safe
+        # writer as the Escalate dialog; the routes 404 while
+        # MASTER_CHILD_CASES_ENABLED is off.
+        from chatbot.features.chat.master_child_router import (  # noqa: PLC0415
+            build_master_child_router,
+        )
+
+        app.include_router(
+            build_master_child_router(
+                chatwoot_request=chatwoot_client._request,  # type: ignore[arg-type]
+                settings=settings,
+                merge_attributes=chatwoot_client._merge_custom_attributes,
+                post_private_note=chatwoot_client.append_conversation_comment,
+                audit=audit_log,
+                repo=authz_repo,
+                validator=authz_validator,
+            )
+        )
+
         # "Reply to dealer & team" (GET/POST /escalation/team-reply/{id}),
         # same authz pair; the routes 404 while TEAM_REPLY_ENABLED is off.
         from chatbot.features.chat.team_reply_router import (  # noqa: PLC0415

@@ -51,6 +51,7 @@ from chatbot.features.chat.escalation_policy import (
     resolve_whatsapp_recipients,
 )
 from chatbot.features.chat.ladder_policy_repository import resolve_ladder_config
+from chatbot.features.chat.master_child import is_child_case
 from chatbot.features.chat.sla_clock import InboxCache, elapsed_minutes
 from chatbot.features.metrics.sync import fetch_conversations
 
@@ -134,8 +135,11 @@ def _current_step(attrs: dict[str, Any]) -> int:
 _REPLY_SKIPS = frozenset({"dealer_replied", "acknowledged_by_agent"})
 
 
-def _should_skip(conv: dict[str, Any], attrs: dict[str, Any]) -> str | None:
-    """Why this conversation is not a ladder candidate, or None."""
+def _should_skip(  # noqa: PLR0911 - one return per skip reason
+    conv: dict[str, Any], attrs: dict[str, Any], settings: Any = None
+) -> str | None:
+    """Why this conversation is not a ladder candidate, or None. ``settings``
+    carries the master/child flag; None (no flag) never skips a child."""
     if ESCALATE_LABEL not in _labels(conv):
         return "not_escalated"
     if not attrs.get(NOTIFIED_ATTR):
@@ -144,6 +148,11 @@ def _should_skip(conv: dict[str, Any], attrs: dict[str, Any]) -> str | None:
     # 48 h rung, which is the one rung that outlives a reply.
     if str(conv.get("status") or "") == "resolved":
         return "resolved"
+    # A child case is escalated, and reminded, only on its master
+    # (master_child.py). Checked before the reply reasons for the same reason
+    # as "resolved": it must stop every rung, the 48 h one included.
+    if is_child_case(conv, settings):
+        return "child_case"
     if attrs.get(REPLIED_ATTR):
         return "dealer_replied"
     if attrs.get(ACKNOWLEDGED_ATTR):
@@ -268,7 +277,7 @@ async def describe_in_flight(  # noqa: PLR0912, PLR0915 -- one branch per row st
             "delivery_problem": _delivery_problem(attrs),
         }
 
-        reason = _should_skip(conv, attrs)
+        reason = _should_skip(conv, attrs, settings)
         row_steps = steps
         if reason in _REPLY_SKIPS:
             # Mirrors the sweep: rungs that outlive a reply stay pending.
@@ -301,8 +310,7 @@ async def describe_in_flight(  # noqa: PLR0912, PLR0915 -- one branch per row st
             continue
 
         elapsed_hours = (
-            elapsed_minutes(started_at, clock, {}, working_hours=working_hours)
-            / _MINUTES_PER_HOUR
+            elapsed_minutes(started_at, clock, {}, working_hours=working_hours) / _MINUTES_PER_HOUR
         )
         current = _current_step(attrs)
         upcoming = next(
@@ -345,7 +353,7 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
     ticket_id = str(conv_id)
     attrs = _attrs(conv)
 
-    reason = _should_skip(conv, attrs)
+    reason = _should_skip(conv, attrs, settings)
     if reason in _REPLY_SKIPS:
         # A reply / acknowledgement ends rungs 1-5 but not the 48 h
         # unresolved rung: consider only rungs that outlive a reply.
@@ -359,8 +367,7 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
 
     inbox = await cache.get(conv.get("inbox_id")) if working_hours else {}
     elapsed_hours = (
-        elapsed_minutes(started_at, clock, inbox, working_hours=working_hours)
-        / _MINUTES_PER_HOUR
+        elapsed_minutes(started_at, clock, inbox, working_hours=working_hours) / _MINUTES_PER_HOUR
     )
 
     step = due_step(steps, elapsed_hours, _current_step(attrs))
@@ -419,8 +426,15 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
             deadline=clock + _PHONE_RESPONSE_WINDOW,
         )
         await _audit_step(
-            audit, ticket_id, step, dealer, to, cc, elapsed_hours,
-            transport="phone_task", delivery_status="task_raised",
+            audit,
+            ticket_id,
+            step,
+            dealer,
+            to,
+            cc,
+            elapsed_hours,
+            transport="phone_task",
+            delivery_status="task_raised",
         )
         action = "phone_task"
     elif to:
@@ -434,7 +448,13 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
             elapsed_working_hours=elapsed_hours,
         )
         await _audit_step(
-            audit, ticket_id, step, dealer, to, cc, elapsed_hours,
+            audit,
+            ticket_id,
+            step,
+            dealer,
+            to,
+            cc,
+            elapsed_hours,
             transport="email",
             delivery_status="delivered" if ok else "failed",
             error=error,
@@ -453,8 +473,15 @@ async def _advance_one(  # noqa: PLR0911, PLR0912 -- each return is one reason a
 
     if wa:
         status = await _send_whatsapp_leg(
-            notifier, settings, conv, ticket_id,
-            step=step, dealer=dealer, numbers=wa, elapsed_hours=elapsed_hours, audit=audit,
+            notifier,
+            settings,
+            conv,
+            ticket_id,
+            step=step,
+            dealer=dealer,
+            numbers=wa,
+            elapsed_hours=elapsed_hours,
+            audit=audit,
         )
         result["whatsapp_status"] = status
     return result
@@ -497,12 +524,21 @@ async def _send_whatsapp_leg(
             if not wa_result.numbers:
                 return "failed"  # every send raised: nothing was delivered, nothing to audit
             await _audit_step(
-                audit, ticket_id, step, dealer, wa_result.numbers, [], elapsed_hours,
-                transport="whatsapp", delivery_status="delivered",
+                audit,
+                ticket_id,
+                step,
+                dealer,
+                wa_result.numbers,
+                [],
+                elapsed_hours,
+                transport="whatsapp",
+                delivery_status="delivered",
             )
         return str(wa_result.status)
     except Exception as exc:  # WhatsApp must never break the ladder
-        _log.warning("escalation_ladder_whatsapp_failed", conv_id=ticket_id, error=type(exc).__name__)
+        _log.warning(
+            "escalation_ladder_whatsapp_failed", conv_id=ticket_id, error=type(exc).__name__
+        )
         return "error"
 
 

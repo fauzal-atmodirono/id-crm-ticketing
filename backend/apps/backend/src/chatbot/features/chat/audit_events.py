@@ -50,6 +50,10 @@ EVENT_TAXONOMY_CHANGE = "taxonomy_change"
 EVENT_CALL_RECORDING_PLAY = "call_recording_play"
 EVENT_CALL_RECORDING_TRANSCRIPT_VIEW = "call_recording_transcript_view"
 EVENT_CALL_RECORDING_RETRANSCRIBE = "call_recording_retranscribe"
+# Master and child cases (master_child_router.py): a child linked under or
+# unlinked from a master. target="conversation:<child id>".
+EVENT_CASE_LINK = "case_link"
+EVENT_CASE_UNLINK = "case_unlink"
 
 SYSTEM_ACTOR_USER_ID = None
 

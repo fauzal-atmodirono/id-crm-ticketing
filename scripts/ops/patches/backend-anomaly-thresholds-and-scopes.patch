@@ -1,0 +1,878 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py b/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py
+index ba9c893b..8ea404b3 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py
+@@ -21,8 +21,14 @@ Concurrency/idempotency reasoning:
+   `daily_stats` WITHOUT a write: the report is correct even if the hang-up
+   callback never arrived, and nothing mutates on a read.
+ 
+-FAIL-OPEN throughout: every method swallows and logs its errors. A queue-store
+-problem must never break the TwiML a live caller is waiting on.
++FAIL-OPEN on every call-handling path: those methods swallow and log their
++errors, because a queue-store problem must never break the TwiML a live caller
++is waiting on. The ONE exception is `daily_stats`, the report read (Task 35 D):
++no caller is waiting on it, and an empty list from a failed query is
++indistinguishable from "no calls this period" -- which is exactly what
++`/metrics/callcenter` printed over a dead store. It logs and raises
++`CallQueueReadError`; its callers (the call-centre report, the scorecard's
++actuals provider) already catch and report the read as failed / not measured.
+ Days are bucketed in the reporting timezone, like `abandon_store`.
+ 
+ Task 30 (call-centre report data): a visit also records WHO and HOW LONG --
+@@ -65,6 +71,10 @@ _STALE_GRACE_SECONDS = 120
+ _RSA_AHT_LIMIT_SECONDS = 600
+ 
+ 
++class CallQueueReadError(RuntimeError):
++    """`daily_stats` could not read the visits. Not "no calls": nothing was read."""
++
++
+ class Base(DeclarativeBase):
+     pass
+ 
+@@ -442,7 +452,11 @@ class CallQueueStore:
+     ) -> list[dict[str, Any]]:
+         """Per-day queue KPIs. `avg_queue_seconds` / `max_queue_seconds` cover
+         ANSWERED calls only (abandoned, voicemail and open visits are not in
+-        them); reports should label them as answered-call waits."""
++        them); reports should label them as answered-call waits.
++
++        A query that ran and found nothing is `[]`. A query that FAILED raises
++        `CallQueueReadError` (see the module docstring): the report must say
++        the read failed, never "no calls recorded"."""
+         now = now or datetime.now(UTC)
+         # Over-fetch by a day each side, then bucket in the reporting tz.
+         lo = datetime.combine(start - timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+@@ -457,7 +471,7 @@ class CallQueueStore:
+                 rows = [_to_visit(r) for r in result.scalars().all()]
+         except Exception as exc:
+             _log.warning("call_queue_query_failed", error_type=type(exc).__name__)
+-            return []
++            raise CallQueueReadError(type(exc).__name__) from exc
+         days: dict[str, list[tuple[QueueVisit, str | None]]] = {}
+         for v in rows:
+             day = v.entered_at.astimezone(self._tz).date()
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/anomaly.py b/backend/apps/backend/src/chatbot/features/metrics/anomaly.py
+index cdca9e23..4169b816 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/anomaly.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/anomaly.py
+@@ -18,7 +18,8 @@ is switch it off -- taking the daily detections with it.
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
++from datetime import UTC, datetime, timedelta
+ from typing import TYPE_CHECKING
+ 
+ if TYPE_CHECKING:
+@@ -73,6 +74,10 @@ HOURLY_STATUS_INSUFFICIENT_VOLUME = "insufficient_volume"
+ # No usable baseline: a NULL or zero standard deviation, i.e. fewer than two
+ # days of same-hour history or every one of them identical. Also not "normal".
+ HOURLY_STATUS_NO_BASELINE = "no_baseline"
++# Task 35 B: the reference hour is not (wholly) in the warehouse yet -- the last
++# completed sync ended before the hour did. Its volume is unknown, not 0, and
++# nothing about it was concluded. See `mark_not_synced`.
++HOURLY_STATUS_NOT_SYNCED = "not_synced"
+ 
+ 
+ @dataclass(frozen=True)
+@@ -83,11 +88,13 @@ class HourlyAnomaly:
+     divide by, and 0.0 would read as "dead average" rather than "unknown".
+     `min_baseline` travels on the result so the page can say *which* floor
+     suppressed the hour rather than printing a hardcoded number.
++    `current_volume` (and `z_score`) are None when `status` is `not_synced`:
++    the hour has not been loaded, so its volume is unknown, never 0.
+     """
+ 
+     channel: str
+     hour_of_day: int
+-    current_volume: int
++    current_volume: int | None
+     baseline_mean: float | None
+     baseline_stddev: float | None
+     baseline_days: int
+@@ -167,3 +174,51 @@ def flag_hourly_anomalies(
+         for h in evaluate_hourly_anomalies(rows, k, min_baseline)
+         if h.status == HOURLY_STATUS_FLAGGED
+     ]
++
++
++# ---------------------------------------------------------------------------
++# Task 35 B -- is the reference hour actually in the warehouse?
++# ---------------------------------------------------------------------------
++
++
++def reference_hour_start(now: datetime) -> datetime:
++    """The start (UTC) of the hour `v_channel_anomaly_hourly` evaluates.
++
++    The same expression as the view's
++    `TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR), HOUR)`:
++    the last COMPLETE hour, truncated in UTC. That truncation agrees with the
++    reporting zone's for every zone in SUPPORTED_REPORTING_TIMEZONES (all
++    whole-hour offsets), so converting the result to the zone names the same
++    hour the view's `hour_of_day` does.
++    """
++    at = now if now.tzinfo else now.replace(tzinfo=UTC)
++    return (at.astimezone(UTC) - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
++
++
++def reference_hour_synced(reference_start: datetime, synced_at: datetime | None) -> bool | None:
++    """Whether the last completed sync covered the WHOLE reference hour.
++
++    None when the sync time is not known: "unknown" is not "unsynced" (the
++    freshness contract's rule 3), so nothing is asserted either way. A sync
++    that finished during the hour loaded only part of it, and a part-hour
++    under-counts against the complete same-hour baseline -- the reason the view
++    evaluates the last complete hour at all -- so it does not count.
++    """
++    if synced_at is None:
++        return None
++    synced = synced_at if synced_at.tzinfo else synced_at.replace(tzinfo=UTC)
++    return synced >= reference_start + timedelta(hours=1)
++
++
++def mark_not_synced(evaluated: list[HourlyAnomaly]) -> list[HourlyAnomaly]:
++    """Every hour relabelled `not_synced`, its volume and z-score unknown.
++
++    The view COALESCEs a missing hour to 0 cases, and 0 against a normal
++    baseline evaluates `normal`, so an hour the sync has not reached would read
++    "0 / within expected". The baseline columns are kept: they come from
++    earlier days that were synced, and are still true.
++    """
++    return [
++        replace(h, current_volume=None, z_score=None, status=HOURLY_STATUS_NOT_SYNCED)
++        for h in evaluated
++    ]
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/anomaly_router.py b/backend/apps/backend/src/chatbot/features/metrics/anomaly_router.py
+index ce28d23f..8731e627 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/anomaly_router.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/anomaly_router.py
+@@ -11,30 +11,83 @@ An hour suppressed by the minimum-volume floor has to appear labelled
+ `insufficient_volume` rather than be filtered out, because "we looked and it was
+ fine" and "there was not enough traffic to look" are different statements and a
+ page that shows only detections makes them identical.
++
++Task 35 A: with `anomaly_thresholds_admin_enabled`, both endpoints take their
++`zscore_k`/`min_baseline` from `AnomalyThresholdsStore` (env fallback) AT
++REQUEST TIME and echo the pair plus `thresholds_source` (`admin`/`env`). Neither
++view computes a verdict -- the flag/status is decided here from each row's
++baseline and z-score -- so an edit needs no view rebuild. The hourly view still
++prints the ENV tunables on its rows, but those columns never reach this
++response: every `hours[]` row carries the floor actually applied, which is the
++echoed one. Flag off: the store is never read and neither response gains a key.
++
++Task 35 B (hourly only, behind the same `anomaly_hourly_enabled` gate, no flag
++of its own): the response also says `reporting_timezone`, `reference_hour` (ISO,
++in that zone) and `synced_at` (the last completed metrics sync, from the
++freshness module; null when this process has not run one). When the last sync
++ended before the reference hour did, `status` is `not_synced` and every hour's
++`current_volume`/`z_score` is null with status `not_synced` -- the view
++COALESCEs an unloaded hour to 0 cases, and 0 evaluates `normal`.
+ """
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ from dataclasses import asdict
++from datetime import UTC, datetime
+ from typing import TYPE_CHECKING, Any
++from zoneinfo import ZoneInfo
+ 
+ from fastapi import APIRouter, Depends, HTTPException
+ 
+ from chatbot.features.authz.data_scope import build_unscoped_only_dependency
+ from chatbot.features.metrics.anomaly import (
+     HOURLY_STATUS_FLAGGED,
++    HOURLY_STATUS_NOT_SYNCED,
+     evaluate_hourly_anomalies,
+     flag_anomalies,
++    mark_not_synced,
++    reference_hour_start,
++    reference_hour_synced,
++)
++from chatbot.features.metrics.anomaly_thresholds_store import (
++    GRAIN_DAILY,
++    GRAIN_HOURLY,
++    AnomalyThresholdsStore,
++    build_anomaly_thresholds_store,
++)
++from chatbot.features.metrics.freshness import (
++    batch_freshness,
++    last_sync_completed_at,
++    stamp_freshness,
+ )
+-from chatbot.features.metrics.freshness import batch_freshness, stamp_freshness
+ from chatbot.features.metrics.freshness_router import build_metrics_freshness_router
+ 
+ if TYPE_CHECKING:
++    from collections.abc import Callable
++
+     from chatbot.features.metrics.query_port import MetricsQueryPort
+     from chatbot.platform.config import Settings
+ 
+ 
+-def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) -> APIRouter:
++def _reporting_zone(settings: Settings) -> tuple[str, ZoneInfo]:
++    """The zone the hour is named in, and its name AS USED -- an unparseable
++    setting falls back to UTC and says "UTC", never the name it could not use
++    (`bigquery_schema` refuses such a zone before any view exists anyway)."""
++    name = (getattr(settings, "reporting_timezone", "") or "UTC").strip() or "UTC"
++    try:
++        return name, ZoneInfo(name)
++    except Exception:
++        return "UTC", ZoneInfo("UTC")
++
++
++def build_metrics_anomaly_router(
++    port: MetricsQueryPort,
++    settings: Settings,
++    *,
++    thresholds_store: AnomalyThresholdsStore | None = None,
++    clock: Callable[[], datetime] | None = None,
++) -> APIRouter:
+     # Wave 2 Task 28: no view behind this router carries a scope dimension
+     # on every block, so a data-scoped caller is refused (data_scope.py rule
+     # 6). Flag off: a no-op that never reads the session.
+@@ -54,11 +107,29 @@ def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) ->
+             payload, batch_freshness(settings), enabled=settings.dashboard_freshness_enabled
+         )
+ 
++    # Task 35 A. None = flag off: the store is never constructed or read.
++    store: AnomalyThresholdsStore | None = None
++    if getattr(settings, "anomaly_thresholds_admin_enabled", False):
++        store = thresholds_store or build_anomaly_thresholds_store(settings)
++    # Task 35 B: injectable so a test can pin "now" against a recorded sync.
++    now: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
++
+     @router.get("/metrics/anomalies")
+     async def anomalies() -> dict[str, Any]:
+-        rows = await port.fetch_anomalies()
+-        flagged = flag_anomalies(rows, settings.anomaly_zscore_k, settings.anomaly_min_baseline)
+-        return _stamp({"anomalies": [asdict(a) for a in flagged]})
++        if store is None:
++            rows = await port.fetch_anomalies()
++            flagged = flag_anomalies(rows, settings.anomaly_zscore_k, settings.anomaly_min_baseline)
++            return _stamp({"anomalies": [asdict(a) for a in flagged]})
++        rows, used = await asyncio.gather(port.fetch_anomalies(), store.resolve(GRAIN_DAILY))
++        flagged = flag_anomalies(rows, used.zscore_k, used.min_baseline)
++        return _stamp(
++            {
++                "anomalies": [asdict(a) for a in flagged],
++                "zscore_k": used.zscore_k,
++                "min_baseline": used.min_baseline,
++                "thresholds_source": used.source,
++            }
++        )
+ 
+     @router.get("/metrics/anomalies/hourly")
+     async def anomalies_hourly() -> dict[str, Any]:
+@@ -72,21 +143,44 @@ def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) ->
+         """
+         if not settings.anomaly_hourly_enabled:
+             raise HTTPException(status_code=404, detail="Hourly anomaly detection is not enabled")
+-        rows, ok = await port.fetch_hourly_anomalies()
+-        evaluated = evaluate_hourly_anomalies(
+-            rows,
+-            settings.anomaly_hourly_zscore_k,
+-            settings.anomaly_hourly_min_baseline,
+-        )
++        if store is None:
++            rows, ok = await port.fetch_hourly_anomalies()
++            k, floor = settings.anomaly_hourly_zscore_k, settings.anomaly_hourly_min_baseline
++            source: dict[str, str] = {}
++        else:
++            (rows, ok), used = await asyncio.gather(
++                port.fetch_hourly_anomalies(), store.resolve(GRAIN_HOURLY)
++            )
++            k, floor = used.zscore_k, used.min_baseline
++            source = {"thresholds_source": used.source}
++        evaluated = evaluate_hourly_anomalies(rows, k, floor)
++        status = "ok" if ok else "unavailable"
++
++        # Task 35 B: which hour, in which zone, as of which sync -- and an hour
++        # the last sync did not cover is `not_synced` with null volumes, never
++        # the view's COALESCEd zeros evaluated as "normal". `unavailable` wins:
++        # nothing was read at all.
++        zone_name, zone = _reporting_zone(settings)
++        reference_start = reference_hour_start(now())
++        synced_at = last_sync_completed_at()
++        if ok and reference_hour_synced(reference_start, synced_at) is False:
++            status = HOURLY_STATUS_NOT_SYNCED
++            evaluated = mark_not_synced(evaluated)
++
+         return _stamp(
+             {
+-                "status": "ok" if ok else "unavailable",
++                "status": status,
+                 "hours": [asdict(h) for h in evaluated],
+                 "anomalies": [asdict(h) for h in evaluated if h.status == HOURLY_STATUS_FLAGGED],
+                 # The configuration in force for THIS answer, so the page renders
+                 # the operator's floor and threshold rather than a hardcoded pair.
+-                "zscore_k": settings.anomaly_hourly_zscore_k,
+-                "min_baseline": settings.anomaly_hourly_min_baseline,
++                # Each `hours[]` row's `min_baseline` is this same `floor`.
++                "zscore_k": k,
++                "min_baseline": floor,
++                **source,
++                "reporting_timezone": zone_name,
++                "reference_hour": reference_start.astimezone(zone).isoformat(),
++                "synced_at": synced_at.isoformat() if synced_at else None,
+             }
+         )
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/anomaly_thresholds_router.py b/backend/apps/backend/src/chatbot/features/metrics/anomaly_thresholds_router.py
+new file mode 100644
+index 00000000..7e43f755
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/metrics/anomaly_thresholds_router.py
+@@ -0,0 +1,144 @@
++"""GET/PUT /admin/anomaly-thresholds -- the anomaly detector's tunables, in the CRM.
++
++Task 35 A (RFP 4.79): "thresholds editable in the admin page instead of env".
++Backed by `AnomalyThresholdsStore`; the env values remain the per-grain
++defaults. Both anomaly endpoints read the store per request, so a PUT here is
++live on the next `/metrics/anomalies{,/hourly}` read with no view rebuild.
++
++**Permission: `alerts.manage`, reused, not a new key.** The control-item
++targets this was meant to mirror have no admin route and no permission (they
++are seeded from env only; P5's planned `targets.manage` was never built), so
++there was nothing there to reuse. `alerts.manage` is the existing
++"account-level alert-rule defaults" permission -- these thresholds decide when
++the anomaly alert fires, for the whole account -- admin-only, withheld from
++`agent`, and already on the CRM's Operations admin section. With RBAC off,
++`require_permission` falls back to the shared-secret x-api-key check.
++
++**Flag off = no route.** `ANOMALY_THRESHOLDS_ADMIN_ENABLED` is checked by a
++router-level dependency that runs BEFORE the permission check and before body
++validation, so a tenant that has not opted in gets a 404 for every request --
++including an invalid one, which would otherwise be a 422 that reveals a route.
++
++PUT semantics, per grain: an object sets it, `null` returns it to env, and an
++omitted grain is left alone. All supplied grains are validated before anything
++is written. A failed Firestore write is a 503, never a 200 the page would read
++as "saved".
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Any
++
++from fastapi import APIRouter, Depends, HTTPException
++from pydantic import BaseModel, ConfigDict
++
++from chatbot.features.alerts.rules_router import MANAGE_PERMISSION
++from chatbot.features.authz.deps import require_permission
++from chatbot.features.metrics.anomaly_thresholds_store import (
++    BOUNDS,
++    GRAINS,
++    AnomalyThresholdsStore,
++    InvalidThresholds,
++    Thresholds,
++    build_anomaly_thresholds_store,
++    env_thresholds,
++    validate_thresholds,
++)
++
++if TYPE_CHECKING:
++    from chatbot.features.authz.identity import TokenValidator
++    from chatbot.features.authz.repository import AuthzRepository
++    from chatbot.platform.config import Settings
++
++THRESHOLDS_PERMISSION = MANAGE_PERMISSION
++
++
++class GrainThresholdsBody(BaseModel):
++    """`strict`: "3" is not a number and 5.0 is not a whole number. The bounds
++    are NOT expressed as Field constraints on purpose: FastAPI's default 422
++    handler echoes the offending input and cannot JSON-encode NaN/Infinity,
++    so a non-finite k would become a 500. `validate_thresholds` checks them in
++    the handler instead, and is the same function the store reads with."""
++
++    model_config = ConfigDict(extra="forbid", strict=True)
++
++    zscore_k: float
++    min_baseline: int
++
++
++class AnomalyThresholdsBody(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    daily: GrainThresholdsBody | None = None
++    hourly: GrainThresholdsBody | None = None
++
++
++def build_anomaly_thresholds_router(
++    settings: Settings,
++    authz_repo: AuthzRepository | None = None,
++    validator: TokenValidator | None = None,
++    *,
++    store: AnomalyThresholdsStore | None = None,
++) -> APIRouter:
++    thresholds = store or build_anomaly_thresholds_store(settings)
++
++    async def _enabled() -> None:
++        if not getattr(settings, "anomaly_thresholds_admin_enabled", False):
++            raise HTTPException(status_code=404, detail="Not Found")
++
++    manage = require_permission(
++        THRESHOLDS_PERMISSION, repo=authz_repo, validator=validator, settings=settings
++    )
++    router = APIRouter(
++        prefix="/admin/anomaly-thresholds",
++        tags=["anomaly-admin"],
++        dependencies=[Depends(_enabled), Depends(manage)],
++    )
++
++    async def _state() -> dict[str, Any]:
++        out: dict[str, Any] = {}
++        for grain in GRAINS:
++            resolved = await thresholds.resolve(grain)
++            env = env_thresholds(settings, grain)
++            out[grain] = {
++                "zscore_k": resolved.zscore_k,
++                "min_baseline": resolved.min_baseline,
++                "source": resolved.source,
++                # So the page can say "inherited from deployment: 3.0 / 20"
++                # next to an override, and what clearing it would go back to.
++                "env": {"zscore_k": env.zscore_k, "min_baseline": env.min_baseline},
++            }
++        out["bounds"] = BOUNDS
++        return out
++
++    @router.get("")
++    async def get_thresholds() -> dict[str, Any]:
++        return await _state()
++
++    @router.put("")
++    async def put_thresholds(body: AnomalyThresholdsBody) -> dict[str, Any]:
++        supplied = body.model_fields_set & set(GRAINS)
++        planned: dict[str, Thresholds | None] = {}
++        for grain in sorted(supplied):
++            value = getattr(body, grain)
++            if value is None:
++                planned[grain] = None
++                continue
++            try:
++                planned[grain] = validate_thresholds(value.zscore_k, value.min_baseline)
++            except InvalidThresholds as e:
++                raise HTTPException(status_code=422, detail=f"{grain}: {e}") from e
++        for grain, value in planned.items():
++            ok = (
++                await thresholds.clear(grain)
++                if value is None
++                else await thresholds.set(grain, value)
++            )
++            if not ok:
++                raise HTTPException(
++                    status_code=503,
++                    detail=f"The {grain} thresholds could not be saved. Try again.",
++                )
++        return await _state()
++
++    return router
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/anomaly_thresholds_store.py b/backend/apps/backend/src/chatbot/features/metrics/anomaly_thresholds_store.py
+new file mode 100644
+index 00000000..d86660c0
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/metrics/anomaly_thresholds_store.py
+@@ -0,0 +1,184 @@
++"""Operator-editable anomaly thresholds (Task 35 A, RFP 4.79).
++
++Mirrors `targets_store.TargetsStore`: one Firestore document per key (here per
++GRAIN, `daily` and `hourly`, in collection `anomaly_thresholds`),
++`asyncio.to_thread` for I/O, fail-open on every read, validated writes.
++
++Three behaviours are load-bearing:
++
++**A grain with nothing stored resolves to the env values, and says so.** The
++four `ANOMALY_*` settings stay the defaults; the store only ever overrides
++them. `resolve()` returns the values together with `source` (`admin`/`env`),
++so the anomaly endpoints can echo where a verdict's threshold came from.
++
++**Every read path degrades to env, never to a zero.** A Firestore outage, a
++missing field, a wrong type or an out-of-bounds value (a document hand-edited
++in the console, or written by a newer build) are all "no admin value". A
++threshold of 0 would flag every hour on the tile, and a floor of 0 would let
++the 03:00 noise the floor exists for straight through -- the most alarming
++possible page, produced by a broken document.
++
++**The bounds live in ONE place** (`validate_thresholds`), used for both the
++write (a 422 at the admin page) and the read (a bad stored document is
++ignored), so the two can never disagree about what a valid threshold is.
++k is in (0, 10]; the floor is an integer in [1, 10000]. Booleans are refused
++even though Python treats them as ints, and so are non-finite numbers.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import math
++from dataclasses import asdict, dataclass
++from typing import TYPE_CHECKING, Any
++
++import structlog
++from google.cloud import firestore
++
++if TYPE_CHECKING:
++    from chatbot.platform.config import Settings
++
++_log = structlog.get_logger(__name__)
++
++_COLLECTION = "anomaly_thresholds"
++
++GRAIN_DAILY = "daily"
++GRAIN_HOURLY = "hourly"
++GRAINS: tuple[str, ...] = (GRAIN_DAILY, GRAIN_HOURLY)
++
++SOURCE_ADMIN = "admin"
++SOURCE_ENV = "env"
++
++ZSCORE_K_MAX = 10.0
++MIN_BASELINE_MIN = 1
++MIN_BASELINE_MAX = 10_000
++
++# The same bounds, in the shape the admin page renders them.
++BOUNDS: dict[str, dict[str, int]] = {
++    "zscore_k": {"exclusive_min": 0, "max": int(ZSCORE_K_MAX)},
++    "min_baseline": {"min": MIN_BASELINE_MIN, "max": MIN_BASELINE_MAX},
++}
++
++
++class InvalidThresholds(ValueError):
++    """A threshold pair the detector must not run with. Shown to the operator."""
++
++
++@dataclass(frozen=True)
++class Thresholds:
++    zscore_k: float
++    min_baseline: int
++
++
++@dataclass(frozen=True)
++class ResolvedThresholds:
++    """The pair in force for one grain, and where it came from."""
++
++    zscore_k: float
++    min_baseline: int
++    source: str  # SOURCE_ADMIN | SOURCE_ENV
++
++
++def validate_thresholds(zscore_k: Any, min_baseline: Any) -> Thresholds:
++    """The one definition of a usable threshold pair. Raises `InvalidThresholds`."""
++    if isinstance(zscore_k, bool) or not isinstance(zscore_k, (int, float)):
++        raise InvalidThresholds("zscore_k must be a number.")
++    k = float(zscore_k)
++    if not math.isfinite(k) or not 0 < k <= ZSCORE_K_MAX:
++        raise InvalidThresholds(
++            f"zscore_k must be greater than 0 and at most {ZSCORE_K_MAX:g}; got {zscore_k!r}."
++        )
++    if isinstance(min_baseline, bool) or not isinstance(min_baseline, int):
++        raise InvalidThresholds("min_baseline must be a whole number.")
++    if not MIN_BASELINE_MIN <= min_baseline <= MIN_BASELINE_MAX:
++        raise InvalidThresholds(
++            f"min_baseline must be between {MIN_BASELINE_MIN} and {MIN_BASELINE_MAX}; "
++            f"got {min_baseline!r}."
++        )
++    return Thresholds(zscore_k=k, min_baseline=min_baseline)
++
++
++def env_thresholds(settings: Settings, grain: str) -> Thresholds:
++    """The deployment's own values for `grain` -- the fallback, verbatim."""
++    if grain == GRAIN_HOURLY:
++        return Thresholds(
++            zscore_k=float(settings.anomaly_hourly_zscore_k),
++            min_baseline=int(settings.anomaly_hourly_min_baseline),
++        )
++    return Thresholds(
++        zscore_k=float(settings.anomaly_zscore_k),
++        min_baseline=int(settings.anomaly_min_baseline),
++    )
++
++
++def _check_grain(grain: str) -> None:
++    if grain not in GRAINS:
++        raise InvalidThresholds(f"grain must be one of {', '.join(GRAINS)}; got {grain!r}.")
++
++
++class AnomalyThresholdsStore:
++    def __init__(self, settings: Settings) -> None:
++        self._settings = settings
++
++    def _client(self) -> firestore.Client:
++        return firestore.Client(
++            project=self._settings.firestore_project_id,
++            database=self._settings.firestore_database_id,
++        )
++
++    def _doc(self, grain: str) -> Any:
++        # `Any`, not `firestore.DocumentReference`: the client's `.document()`
++        # is typed as the base reference class, which mypy rejects there.
++        return self._client().collection(_COLLECTION).document(grain)
++
++    async def get(self, grain: str) -> Thresholds | None:
++        """The stored pair for `grain`, or None. Never raises: an unreadable or
++        unusable document is None, i.e. "use env" (module docstring)."""
++        _check_grain(grain)
++        try:
++            snap = await asyncio.to_thread(self._doc(grain).get)
++            if not snap.exists:
++                return None
++            data = snap.to_dict() or {}
++        except Exception as e:
++            _log.error("anomaly_thresholds_get_failed", grain=grain, error=str(e))
++            return None
++        try:
++            return validate_thresholds(data.get("zscore_k"), data.get("min_baseline"))
++        except InvalidThresholds as e:
++            _log.warning("anomaly_thresholds_unusable_document", grain=grain, error=str(e))
++            return None
++
++    async def resolve(self, grain: str) -> ResolvedThresholds:
++        stored = await self.get(grain)
++        if stored is not None:
++            return ResolvedThresholds(stored.zscore_k, stored.min_baseline, SOURCE_ADMIN)
++        env = env_thresholds(self._settings, grain)
++        return ResolvedThresholds(env.zscore_k, env.min_baseline, SOURCE_ENV)
++
++    async def set(self, grain: str, thresholds: Thresholds) -> bool:
++        """Store `thresholds` for `grain`. Raises `InvalidThresholds` for a pair
++        the detector must not run with; False when the write itself failed
++        (logged, never raised)."""
++        _check_grain(grain)
++        valid = validate_thresholds(thresholds.zscore_k, thresholds.min_baseline)
++        try:
++            await asyncio.to_thread(self._doc(grain).set, asdict(valid))
++            return True
++        except Exception as e:
++            _log.error("anomaly_thresholds_set_failed", grain=grain, error=str(e))
++            return False
++
++    async def clear(self, grain: str) -> bool:
++        """Delete the stored pair, returning `grain` to its env values."""
++        _check_grain(grain)
++        try:
++            await asyncio.to_thread(self._doc(grain).delete)
++            return True
++        except Exception as e:
++            _log.error("anomaly_thresholds_clear_failed", grain=grain, error=str(e))
++            return False
++
++
++def build_anomaly_thresholds_store(settings: Settings) -> AnomalyThresholdsStore:
++    return AnomalyThresholdsStore(settings)
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+index fd4c90a7..029cdb0f 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+@@ -241,9 +241,10 @@ def build_metrics_insights_router(
+     ) -> dict[str, Any]:
+         _require_key(x_api_key)
+         period = parse_period_or_400(period_query)
+-        return _stamp_batch_freshness(
+-            asdict(await port.fetch_departments(period, filters)), settings
+-        )
++        # Task 35 C: `_with_scopes`, so a failed view reaches the page as
++        # `unavailable` instead of an empty block nobody warned about.
++        metrics = await port.fetch_departments(period, filters)
++        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+ 
+     @router.get("/metrics/callcenter", dependencies=unscoped_only)
+     async def callcenter(
+@@ -430,9 +431,8 @@ def build_metrics_insights_router(
+     ) -> dict[str, Any]:
+         _require_key(x_api_key)
+         period = parse_period_or_400(period_query)
+-        return _stamp_batch_freshness(
+-            asdict(await port.fetch_sla_buckets(period, filters)), settings
+-        )
++        metrics = await port.fetch_sla_buckets(period, filters)  # Task 35 C: scopes carried
++        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+ 
+     @router.get("/metrics/case-aging", dependencies=scoped)
+     async def case_aging(
+@@ -473,11 +473,16 @@ def build_metrics_insights_router(
+         The `note` is part of the payload, not a caption someone might forget:
+         a case with three labels is counted three times, so these figures
+         overlap and must not be summed into a total.
++
++        Task 35 C: `scopes.by_tag` rides along, so a failed read is
++        `unavailable` rather than an empty list the page reads as "no tags".
+         """
+         _require_key(x_api_key)
+         period = parse_period_or_400(period_query)
+         metrics = await port.fetch_by_tag(period, tag)
+-        return _stamp_batch_freshness({**asdict(metrics), "note": metrics.note}, settings)
++        return _with_scopes(
++            _stamp_batch_freshness({**asdict(metrics), "note": metrics.note}, settings), metrics
++        )
+ 
+     @router.get("/metrics/ai-performance", dependencies=unscoped_only)
+     async def ai_performance(
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+index 5b0736d7..d5977463 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+@@ -227,6 +227,17 @@ def _in_period(day: Any, period: PeriodRange) -> bool:
+ 
+ 
+ _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
++# Task 35 C: an all-time (no-period) read that FAILED. `unfiltered` says "these
++# rows are all-time figures", which over an empty list from a BigQuery error is
++# a false statement; the period path already said `unavailable` here.
++_UNAVAILABLE_ALL_TIME_SCOPE = BlockScope(
++    status="unavailable", period=None, supported_granularity=None
++)
++
++
++def _all_time_scope(ok: bool) -> BlockScope:
++    return _UNFILTERED_SCOPE if ok else _UNAVAILABLE_ALL_TIME_SCOPE
++
+ 
+ # Task 32 views (flag-gated in bigquery_schema.view_ddls).
+ COMPLAINT_RANKING_VIEW = "v_complaint_ranking"
+@@ -662,14 +673,17 @@ class BigQueryMetricsQuery:
+             exclude=kept,
+         )
+         if period is None:
+-            return rows, _UNFILTERED_SCOPE
++            return rows, _all_time_scope(ok)
+         return rows, BlockScope(
+             status="ok" if ok else "unavailable", period=period, supported_granularity=None
+         )
+ 
+     def _monthly_rollup_block(self, view, row_type, group_columns, value_column, filters=None):
+         """An additive day-keyed view summed to months: the all-time read of a
+-        view whose row type is month-keyed (`month`, groups, a count)."""
++        view whose row type is month-keyed (`month`, groups, a count).
++
++        Returns `(rows, ok)` like `_query_block`, so a caller can tell a
++        failed all-time read from an empty one (Task 35 C)."""
+         groups = ", ".join(group_columns)
+         # Column names are this module's own literals, never request input.
+         rollup = (
+@@ -677,8 +691,7 @@ class BigQueryMetricsQuery:
+             f"SUM({value_column}) AS {value_column} "
+             f"FROM ({{inner}}) GROUP BY month, {groups}"
+         )
+-        rows, _ok = self._query_block(view, row_type, filters, rollup=rollup)
+-        return rows
++        return self._query_block(view, row_type, filters, rollup=rollup)
+ 
+     def _dated_block(self, view, row_type, period, group_columns, value_column, filters=None):
+         """One block of a now-dated view, filtered when a period is given.
+@@ -694,10 +707,10 @@ class BigQueryMetricsQuery:
+         if view in DATED_AGGREGATE_VIEWS:
+             return self._dated_aggregate_block(view, row_type, period, filters)
+         if period is None:
+-            return (
+-                self._monthly_rollup_block(view, row_type, group_columns, value_column, filters),
+-                _UNFILTERED_SCOPE,
++            rows, ok = self._monthly_rollup_block(
++                view, row_type, group_columns, value_column, filters
+             )
++            return rows, _all_time_scope(ok)
+         rows, ok = self._day_grain_block_for_period(
+             view, row_type, period, group_columns, value_column, filters
+         )
+@@ -729,27 +742,29 @@ class BigQueryMetricsQuery:
+         # v_category_by_vehicle_model has no day column (it is a taxonomy
+         # breakdown, not a time series), so it stays unfiltered and SAYS so
+         # rather than being quietly served inside a period-labelled response.
++        # The view is also split by `case_detail` (P3, for the concern pivot);
++        # `cases` is a count, so summing it away is exact.
++        category_rows, category_ok = self._query_block(
++            "v_category_by_vehicle_model",
++            CategoryByVehicleModelRow,
++            rollup=(
++                "SELECT category, subcategory, vehicle_model, case_type, "
++                "SUM(cases) AS cases FROM ({inner}) "
++                "GROUP BY category, subcategory, vehicle_model, case_type "
++                "ORDER BY cases DESC"
++            ),
++        )
+         metrics = DepartmentsMetrics(
+             dept_pic=dept_rows,
+             reopen=reopen_rows,
+-            # The view is also split by `case_detail` (P3, for the concern
+-            # pivot); `cases` is a count, so summing it away is exact.
+-            category_by_vehicle_model=self._query_block(
+-                "v_category_by_vehicle_model",
+-                CategoryByVehicleModelRow,
+-                rollup=(
+-                    "SELECT category, subcategory, vehicle_model, case_type, "
+-                    "SUM(cases) AS cases FROM ({inner}) "
+-                    "GROUP BY category, subcategory, vehicle_model, case_type "
+-                    "ORDER BY cases DESC"
+-                ),
+-            )[0],
++            category_by_vehicle_model=category_rows,
+         )
+         metrics.attach_scopes(
+             {
+                 "dept_pic": dept_scope,
+                 "reopen": reopen_scope,
+-                "category_by_vehicle_model": _UNFILTERED_SCOPE,
++                # Task 35 C: unfiltered when read, unavailable when it failed.
++                "category_by_vehicle_model": _all_time_scope(category_ok),
+             }
+         )
+         return metrics
+@@ -1311,13 +1326,13 @@ class BigQueryMetricsQuery:
+         response -- the failure this module's docstring exists to prevent.
+         """
+         if period is None:
+-            volume_rows = self._monthly_rollup_block(
++            volume_rows, ok = self._monthly_rollup_block(
+                 "v_volume_after_hours",
+                 AfterHoursVolumeRow,
+                 ("channel", "arrival_window"),
+                 "volume",
+             )
+-            volume_scope = _UNFILTERED_SCOPE
++            volume_scope = _all_time_scope(ok)
+         else:
+             volume_rows, ok = self._day_grain_block_for_period(
+                 "v_volume_after_hours",
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index ef0e017e..ca6e21ad 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -1778,6 +1778,17 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+     app.include_router(build_rules_router(settings, authz_repo, authz_validator))
+     app.include_router(build_taxonomy_admin_router(settings, authz_repo, authz_validator, audit=audit_log))
+ 
++    # Task 35 A: the anomaly thresholds admin (`alerts.manage`, the same
++    # permission and the same repo/validator pair as the alert-rule defaults
++    # above). Mounted unconditionally like the rules router; the router 404s
++    # every request itself while ANOMALY_THRESHOLDS_ADMIN_ENABLED is off, and
++    # its store builds no Firestore client until a request reaches it.
++    from chatbot.features.metrics.anomaly_thresholds_router import (
++        build_anomaly_thresholds_router,
++    )
++
++    app.include_router(build_anomaly_thresholds_router(settings, authz_repo, authz_validator))
++
+     @app.on_event("startup")
+     async def _seed_taxonomy_store() -> None:
+         """Seed the taxonomy store from the three CASE_*_JSON settings.
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index a8e8c2d9..feb62465 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -1597,6 +1597,15 @@ class Settings(BaseSettings):
+     # anomaly_min_baseline (20) because an hour legitimately carries far less
+     # volume than a day.
+     anomaly_hourly_min_baseline: int = 5
++    # Task 35 (RFP 4.79): the four anomaly thresholds above (daily k/floor,
++    # hourly k/floor) become editable in the CRM (GET/PUT
++    # /admin/anomaly-thresholds, `alerts.manage`, Firestore collection
++    # `anomaly_thresholds`). The env values stay the defaults a grain falls back
++    # to when nothing is stored or the store cannot be read. Both anomaly
++    # endpoints apply the values in force at request time -- no view rebuild --
++    # and echo them with `thresholds_source: admin|env`. Off = the admin routes
++    # 404 and both endpoints are byte-identical to today.
++    anomaly_thresholds_admin_enabled: bool = False
+     # Task 5: the shared as-of/source freshness contract on every report page.
+     # Off = pages render exactly as today, with no freshness line. On, a page
+     # states what its numbers are as-of and where they came from: alerting and

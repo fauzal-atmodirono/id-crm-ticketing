@@ -304,7 +304,7 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
                 # No second note, but a different target's answer is still its
                 # own on-time reply: record it (never raises).
                 if not is_auto_reply(payload):
-                    await _record_reply_target(case_id, sender_email, payload, first_reply)
+                    await _write_reply_targets(case_id, sender_email, payload)
                 return
 
             proton = get_proton_config_client()
@@ -452,8 +452,16 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
             # Everything below is first-reply semantics: a later reply (linked
             # only under TEAM_REPLY_ENABLED) is just a note.
             if first_reply:
+                # ONE write: the case-level stamp and the per-target record (or
+                # the empty post-fix marker) land together or not at all. Written
+                # later, the marker could be lost to a failing label, ack or
+                # draft, leaving the case read as pre-fix for good.
                 await chatwoot.set_custom_attributes(
-                    case_id, {_REPLIED_ATTR: datetime.now(timezone.utc).isoformat()}
+                    case_id,
+                    {
+                        _REPLIED_ATTR: datetime.now(timezone.utc).isoformat(),
+                        **await _reply_targets_update(case_id, sender_email, payload, True),
+                    },
                 )
                 await chatwoot.add_labels(case_id, [_REPLIED_LABEL])
 
@@ -473,8 +481,8 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
                 if settings.escalation_reply_draft_enabled:
                     await _post_draft(case_id, text)
 
-            # After the case-level stamp, so that write stays the first one.
-            await _record_reply_target(case_id, sender_email, payload, first_reply)
+            if not first_reply:
+                await _write_reply_targets(case_id, sender_email, payload)
             await _maybe_forward(case_id, payload, sender_email, text)
 
         # Tidy away the throwaway conversation the reply landed in -- but only
@@ -497,25 +505,37 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
         )
 
 
+# `_credited_target` outcomes besides a target key: nobody on this case is to be
+# credited (staff, no notified target, ambiguous, an echoed forward copy), or
+# the lookup could not say (failed, no backend, an older backend).
+_NOBODY = None
+_UNKNOWN = object()
+
+
 async def _credited_target(
     case_id: int, notified: set[str], sender_email: str, payload: dict
-) -> str | None:
-    """The single notified target this verified sender answers for, or None.
+) -> str | None | object:
+    """The single notified target this verified sender answers for.
 
-    None for CRM staff, a sender who belongs to no notified target, an
-    ambiguous sender (several notified targets: logged), an echoed forward
-    copy (the banner: the text is ours, not the sender's), an old backend with
-    no `targets`, or a failed lookup.
+    Returns the target key; `None` (nobody to credit) for CRM staff, a sender
+    on no notified target, an ambiguous sender (several: logged) or an echoed
+    forward copy; or `_UNKNOWN` when the lookup could not say (no backend, a
+    failed fetch, an older backend without `targets`). The banner is checked on
+    the text with its quoted trail stripped (what `_maybe_forward` checks): a
+    genuine reply-all that merely QUOTES a forwarded copy carries the banner
+    only in the quote, and is credited.
     """
-    if not notified or FORWARD_BANNER in str(payload.get("content") or ""):
-        return None
+    if not notified:
+        return _NOBODY
+    if FORWARD_BANNER in strip_quoted_trail(str(payload.get("content") or "")):
+        return _NOBODY
     proton = get_proton_config_client()
     if proton is None:
-        return None
+        return _UNKNOWN
     by_email = await proton.get_escalation_contact_targets()
-    if not by_email:
-        return None
-    matches = [t for t in by_email.get(sender_email, []) if t in notified]
+    if by_email is None or sender_email not in by_email:
+        return _UNKNOWN
+    matches = [t for t in by_email[sender_email] if t in notified]
     if len(matches) > 1:
         logger.info(
             "escalation_replies: sender %s belongs to %d notified targets on conversation "
@@ -524,39 +544,43 @@ async def _credited_target(
             len(matches),
             case_id,
         )
-    return matches[0] if len(matches) == 1 else None
+    return matches[0] if len(matches) == 1 else _NOBODY
 
 
-async def _record_reply_target(
+async def _reply_targets_update(
     case_id: int, sender_email: str, payload: dict, first_reply: bool
-) -> None:
-    """Record which notified target a linked internal reply answers. Never raises.
+) -> dict:
+    """The attribute update recording which notified target a linked internal
+    reply answers: `{escalation_replied_targets: {...}}`, or `{}` for no write.
+    Never raises.
 
-    Runs on EVERY linked dealer/PIC/staff reply, attributed or not. A reply is
-    credited only to the one notified target the verified sender belongs to
-    (see `_credited_target`); first write wins per key. When nobody can be
-    credited the attribute is still created as `{}` if it is absent: its
-    PRESENCE is what tells the backend this is a post-fix case, so a missing
-    stamp means "did not answer" (measured by window) and not "answered before
-    stamps existed" (the legacy single-target rule). The empty marker is only
-    created on the case's FIRST linked reply (`first_reply`): a later
-    unattributed reply on a case that already carries the case-level stamp but
-    no attribute is a pre-fix case, and marking it post-fix would discard the
-    legacy attribution of the answer it already had.
+    A reply is credited only to the one notified target the verified sender
+    belongs to (`_credited_target`); first write wins per key. The attribute's
+    PRESENCE (even `{}`) is what tells the backend a case is post-fix, so a
+    missing stamp means "did not answer" (measured by window) and not "answered
+    before stamps existed" (the legacy single-target rule). Hence:
 
-    The write is built from a FRESH read taken right before it, and only
-    `escalation_replied_targets` is merged into the fresh attributes -- never
-    the handler-start copy. A reply is processed seconds after an Escalate
-    dialog round may have added targets, and re-posting stale attributes would
-    roll back that round's `escalation_notified_targets` record and get its
-    people emailed again (ruling R30). The backend's per-conversation round
-    lock is not reachable from this service, so the fresh read-merge is the
-    protection; `set_custom_attributes` itself re-reads and posts the union.
+    * credited: write the key (any reply);
+    * nobody to credit: write `{}` only on the case's FIRST linked reply;
+    * could not attribute (lookup failed, older backend): write nothing, the
+      case stays legacy, which is right for a single-target case;
+    * a LATER reply on a case that has no attribute is a pre-fix case (the
+      case-level stamp predates per-target stamps): write nothing at all, or
+      the case would be converted and its dealer measured against a follow-up.
+
+    The value is built from a FRESH read taken right before the write, never
+    the handler-start copy, so a stamp or a dialog round written meanwhile is
+    kept (ruling R30: a stale re-post could roll back `escalation_notified_
+    targets` and get its people emailed again). The backend's round lock is not
+    reachable from this service; the caller posts ONLY this attribute, merged
+    onto a fresh read by `set_custom_attributes`.
     """
     try:
         chatwoot = get_chatwoot_client()
         conversation = await chatwoot.get_conversation(case_id)
         attrs = (conversation or {}).get("custom_attributes") or {}
+        if not first_reply and not isinstance(attrs.get(_REPLIED_TARGETS_ATTR), dict):
+            return {}
         raw = attrs.get(_TARGETS_ATTR)
         notified = (
             {str(k).strip().lower() for k in raw if isinstance(k, str)}
@@ -564,17 +588,35 @@ async def _record_reply_target(
             else set()
         )
         credited = await _credited_target(case_id, notified, sender_email, payload)
+        if credited is _UNKNOWN:
+            return {}
 
         # Fresh again, immediately before the write.
         fresh = await chatwoot.get_conversation(case_id)
-        fresh_attrs = (fresh or {}).get("custom_attributes") or {}
-        stored = fresh_attrs.get(_REPLIED_TARGETS_ATTR)
+        stored = ((fresh or {}).get("custom_attributes") or {}).get(_REPLIED_TARGETS_ATTR)
         current = dict(stored) if isinstance(stored, dict) else {}
-        if credited and not current.get(credited):
+        if isinstance(credited, str):
+            if current.get(credited):
+                return {}
             current[credited] = datetime.now(timezone.utc).isoformat()
         elif isinstance(stored, dict) or not first_reply:
-            return  # nothing new to write, or a pre-fix case (see above)
-        await chatwoot.set_custom_attributes(case_id, {_REPLIED_TARGETS_ATTR: current})
+            return {}
+        return {_REPLIED_TARGETS_ATTR: current}
+    except Exception:
+        logger.exception(
+            "escalation_replies: failed to work out the replying target on conversation %s",
+            case_id,
+        )
+        return {}
+
+
+async def _write_reply_targets(case_id: int, sender_email: str, payload: dict) -> None:
+    """Write a LATER reply's attribution (the first reply's rides in the same
+    write as the case stamp). Never raises."""
+    try:
+        update = await _reply_targets_update(case_id, sender_email, payload, False)
+        if update:
+            await get_chatwoot_client().set_custom_attributes(case_id, update)
     except Exception:
         logger.exception(
             "escalation_replies: failed to record the replying target on conversation %s",

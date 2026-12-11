@@ -226,7 +226,8 @@ async def test_an_old_backend_without_targets_stamps_nothing_and_does_not_raise(
 
     await escalation_replies.maybe_link_escalation_reply(_payload("owner@proton.test"))
 
-    assert _replied_targets(written) == {}
+    assert _replied_targets(written) is None  # could not attribute: the case stays legacy
+    assert any("escalation_replied_at" in w for w in _attr_writes(written))
     get_proton_config_client.cache_clear()
 
 
@@ -267,7 +268,7 @@ async def test_an_existing_record_is_not_rewritten_by_an_unattributed_reply(monk
 
 
 @respx.mock
-async def test_an_echoed_forward_copy_stamps_no_target(monkeypatch):
+async def test_a_pure_echo_of_the_forward_is_still_not_credited(monkeypatch):
     _enable(monkeypatch)
     written = _stub(attrs={"escalation_notified_targets": _NOTIFIED}, contacts=_CONTACTS)
 
@@ -278,26 +279,100 @@ async def test_an_echoed_forward_copy_stamps_no_target(monkeypatch):
 
 
 @respx.mock
-async def test_a_reply_write_preserves_a_notified_targets_record_changed_after_the_handler_started(
-    monkeypatch,
-):
-    # The handler reads {dealer:kl}; a dialog round then adds dept:fakedept. The
-    # write must be built from a fresh read, so the later record is not rolled
-    # back (and its department not emailed a second time).
+async def test_a_follow_up_reply_on_a_case_with_no_record_writes_nothing(monkeypatch):
+    # A pre-fix case: answered before per-target stamps existed (case-level
+    # stamp, no escalation_replied_targets). A credited follow-up must not
+    # convert it, or the dealer is measured against the follow-up and the other
+    # targets turn into misses.
     _enable(monkeypatch)
-    stale = {"escalation_notified_targets": {"dealer:kl": "2026-12-07T01:00:00+00:00"}}
-    fresh = {"escalation_notified_targets": _NOTIFIED}
-    written = _stub(attrs=stale, contacts=_CONTACTS)
+    written = _stub(
+        attrs={
+            "escalation_notified_targets": _NOTIFIED,
+            "escalation_replied_at": "2026-12-07T01:10:00+00:00",
+        },
+        contacts=_CONTACTS,
+    )
+
+    await escalation_replied_link("owner@proton.test")
+
+    assert _attr_writes(written) == []
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_a_genuine_reply_quoting_a_forwarded_copy_is_credited(monkeypatch):
+    _enable(monkeypatch)
+    written = _stub(attrs={"escalation_notified_targets": _NOTIFIED}, contacts=_CONTACTS)
+    body = (
+        "Done, thanks.\n\nOn Thu, Support <s@proton.test> wrote:\n"
+        f"> {escalation_replies.FORWARD_BANNER}\n> original text"
+    )
+
+    await escalation_replied_link("owner@proton.test", body)
+
+    assert list(_replied_targets(written)) == ["dealer:kl"]
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_a_failure_after_the_case_stamp_still_leaves_the_marker(monkeypatch):
+    _enable(monkeypatch)
+    written = _stub(attrs={"escalation_notified_targets": _NOTIFIED}, contacts=_CONTACTS)
+    # The label write raises: today's code stamps the case, fails, and never
+    # reaches the (later) marker write, leaving the case legacy for good.
+    respx.post(f"{CHATWOOT}/api/v1/accounts/1/conversations/42/labels").mock(
+        return_value=httpx.Response(500, json={})
+    )
+
+    await escalation_replied_link("staff@proton.test")
+
+    first = _attr_writes(written)[0]
+    assert "escalation_replied_at" in first
+    assert first.get("escalation_replied_targets") == {}  # one write, both or neither
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_a_failed_contacts_lookup_writes_no_marker(monkeypatch):
+    _enable(monkeypatch)
+    written = _stub(attrs={"escalation_notified_targets": _NOTIFIED}, contacts=_CONTACTS)
+    # The allowlist check passes, then the attribution lookup fails.
+    respx.get(f"{PROTON}/escalation/contacts").mock(
+        side_effect=[
+            httpx.Response(200, json={"contacts": _CONTACTS}),
+            httpx.Response(500, json={}),
+        ]
+    )
+
+    await escalation_replied_link("owner@proton.test")
+
+    assert _replied_targets(written) is None
+    assert any("escalation_replied_at" in w for w in _attr_writes(written))
+    get_proton_config_client.cache_clear()
+
+
+@respx.mock
+async def test_a_reply_write_keeps_a_stamp_written_after_the_handler_started(monkeypatch):
+    # The handler-start read has no escalation_replied_targets; every later read
+    # carries the department's stamp (written by a concurrent reply). The dealer's
+    # reply must write BOTH keys: built from the handler-start copy it would
+    # post {dealer} alone and erase the department's.
+    _enable(monkeypatch)
+    start = {
+        "escalation_notified_targets": _NOTIFIED,
+        "escalation_replied_at": "2026-12-07T01:10:00+00:00",
+    }
+    later = {**start, "escalation_replied_targets": {"dept:fakedept": "2026-12-07T01:10:00+00:00"}}
+    written = _stub(attrs=start, contacts=_CONTACTS)
     calls = {"n": 0}
 
     def _conversation(request):
         calls["n"] += 1
-        attrs = stale if calls["n"] == 1 else fresh
         return httpx.Response(
             200,
             json={
                 "id": 42,
-                "custom_attributes": attrs,
+                "custom_attributes": start if calls["n"] == 1 else later,
                 "meta": {"sender": {"email": "customer@proton.test"}},
             },
         )
@@ -306,9 +381,6 @@ async def test_a_reply_write_preserves_a_notified_targets_record_changed_after_t
 
     await escalation_replied_link("owner@proton.test")
 
-    posted = _attr_writes(written)
-    assert posted, "nothing was written"
-    for write in posted:
-        assert set(write["escalation_notified_targets"]) == set(_NOTIFIED)
-    assert list(_replied_targets(written)) == ["dealer:kl"]
+    stamps = _replied_targets(written)
+    assert stamps is not None and set(stamps) == {"dept:fakedept", "dealer:kl"}
     get_proton_config_client.cache_clear()

@@ -512,9 +512,10 @@ class ProtonConfigClient:
     async def get_escalation_contact_targets(self) -> dict[str, list[str]] | None:
         """Lower-cased email -> the escalation targets that address belongs to
         (`dealer:<slug>` / `dept:<slug>`, the key format of the
-        `escalation_notified_targets` record). CRM staff map to []. An older
-        backend without the `targets` field maps every address to [], which the
-        caller reads as "cannot attribute". None on any failure; never raises.
+        `escalation_notified_targets` record). CRM staff map to []. An address
+        the backend gave no `target`/`targets` for (an older backend) is left
+        OUT, so the caller can tell "belongs to no target" ([]) from "cannot
+        attribute" (absent). None on any failure; never raises.
         """
         try:
             response = await self._client.get("/escalation/contacts")
@@ -532,6 +533,8 @@ class ProtonConfigClient:
                     continue
                 raw = entry.get("targets")
                 if not isinstance(raw, list):
+                    if "target" not in entry:
+                        continue  # an older backend: cannot attribute
                     raw = [entry.get("target")] if entry.get("target") else []
                 out[email] = [str(t).strip().lower() for t in raw if t]
             return out

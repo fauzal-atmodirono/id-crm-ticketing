@@ -421,6 +421,24 @@ class Settings(BaseSettings):
     kb_gap_min_agents: int = 3
     bigquery_kb_search_log_table: str = "kb_search_log"
 
+    # Task 32 (RFP 4.70): creates v_complaint_ranking and v_complaint_peak_hours
+    # (complaint cases only, Kuala Lumpur days and hours) and mounts GET
+    # /metrics/complaint-ranking; /metrics/callcenter's `complaint_types` block
+    # then counts complaint cases only (still all-time, same row shape).
+    # Off = no views, 404, callcenter byte-identical.
+    complaint_ranking_enabled: bool = False
+    # Task 32 (RFP 4.56-7): creates v_complaint_root_cause (complaint cases
+    # only, week over week, with the case_detail breakdown) and the
+    # ai-performance `root_cause` block reads it instead of v_ai_root_cause.
+    # Off = no view, ai-performance byte-identical.
+    complaint_root_cause_enabled: bool = False
+    # Task 32 (RFP 4.65, C1-S8): creates v_response_attainment (share of
+    # answered cases whose first response met the channel's target from
+    # sla_ack_minutes_by_channel_json; a channel with no target has no
+    # attainment) and mounts GET /metrics/response-attainment.
+    # Off = no view, 404.
+    response_attainment_enabled: bool = False
+
     # Bot-metrics export: SMTP settings for emailing scheduled reports
     smtp_host: str = ""
     smtp_port: int = 587

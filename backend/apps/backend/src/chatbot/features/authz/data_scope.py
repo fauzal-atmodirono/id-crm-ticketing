@@ -352,6 +352,13 @@ SCOPABLE_VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # Task 29: its only block (rows) is read through the scope-aware helpers
     # and the view carries `dealer`; a department-scoped caller gets a 403.
     "v_case_state_trend": frozenset({"dealer"}),
+    # Task 32: /metrics/complaint-ranking's two blocks and
+    # /metrics/response-attainment's one block are read through the
+    # scope-aware helpers; each view carries `dealer` and no department, so a
+    # department-scoped caller gets a 403.
+    "v_complaint_ranking": frozenset({"dealer"}),
+    "v_complaint_peak_hours": frozenset({"dealer"}),
+    "v_response_attainment": frozenset({"dealer"}),
 }
 
 

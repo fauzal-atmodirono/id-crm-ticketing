@@ -85,6 +85,8 @@ from chatbot.features.metrics.bigquery_schema import (
     AI_DRAFT_ACCURACY_BASIS,
     AI_HANDOFF_REASON_STAMPED_BASIS,
     DATED_AGGREGATE_VIEWS,
+    KL_TIMEZONE,
+    RESPONSE_ATTAINMENT_BASIS,
     EXTRA_DIMENSION_VIEWS,
     EXTRA_FILTER_DIMENSIONS,
     view_ddls_for_settings,
@@ -117,6 +119,11 @@ from chatbot.features.metrics.query_port import (
     CaseStateTrendMetrics,
     CaseStateTrendRow,
     CategoryByVehicleModelRow,
+    ComplaintPeakHourBucket,
+    ComplaintPeakHourRow,
+    ComplaintRankingBucket,
+    ComplaintRankingMetrics,
+    ComplaintRankingRow,
     ConcernModelRow,
     ConcernPivotMetrics,
     ConcernPivotRow,
@@ -150,6 +157,9 @@ from chatbot.features.metrics.query_port import (
     ReopenRow,
     ResolutionRow,
     ResolutionTimeRow,
+    ResponseAttainmentBucket,
+    ResponseAttainmentMetrics,
+    ResponseAttainmentRow,
     SlaAchievementRow,
     SlaBucketMetrics,
     SlaBucketRow,
@@ -219,6 +229,75 @@ _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granu
 AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
 AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
 DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
+# Task 32 views (flag-gated in bigquery_schema.view_ddls).
+COMPLAINT_RANKING_VIEW = "v_complaint_ranking"
+COMPLAINT_PEAK_HOURS_VIEW = "v_complaint_peak_hours"
+COMPLAINT_ROOT_CAUSE_VIEW = "v_complaint_root_cause"
+RESPONSE_ATTAINMENT_VIEW = "v_response_attainment"
+# BigQuery's DAYOFWEEK: 1 = Sunday ... 7 = Saturday.
+_DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+
+
+def _ranked_complaints(
+    buckets: list[ComplaintRankingBucket],
+) -> tuple[list[ComplaintRankingRow], int]:
+    """Concerns by cases, largest first; a tie shares its rank (1, 2, 2, 4)
+    and names break the order so it is stable. Returns (rows, total)."""
+    total = sum(int(b.cases or 0) for b in buckets)
+    ordered = sorted(
+        buckets,
+        key=lambda b: (
+            -int(b.cases or 0),
+            str(b.division or ""),
+            str(b.category or ""),
+            str(b.subcategory or ""),
+        ),
+    )
+    rows: list[ComplaintRankingRow] = []
+    for position, b in enumerate(ordered, start=1):
+        cases = int(b.cases or 0)
+        rank = rows[-1].rank if rows and rows[-1].cases == cases else position
+        rows.append(
+            ComplaintRankingRow(
+                rank=rank,
+                division=b.division,
+                category=b.category,
+                subcategory=b.subcategory,
+                cases=cases,
+                share_pct=cases / total if total else None,
+            )
+        )
+    return rows, total
+
+
+def _peak_hour_rows(buckets: list[ComplaintPeakHourBucket]) -> list[ComplaintPeakHourRow]:
+    """The busiest KL hour first, then by day of week and hour."""
+    rows = [
+        ComplaintPeakHourRow(
+            day_of_week=int(b.day_of_week),
+            day_name=_DAY_NAMES[(int(b.day_of_week) - 1) % 7],
+            hour_of_day=int(b.hour_of_day),
+            volume=int(b.volume or 0),
+        )
+        for b in buckets
+    ]
+    return sorted(rows, key=lambda r: (-r.volume, r.day_of_week, r.hour_of_day))
+
+
+def _attainment_row(b: ResponseAttainmentBucket) -> ResponseAttainmentRow:
+    """`met / responded` where the channel has a target and something was
+    answered; otherwise None, never 0."""
+    cases, responded = int(b.cases or 0), int(b.responded or 0)
+    met = None if b.target_minutes is None or b.met is None else int(b.met)
+    return ResponseAttainmentRow(
+        channel=b.channel,
+        target_minutes=None if b.target_minutes is None else float(b.target_minutes),
+        cases=cases,
+        responded=responded,
+        unanswered=cases - responded,
+        met=met,
+        attainment=met / responded if met is not None and responded else None,
+    )
 
 
 def _jsonable_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -702,11 +781,33 @@ class BigQueryMetricsQuery:
         scopes: dict[str, BlockScope] = {}
         for name, (view, row_type) in dated.items():
             rows[name], scopes[name] = self._dated_aggregate_block(view, row_type, period, filters)
-        rows["complaint_types"] = self._block("v_complaint_type_ranking", ComplaintTypeRow)
+        complaint_types_scope = _UNFILTERED_SCOPE
+        if getattr(self._settings, "complaint_ranking_enabled", False):
+            # Task 32 (RFP 4.70): complaint cases only, from the day-grain
+            # complaint view summed over all time -- the same row shape and
+            # the same all-time reading the Departments page labels it with,
+            # so the page needs no change. Unfiltered like the block it
+            # replaces (this route is `unscoped_only`).
+            rows["complaint_types"], ok = self._query_block(
+                COMPLAINT_RANKING_VIEW,
+                ComplaintTypeRow,
+                rollup=(
+                    "SELECT category, subcategory, division, SUM(cases) AS cases, "
+                    "SAFE_DIVIDE(SUM(cases), SUM(SUM(cases)) OVER ()) AS share_pct "
+                    "FROM ({inner}) GROUP BY category, subcategory, division "
+                    "ORDER BY cases DESC"
+                ),
+            )
+            if not ok:
+                complaint_types_scope = BlockScope(
+                    status="unavailable", period=None, supported_granularity=None
+                )
+        else:
+            rows["complaint_types"] = self._block("v_complaint_type_ranking", ComplaintTypeRow)
         rows["peak_hours"] = self._block("v_peak_hours", PeakHourRow)
         metrics = CallCentreMetrics(**rows)
         if period is not None:
-            scopes["complaint_types"] = _UNFILTERED_SCOPE
+            scopes["complaint_types"] = complaint_types_scope
             scopes["peak_hours"] = _UNFILTERED_SCOPE
             metrics.attach_scopes(scopes)
         return metrics
@@ -1295,6 +1396,10 @@ class BigQueryMetricsQuery:
             # Task 33: the AI's own stamped reason, same row shape (plus
             # channel and the raw code), replaces the subcategory proxy.
             views["escalation_reasons"] = AI_HANDOFF_REASONS_VIEW
+        if getattr(self._settings, "complaint_root_cause_enabled", False):
+            # Task 32 (RFP 4.56-7): complaint cases only, same row shape plus
+            # the case_detail breakdown; still the week-overlap window below.
+            views["root_cause"] = COMPLAINT_ROOT_CAUSE_VIEW
         for key, view in views.items():
             sql = f"SELECT * FROM `{self._prefix}.{view}`"  # noqa: S608
             config = None
@@ -1365,6 +1470,83 @@ class BigQueryMetricsQuery:
         return rows, BlockScope(
             status="ok" if ok else "unavailable", period=period, supported_granularity=None
         )
+
+    def _fetch_complaint_ranking_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> ComplaintRankingMetrics:
+        ranking, ranking_scope = self._windowed_block(
+            COMPLAINT_RANKING_VIEW,
+            ComplaintRankingBucket,
+            period,
+            filters,
+            "SELECT division, category, subcategory, SUM(cases) AS cases "
+            "FROM ({inner}) GROUP BY division, category, subcategory",
+        )
+        hours, hours_scope = self._windowed_block(
+            COMPLAINT_PEAK_HOURS_VIEW,
+            ComplaintPeakHourBucket,
+            period,
+            filters,
+            "SELECT day_of_week, hour_of_day, SUM(cases) AS volume "
+            "FROM ({inner}) GROUP BY day_of_week, hour_of_day",
+        )
+        rows, total = _ranked_complaints(ranking)
+        metrics = ComplaintRankingMetrics(
+            ranking=rows,
+            peak_hours=_peak_hour_rows(hours),
+            # A failed read counted nothing: None, never 0.
+            complaints=None if ranking_scope.status == "unavailable" else total,
+            timezone=KL_TIMEZONE,
+        )
+        metrics.attach_scopes({"ranking": ranking_scope, "peak_hours": hours_scope})
+        return metrics
+
+    async def fetch_complaint_ranking(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> ComplaintRankingMetrics:
+        """Task 32 (RFP 4.70): complaint cases only, ranked by concern
+        (division > category > subcategory), and complaint volume by Kuala
+        Lumpur day of week and hour, busiest first. Both blocks are summed over
+        the window from day-grain views (KL days), filterable by channel and
+        dealer, and read through the scope-aware helpers. A failed block is
+        `unavailable`, never an empty `ok`."""
+        return await asyncio.to_thread(self._fetch_complaint_ranking_sync, period, filters)
+
+    def _fetch_response_attainment_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> ResponseAttainmentMetrics:
+        buckets, scope = self._windowed_block(
+            RESPONSE_ATTAINMENT_VIEW,
+            ResponseAttainmentBucket,
+            period,
+            filters,
+            "SELECT channel, MAX(target_minutes) AS target_minutes, "
+            "SUM(cases) AS cases, SUM(responded) AS responded, SUM(met) AS met "
+            "FROM ({inner}) GROUP BY channel",
+        )
+        metrics = ResponseAttainmentMetrics(
+            rows=sorted((_attainment_row(b) for b in buckets), key=lambda r: str(r.channel)),
+            clock=(
+                "working"
+                if getattr(self._settings, "sla_working_hours_enabled", False)
+                else "calendar"
+            ),
+            timezone=KL_TIMEZONE,
+            basis=RESPONSE_ATTAINMENT_BASIS,
+        )
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_response_attainment(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> ResponseAttainmentMetrics:
+        """Task 32 (RFP 4.65, C1-S8): per channel, the share of answered cases
+        whose first response met the channel's target. The targets are the SLA
+        engine's SLA_ACK_MINUTES_BY_CHANNEL_JSON, baked into the view when it
+        is created; a channel with none has `target_minutes`, `met` and
+        `attainment` all None. `SUM(met)` over a target-less channel stays
+        NULL in BigQuery, so "no target" survives the rollup."""
+        return await asyncio.to_thread(self._fetch_response_attainment_sync, period, filters)
 
     def _fetch_ai_escalation_reasons_sync(
         self, period: PeriodRange | None = None, filters: Any | None = None

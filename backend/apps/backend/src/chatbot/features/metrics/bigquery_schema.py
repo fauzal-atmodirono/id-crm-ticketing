@@ -13,6 +13,7 @@ day-grain views below for what that means for the period-scoped pages.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -303,6 +304,88 @@ AI_KB_IMPROVEMENT_BASIS = (
     "here, so each suggestion needs a human check against the live FAQ list."
 )
 
+# Task 32 (RFP 4.70, 4.56-7, 4.65): the client's days and hours are Kuala
+# Lumpur's. REPORTING_TIMEZONE defaults to UTC on every tenant -- the identity
+# transform that keeps every existing view byte-identical -- and a complaint
+# "peak hour" bucketed in UTC is eight hours off. So the Task 32 views bucket
+# in KL whatever that setting says. They are new views: nothing already
+# published is re-bucketed.
+KL_TIMEZONE = "Asia/Kuala_Lumpur"
+# What "complaint" means: the same case-insensitive prefix the concern pivot
+# and the escalation ranking's `?case_type=` match on (`_case_type_prefixes`),
+# so "Complaint" and any spelling that starts the same way.
+COMPLAINT_CASE_TYPE_PREFIX = "complain"
+_COMPLAINT_SQL = (
+    f"STARTS_WITH(LOWER(TRIM(COALESCE(case_type, ''))), '{COMPLAINT_CASE_TYPE_PREFIX}')"
+)
+COMPLAINT_ROOT_CAUSE_BASIS = (
+    "Complaint cases only (case type starting with Complain), grouped by the "
+    "classified category and subcategory per Kuala Lumpur week, Monday to "
+    "Sunday, with week-over-week change. case_details breaks each issue down "
+    "by the case_detail taxonomy level where one was recorded "
+    "(case_detail_recorded of the cases). It shows which complaints recur and "
+    "grow, not a verified cause. A new issue with no prior week has no growth "
+    "rate rather than an infinite one. week_complete is false for the "
+    "current, still partial, week."
+)
+RESPONSE_ATTAINMENT_BASIS = (
+    "Attainment is the share of answered cases whose first response came "
+    "within the channel's first-response target. The targets are the SLA "
+    "engine's own per-channel ack targets (SLA_ACK_MINUTES_BY_CHANNEL_JSON; "
+    "Phone is the call target); a channel with no entry has no target and no "
+    "attainment, never 0. The first response is Chatwoot's first reply, which "
+    "a bot reply also sets, so on an inbox the bot answers first it measures "
+    "the bot. Cases with no reply are counted as unanswered, not as misses. "
+    "The targets in force when the view was last created apply to every past "
+    "case. Days are Kuala Lumpur days."
+)
+
+
+def _ack_targets(raw: str) -> dict[str, float]:
+    """`SLA_ACK_MINUTES_BY_CHANNEL_JSON` as {engine channel key: minutes}.
+
+    Read like the SLA engine reads it (`chat/sla._parse_ack_minutes`: keys
+    verbatim, malformed input means no per-channel targets), and stricter on
+    values: a target must be a positive, finite number. The engine would take
+    0 or -5 and alert on every case; a report measuring attainment against
+    them would print a meaningless 0%, so such an entry is no target. The
+    engine's fallback, SLA_RESPONSE_HOURS, is deliberately NOT used: it is a
+    code default applied when nothing was configured, not a target anybody
+    set for a channel."""
+    try:
+        data = json.loads(raw) if raw and raw.strip() else {}
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    targets: dict[str, float] = {}
+    for key, value in data.items():
+        if isinstance(value, bool):
+            continue
+        try:
+            minutes = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(minutes) and minutes > 0:
+            targets[str(key)] = minutes
+    return targets
+
+
+def _attainment_target_sql(raw: str) -> str:
+    """The per-channel first-response target, in minutes, as a SQL expression
+    over the warehouse `channel`. The engine keys channels by short name
+    (`chat/sla._CHANNEL_MAP`): every report channel is its own lower-cased
+    name there except Phone, which the engine calls "call". A channel with no
+    target is NULL. Keys are config, but they are pasted into a DDL, so each
+    is a quoted, escaped string literal."""
+    targets = _ack_targets(raw)
+    if not targets:
+        return "CAST(NULL AS FLOAT64)"
+    branches = " ".join(
+        f"WHEN {_sql_string(key)} THEN {minutes!r}" for key, minutes in sorted(targets.items())
+    )
+    return f"CASE IF(channel = 'Phone', 'call', LOWER(channel)) {branches} ELSE NULL END"
+
 
 def kb_coverage_basis(kb_score_floor: float) -> str:
     """What `v_kb_coverage`'s numbers actually measure, as a report column.
@@ -373,6 +456,11 @@ def view_ddls(
     anomaly_hourly_min_baseline: int = 5,
     ai_handoff_reason_report_enabled: bool = False,
     ai_draft_accuracy_report_enabled: bool = False,
+    complaint_ranking_enabled: bool = False,
+    complaint_root_cause_enabled: bool = False,
+    response_attainment_enabled: bool = False,
+    sla_ack_minutes_by_channel_json: str = "",
+    response_attainment_working_hours: bool = False,
 ) -> dict[str, str]:
     """The CREATE OR REPLACE VIEW statements for the Looker tiles.
 
@@ -397,6 +485,14 @@ def view_ddls(
     ``ai_handoff_reason_report_enabled`` / ``ai_draft_accuracy_report_enabled``
     (Task 33) gate `v_ai_handoff_reasons` / `v_ai_draft_accuracy` the same way:
     off, the key set is exactly what it was before.
+
+    ``complaint_ranking_enabled`` / ``complaint_root_cause_enabled`` /
+    ``response_attainment_enabled`` (Task 32) gate the complaint ranking and
+    peak-hours views, the complaint root cause and the first-response
+    attainment the same way. They bucket in Kuala Lumpur time whatever
+    ``reporting_timezone`` says (see `KL_TIMEZONE`).
+    ``sla_ack_minutes_by_channel_json`` and
+    ``response_attainment_working_hours`` only shape `v_response_attainment`.
     """
     fq = f"`{project}.{dataset}.{table}`"
     bucket_case = _sla_bucket_case_sql(sla_targets_json)
@@ -1264,6 +1360,137 @@ def view_ddls(
             f"GROUP BY day, channel, agent_id, draft_outcome, accuracy_basis"
         )
 
+    ddls.update(
+        _task32_view_ddls(
+            project,
+            dataset,
+            fq,
+            complaint_ranking_enabled=complaint_ranking_enabled,
+            complaint_root_cause_enabled=complaint_root_cause_enabled,
+            response_attainment_enabled=response_attainment_enabled,
+            sla_ack_minutes_by_channel_json=sla_ack_minutes_by_channel_json,
+            response_attainment_working_hours=response_attainment_working_hours,
+        )
+    )
+    return ddls
+
+
+def _task32_view_ddls(
+    project: str,
+    dataset: str,
+    fq: str,
+    *,
+    complaint_ranking_enabled: bool,
+    complaint_root_cause_enabled: bool,
+    response_attainment_enabled: bool,
+    sla_ack_minutes_by_channel_json: str,
+    response_attainment_working_hours: bool,
+) -> dict[str, str]:
+    """The Task 32 views, each only while its flag is on (off: no key at all,
+    so `ensure_views` creates nothing). Split out of `view_ddls`, which is
+    already at the linter's statement limit.
+
+    All Kuala Lumpur time (`KL_TIMEZONE`), all day grain (the root cause at
+    week grain, its `day` the week's Monday like `v_ai_root_cause`) so any
+    period can be summed from them, and the three filterable ones carry
+    `channel` and `dealer` for the filter bar and the dealer data scope.
+    """
+    kl_day = f"DATE(created_at, '{KL_TIMEZONE}')"
+    kl_at = f" AT TIME ZONE '{KL_TIMEZONE}'"
+    complaints = f"WHERE created_at IS NOT NULL AND {_COMPLAINT_SQL}"
+    ddls: dict[str, str] = {}
+
+    # RFP 4.70: complaints ranked by concern. The labels COALESCE to 'Unknown'
+    # exactly like `v_complaint_type_ranking`, whose block this replaces on
+    # /metrics/callcenter, so the Departments page reads the same labels.
+    if complaint_ranking_enabled:
+        ddls["v_complaint_ranking"] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_complaint_ranking` AS "
+            f"SELECT {kl_day} AS day, channel, dealer, "
+            f"COALESCE(NULLIF(TRIM(division), ''), 'Unknown') AS division, "
+            f"COALESCE(NULLIF(TRIM(category), ''), 'Unknown') AS category, "
+            f"COALESCE(NULLIF(TRIM(subcategory), ''), 'Unknown') AS subcategory, "
+            f"COUNT(*) AS cases "
+            f"FROM {fq} {complaints} "
+            f"GROUP BY day, channel, dealer, division, category, subcategory"
+        )
+        # RFP 4.70: complaint volume by KL day of week (BigQuery's DAYOFWEEK,
+        # 1 = Sunday) and hour, with the KL day so a period can be applied.
+        ddls["v_complaint_peak_hours"] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_complaint_peak_hours` AS "
+            f"SELECT {kl_day} AS day, "
+            f"EXTRACT(DAYOFWEEK FROM created_at{kl_at}) AS day_of_week, "
+            f"EXTRACT(HOUR FROM created_at{kl_at}) AS hour_of_day, "
+            f"channel, dealer, COUNT(*) AS cases "
+            f"FROM {fq} {complaints} "
+            f"GROUP BY day, day_of_week, hour_of_day, channel, dealer"
+        )
+
+    # RFP 4.56-7: `v_ai_root_cause`'s row shape (the Bot report's Recurring
+    # Issues block keys a row by category/subcategory), complaints only, plus
+    # the fourth taxonomy level: `case_details` (case_detail, cases) largest
+    # first, and `case_detail_recorded` so a thin breakdown reads as thin. A
+    # NULL array (no detail recorded) reaches the client as an empty list.
+    if complaint_root_cause_enabled:
+        ddls["v_complaint_root_cause"] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_complaint_root_cause` AS "
+            f"WITH c AS (SELECT DATE_TRUNC({kl_day}, WEEK(MONDAY)) AS day, "
+            f"COALESCE(NULLIF(TRIM(category), ''), 'not_classified') AS category, "
+            f"COALESCE(NULLIF(TRIM(subcategory), ''), 'not_classified') AS subcategory, "
+            f"NULLIF(TRIM(case_detail), '') AS case_detail, "
+            f"{_HUMAN_TOUCH_SQL} AS escalated "
+            f"FROM {fq} {complaints}), "
+            f"w AS (SELECT day, category, subcategory, COUNT(*) AS cases, "
+            f"COUNTIF(escalated) AS escalated_cases, "
+            f"COUNTIF(case_detail IS NOT NULL) AS case_detail_recorded "
+            f"FROM c GROUP BY day, category, subcategory), "
+            f"d AS (SELECT day, category, subcategory, "
+            f"ARRAY_AGG(STRUCT(case_detail, cases) ORDER BY cases DESC, case_detail) "
+            f"AS case_details "
+            f"FROM (SELECT day, category, subcategory, case_detail, COUNT(*) AS cases "
+            f"FROM c WHERE case_detail IS NOT NULL "
+            f"GROUP BY day, category, subcategory, case_detail) "
+            f"GROUP BY day, category, subcategory) "
+            f"SELECT w.day, w.category, w.subcategory, w.cases, w.escalated_cases, "
+            f"w.case_detail_recorded, d.case_details, "
+            f"COALESCE(p.cases, 0) AS prev_week_cases, "
+            f"w.cases - COALESCE(p.cases, 0) AS wow_change, "
+            f"w.day < DATE_TRUNC(CURRENT_DATE('{KL_TIMEZONE}'), WEEK(MONDAY)) "
+            f"AS week_complete, "
+            f"SAFE_DIVIDE(w.cases - COALESCE(p.cases, 0), NULLIF(p.cases, 0)) "
+            f"AS wow_growth_rate, "
+            f"{_sql_string(COMPLAINT_ROOT_CAUSE_BASIS)} AS root_cause_basis "
+            f"FROM w LEFT JOIN d ON d.day = w.day AND d.category = w.category "
+            f"AND d.subcategory = w.subcategory "
+            f"LEFT JOIN w AS p ON p.category = w.category "
+            f"AND p.subcategory = w.subcategory "
+            f"AND p.day = DATE_SUB(w.day, INTERVAL 7 DAY)"
+        )
+
+    # RFP 4.65 / C1-S8: per channel and KL day, how many cases, how many were
+    # answered, and -- only where the channel has a target -- how many were
+    # answered within it. `met` is NULL, never 0, with no target. The clock is
+    # the SLA engine's (`SLA_WORKING_HOURS_ENABLED`): working minutes on the
+    # inbox's hours, else wall-clock minutes.
+    if response_attainment_enabled:
+        if response_attainment_working_hours:
+            response_sql, clock = "first_response_working_minutes", "working"
+        else:
+            response_sql = "TIMESTAMP_DIFF(first_response_at, created_at, SECOND) / 60.0"
+            clock = "calendar"
+        ddls["v_response_attainment"] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_response_attainment` AS "
+            f"SELECT day, channel, dealer, target_minutes, clock, COUNT(*) AS cases, "
+            f"COUNTIF(response_minutes IS NOT NULL) AS responded, "
+            f"IF(target_minutes IS NULL, NULL, "
+            f"COUNTIF(response_minutes <= target_minutes)) AS met "
+            f"FROM (SELECT {kl_day} AS day, channel, dealer, "
+            f"{response_sql} AS response_minutes, "
+            f"{_attainment_target_sql(sla_ack_minutes_by_channel_json)} AS target_minutes, "
+            f"'{clock}' AS clock "
+            f"FROM {fq} WHERE created_at IS NOT NULL) "
+            f"GROUP BY day, channel, dealer, target_minutes, clock"
+        )
     return ddls
 
 
@@ -1304,6 +1531,13 @@ def view_ddls_for_settings(settings: Any) -> dict[str, str]:
         ai_draft_accuracy_report_enabled=getattr(
             settings, "ai_draft_accuracy_report_enabled", False
         ),
+        # Task 32. The attainment targets and clock are the SLA engine's own
+        # settings, so the report measures what the engine alerts on.
+        complaint_ranking_enabled=getattr(settings, "complaint_ranking_enabled", False),
+        complaint_root_cause_enabled=getattr(settings, "complaint_root_cause_enabled", False),
+        response_attainment_enabled=getattr(settings, "response_attainment_enabled", False),
+        sla_ack_minutes_by_channel_json=getattr(settings, "sla_ack_minutes_by_channel_json", ""),
+        response_attainment_working_hours=getattr(settings, "sla_working_hours_enabled", False),
     )
 
 

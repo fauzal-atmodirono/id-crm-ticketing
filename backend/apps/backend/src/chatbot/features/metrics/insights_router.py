@@ -100,6 +100,10 @@ CSAT_BY_AGENT_VIEW = "v_csat_by_agent"
 AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
 AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
 KB_SEARCH_GAPS_VIEW = "v_kb_search_gaps"
+# Task 32: the views /metrics/complaint-ranking and /metrics/response-attainment
+# read (both complaint views carry the same filter columns).
+COMPLAINT_RANKING_VIEW = "v_complaint_ranking"
+RESPONSE_ATTAINMENT_VIEW = "v_response_attainment"
 
 
 async def _ai_cost_payload(
@@ -206,8 +210,10 @@ def build_metrics_insights_router(
     # /metrics/dealer-escalation (v_dealer_escalation[_slowest_cases]) and
     # /metrics/case-aging (v_case_aging) and (Task 24b) /metrics/concern-pivot
     # (v_concern_model_pivot, a single block) and (Task 28)
-    # /metrics/escalation-response (v_escalation_response, a single block).
-    # Everything else is `unscoped_only`:
+    # /metrics/escalation-response (v_escalation_response, a single block)
+    # and (Task 32) /metrics/complaint-ranking (v_complaint_ranking,
+    # v_complaint_peak_hours) and /metrics/response-attainment
+    # (v_response_attainment). Everything else is `unscoped_only`:
     # departments/callcenter/sla-buckets each read at least one view with no
     # dealer/department column (and callcenter adds a Firestore abandon-rate
     # block), and ai-cost reads token-usage tables through its own raw
@@ -335,6 +341,57 @@ def build_metrics_insights_router(
         _require_key(x_api_key)
         period = parse_period_or_400(period_query)
         metrics = await port.fetch_escalation_response(period, filters, case_type)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+
+    @router.get("/metrics/complaint-ranking", dependencies=scoped)
+    async def complaint_ranking(
+        period_query: PeriodQuery,
+        filters: MetricFiltersQuery,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Task 32 (RFP 4.70): complaint cases only, ranked by concern
+        (`ranking`: rank, division, category, subcategory, cases, share_pct),
+        and complaint volume by Kuala Lumpur day of week and hour
+        (`peak_hours`, busiest first). `complaints` is the ranking's total,
+        null when it could not be read.
+
+        `scoped`: both views carry `dealer` and are read through the
+        scope-aware helpers (a department-scoped caller gets a 403).
+        Filterable by `channel` and `dealer`; any other filter is a 400. A
+        failed block is `unavailable`. 404 without `complaint_ranking_enabled`
+        (the views do not exist)."""
+        _require_key(x_api_key)
+        if not getattr(settings, "complaint_ranking_enabled", False):
+            raise HTTPException(
+                status_code=404, detail="The complaint ranking report is not enabled"
+            )
+        period = parse_period_or_400(period_query)
+        filters.predicates_for(COMPLAINT_RANKING_VIEW)
+        metrics = await port.fetch_complaint_ranking(period, filters)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+
+    @router.get("/metrics/response-attainment", dependencies=scoped)
+    async def response_attainment(
+        period_query: PeriodQuery,
+        filters: MetricFiltersQuery,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Task 32 (RFP 4.65, C1-S8): per channel, the share of answered cases
+        whose first response met the channel's target (SLA engine's
+        SLA_ACK_MINUTES_BY_CHANNEL_JSON). A channel with no target has null
+        `target_minutes`, `met` and `attainment` -- never 0.
+
+        `scoped` (the view carries `dealer`); filterable by `channel` and
+        `dealer`, any other filter is a 400. A failed read is `unavailable`.
+        404 without `response_attainment_enabled`."""
+        _require_key(x_api_key)
+        if not getattr(settings, "response_attainment_enabled", False):
+            raise HTTPException(
+                status_code=404, detail="The response attainment report is not enabled"
+            )
+        period = parse_period_or_400(period_query)
+        filters.predicates_for(RESPONSE_ATTAINMENT_VIEW)
+        metrics = await port.fetch_response_attainment(period, filters)
         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
     @router.get("/metrics/csat-by-agent", dependencies=unscoped_only)

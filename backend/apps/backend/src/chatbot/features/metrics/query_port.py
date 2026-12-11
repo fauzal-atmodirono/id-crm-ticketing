@@ -855,6 +855,101 @@ class KbGapsMetrics(_ScopedMetrics):
 
 
 @dataclass(frozen=True)
+class ComplaintRankingBucket:
+    """`v_complaint_ranking` summed over the window, as read from BigQuery."""
+
+    division: str
+    category: str
+    subcategory: str
+    cases: int
+
+
+@dataclass(frozen=True)
+class ComplaintRankingRow:
+    """One concern in the complaint ranking (Task 32, RFP 4.70): complaint
+    cases only. `rank` is 1-based by cases, ties sharing a rank (1, 2, 2, 4);
+    `share_pct` is of every complaint in the window (and filter), 0-1."""
+
+    rank: int
+    division: str
+    category: str
+    subcategory: str
+    cases: int
+    share_pct: float | None
+
+
+@dataclass(frozen=True)
+class ComplaintPeakHourBucket:
+    """`v_complaint_peak_hours` summed over the window, as read."""
+
+    day_of_week: int
+    hour_of_day: int
+    volume: int
+
+
+@dataclass(frozen=True)
+class ComplaintPeakHourRow:
+    """Complaint volume in one Kuala Lumpur hour of one day of the week.
+    `day_of_week` is BigQuery's DAYOFWEEK (1 = Sunday ... 7 = Saturday), named
+    in `day_name` so no client has to know that."""
+
+    day_of_week: int
+    day_name: str
+    hour_of_day: int
+    volume: int
+
+
+@dataclass(frozen=True)
+class ComplaintRankingMetrics(_ScopedMetrics):
+    """Blocks `ranking` and `peak_hours`. `complaints` is the ranking's total,
+    None (never 0) when the ranking could not be read."""
+
+    ranking: list[ComplaintRankingRow]
+    peak_hours: list[ComplaintPeakHourRow]
+    complaints: int | None
+    timezone: str
+
+
+@dataclass(frozen=True)
+class ResponseAttainmentBucket:
+    """`v_response_attainment` summed over the window, as read."""
+
+    channel: str
+    target_minutes: float | None
+    cases: int
+    responded: int
+    met: int | None
+
+
+@dataclass(frozen=True)
+class ResponseAttainmentRow:
+    """First-response attainment for one channel (Task 32, RFP 4.65/C1-S8).
+
+    `attainment` is `met / responded`, 0-1. None, never 0, when the channel
+    has no target (`target_minutes` None, `met` None) or nothing was
+    answered. `unanswered` cases are reported, not counted as misses."""
+
+    channel: str
+    target_minutes: float | None
+    cases: int
+    responded: int
+    unanswered: int
+    met: int | None
+    attainment: float | None
+
+
+@dataclass(frozen=True)
+class ResponseAttainmentMetrics(_ScopedMetrics):
+    """Block `rows`. `clock` is "working" or "calendar" (the SLA engine's
+    SLA_WORKING_HOURS_ENABLED); `basis` says what is and is not measured."""
+
+    rows: list[ResponseAttainmentRow]
+    clock: str
+    timezone: str
+    basis: str
+
+
+@dataclass(frozen=True)
 class DepartmentsMetrics(_ScopedMetrics):
     dept_pic: list[DeptPicRow]
     reopen: list[ReopenRow]
@@ -936,6 +1031,14 @@ class MetricsQueryPort(Protocol):
     async def fetch_ai_kb_gaps(
         self, period: PeriodRange | None = None, filters: object | None = None
     ) -> KbGapsMetrics: ...
+    # Task 32. Flag-gated day-grain views carrying `dealer`: dealer-scoped
+    # callers are narrowed, department-scoped ones refused (403).
+    async def fetch_complaint_ranking(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ComplaintRankingMetrics: ...
+    async def fetch_response_attainment(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ResponseAttainmentMetrics: ...
 
 
 _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
@@ -1354,6 +1457,49 @@ class MockMetricsQuery:
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 
+    async def fetch_complaint_ranking(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ComplaintRankingMetrics:
+        del period, filters
+        canned = not self._degraded
+        metrics = ComplaintRankingMetrics(
+            ranking=[
+                ComplaintRankingRow(1, "After Sales", "Service", "Workmanship", 6, 0.6),
+                ComplaintRankingRow(2, "After Sales", "Parts", "Availability", 3, 0.3),
+                ComplaintRankingRow(3, "Sales", "Delivery", "Delay", 1, 0.1),
+            ]
+            if canned
+            else [],
+            peak_hours=[
+                ComplaintPeakHourRow(2, "Monday", 10, 4),
+                ComplaintPeakHourRow(3, "Tuesday", 14, 3),
+            ]
+            if canned
+            else [],
+            complaints=10 if canned else None,
+            timezone="Asia/Kuala_Lumpur",
+        )
+        metrics.attach_scopes({"ranking": self._scope, "peak_hours": self._scope})
+        return metrics
+
+    async def fetch_response_attainment(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ResponseAttainmentMetrics:
+        del period, filters
+        metrics = ResponseAttainmentMetrics(
+            rows=[]
+            if self._degraded
+            else [
+                ResponseAttainmentRow("WhatsApp", 2.0, 40, 38, 2, 30, 30 / 38),
+                ResponseAttainmentRow("Web", None, 12, 12, 0, None, None),
+            ],
+            clock="calendar",
+            timezone="Asia/Kuala_Lumpur",
+            basis="canned dev fixture",
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:
         del period  # mock always returns the same canned payload
         metrics = AfterHoursMetrics(
@@ -1566,6 +1712,26 @@ class EmptyMetricsQuery:
     ) -> KbGapsMetrics:
         del period, filters
         metrics = KbGapsMetrics(rows=[], min_agents=0, basis="")
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_complaint_ranking(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ComplaintRankingMetrics:
+        del period, filters
+        metrics = ComplaintRankingMetrics(
+            ranking=[], peak_hours=[], complaints=0, timezone="Asia/Kuala_Lumpur"
+        )
+        metrics.attach_scopes({"ranking": self._scope, "peak_hours": self._scope})
+        return metrics
+
+    async def fetch_response_attainment(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ResponseAttainmentMetrics:
+        del period, filters
+        metrics = ResponseAttainmentMetrics(
+            rows=[], clock="calendar", timezone="Asia/Kuala_Lumpur", basis=""
+        )
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 

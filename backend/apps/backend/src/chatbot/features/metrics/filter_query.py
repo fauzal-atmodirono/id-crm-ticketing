@@ -91,6 +91,13 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # The KB search log has no channel, dealer or department, and a gap is
     # "many different agents" -- an agent filter would defeat it. No filters.
     "v_kb_search_gaps": frozenset(),
+    # Task 32: the complaint ranking, its peak hours and the first-response
+    # attainment carry the case channel and dealer only. No agent_id (ranking
+    # complaints or a channel's target by assignee is a different question)
+    # and no department column.
+    "v_complaint_ranking": frozenset({"channel", "dealer"}),
+    "v_complaint_peak_hours": frozenset({"channel", "dealer"}),
+    "v_response_attainment": frozenset({"channel", "dealer"}),
 }
 
 

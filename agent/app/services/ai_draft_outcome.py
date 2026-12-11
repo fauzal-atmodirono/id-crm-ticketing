@@ -41,7 +41,19 @@ the same draft write the same thing twice -- harmless, unlike a counter.
 
 Only the orchestrator's drafts count (the note prefix); other private notes
 (media notes, dealer-reply drafts) are not AI customer drafts. A public message
-from the agent bot or one of our lifecycle notices is not a human reply.
+from the agent bot or one of our lifecycle notices is not a human reply, and
+neither is the AI's own handoff acknowledgement: it is posted with the
+integration user's token, so it reads as a person's message, and the
+orchestrator tags it `content_attributes.proton_ai_handoff` (while this flag is
+on) for exactly this check. It is a tag of its own rather than the lifecycle
+marker because the orchestrator's turn assembly skips lifecycle-marked
+messages; tagging the acknowledgement that way would change which customer
+messages the bot answers next.
+
+A stale webhook (the reply to an OLDER draft, delivered after a newer draft
+was judged) never overwrites the newer stamp: Chatwoot message ids are
+monotonic per account, so a draft whose id is not above the stamped one is
+skipped.
 
 Never posts, never changes a status: it reads messages and writes attributes.
 Gated by AI_DRAFT_OUTCOME_ENABLED (default off: nothing read or written) and
@@ -64,6 +76,9 @@ logger = logging.getLogger(__name__)
 # orchestrator imports it from here, so the marker cannot drift.
 SUGGESTED_REPLY_PREFIX = "🤖 Suggested reply:\n\n"
 _DRAFT_MARKER = SUGGESTED_REPLY_PREFIX.strip()
+
+# content_attributes key on the orchestrator's handoff acknowledgement.
+AI_HANDOFF_ACK_MARKER = "proton_ai_handoff"
 
 OUTCOME_ATTR = "ai_draft_outcome"
 SIMILARITY_ATTR = "ai_draft_similarity"
@@ -117,9 +132,12 @@ def _is_bot(message: dict) -> bool:
     return str(kind).replace("_", "").lower() == "agentbot"
 
 
-def _is_lifecycle(message: dict) -> bool:
+def _is_automated(message: dict) -> bool:
+    """Our own public posts: lifecycle notices and the AI handoff ack."""
     attrs = message.get("content_attributes")
-    return isinstance(attrs, dict) and bool(attrs.get("proton_lifecycle"))
+    return isinstance(attrs, dict) and bool(
+        attrs.get("proton_lifecycle") or attrs.get(AI_HANDOFF_ACK_MARKER)
+    )
 
 
 def is_human_reply(message: dict) -> bool:
@@ -128,7 +146,7 @@ def is_human_reply(message: dict) -> bool:
         _is_outgoing(message)
         and not message.get("private")
         and not _is_bot(message)
-        and not _is_lifecycle(message)
+        and not _is_automated(message)
         and bool((message.get("content") or "").strip())
     )
 
@@ -154,6 +172,11 @@ async def _judged_draft_id(chatwoot: Any, conversation_id: int) -> int | None:
     return _int(((conversation or {}).get("custom_attributes") or {}).get(DRAFT_ID_ATTR))
 
 
+def _already_judged(stamped_id: int | None, draft_id: int) -> bool:
+    """This draft, or a newer one, already carries the stamp."""
+    return stamped_id is not None and stamped_id >= draft_id
+
+
 async def maybe_record_draft_outcome(payload: dict) -> None:
     """`message_created`: judge the latest draft against its first human reply."""
     settings = get_settings()
@@ -177,7 +200,7 @@ async def maybe_record_draft_outcome(payload: dict) -> None:
             is_human_reply(m) and draft_id < _int(m["id"]) < reply_id for m in messages
         ):
             return  # not the first reply after this draft: it was judged then
-        if await _judged_draft_id(chatwoot, conversation_id) == draft_id:
+        if _already_judged(await _judged_draft_id(chatwoot, conversation_id), draft_id):
             return
         outcome, score = classify(
             _draft_text(draft),
@@ -210,7 +233,7 @@ async def maybe_record_discarded_draft(payload: dict) -> None:
         draft_id = max(_int(m["id"]) for m in drafts)
         if any(is_human_reply(m) and _int(m["id"]) > draft_id for m in messages):
             return  # replied to: judged on that reply
-        if await _judged_draft_id(chatwoot, conversation_id) == draft_id:
+        if _already_judged(await _judged_draft_id(chatwoot, conversation_id), draft_id):
             return
         await chatwoot.set_custom_attributes(
             conversation_id,

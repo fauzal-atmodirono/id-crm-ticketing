@@ -104,7 +104,8 @@ async def test_decide_gives_up_after_retry_and_hands_off():
     decision = await gemini.decide("system prompt", "context", client=client)
 
     assert decision.action == "handoff_to_human"
-    assert decision.args == {"reason": "model returned no action"}
+    # Task 33 fix 1: an outage is its own reason, not "no action".
+    assert decision.args == {"reason": "model unavailable"}
     assert len(client.models.calls) == 2
 
 

@@ -35,7 +35,7 @@ from app.config import get_settings
 from app.db.models import AiAction
 from app.db.session import async_session_maker
 from app.services import ai_handoff_reason, lifecycle, lifecycle_store, whatsapp_format
-from app.services.ai_draft_outcome import SUGGESTED_REPLY_PREFIX
+from app.services.ai_draft_outcome import AI_HANDOFF_ACK_MARKER, SUGGESTED_REPLY_PREFIX
 from app.services.customer_context import format_customer_context
 from app.services import demo_persona
 from app.services import investor_profile
@@ -1039,10 +1039,19 @@ async def _handoff_to_human_via_chatwoot(
     stamped on the conversation AFTER the reopen and assignment, so the stamp
     can never delay or block the handoff (no-op while
     AI_HANDOFF_REASON_STAMP_ENABLED is off, or without a code)."""
-    text = handoff_message or get_settings().handoff_default_message
+    settings = get_settings()
+    text = handoff_message or settings.handoff_default_message
     if text:
+        # Task 33 fix 1: tagged while draft acceptance runs, so the ack (posted
+        # with the integration user's token) is never taken for the human's
+        # reply to an AI draft. Off: the post is exactly as before.
+        tag = (
+            {"content_attributes": {AI_HANDOFF_ACK_MARKER: True}}
+            if settings.ai_draft_outcome_enabled
+            else {}
+        )
         try:
-            await chatwoot.create_message(conversation_id, text, private=False)
+            await chatwoot.create_message(conversation_id, text, private=False, **tag)
         except httpx.HTTPError:
             logger.exception(
                 "orchestrator: failed to post handoff acknowledgment for "

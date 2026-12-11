@@ -146,6 +146,85 @@ async def test_a_failed_stamp_never_raises_and_never_blocks_the_handoff(stamp_on
     assert chatwoot.toggled == [(70, "open")]
 
 
+# --- a Gemini outage is not "the model chose no action" -----------------------
+
+
+class _FakeModels:
+    def __init__(self, responses):
+        self._responses = list(responses)
+
+    def generate_content(self, **kwargs):  # noqa: ARG002
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+
+class _FakeGenai:
+    def __init__(self, responses):
+        self.models = _FakeModels(responses)
+
+
+async def test_a_gemini_outage_is_stamped_ai_unavailable():
+    decision = await gemini.decide(
+        "sys", "ctx", client=_FakeGenai([RuntimeError("503"), RuntimeError("503")])
+    )
+    assert decision.action == "handoff_to_human"
+    assert (
+        ai_handoff_reason.reason_for_decision(decision.action, decision.args.get("reason"))
+        == "ai_unavailable"
+    )
+
+
+async def test_a_model_that_answers_without_a_tool_is_still_model_no_action():
+    from types import SimpleNamespace
+
+    text_only = SimpleNamespace(candidates=[], text="I am not sure", usage_metadata=None)
+    decision = await gemini.decide("sys", "ctx", client=_FakeGenai([text_only]))
+    assert (
+        ai_handoff_reason.reason_for_decision(decision.action, decision.args.get("reason"))
+        == "model_no_action"
+    )
+
+
+def test_the_outage_reason_matches_the_gemini_module():
+    assert ai_handoff_reason._UNAVAILABLE_REASON == gemini._HANDOFF_UNAVAILABLE_REASON
+    assert ai_handoff_reason._NO_ACTION_REASON == gemini._HANDOFF_NO_ACTION_REASON
+
+
+# --- the acknowledgement is tagged so draft acceptance can skip it --------------
+
+
+class _RecordingChatwoot(_Chatwoot):
+    def __init__(self) -> None:
+        super().__init__()
+        self.posts: list[tuple[tuple, dict]] = []
+
+    async def create_message(self, *args, **kwargs):
+        self.posts.append((args, kwargs))
+        return {"id": 1}
+
+
+async def test_the_handoff_acknowledgement_is_tagged_while_draft_outcome_is_on(monkeypatch):
+    monkeypatch.setattr(orchestrator, "get_proton_config_client", lambda: None)
+    monkeypatch.setattr(get_settings(), "ai_draft_outcome_enabled", True)
+    chatwoot = _RecordingChatwoot()
+    await orchestrator._handoff_to_human_via_chatwoot(70, chatwoot, "Connecting you now.")
+    ((args, kwargs),) = chatwoot.posts
+    assert args == (70, "Connecting you now.")
+    assert kwargs == {"private": False, "content_attributes": {"proton_ai_handoff": True}}
+
+
+async def test_the_handoff_acknowledgement_is_unchanged_while_draft_outcome_is_off(monkeypatch):
+    monkeypatch.setattr(orchestrator, "get_proton_config_client", lambda: None)
+    monkeypatch.setattr(get_settings(), "ai_draft_outcome_enabled", False)
+    chatwoot = _RecordingChatwoot()
+    await orchestrator._handoff_to_human_via_chatwoot(70, chatwoot, "Connecting you now.")
+    ((args, kwargs),) = chatwoot.posts
+    assert args == (70, "Connecting you now.")
+    assert kwargs == {"private": False}
+
+
 # --- end to end through the chat-agent path ----------------------------------
 
 CONVERSATION = {"id": 42, "inbox_id": 7, "status": "pending", "custom_attributes": {}}

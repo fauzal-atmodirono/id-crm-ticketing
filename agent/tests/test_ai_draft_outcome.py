@@ -234,6 +234,44 @@ async def test_bot_and_lifecycle_messages_in_between_do_not_count_as_the_reply(m
     assert chatwoot.writes[0]["ai_draft_outcome"] == "as_is"
 
 
+async def test_a_stale_reply_for_an_older_draft_does_not_overwrite_a_newer_stamp(
+    monkeypatch, on
+):
+    """A late webhook for the reply to draft 2 arrives after draft 5 was already
+    judged: message ids are monotonic, so the older draft is never re-judged."""
+    chatwoot = _Chatwoot(
+        [_draft(2), _reply(3, "Checking now."), _incoming(4), _draft(5), _reply(6, DRAFT_TEXT)],
+        existing={"ai_draft_outcome": "as_is", "ai_draft_message_id": 5},
+    )
+    _wire(monkeypatch, chatwoot)
+    await ai_draft_outcome.maybe_record_draft_outcome(_event(3, "Checking now."))
+    assert chatwoot.writes == []
+
+
+async def test_the_ai_handoff_acknowledgement_is_not_the_human_reply(monkeypatch, on):
+    ack = {"content_attributes": {ai_draft_outcome.AI_HANDOFF_ACK_MARKER: True}}
+    chatwoot = _Chatwoot(
+        [_draft(2), _reply(3, "Connecting you to an agent.", **ack), _reply(4, DRAFT_TEXT)]
+    )
+    _wire(monkeypatch, chatwoot)
+    # The acknowledgement itself is not judged ...
+    await ai_draft_outcome.maybe_record_draft_outcome(
+        _event(3, "Connecting you to an agent.", **ack)
+    )
+    assert chatwoot.writes == []
+    # ... and does not stand between the draft and the human's real reply.
+    await ai_draft_outcome.maybe_record_draft_outcome(_event(4, DRAFT_TEXT))
+    assert chatwoot.writes[0]["ai_draft_outcome"] == "as_is"
+
+
+async def test_a_resolve_after_only_the_handoff_acknowledgement_is_a_discard(monkeypatch, on):
+    ack = {"content_attributes": {ai_draft_outcome.AI_HANDOFF_ACK_MARKER: True}}
+    chatwoot = _Chatwoot([_draft(2), _reply(3, "Connecting you to an agent.", **ack)])
+    _wire(monkeypatch, chatwoot)
+    await ai_draft_outcome.maybe_record_discarded_draft(_resolved())
+    assert chatwoot.writes[0]["ai_draft_outcome"] == "discarded"
+
+
 # --- resolve ------------------------------------------------------------------------
 
 

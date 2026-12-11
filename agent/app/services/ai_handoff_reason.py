@@ -25,7 +25,11 @@ per sentence. The backend `/chat/turn` agent already reasons in a fixed set
 (`HandoffReason` in backend `features/chat/models.py`); those values pass
 through unchanged and anything else it sends is `other`. The legacy
 `gemini.decide` router gives free text, so it is bucketed by WHAT the model
-did (escalate vs hand off vs no action), not by parsing its prose.
+did (escalate vs hand off vs no action), not by parsing its prose -- except
+the two reasons `gemini.decide` writes itself: "model returned no action"
+(the model answered without choosing a tool: `model_no_action`) and "model
+unavailable" (every Gemini attempt failed: `ai_unavailable`, the same code
+as the chat-agent path's backend outage).
 
 Gated by AI_HANDOFF_REASON_STAMP_ENABLED (default off: nothing read or
 written). Fail-open like every background helper: a Chatwoot error is logged
@@ -56,10 +60,11 @@ AI_UNAVAILABLE = "ai_unavailable"
 AI_EMPTY_REPLY = "ai_empty_reply"
 OTHER = "other"
 
-# gemini._HANDOFF_NO_ACTION_REASON, repeated rather than imported so this
-# module does not pull the google-genai SDK in; test_ai_handoff_reason pins
-# the two together.
+# gemini._HANDOFF_NO_ACTION_REASON / _HANDOFF_UNAVAILABLE_REASON, repeated
+# rather than imported so this module does not pull the google-genai SDK in;
+# test_ai_handoff_reason pins them together.
 _NO_ACTION_REASON = "model returned no action"
+_UNAVAILABLE_REASON = "model unavailable"
 
 
 def reason_for_chat_turn(reason: object) -> str:
@@ -73,7 +78,10 @@ def reason_for_decision(action: str, reason: object) -> str:
     if action == "escalate_to_ticket":
         return "needs_specialist"
     if action == "handoff_to_human":
-        if str(reason or "").strip() == _NO_ACTION_REASON:
+        text = str(reason or "").strip()
+        if text == _UNAVAILABLE_REASON:
+            return AI_UNAVAILABLE
+        if text == _NO_ACTION_REASON:
             return "model_no_action"
         return "uncertain"
     return "unrecognised_action"

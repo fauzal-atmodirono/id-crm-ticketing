@@ -1,0 +1,885 @@
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index 348b35b..f6e8b57 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -98,6 +98,26 @@ export function shiftIsoDate(iso, days) {
+   return date.toISOString().slice(0, 10);
+ }
+ 
++// 0136: the one place a From/To pair of yyyy-mm-dd dates becomes day bounds.
++// Both ends are the browser's LOCAL calendar day (From 00:00:00.000 through
++// To 23:59:59.999), so a case created at 23:30 Malaysia time still falls
++// inside that day. createdAt is unix epoch seconds. Either bound may be empty.
++export function isCreatedInDateRange(createdAt, dateFrom, dateTo) {
++  if (!dateFrom && !dateTo) return true;
++  const createdSec = Number(createdAt);
++  if (!createdSec || Number.isNaN(createdSec)) return false;
++  const createdMs = createdSec * 1000;
++  if (dateFrom) {
++    const fromMs = new Date(`${dateFrom}T00:00:00`).getTime();
++    if (!Number.isNaN(fromMs) && createdMs < fromMs) return false;
++  }
++  if (dateTo) {
++    const toMs = new Date(`${dateTo}T23:59:59.999`).getTime();
++    if (!Number.isNaN(toMs) && createdMs > toMs) return false;
++  }
++  return true;
++}
++
+ // 0130: the POST /conversations/filter body for a created_at range. Chatwoot
+ // compares created_at with is_greater_than / is_less_than against a
+ // midnight date, so the range is widened by a day or two on each side; the Cases
+diff --git a/app/javascript/dashboard/api/specs/protonCases.spec.js b/app/javascript/dashboard/api/specs/protonCases.spec.js
+new file mode 100644
+index 0000000..bb29bb2
+--- /dev/null
++++ b/app/javascript/dashboard/api/specs/protonCases.spec.js
+@@ -0,0 +1,39 @@
++import { isCreatedInDateRange } from '../protonCases';
++
++// The day bounds are the browser's LOCAL calendar day. Every instant below is
++// built with local-time constructors, so the spec holds in any runner zone.
++// (In production the agents are in Malaysia, UTC+8: a case created 23:30 MYT
++// on 10 Dec must still count as 10 Dec.)
++describe('isCreatedInDateRange', () => {
++  const epoch = (...parts) => Math.floor(new Date(...parts).getTime() / 1000);
++  const day = '2026-12-10';
++
++  it('a case created late in the evening of the From/To day is inside', () => {
++    expect(isCreatedInDateRange(epoch(2026, 11, 10, 23, 30), day, day)).toBe(
++      true
++    );
++    expect(
++      isCreatedInDateRange(epoch(2026, 11, 10, 23, 59, 59), day, day)
++    ).toBe(true);
++  });
++
++  it('local midnight starting the day is inside; the next local midnight and the previous evening are outside', () => {
++    expect(isCreatedInDateRange(epoch(2026, 11, 10, 0, 0, 0), day, day)).toBe(
++      true
++    );
++    expect(isCreatedInDateRange(epoch(2026, 11, 11, 0, 0, 0), day, day)).toBe(
++      false
++    );
++    expect(isCreatedInDateRange(epoch(2026, 11, 9, 23, 59, 59), day, day)).toBe(
++      false
++    );
++  });
++
++  it('open-ended ranges and missing timestamps', () => {
++    expect(isCreatedInDateRange(epoch(2026, 11, 10, 23, 30), '', '')).toBe(
++      true
++    );
++    expect(isCreatedInDateRange(null, day, '')).toBe(false);
++    expect(isCreatedInDateRange(epoch(2026, 11, 12, 0, 0), day, '')).toBe(true);
++  });
++});
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index 42cd270..92c8e5e 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -18,9 +18,11 @@
+ <script>
+ import { frontendURL, conversationUrl } from 'dashboard/helper/URLHelper.js';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+-import { phoneMatches } from 'dashboard/api/protonCases';
++import { isCreatedInDateRange, phoneMatches } from 'dashboard/api/protonCases';
+ 
+ const ALL = 'all';
++const DEFAULT_COMPACT_STATUS = 'open';
++const COMPACT_STATUSES = ['open', 'pending', 'snoozed', 'resolved'];
+ 
+ // Builds ["all", ...sorted unique non-null values of `key` across `cases`].
+ function filterOptions(cases, key) {
+@@ -44,7 +46,20 @@ export default {
+       type: Boolean,
+       default: false,
+     },
++    // 0136: the clean Cases page. One search box, a Status select (default
++    // Open), the rest behind "More filters", and a short column list.
++    // Off by default so the Weekly Report keeps its full layout.
++    compact: {
++      type: Boolean,
++      default: false,
++    },
++    // Compact only: the Agent column is hidden on My cases (it is always you).
++    showAgent: {
++      type: Boolean,
++      default: false,
++    },
+   },
++  emits: ['date-range-change', 'filtered-count'],
+   setup() {
+     const { t } = useCustomFeatures();
+     return { t };
+@@ -53,16 +68,16 @@ export default {
+     return {
+       divisionFilter: ALL,
+       caseTypeFilter: ALL,
+-      statusFilter: ALL,
++      statusFilter: this.compact ? DEFAULT_COMPACT_STATUS : ALL,
+       channelFilter: ALL,
+       dealerFilter: ALL,
+       // 0116 (MOM #4, #5): one search box and a From-To created_at date range.
+       searchQuery: '',
+       dateFrom: '',
+       dateTo: '',
++      showMoreFilters: false,
+     };
+   },
+-  emits: ['date-range-change'],
+   computed: {
+     // 0130: one value for both dates so a reset (which clears both) emits once.
+     dateRangeKey() {
+@@ -75,7 +90,27 @@ export default {
+       return filterOptions(this.cases, 'caseType');
+     },
+     statusOptions() {
+-      return filterOptions(this.cases, 'status');
++      const options = filterOptions(this.cases, 'status');
++      if (!this.compact) return options;
++      // Compact always offers the standard statuses, so Open is selectable
++      // even when none of the loaded cases is open.
++      return [
++        ALL,
++        ...Array.from(
++          new Set([...COMPACT_STATUSES, ...options.filter(o => o !== ALL)])
++        ),
++      ];
++    },
++    // Filters hidden behind "More filters (n)"; n is how many are set.
++    moreFiltersCount() {
++      return [
++        this.divisionFilter !== ALL,
++        this.caseTypeFilter !== ALL,
++        this.channelFilter !== ALL,
++        this.dealerFilter !== ALL,
++        Boolean(this.dateFrom),
++        Boolean(this.dateTo),
++      ].filter(Boolean).length;
+     },
+     channelOptions() {
+       return filterOptions(this.cases, 'channel');
+@@ -137,24 +172,21 @@ export default {
+             return false;
+           }
+         }
+-        if (this.dateFrom || this.dateTo) {
+-          const createdSec = Number(row.createdAt);
+-          if (!createdSec || Number.isNaN(createdSec)) return false;
+-          const createdMs = createdSec * 1000;
+-          if (this.dateFrom) {
+-            const fromMs = new Date(`${this.dateFrom}T00:00:00`).getTime();
+-            if (!Number.isNaN(fromMs) && createdMs < fromMs) return false;
+-          }
+-          if (this.dateTo) {
+-            const toMs = new Date(`${this.dateTo}T23:59:59.999`).getTime();
+-            if (!Number.isNaN(toMs) && createdMs > toMs) return false;
+-          }
++        if (!isCreatedInDateRange(row.createdAt, this.dateFrom, this.dateTo)) {
++          return false;
+         }
+         return true;
+       });
+     },
+   },
+   watch: {
++    // 0136: the page header counts the rows this table actually shows.
++    'filteredCases.length': {
++      immediate: true,
++      handler(count) {
++        this.$emit('filtered-count', count);
++      },
++    },
+     dateRangeKey() {
+       this.emitDateRange();
+     },
+@@ -180,13 +212,20 @@ export default {
+     resetFilters() {
+       this.divisionFilter = ALL;
+       this.caseTypeFilter = ALL;
+-      this.statusFilter = ALL;
++      this.statusFilter = this.compact ? DEFAULT_COMPACT_STATUS : ALL;
+       this.channelFilter = ALL;
+       this.dealerFilter = ALL;
+       this.searchQuery = '';
+       this.dateFrom = '';
+       this.dateTo = '';
+     },
++    // Age as "3d"; the tooltip carries the created date.
++    formatAge(row) {
++      return row.agingDays == null ? '—' : `${row.agingDays}d`;
++    },
++    openCase(row) {
++      this.$router.push(this.conversationLink(row));
++    },
+     conversationLink(row) {
+       return frontendURL(
+         conversationUrl({
+@@ -200,7 +239,218 @@ export default {
+ </script>
+ 
+ <template>
+-  <div>
++  <div v-if="compact">
++    <div class="flex flex-wrap items-end gap-3 mb-4">
++      <div class="min-w-[260px] flex-1">
++        <input
++          id="proton-cases-search"
++          v-model="searchQuery"
++          type="search"
++          placeholder="Search case #, plate, phone or name"
++          aria-label="Search cases"
++          class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        />
++      </div>
++      <select
++        id="proton-cases-status"
++        v-model="statusFilter"
++        aria-label="Status"
++        data-test="status-filter"
++        class="px-3 py-2 text-sm capitalize border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++      >
++        <option v-for="option in statusOptions" :key="option" :value="option">
++          {{ option === 'all' ? 'All statuses' : option }}
++        </option>
++      </select>
++      <button
++        type="button"
++        data-test="more-filters"
++        :aria-expanded="showMoreFilters"
++        class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        @click="showMoreFilters = !showMoreFilters"
++      >
++        More filters{{ moreFiltersCount ? ` (${moreFiltersCount})` : '' }}
++      </button>
++      <button
++        type="button"
++        class="px-3 py-2 text-sm text-n-slate-11 hover:underline"
++        @click="resetFilters"
++      >
++        Reset
++      </button>
++    </div>
++    <div
++      v-if="showMoreFilters"
++      class="flex flex-wrap items-end gap-3 p-3 mb-4 border rounded-lg border-n-weak"
++    >
++      <div>
++        <label
++          for="proton-cases-from"
++          class="block mb-1 text-xs text-n-slate-11"
++        >
++          Created from
++        </label>
++        <input
++          id="proton-cases-from"
++          v-model="dateFrom"
++          type="date"
++          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        />
++      </div>
++      <div>
++        <label for="proton-cases-to" class="block mb-1 text-xs text-n-slate-11">
++          Created to
++        </label>
++        <input
++          id="proton-cases-to"
++          v-model="dateTo"
++          type="date"
++          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        />
++      </div>
++      <div>
++        <label class="block mb-1 text-xs text-n-slate-11">Division</label>
++        <select
++          v-model="divisionFilter"
++          data-test="division-filter"
++          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        >
++          <option
++            v-for="option in divisionOptions"
++            :key="option"
++            :value="option"
++          >
++            {{ option === 'all' ? 'All divisions' : option }}
++          </option>
++        </select>
++      </div>
++      <div>
++        <label class="block mb-1 text-xs text-n-slate-11">Case type</label>
++        <select
++          v-model="caseTypeFilter"
++          data-test="case-type-filter"
++          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        >
++          <option
++            v-for="option in caseTypeOptions"
++            :key="option"
++            :value="option"
++          >
++            {{ option === 'all' ? 'All case types' : option }}
++          </option>
++        </select>
++      </div>
++      <div>
++        <label class="block mb-1 text-xs text-n-slate-11">Channel</label>
++        <select
++          v-model="channelFilter"
++          data-test="channel-filter"
++          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        >
++          <option
++            v-for="option in channelOptions"
++            :key="option"
++            :value="option"
++          >
++            {{ option === 'all' ? 'All channels' : option }}
++          </option>
++        </select>
++      </div>
++      <div>
++        <label class="block mb-1 text-xs text-n-slate-11">{{
++          t('partner')
++        }}</label>
++        <select
++          v-model="dealerFilter"
++          data-test="dealer-filter"
++          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++        >
++          <option v-for="option in dealerOptions" :key="option" :value="option">
++            {{
++              option === 'all' ? `All ${t('partner', 'plural_lower')}` : option
++            }}
++          </option>
++        </select>
++      </div>
++    </div>
++
++    <p v-if="!cases.length" class="text-sm text-n-slate-11">No cases yet.</p>
++    <p v-else-if="!filteredCases.length" class="text-sm text-n-slate-11">
++      No cases match the selected filters.
++    </p>
++    <div v-else class="overflow-x-auto border rounded-lg border-n-weak">
++      <table class="w-full text-sm border-collapse text-n-slate-11">
++        <thead>
++          <tr class="text-left border-b border-n-weak text-n-slate-12">
++            <th class="px-3 py-2 font-medium whitespace-nowrap">Case</th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">Customer</th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">Concern</th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">
++              Escalated to
++            </th>
++            <th
++              v-if="showAgent"
++              class="px-3 py-2 font-medium whitespace-nowrap"
++            >
++              Agent
++            </th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">Status</th>
++            <th class="px-3 py-2 font-medium text-right whitespace-nowrap">
++              Age
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="row in filteredCases"
++            :key="row.id"
++            class="border-b cursor-pointer border-n-weak last:border-b-0 hover:bg-n-alpha-black2"
++            @click="openCase(row)"
++          >
++            <td class="px-3 py-2 whitespace-nowrap">
++              <router-link
++                :to="conversationLink(row)"
++                class="font-medium text-n-brand hover:underline"
++                @click.stop
++              >
++                #{{ row.id }}
++              </router-link>
++              <div class="text-xs text-n-slate-10">
++                {{ row.channel ?? '—' }}
++              </div>
++            </td>
++            <td class="px-3 py-2 whitespace-nowrap">
++              <div class="text-n-slate-12">{{ row.contactName ?? '—' }}</div>
++              <div class="text-xs text-n-slate-10">
++                {{ row.carPlate ?? '—' }}
++              </div>
++            </td>
++            <td class="px-3 py-2">{{ row.concern ?? '—' }}</td>
++            <td class="px-3 py-2 whitespace-nowrap">
++              {{ row.escalatedTo ?? '—' }}
++            </td>
++            <td v-if="showAgent" class="px-3 py-2 whitespace-nowrap">
++              {{ row.assigneeName ?? '—' }}
++            </td>
++            <td class="px-3 py-2 whitespace-nowrap">
++              <span
++                class="px-2 py-0.5 text-xs capitalize rounded-full bg-n-alpha-black2 text-n-slate-12"
++              >
++                {{ row.status ?? '—' }}
++              </span>
++            </td>
++            <td
++              class="px-3 py-2 text-right whitespace-nowrap tabular-nums"
++              :title="formatCreated(row.createdAt)"
++            >
++              {{ formatAge(row) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++    </div>
++  </div>
++  <div v-else>
+     <!-- Filters -->
+     <div class="flex flex-wrap items-end gap-3 mb-4">
+       <template v-if="!hideSearchAndDates">
+@@ -315,16 +565,16 @@ export default {
+         </select>
+       </div>
+       <div>
+-        <label class="block mb-1 text-xs text-n-slate-11">{{ t('partner') }}</label>
++        <label class="block mb-1 text-xs text-n-slate-11">{{
++          t('partner')
++        }}</label>
+         <select
+           v-model="dealerFilter"
+           class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+         >
+           <option v-for="option in dealerOptions" :key="option" :value="option">
+             {{
+-              option === 'all'
+-                ? `All ${t('partner', 'plural_lower')}`
+-                : option
++              option === 'all' ? `All ${t('partner', 'plural_lower')}` : option
+             }}
+           </option>
+         </select>
+diff --git a/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js b/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
+new file mode 100644
+index 0000000..654ab6e
+--- /dev/null
++++ b/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
+@@ -0,0 +1,68 @@
++import { mount } from '@vue/test-utils';
++import ProtonCasesTable from '../ProtonCasesTable.vue';
++
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({
++    t: (key, form) => (form ? `${key}:${form}` : key),
++  }),
++}));
++
++const rows = [
++  {
++    id: 1,
++    status: 'open',
++    channel: 'WhatsApp',
++    contactName: 'Aina',
++    carPlate: 'WA1234',
++    concern: 'Brake noise',
++    escalatedTo: 'PIC A',
++    assigneeName: 'Budi',
++    division: 'Service',
++    createdAt: 1700000000,
++    agingDays: 3,
++  },
++  { id: 2, status: 'resolved', division: 'Sales', createdAt: 1700000000 },
++  { id: 3, status: 'pending', division: 'Sales', createdAt: 1700000000 },
++];
++
++const mountTable = (props = {}) =>
++  mount(ProtonCasesTable, {
++    props: { cases: rows, ...props },
++    global: {
++      mocks: { $route: { params: { accountId: 1 } } },
++      stubs: { 'router-link': { template: '<a><slot /></a>' } },
++    },
++  });
++
++describe('ProtonCasesTable', () => {
++  it('compact defaults to Open', () => {
++    const wrapper = mountTable({ compact: true });
++    expect(wrapper.findAll('tbody tr')).toHaveLength(1);
++  });
++
++  it('more filters are hidden until asked', async () => {
++    const wrapper = mountTable({ compact: true });
++    expect(wrapper.find('#proton-cases-from').exists()).toBe(false);
++    const button = wrapper.find('[data-test="more-filters"]');
++    expect(button.text()).toBe('More filters');
++    await button.trigger('click');
++    expect(wrapper.find('#proton-cases-from').exists()).toBe(true);
++    await wrapper.find('[data-test="division-filter"]').setValue('Sales');
++    expect(wrapper.find('[data-test="more-filters"]').text()).toBe(
++      'More filters (1)'
++    );
++  });
++
++  it('agent column follows showAgent', async () => {
++    const wrapper = mountTable({ compact: true });
++    expect(wrapper.find('thead').text()).not.toContain('Agent');
++    await wrapper.setProps({ showAgent: true });
++    expect(wrapper.find('thead').text()).toContain('Agent');
++  });
++
++  it('full layout unchanged', () => {
++    const wrapper = mountTable();
++    expect(wrapper.find('thead').text()).toContain('Purchased From');
++    expect(wrapper.findAll('tbody tr')).toHaveLength(3);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/index.js b/app/javascript/dashboard/routes/index.js
+index 268d5a5..fa85652 100644
+--- a/app/javascript/dashboard/routes/index.js
++++ b/app/javascript/dashboard/routes/index.js
+@@ -39,7 +39,8 @@ export const validateAuthenticateRoutePermission = async (to, next) => {
+     isActive;
+ 
+   if (to.name === 'no_accounts' || !to.name) {
+-    const target = needsOnboarding ? 'onboarding' : 'dashboard';
++    // 0136 (MOM #3): Cases is the agents' main view, so sign-in lands there.
++    const target = needsOnboarding ? 'onboarding' : 'proton/cases';
+     return next(frontendURL(`accounts/${routeAccountId}/${target}`));
+   }
+ 
+diff --git a/app/javascript/dashboard/views/ProtonCasesPage.vue b/app/javascript/dashboard/views/ProtonCasesPage.vue
+index 9ebacb6..875a845 100644
+--- a/app/javascript/dashboard/views/ProtonCasesPage.vue
++++ b/app/javascript/dashboard/views/ProtonCasesPage.vue
+@@ -18,26 +18,28 @@
+      it's partial. -->
+ <script>
+ import { useAlert } from 'dashboard/composables';
+-import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import {
+   fetchAllCases,
+-  ASSIGNEE_TYPES,
+   CASE_SORTS,
+   DEFAULT_CASE_SORT,
+ } from 'dashboard/api/protonCases';
+ import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
+ import Banner from 'dashboard/components-next/banner/Banner.vue';
+ 
++const ASSIGNEE_OPTIONS = [
++  { value: 'me', label: 'My cases' },
++  { value: 'unassigned', label: 'Unassigned cases' },
++  { value: 'all', label: 'All cases' },
++];
++
+ export default {
+   name: 'ProtonCasesPage',
+   components: { ProtonCasesTable, Banner },
+-  setup() {
+-    const { t } = useCustomFeatures();
+-    return { t };
+-  },
+   data() {
+     return {
+       cases: [],
++      // 0136: rows the table shows after its filters (the header count).
++      visibleCount: 0,
+       loading: true,
+       errored: false,
+       truncated: false,
+@@ -47,12 +49,11 @@ export default {
+       sortBy: DEFAULT_CASE_SORT,
+       sortOptions: CASE_SORTS,
+       sorting: false,
+-      // 0115 (MOM #1): Mine / Unassigned / All, server-side. Agents start on
+-      // Mine, administrators on All; Chatwoot's own visibility rules still
+-      // decide what each choice can contain.
+-      assigneeType:
+-        this.$store.getters.getCurrentRole === 'administrator' ? 'all' : 'me',
+-      assigneeOptions: ASSIGNEE_TYPES,
++      // 0115 (MOM #1) / 0136: My cases / Unassigned / All, server-side.
++      // Everyone, administrators included, starts on My cases; Chatwoot's own
++      // role rules still decide what each choice can contain.
++      assigneeType: 'me',
++      assigneeOptions: ASSIGNEE_OPTIONS,
+       // 0130: the table's From-To range (yyyy-mm-dd). Set = the list is
+       // fetched from Chatwoot's conversations/filter by created_at.
+       dateFrom: '',
+@@ -60,6 +61,12 @@ export default {
+       requestId: 0,
+     };
+   },
++  computed: {
++    title() {
++      const match = ASSIGNEE_OPTIONS.find(o => o.value === this.assigneeType);
++      return match ? match.label : 'Cases';
++    },
++  },
+   async mounted() {
+     await this.load();
+   },
+@@ -148,13 +155,6 @@ export default {
+ 
+ <template>
+   <div class="w-full h-full p-6 overflow-y-auto">
+-    <h1 class="mb-1 text-lg font-medium text-n-slate-12">Cases</h1>
+-    <p class="mb-6 text-sm text-n-slate-11">
+-      Every conversation as a case, filterable by division, case type, status,
+-      channel, and {{ t('partner', 'lower') }}. Reads existing conversation
+-      data — there is nothing to create or edit here.
+-    </p>
+-
+     <div v-if="loading" class="py-10 text-sm text-center text-n-slate-11">
+       Loading…
+     </div>
+@@ -162,59 +162,78 @@ export default {
+       Could not load cases.
+     </div>
+     <template v-else>
++      <div class="flex flex-wrap items-end gap-3 mb-4">
++        <h1 class="mb-0 mr-2 text-lg font-medium text-n-slate-12">
++          {{ title }}
++        </h1>
++        <span class="pb-1 text-sm text-n-slate-11">
++          {{ visibleCount }} {{ visibleCount === 1 ? 'case' : 'cases' }}
++        </span>
++        <span v-if="sorting" class="pb-1 text-sm text-n-slate-11">
++          Updating…
++        </span>
++        <div class="flex items-end gap-3 ml-auto">
++          <div>
++            <label
++              for="proton-cases-show"
++              class="block mb-1 text-xs text-n-slate-11"
++            >
++              Show
++            </label>
++            <select
++              id="proton-cases-show"
++              :value="assigneeType"
++              :disabled="sorting"
++              class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 disabled:opacity-50"
++              @change="chooseAssignee($event.target.value)"
++            >
++              <option
++                v-for="option in assigneeOptions"
++                :key="option.value"
++                :value="option.value"
++              >
++                {{ option.label }}
++              </option>
++            </select>
++          </div>
++          <div>
++            <label
++              for="proton-cases-sort"
++              class="block mb-1 text-xs text-n-slate-11"
++            >
++              Sort
++            </label>
++            <select
++              id="proton-cases-sort"
++              v-model="sortBy"
++              :disabled="sorting"
++              class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 disabled:opacity-50"
++              @change="resort"
++            >
++              <option
++                v-for="option in sortOptions"
++                :key="option.value"
++                :value="option.value"
++              >
++                {{ option.label }}
++              </option>
++            </select>
++          </div>
++        </div>
++      </div>
+       <Banner v-if="truncated" color="amber" class="mb-4">
+         Showing the first {{ fetchedCount }} of {{ totalCount }} cases. This
+         list stops loading after {{ fetchedCount }} conversations, so
+         {{ totalCount - fetchedCount }} more exist but are not shown here or
+         included in the filters below.
+       </Banner>
+-      <div class="flex items-end gap-3 mb-4">
+-        <div role="group" aria-label="Whose cases" class="flex gap-1">
+-          <button
+-            v-for="option in assigneeOptions"
+-            :key="option.value"
+-            type="button"
+-            :aria-pressed="assigneeType === option.value"
+-            :disabled="sorting"
+-            class="px-3 py-2 text-sm border rounded-lg border-n-weak disabled:opacity-50"
+-            :class="
+-              assigneeType === option.value
+-                ? 'bg-n-brand text-white border-n-brand'
+-                : 'bg-n-alpha-black2 text-n-slate-12'
+-            "
+-            @click="chooseAssignee(option.value)"
+-          >
+-            {{ option.label }}
+-          </button>
+-        </div>
+-        <div>
+-          <label
+-            for="proton-cases-sort"
+-            class="block mb-1 text-xs text-n-slate-11"
+-          >
+-            Sort by
+-          </label>
+-          <select
+-            id="proton-cases-sort"
+-            v-model="sortBy"
+-            :disabled="sorting"
+-            class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 disabled:opacity-50"
+-            @change="resort"
+-          >
+-            <option
+-              v-for="option in sortOptions"
+-              :key="option.value"
+-              :value="option.value"
+-            >
+-              {{ option.label }}
+-            </option>
+-          </select>
+-        </div>
+-        <span v-if="sorting" class="pb-2 text-sm text-n-slate-11">
+-          Sorting…
+-        </span>
+-      </div>
+-      <ProtonCasesTable :cases="cases" @date-range-change="changeDateRange" />
++      <ProtonCasesTable
++        :cases="cases"
++        compact
++        :show-agent="assigneeType !== 'me'"
++        @date-range-change="changeDateRange"
++        @filtered-count="visibleCount = $event"
++      />
+     </template>
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/views/specs/ProtonCasesPage.spec.js b/app/javascript/dashboard/views/specs/ProtonCasesPage.spec.js
+new file mode 100644
+index 0000000..5d0c257
+--- /dev/null
++++ b/app/javascript/dashboard/views/specs/ProtonCasesPage.spec.js
+@@ -0,0 +1,86 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonCasesPage from '../ProtonCasesPage.vue';
++import { fetchAllCases } from 'dashboard/api/protonCases';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/api/protonCases', async importOriginal => ({
++  ...(await importOriginal()),
++  fetchAllCases: vi.fn(),
++}));
++
++const mountPage = role =>
++  mount(ProtonCasesPage, {
++    global: {
++      mocks: {
++        $route: { params: { accountId: 1 } },
++        $store: {
++          getters: { getCurrentRole: role, getCurrentUserID: 7 },
++        },
++      },
++      stubs: { 'router-link': { template: '<a><slot /></a>' } },
++    },
++  });
++
++describe('ProtonCasesPage', () => {
++  beforeEach(() => {
++    fetchAllCases.mockReset();
++    fetchAllCases.mockResolvedValue({
++      rows: [{ id: 1, status: 'open' }],
++      truncated: false,
++      fetchedCount: 1,
++      totalCount: 1,
++    });
++  });
++
++  it('starts on My cases for an agent', async () => {
++    const wrapper = mountPage('agent');
++    await flushPromises();
++    expect(fetchAllCases).toHaveBeenCalledWith(
++      expect.objectContaining({ assigneeType: 'me', currentUserId: 7 })
++    );
++    expect(wrapper.find('h1').text()).toBe('My cases');
++  });
++
++  it('starts on My cases for an administrator', async () => {
++    const wrapper = mountPage('administrator');
++    await flushPromises();
++    expect(fetchAllCases).toHaveBeenCalledWith(
++      expect.objectContaining({ assigneeType: 'me' })
++    );
++    expect(wrapper.find('h1').text()).toBe('My cases');
++  });
++
++  it('the header counts the visible rows, not the loaded cases', async () => {
++    fetchAllCases.mockResolvedValue({
++      rows: [
++        { id: 1, status: 'open' },
++        { id: 2, status: 'resolved' },
++        { id: 3, status: 'resolved' },
++      ],
++      truncated: false,
++      fetchedCount: 3,
++      totalCount: 3,
++    });
++    const wrapper = mountPage('agent');
++    await flushPromises();
++    expect(wrapper.text()).toContain('1 case');
++    expect(wrapper.text()).not.toContain('3 cases');
++    expect(wrapper.text()).not.toContain('1 cases');
++  });
++
++  it('empty My cases', async () => {
++    fetchAllCases.mockResolvedValue({
++      rows: [],
++      truncated: false,
++      fetchedCount: 0,
++      totalCount: 0,
++    });
++    const wrapper = mountPage('agent');
++    await flushPromises();
++    expect(wrapper.text()).toContain('No cases yet.');
++    expect(wrapper.find('#proton-cases-show').exists()).toBe(true);
++  });
++});
+diff --git a/app/javascript/v3/helpers/AuthHelper.js b/app/javascript/v3/helpers/AuthHelper.js
+index c2afec9..37d4e25 100644
+--- a/app/javascript/v3/helpers/AuthHelper.js
++++ b/app/javascript/v3/helpers/AuthHelper.js
+@@ -47,7 +47,8 @@ export const getLoginRedirectURL = ({
+     if (ssoConversationId) {
+       return frontendURL(`${accountPath}/conversations/${ssoConversationId}`);
+     }
+-    return frontendURL(`${accountPath}/dashboard`);
++    // 0136 (MOM #3): Cases is the agents' main view, so sign-in lands there.
++    return frontendURL(`${accountPath}/proton/cases`);
+   }
+   return DEFAULT_REDIRECT_URL;
+ };
+diff --git a/app/javascript/v3/helpers/specs/AuthHelper.spec.js b/app/javascript/v3/helpers/specs/AuthHelper.spec.js
+index b422d85..a5a6ec4 100644
+--- a/app/javascript/v3/helpers/specs/AuthHelper.spec.js
++++ b/app/javascript/v3/helpers/specs/AuthHelper.spec.js
+@@ -10,7 +10,7 @@ describe('#URL Helpers', () => {
+             accounts: [{ id: 7500, name: 'Test Account 7500' }],
+           },
+         })
+-      ).toBe('/app/accounts/7500/dashboard');
++      ).toBe('/app/accounts/7500/proton/cases');
+     });
+ 
+     it('should return correct conversation URL if account id and conversationId is present', () => {
+@@ -36,7 +36,7 @@ describe('#URL Helpers', () => {
+             accounts: [{ id: '7501', name: 'Test Account 7501' }],
+           },
+         })
+-      ).toBe('/app/accounts/7501/dashboard');
++      ).toBe('/app/accounts/7501/proton/cases');
+       expect(getLoginRedirectURL('7500', null)).toBe('/app/');
+     });
+   });

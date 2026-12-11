@@ -1588,6 +1588,11 @@ class Settings(BaseSettings):
     # Retired values a conversation still carries stay displayed through fork
     # patch 0109 -- deploy that image before (or with) turning this on.
     taxonomy_chatwoot_sync_enabled: bool = False
+    # Task 26b: at boot, create (never update/delete) the Chatwoot conversation
+    # attribute definitions delay_reason / wip_action_taken / wip_next_action so
+    # agents can fill the report WIP fields in the sidebar. Independent of the
+    # taxonomy sync above.
+    wip_fields_definitions_enabled: bool = False
     # Task 5: gates GET /admin/taxonomy/coverage (active categories with no
     # mapped department; dept_* slugs no category maps to). Off = that endpoint
     # 404s. Also requires taxonomy_admin_enabled, since the store is what the

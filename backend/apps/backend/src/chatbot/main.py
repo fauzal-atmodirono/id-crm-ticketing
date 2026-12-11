@@ -1712,6 +1712,18 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         # Held on app.state so the task is not garbage-collected mid-flight.
         app.state.taxonomy_seed_task = asyncio.create_task(_run())
 
+    @app.on_event("startup")
+    async def _ensure_wip_field_definitions() -> None:
+        """Task 26b: dispatched, never awaited; fail-open and time-bounded."""
+        if not settings.wip_fields_definitions_enabled:
+            return
+
+        import asyncio
+
+        from chatbot.features.chat.wip_fields import run_at_startup
+
+        app.state.wip_fields_task = asyncio.create_task(run_at_startup(settings))
+
     # P11 task 1: `GET /calls/{conversation_id}/recording`. Mounted here for the
     # same reason the two above are: the router was written, unit-tested against
     # its own throwaway `FastAPI()` and never mounted, so on a live backend the

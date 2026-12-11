@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook  # type: ignore[import-untyped]
 
+from chatbot.features.chat.phone.call_queue import build_call_queue_store
 from chatbot.features.metrics.control_items import CONTROL_ITEMS, UNMEASURABLE_ITEMS
 from chatbot.features.metrics.control_items_actuals import build_actuals_provider
 from chatbot.features.metrics.control_items_router import build_control_items_router
@@ -263,6 +264,18 @@ async def test_aht_over_a_month_is_weighted_by_aht_calls_and_a_day_with_no_talk_
     empty = build_actuals_provider(_Port(), lambda: _Queue([_day("2026-11-05")]))
     again = await empty(PERIOD, "")
     assert again[5] is None and again[12] is None  # no_data, never 0
+
+
+async def test_a_failed_call_queue_read_leaves_the_call_rows_no_data_and_the_rest_intact():
+    """Task 35 D: the real store's `daily_stats` now RAISES on a failed read
+    instead of returning `[]`. The scorecard must still fail open: rows 4, 5,
+    10 and 12 stay unmeasured (`no_data`), the BigQuery rows are unaffected,
+    and nothing propagates to the monthly page or the cron."""
+    broken = build_call_queue_store("sqlite:////nonexistent_dir_xyz/q.db", "UTC")
+    actuals = await build_actuals_provider(_Port(), lambda: broken)(PERIOD, "")
+    for row in (4, 5, 10, 12):
+        assert actuals.get(row) is None
+    assert actuals[1] == 15 and actuals[7] == 5 and actuals[9] == 1
 
 
 async def test_the_abandon_row_is_none_when_no_calls_were_offered():

@@ -12,7 +12,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 import chatbot.features.chat.router as router_module
-from chatbot.features.chat.phone.call_queue import CallQueueStore, build_call_queue_store
+from chatbot.features.chat.phone.call_queue import (
+    CallQueueReadError,
+    CallQueueStore,
+    build_call_queue_store,
+)
 from chatbot.features.chat.phone.test_handoff import _client as _handoff_client
 from chatbot.features.chat.phone.test_handoff import _DialLog
 from chatbot.platform.config import Settings
@@ -107,7 +111,21 @@ async def test_store_fails_open() -> None:
     assert await s.bump_attempt("A") == 0
     assert await s.close("A", "answered") is False
     assert await s.get("A") is None
-    assert await s.daily_stats(date(2026, 11, 10), date(2026, 11, 10)) == []
+
+
+async def test_a_failed_daily_stats_read_raises_rather_than_reporting_no_calls() -> None:
+    """The live-call paths above fail open; the REPORT read does not. An empty
+    list here is indistinguishable from "no calls this period", which is what
+    `/metrics/callcenter` used to print over a dead store (Task 35 D)."""
+    s = build_call_queue_store("sqlite:////nonexistent_dir_xyz/a.db", "UTC")
+    with pytest.raises(CallQueueReadError):
+        await s.daily_stats(date(2026, 11, 10), date(2026, 11, 10))
+
+
+async def test_an_empty_but_successful_daily_stats_read_is_still_an_empty_list(
+    store: CallQueueStore,
+) -> None:
+    assert await store.daily_stats(date(2026, 11, 10), date(2026, 11, 10), now=T0) == []
 
 
 def test_flags_default_off() -> None:

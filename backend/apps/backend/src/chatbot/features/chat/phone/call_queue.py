@@ -21,8 +21,14 @@ Concurrency/idempotency reasoning:
   `daily_stats` WITHOUT a write: the report is correct even if the hang-up
   callback never arrived, and nothing mutates on a read.
 
-FAIL-OPEN throughout: every method swallows and logs its errors. A queue-store
-problem must never break the TwiML a live caller is waiting on.
+FAIL-OPEN on every call-handling path: those methods swallow and log their
+errors, because a queue-store problem must never break the TwiML a live caller
+is waiting on. The ONE exception is `daily_stats`, the report read (Task 35 D):
+no caller is waiting on it, and an empty list from a failed query is
+indistinguishable from "no calls this period" -- which is exactly what
+`/metrics/callcenter` printed over a dead store. It logs and raises
+`CallQueueReadError`; its callers (the call-centre report, the scorecard's
+actuals provider) already catch and report the read as failed / not measured.
 Days are bucketed in the reporting timezone, like `abandon_store`.
 
 Task 30 (call-centre report data): a visit also records WHO and HOW LONG --
@@ -63,6 +69,10 @@ _STALE_GRACE_SECONDS = 120
 
 # C1 slide 48 row 12: an RSA call counts as on target under 10 minutes handling.
 _RSA_AHT_LIMIT_SECONDS = 600
+
+
+class CallQueueReadError(RuntimeError):
+    """`daily_stats` could not read the visits. Not "no calls": nothing was read."""
 
 
 class Base(DeclarativeBase):
@@ -442,7 +452,11 @@ class CallQueueStore:
     ) -> list[dict[str, Any]]:
         """Per-day queue KPIs. `avg_queue_seconds` / `max_queue_seconds` cover
         ANSWERED calls only (abandoned, voicemail and open visits are not in
-        them); reports should label them as answered-call waits."""
+        them); reports should label them as answered-call waits.
+
+        A query that ran and found nothing is `[]`. A query that FAILED raises
+        `CallQueueReadError` (see the module docstring): the report must say
+        the read failed, never "no calls recorded"."""
         now = now or datetime.now(UTC)
         # Over-fetch by a day each side, then bucket in the reporting tz.
         lo = datetime.combine(start - timedelta(days=1), datetime.min.time(), tzinfo=UTC)
@@ -457,7 +471,7 @@ class CallQueueStore:
                 rows = [_to_visit(r) for r in result.scalars().all()]
         except Exception as exc:
             _log.warning("call_queue_query_failed", error_type=type(exc).__name__)
-            return []
+            raise CallQueueReadError(type(exc).__name__) from exc
         days: dict[str, list[tuple[QueueVisit, str | None]]] = {}
         for v in rows:
             day = v.entered_at.astimezone(self._tz).date()

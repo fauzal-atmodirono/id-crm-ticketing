@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from chatbot.features.chat.phone.call_queue import build_call_queue_store
 from chatbot.features.metrics.insights_router import build_metrics_insights_router
 from chatbot.features.metrics.query_port import MockMetricsQuery
 from chatbot.platform.config import Settings
@@ -56,3 +59,32 @@ def test_callcenter_survives_queue_reader_failure() -> None:
     )
     assert res.status_code == 200
     assert res.json()["queue"] == {"daily": [], "ok": False}
+
+
+# --- Task 35 D: a failed store read is a failure, not "no calls" -------------
+#
+# The tests above stub `daily_stats`; these two drive the REAL `CallQueueStore`,
+# because the bug lived inside it: `daily_stats` swallowed its own query error
+# and returned `[]`, so the `ok: False` branch above never ran in production and
+# the page printed "No calls recorded in this period." over a dead store.
+
+
+def test_a_failed_call_queue_read_is_not_reported_as_no_calls() -> None:
+    broken = build_call_queue_store("sqlite:////nonexistent_dir_xyz/q.db", "UTC")
+    res = _client(broken).get(
+        "/metrics/callcenter?from=2026-11-10&to=2026-11-10&granularity=day",
+        headers={"x-api-key": "k"},
+    )
+    assert res.status_code == 200
+    assert res.json()["queue"] == {"daily": [], "ok": False}
+
+
+def test_an_empty_call_queue_read_is_still_ok(tmp_path: Path) -> None:
+    store = build_call_queue_store(f"sqlite:///{tmp_path}/q.db", "UTC")
+    asyncio.run(store.init())
+    res = _client(store).get(
+        "/metrics/callcenter?from=2026-11-10&to=2026-11-10&granularity=day",
+        headers={"x-api-key": "k"},
+    )
+    assert res.status_code == 200
+    assert res.json()["queue"] == {"daily": [], "ok": True}

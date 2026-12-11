@@ -177,6 +177,51 @@ async def test_an_invalid_case_ref_timezone_falls_back_to_utc_and_logs_once(
 
 
 @respx.mock
+async def test_a_failed_write_is_retried_and_then_succeeds(monkeypatch):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    sleeps = []
+
+    async def _sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(case_ref.asyncio, "sleep", _sleep)
+    respx.get(_conv_url(50)).mock(
+        return_value=httpx.Response(200, json={"id": 50, "custom_attributes": {}})
+    )
+    post = respx.post(f"{_conv_url(50)}/custom_attributes").mock(
+        side_effect=[httpx.Response(500), httpx.Response(200, json={})]
+    )
+    await assign_case_ref(_payload(50))
+    assert post.call_count == 2
+    assert sleeps == [1]
+
+
+@respx.mock
+async def test_three_failed_writes_log_case_ref_write_failed_and_do_not_raise(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
+    sleeps = []
+
+    async def _sleep(s):
+        sleeps.append(s)
+
+    monkeypatch.setattr(case_ref.asyncio, "sleep", _sleep)
+    respx.get(_conv_url(51)).mock(
+        return_value=httpx.Response(200, json={"id": 51, "custom_attributes": {}})
+    )
+    post = respx.post(f"{_conv_url(51)}/custom_attributes").mock(
+        return_value=httpx.Response(500)
+    )
+    await assign_case_ref(_payload(51))
+    assert post.call_count == 3
+    assert sleeps == [1, 2]
+    lines = [r.getMessage() for r in caplog.records if "case_ref_write_failed" in r.getMessage()]
+    assert len(lines) == 1
+    assert "51" in lines[0] and "PRT-2612-00001" in lines[0]
+
+
+@respx.mock
 async def test_a_ref_that_appears_between_draw_and_write_is_not_overwritten(monkeypatch):
     monkeypatch.setattr(get_settings(), "case_ref_pattern", PATTERN)
     respx.get(_conv_url(33)).mock(

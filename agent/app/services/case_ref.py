@@ -25,6 +25,7 @@ cases; the "already has a case_ref" check also covers redelivery under a new
 delivery id.
 """
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -41,6 +42,7 @@ from app.services.sync import _arrival_time
 logger = logging.getLogger(__name__)
 
 _ATTR = "case_ref"
+_WRITE_ATTEMPTS = 3
 _TOKEN = re.compile(r"\{([^{}]*)\}")
 _SEQ = re.compile(r"seq:(\d+)")
 _SIMPLE_TOKENS = {"yyyy", "yy", "mm"}
@@ -170,10 +172,21 @@ async def assign_case_ref(payload: dict) -> None:
         if not ref:
             return
 
-        # Cheap extra guard: someone may have stamped a ref while we drew.
-        latest = await chatwoot.get_conversation(conversation_id)
-        if ((latest or {}).get("custom_attributes") or {}).get(_ATTR):
-            return
-        await chatwoot.set_custom_attributes(conversation_id, {_ATTR: ref})
+        # The claim is already committed and a 200 was returned, so Chatwoot
+        # will not redeliver: retry the write here (3 attempts, 1 s then 2 s
+        # apart), re-reading first each time so a ref stamped meanwhile wins.
+        for attempt in range(_WRITE_ATTEMPTS):
+            try:
+                latest = await chatwoot.get_conversation(conversation_id)
+                if ((latest or {}).get("custom_attributes") or {}).get(_ATTR):
+                    return
+                await chatwoot.set_custom_attributes(conversation_id, {_ATTR: ref})
+                return
+            except Exception:
+                if attempt < _WRITE_ATTEMPTS - 1:
+                    await asyncio.sleep(attempt + 1)
+        logger.error(
+            "case_ref_write_failed conversation_id=%s ref=%s", conversation_id, ref
+        )
     except Exception:
         logger.exception("assign_case_ref: failed for conversation %s", conversation_id)

@@ -89,14 +89,11 @@ async function makeCases(api: Api, data: TestData, label: string, n: number, opt
   const out: Case[] = [];
   for (let i = 0; i < n; i++) {
     const conv = Api.must(
-      await api.cw('conversations', { method: 'POST', body: { source_id: sourceId, inbox_id: INBOX.api, contact_id: contact.id, status: 'open' } }),
+      await api.cw('conversations', { method: 'POST', body: { source_id: sourceId, inbox_id: INBOX.api, contact_id: contact.id, status: 'open', ...(opts.assignTo !== undefined ? { assignee_id: opts.assignTo } : {}) } }),
       'create [TEST] conversation',
     );
+    // assignee_id is in the create body, so inbox auto-assignment never runs for this case.
     data.createdConversations.add(Number(conv.id));
-    // Assign before the first customer message so inbox auto-assignment cannot hand the case to a real agent.
-    if (opts.assignTo !== undefined) {
-      Api.must(await api.cw(`conversations/${conv.id}/assignments`, { method: 'POST', body: { assignee_id: opts.assignTo } }), 'assign [TEST] case');
-    }
     await data.incoming(Number(conv.id), opts.message ?? `${TEST_PREFIX} ${label} message ${i + 1}: my part has not arrived yet`);
     Api.must(await api.cw(`conversations/${conv.id}/labels`, { method: 'POST', body: { labels: [AUDIT_LABEL] } }), 'label [TEST] conversation');
     out.push({ id: Number(conv.id), contactId: contact.id, contactName: contact.name, phone: contact.phone, plate });
@@ -120,6 +117,13 @@ async function dispose(api: Api, cases: Case[]): Promise<void> {
       `\n${'!'.repeat(78)}\n!! LEFTOVER (e2e run ${RUN_ID}): MOM acceptance [TEST] cases ${cases.map(c => c.id).join(', ')}: ${problems.join('; ')}\n!! resolve them and delete the [TEST] contact by hand\n${'!'.repeat(78)}\n`,
     );
   }
+}
+
+/** Read inbox 1 before creating an assigned [TEST] case; its auto-assignment setting goes into the evidence. */
+async function noteAutoAssignment(api: Api, ev: Evidence): Promise<void> {
+  const r = await api.cw(`inboxes/${INBOX.api}`);
+  if (!r.ok) ev.handOff(`cannot read inbox ${INBOX.api} (HTTP ${r.status}), so auto-assignment of the [TEST] case cannot be ruled out`);
+  ev.add(`inbox ${INBOX.api} auto-assignment ${r.data?.enable_auto_assignment ? 'on (the [TEST] case is created already assigned to the signed-in user, so it never runs)' : 'off'}`);
 }
 
 async function assigneeOf(api: Api, convId: number): Promise<number | null> {
@@ -492,16 +496,19 @@ test.describe('MOM acceptance (as an agent)', () => {
     if (!['all', 'my_inbox'].includes(String(rule.scope))) {
       ev.handOff(`the new-message rule scope is "${rule.scope}", which does not cover a new case on the API inbox (1); use "all" or "my inbox" to see this alert`);
     }
-    const mine = ((await api.cw('inboxes')).data?.payload ?? []) as any[];
-    if (rule.scope === 'my_inbox' && !mine.some(i => Number(i.id) === INBOX.api)) {
+    const myInboxes = ((await api.cw('inboxes')).data?.payload ?? []) as any[];
+    if (rule.scope === 'my_inbox' && !myInboxes.some(i => Number(i.id) === INBOX.api)) {
       ev.handOff('inbox 1 (the API inbox the [TEST] case uses) is not one of this agent\'s inboxes, so their "my inbox" rule does not cover it');
     }
     // A click anywhere unlocks the page's audio (browser autoplay rule), as an agent's first click does.
     await page.locator('body').click({ position: { x: 5, y: 5 } });
     const me = await api.me();
     const baseline = await page.evaluate(() => (window as any).__beeps as number);
+    await noteAutoAssignment(api, ev);
     const [c] = await makeCases(api, data, 'alert check', 1, { assignTo: me.id, message: `${TEST_PREFIX} alert check: a customer message arrives` });
     try {
+      const who = await assigneeOf(api, c.id);
+      if (who !== me.id) ev.handOff(`[TEST] case ${c.id} is assigned to user ${who}, not the signed-in user: the alert could reach a real agent`);
       const toasts = page.locator('#proton-alert-toasts');
       await expect(toasts, 'on-screen alert for THIS run\'s [TEST] message').toContainText(TEST_PREFIX, { timeout: 60_000 });
       ev.add(`on-screen alert shown for this run's case ${c.id}: "${(await toasts.innerText()).replace(/\s+/g, ' ').slice(0, 80)}"`);
@@ -521,6 +528,7 @@ test.describe('MOM acceptance (as an agent)', () => {
   test('MOM-11 A second open case for the same customer gets the possible-duplicate note', async ({ page, api, data, ev }) => {
     test.setTimeout(6 * 60_000);
     const me = await api.me();
+    await noteAutoAssignment(api, ev);
     const cases = await makeCases(api, data, 'duplicate', 2, { assignTo: me.id });
     try {
       const [first, second] = cases;
@@ -729,14 +737,23 @@ test.describe('MOM acceptance (as an agent)', () => {
       // Typed, never sent: no Enter, no Send.
       await page.keyboard.type(String(faq.question).slice(0, 120), { delay: 25 });
       await expect(apply, 'a FAQ suggestion appears while typing').toBeVisible({ timeout: 30_000 });
-      // The strip's own text (climb from Apply to the first ancestor with real text), never the composer's.
-      const stripText = (await apply.evaluate((el: Element) => {
-        let n: Element | null = el.parentElement;
-        for (let i = 0; i < 6 && n && (n as HTMLElement).innerText.length < 60; i++) n = n.parentElement;
-        return n ? (n as HTMLElement).innerText : '';
-      })).toLowerCase().replace(/\s+/g, ' ');
-      const probes = [String(faq.question), String(faq.answer ?? '')].map(t => t.toLowerCase().replace(/\s+/g, ' ').slice(0, 20)).filter(t => t.length >= 8);
-      expect(probes.some(t => stripText.includes(t)), `the strip shows FAQ ${faq.id} (its question or answer)`).toBe(true);
+      // The strip's own text: climb from Apply, stop before any ancestor that holds the composer, so typed text is never read.
+      const stripText = (
+        await apply.evaluate((el: Element) => {
+          const holdsEditor = (e: Element): boolean => e.matches('.ProseMirror, [contenteditable]') || !!e.querySelector('.ProseMirror, [contenteditable]');
+          let n: Element | null = el.parentElement;
+          while (n && !holdsEditor(n) && (n as HTMLElement).innerText.length < 60) n = n.parentElement;
+          if (!n || holdsEditor(n)) return '';
+          return (n as HTMLElement).innerText;
+        })
+      )
+        .toLowerCase()
+        .replace(/\s+/g, ' ');
+      if (stripText.length < 60) ev.handOff('could not isolate the suggestion strip from the composer, so its text cannot be asserted');
+      // The answer cannot come from our own typing, so it is the proof the strip shows this FAQ.
+      const answerPrefix = String(faq.answer ?? '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 20);
+      if (answerPrefix.length < 8) ev.handOff(`FAQ ${faq.id} has too short an answer to prove the strip shows it`);
+      expect(stripText.includes(answerPrefix), `the strip shows the answer of FAQ ${faq.id}`).toBe(true);
       ev.add(`typed the question of FAQ ${faq.id}: the strip with Apply appeared and shows that FAQ (not applied, nothing sent)`);
       await ev.shot(page);
       await editor.press('ControlOrMeta+A');

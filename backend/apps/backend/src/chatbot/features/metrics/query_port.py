@@ -426,6 +426,9 @@ class DealerSlowCaseRow:
     conversation_id: str
     dealer: str
     turnaround_days: float | None
+    # Task 28: additive, so a view that predates them still builds the row.
+    case_type: str | None = None
+    delay_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -643,6 +646,44 @@ class ConcernPivotMetrics(_ScopedMetrics):
 
 
 @dataclass(frozen=True)
+class EscalationResponseBucket:
+    """One bucket of `v_escalation_response` as read from BigQuery; the
+    adapter sums these into `EscalationResponseRow`s."""
+
+    case_type: str
+    target_type: str
+    target: str
+    notified: int
+    replied_on_time: int
+    resolved: int
+    resolution_hours_sum: float
+    resolution_timed: int
+    month: str | None = None
+    bucket: str | None = field(default=None, metadata={"period_only": True})
+
+
+@dataclass(frozen=True)
+class EscalationResponseRow:
+    """One ranked dealer or department (Task 28, RFP 4.59). Rates are None when
+    their denominator is 0, never 0."""
+
+    target_type: str
+    target: str
+    notified: int
+    replied_on_time: int
+    on_time_rate: float | None
+    resolved: int
+    resolution_rate: float | None
+    avg_resolution_hours: float | None
+    rank: int
+
+
+@dataclass(frozen=True)
+class EscalationResponseMetrics(_ScopedMetrics):
+    rows: list[EscalationResponseRow]
+
+
+@dataclass(frozen=True)
 class DepartmentsMetrics(_ScopedMetrics):
     dept_pic: list[DeptPicRow]
     reopen: list[ReopenRow]
@@ -694,6 +735,12 @@ class MetricsQueryPort(Protocol):
         filters: object | None = None,
         case_type: str | None = None,
     ) -> ConcernPivotMetrics: ...
+    async def fetch_escalation_response(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics: ...
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics: ...
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
@@ -995,6 +1042,21 @@ class MockMetricsQuery:
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 
+    async def fetch_escalation_response(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics:
+        del period, filters, case_type
+        metrics = EscalationResponseMetrics(
+            rows=[]
+            if self._degraded
+            else [EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1)]
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
     ) -> TagVolumeMetrics:
@@ -1175,6 +1237,17 @@ class EmptyMetricsQuery:
     ) -> ConcernPivotMetrics:
         del period, filters, case_type
         metrics = ConcernPivotMetrics(rows=[])
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_escalation_response(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics:
+        del period, filters, case_type
+        metrics = EscalationResponseMetrics(rows=[])
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 

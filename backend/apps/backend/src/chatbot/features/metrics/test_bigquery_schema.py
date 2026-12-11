@@ -35,6 +35,10 @@ def test_schema_has_expected_fields() -> None:
         "received_in_business_hours",
         "received_at_local",
         # P3: the case columns the report decks print
+        "escalation_notified_at",  # Task 28
+        "escalation_replied_at",
+        "escalation_notified_targets",
+        "escalation_targets",
         "case_detail",
         "case_state",
         "escalated_to",
@@ -89,6 +93,7 @@ def test_view_ddls_keys_and_targets() -> None:
         "v_volume_by_type_division_daily",
         # Task 27: day-grain concern x vehicle-model pivot
         "v_concern_model_pivot",
+        "v_escalation_response",
         # P1: the after-hours split
         "v_first_response_by_hours_split",
         "v_volume_after_hours",

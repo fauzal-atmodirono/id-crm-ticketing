@@ -195,7 +195,9 @@ def build_metrics_insights_router(
     # `_day_grain_block_for_period` on views listed in SCOPABLE_VIEW_COLUMNS:
     # /metrics/dealer-escalation (v_dealer_escalation[_slowest_cases]) and
     # /metrics/case-aging (v_case_aging) and (Task 24b) /metrics/concern-pivot
-    # (v_concern_model_pivot, a single block). Everything else is `unscoped_only`:
+    # (v_concern_model_pivot, a single block) and (Task 28)
+    # /metrics/escalation-response (v_escalation_response, a single block).
+    # Everything else is `unscoped_only`:
     # departments/callcenter/sla-buckets each read at least one view with no
     # dealer/department column (and callcenter adds a Firestore abandon-rate
     # block), and ai-cost reads token-usage tables through its own raw
@@ -298,6 +300,18 @@ def build_metrics_insights_router(
         _require_key(x_api_key)
         period = parse_period_or_400(period_query)
         metrics = await port.fetch_concern_pivot(period, filters, case_type)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+
+    @router.get("/metrics/escalation-response", dependencies=scoped)
+    async def escalation_response(
+        period_query: PeriodQuery,
+        filters: MetricFiltersQuery,
+        case_type: str | None = None,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_key(x_api_key)
+        period = parse_period_or_400(period_query)
+        metrics = await port.fetch_escalation_response(period, filters, case_type)
         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
     @router.get("/metrics/sla-buckets", dependencies=unscoped_only)

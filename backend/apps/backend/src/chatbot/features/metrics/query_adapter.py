@@ -105,6 +105,9 @@ from chatbot.features.metrics.query_port import (
     ConcernModelRow,
     ConcernPivotMetrics,
     ConcernPivotRow,
+    EscalationResponseBucket,
+    EscalationResponseMetrics,
+    EscalationResponseRow,
     ComplaintTypeRow,
     CsatRow,
     DashboardMetrics,
@@ -355,6 +358,7 @@ class BigQueryMetricsQuery:
         group_columns: tuple[str, ...],
         value_column: str,
         filters: Any | None = None,
+        extra_value_columns: tuple[str, ...] = (),
     ) -> tuple[list[_T], bool]:
         """Bucket a day-grain view (columns: `day`, *`group_columns`,
         `value_column`) at `period.granularity`, filtered by named
@@ -382,6 +386,11 @@ class BigQueryMetricsQuery:
         """
         bucket_format = _BUCKET_FORMAT.get(period.granularity, "%Y-%m")
         group_sql = ", ".join(group_columns)
+        # Task 28: a view with several additive measures (the response ranking)
+        # sums each one; every existing caller passes none and gets the same SQL.
+        value_sql = ", ".join(
+            f"SUM({col}) AS {col}" for col in (value_column, *extra_value_columns)
+        )
         # Filters narrow the same query the period already scopes -- one pass,
         # not a post-filter, so a filtered week costs no more than a plain one.
         filter_sql = ""
@@ -405,7 +414,7 @@ class BigQueryMetricsQuery:
 
         sql = (
             f"SELECT FORMAT_DATE('{bucket_format}', day) AS month, "  # noqa: S608
-            f"{group_sql}, SUM({value_column}) AS {value_column} "
+            f"{group_sql}, {value_sql} "
             f"FROM `{self._prefix}.{view}` "
             f"WHERE day BETWEEN @start AND @end{filter_sql} "
             f"GROUP BY month, {group_sql}"
@@ -820,6 +829,114 @@ class BigQueryMetricsQuery:
         `vehicle_model` custom attribute (mapping.py).
         """
         return await asyncio.to_thread(self._fetch_concern_pivot_sync, period, filters, case_type)
+
+    def _fetch_escalation_response_sync(
+        self,
+        period: PeriodRange | None = None,
+        filters: Any | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics:
+        group = ("case_type", "target_type", "target")
+        measures = (
+            "notified",
+            "replied_on_time",
+            "resolved",
+            "resolution_hours_sum",
+            "resolution_timed",
+        )
+        if period is None:
+            # All-time: the day-keyed view summed over every day.
+            rows, ok = self._query_block(
+                "v_escalation_response",
+                EscalationResponseBucket,
+                filters,
+                rollup=(
+                    f"SELECT {', '.join(group)}, "  # noqa: S608
+                    + ", ".join(f"SUM({m}) AS {m}" for m in measures)
+                    + f" FROM ({{inner}}) GROUP BY {', '.join(group)}"
+                ),
+            )
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            rows, ok = self._day_grain_block_for_period(
+                "v_escalation_response",
+                EscalationResponseBucket,
+                period,
+                group,
+                measures[0],
+                filters,
+                extra_value_columns=measures[1:],
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        wanted = _case_type_prefixes(case_type)
+        sums: dict[tuple[str, str], list[float]] = {}
+        for r in rows:
+            if wanted is not None and not (r.case_type or "").lower().startswith(wanted):
+                continue
+            acc = sums.setdefault((r.target_type, r.target), [0, 0, 0, 0.0, 0])
+            acc[0] += int(r.notified)
+            acc[1] += int(r.replied_on_time)
+            acc[2] += int(r.resolved)
+            acc[3] += float(r.resolution_hours_sum or 0.0)
+            acc[4] += int(r.resolution_timed)
+
+        def _rate(num: float, den: float) -> float | None:
+            # Never 0 for "no denominator": 0 would read as "answered nobody".
+            return num / den if den else None
+
+        built = [
+            (
+                ttype,
+                target,
+                int(n),
+                int(on_time),
+                _rate(on_time, n),
+                int(resolved),
+                _rate(resolved, n),
+                _rate(hours, timed),
+            )
+            for (ttype, target), (n, on_time, resolved, hours, timed) in sums.items()
+        ]
+        # Rate descending, then volume descending; a null rate goes last.
+        built.sort(key=lambda b: (b[0], b[4] is None, -(b[4] or 0.0), -b[2], b[1]))
+        ranks: dict[str, int] = {}
+        out: list[EscalationResponseRow] = []
+        for ttype, target, n, on_time, rate, resolved, res_rate, avg_hours in built:
+            ranks[ttype] = ranks.get(ttype, 0) + 1
+            out.append(
+                EscalationResponseRow(
+                    ttype, target, n, on_time, rate, resolved, res_rate, avg_hours, ranks[ttype]
+                )
+            )
+        metrics = EscalationResponseMetrics(rows=out)
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_escalation_response(
+        self,
+        period: PeriodRange | None = None,
+        filters: Any | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics:
+        """Dealers and departments ranked by how often they answered an
+        escalation within 2 working hours (RFP 4.59, C1-9/10).
+
+        Ranking: `on_time_rate` descending, then `notified` descending, null
+        rates last; `rank` is 1-based within each `target_type` and ties are
+        broken by target name so the order is stable. `case_type` matches by
+        prefix like the concern pivot. The reply stamp is case-level (the first
+        real answer from any dealer/PIC), so on a multi-target case it counts
+        for every target notified before it.
+        """
+        return await asyncio.to_thread(
+            self._fetch_escalation_response_sync, period, filters, case_type
+        )
 
     def _fetch_sla_buckets_sync(
         self, period: PeriodRange | None = None, filters: Any | None = None

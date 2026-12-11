@@ -82,6 +82,7 @@ _EXPECTED_VIEW_KEYS = {
     "v_state_trend_daily",
     "v_volume_by_type_division_daily",
     "v_concern_model_pivot",
+    "v_escalation_response",
     # P1: after-hours arrival volume + the first-response split across it
     "v_first_response_by_hours_split",
     "v_volume_after_hours",
@@ -118,8 +119,8 @@ _TABLE = "conversations"
 # ---------------------------------------------------------------------------
 
 
-def test_view_ddls_returns_exactly_43_views() -> None:
-    """view_ddls() must return exactly 43 view keys (13 original + 6 Phase-3
+def test_view_ddls_returns_exactly_44_views() -> None:
+    """view_ddls() must return exactly 44 view keys (13 original + 6 Phase-3
     + 1 Task-11 + 3 Task-12 + 2 Task-13 + 2 Task-2/Package-E-reopened
     day-grain siblings + 2 P1 after-hours + 2 P3 case-record + 2 P4 reporting
     + 5 P8-task-8 AI performance + 3 W2-task-27 AI reports + 1 P8-task-9 KB coverage).
@@ -131,7 +132,7 @@ def test_view_ddls_returns_exactly_43_views() -> None:
     assert set(ddls) == _EXPECTED_VIEW_KEYS, (
         f"Missing: {_EXPECTED_VIEW_KEYS - set(ddls)}  Extra: {set(ddls) - _EXPECTED_VIEW_KEYS}"
     )
-    assert len(ddls) == 43
+    assert len(ddls) == 44
 
 
 @pytest.mark.parametrize("key", sorted(_EXPECTED_VIEW_KEYS))

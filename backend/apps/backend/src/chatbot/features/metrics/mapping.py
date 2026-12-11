@@ -7,9 +7,11 @@ uses after migrating off Zendesk to Chatwoot.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import structlog
 
@@ -115,6 +117,20 @@ class ConversationRow:
     # derived from labels already has its own column; this is the unreduced
     # source.
     labels: list[str] = field(default_factory=list)
+    # Task 28 (RFP 4.59): the escalation facts the response ranking reads. Raw
+    # conversation custom attributes written by the escalation flow
+    # (escalate_dialog_router / escalation_router stamp notified_at and the
+    # targets record; agent/app/services/escalation_replies.py stamps
+    # replied_at on the first real, non-auto-reply dealer/PIC answer). All
+    # absent for a case never escalated -- and absent stays absent.
+    escalation_notified_at: str | None = None
+    escalation_replied_at: str | None = None
+    # The raw targets record as JSON text ({"dealer:kl": "<iso>", ...}).
+    escalation_notified_targets: str | None = None
+    # One entry per notified target: target_type ("dealer"|"department"),
+    # target (slug), notified_at (ISO), and -- filled by apply_working_hours --
+    # reply_working_minutes and replied_on_time. Loaded as a REPEATED RECORD.
+    escalation_targets: list[dict[str, Any]] = field(default_factory=list)
 
 
 def channel_from_external_id(external_id: str | None) -> str:
@@ -457,6 +473,65 @@ def _chatwoot_reopen_count(conv: dict[str, object]) -> int | None:
     return None
 
 
+# RFP 4.59: a dealer or department must answer an escalation within 2 working
+# hours. Measured with the same inbox working-hours calendar as the first
+# response / resolution working minutes (business_hours.working_minutes_between).
+ESCALATION_ON_TIME_WORKING_MINUTES = 120
+
+
+def _iso_attr(value: object) -> str | None:
+    """A normalised ISO-8601 UTC string, or None for anything unparseable."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
+
+
+_TARGET_KINDS = {"dept": "department", "dealer": "dealer"}
+
+
+def _escalation_targets(
+    raw_targets: object, notified_at: str | None, labels: list[str]
+) -> list[dict[str, Any]]:
+    """The targets notified for a case, each with its own notified-at.
+
+    Source order: the `escalation_notified_targets` record; else, for a case
+    escalated before the record existed, its `dealer_`/`dept_` labels stamped
+    with the case-level `escalation_notified_at` (the same legacy rule
+    escalation_targets.notified_targets applies). A case with neither has no
+    targets -- nothing is invented.
+    """
+    found: dict[tuple[str, str], str | None] = {}
+    if isinstance(raw_targets, dict):
+        for key, stamp in raw_targets.items():
+            kind, _, slug = str(key).partition(":")
+            slug = slug.strip().lower()
+            if kind in _TARGET_KINDS and slug:
+                found[(_TARGET_KINDS[kind], slug)] = _iso_attr(stamp) or notified_at
+    elif notified_at:
+        for label in labels:
+            for prefix, kind in (("dealer_", "dealer"), ("dept_", "department")):
+                slug = label[len(prefix) :].strip().lower() if label.startswith(prefix) else ""
+                if slug:
+                    found[(kind, slug)] = notified_at
+    return [
+        {
+            "target_type": kind,
+            "target": slug,
+            "notified_at": stamp,
+            "reply_working_minutes": None,
+            "replied_on_time": None,
+        }
+        for (kind, slug), stamp in sorted(found.items())
+        if stamp
+    ]
+
+
 def map_chatwoot_conversation_to_row(
     conv: dict[str, object], inbox: dict[str, object] | None = None
 ) -> ConversationRow | None:
@@ -512,6 +587,10 @@ def map_chatwoot_conversation_to_row(
     dealer = _first_tag(labels, _DEALER_TAG)
     dealer_escalated_at = custom_attrs.get("dealer_escalated_at")
     reopen_count = _chatwoot_reopen_count(conv)
+    esc_notified = _iso_attr(custom_attrs.get("escalation_notified_at"))
+    esc_replied = _iso_attr(custom_attrs.get("escalation_replied_at"))
+    raw_targets = custom_attrs.get("escalation_notified_targets")
+    esc_targets = _escalation_targets(raw_targets, esc_notified, labels)
 
     # Timings we can derive from the Chatwoot conversation itself:
     #  - resolved_at  ← last_activity_at when the conversation is resolved
@@ -566,6 +645,12 @@ def map_chatwoot_conversation_to_row(
         wip_action_taken=_case_field(custom_attrs, "wip_action_taken"),
         wip_next_action=_case_field(custom_attrs, "wip_next_action"),
         labels=list(labels),
+        escalation_notified_at=esc_notified,
+        escalation_replied_at=esc_replied,
+        escalation_notified_targets=(
+            json.dumps(raw_targets, sort_keys=True) if isinstance(raw_targets, dict) else None
+        ),
+        escalation_targets=esc_targets,
     )
 
 
@@ -585,8 +670,28 @@ def apply_working_hours(row: ConversationRow, inbox: dict[str, object] | None) -
             return max(0, int((end - start).total_seconds() // 60))
         return working_minutes_between(start, end, inbox)
 
+    # Task 28: the reply clock runs from when THAT target was notified. The
+    # reply stamp is case-level (the first real answer from any dealer/PIC), so
+    # it counts for a target only if it came after the target was notified.
+    targets: list[dict[str, Any]] = []
+    for target in row.escalation_targets:
+        minutes: int | None = None
+        if row.escalation_replied_at and datetime.fromisoformat(
+            row.escalation_replied_at
+        ) >= datetime.fromisoformat(target["notified_at"]):
+            minutes = _minutes(target["notified_at"], row.escalation_replied_at)
+        targets.append(
+            {
+                **target,
+                "reply_working_minutes": minutes,
+                "replied_on_time": minutes is not None
+                and minutes <= ESCALATION_ON_TIME_WORKING_MINUTES,
+            }
+        )
+
     return replace(
         row,
         first_response_working_minutes=_minutes(row.created_at, row.first_response_at),
         resolution_working_minutes=_minutes(row.created_at, row.resolved_at),
+        escalation_targets=targets,
     )

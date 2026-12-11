@@ -71,6 +71,11 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # `?case_type=` prefix match, not a filter. A column listed here with no
     # request param that reaches it would be a dead registration.
     "v_concern_model_pivot": frozenset({"channel", "dealer"}),
+    # Task 28: the response ranking carries the case channel and the dealer
+    # (the dealer target's own slug, or the case's dealer label for a
+    # department row). No agent_id: ranking dealers/departments by the case
+    # assignee would be a different question.
+    "v_escalation_response": frozenset({"channel", "dealer"}),
 }
 
 

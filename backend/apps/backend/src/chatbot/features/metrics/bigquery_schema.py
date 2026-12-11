@@ -72,6 +72,26 @@ CONVERSATIONS_SCHEMA: list[bigquery.SchemaField] = [
     # a comma. Every dimension derived from labels (dept, dealer, category) is
     # already its own column; this is the raw list for the tag breakdown.
     bigquery.SchemaField("labels", "STRING", mode="REPEATED"),
+    # Task 28 (RFP 4.59): escalation response. All additive and NULLABLE/REPEATED
+    # -- every pre-28 row has none, and the sync reloads history on every run.
+    bigquery.SchemaField("escalation_notified_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("escalation_replied_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("escalation_notified_targets", "STRING", mode="NULLABLE"),
+    # One record per notified target; `replied_on_time` is decided in Python at
+    # mapping time against the inbox's working hours (BigQuery SQL cannot walk
+    # a per-inbox working-hours calendar).
+    bigquery.SchemaField(
+        "escalation_targets",
+        "RECORD",
+        mode="REPEATED",
+        fields=[
+            bigquery.SchemaField("target_type", "STRING"),
+            bigquery.SchemaField("target", "STRING"),
+            bigquery.SchemaField("notified_at", "TIMESTAMP"),
+            bigquery.SchemaField("reply_working_minutes", "INT64"),
+            bigquery.SchemaField("replied_on_time", "BOOLEAN"),
+        ],
+    ),
 ]
 
 
@@ -628,7 +648,8 @@ def view_ddls(
         "v_dealer_escalation_slowest_cases": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_dealer_escalation_slowest_cases` AS "
             f"SELECT conversation_id, COALESCE(dealer, 'Unknown') AS dealer, "
-            f"TIMESTAMP_DIFF(resolved_at, dealer_escalated_at, HOUR) / 24.0 AS turnaround_days "
+            f"TIMESTAMP_DIFF(resolved_at, dealer_escalated_at, HOUR) / 24.0 AS turnaround_days, "
+            f"case_type, delay_reason "
             f"FROM {fq} WHERE dealer_escalated_at IS NOT NULL AND resolved_at IS NOT NULL "
             f"ORDER BY turnaround_days DESC LIMIT 50"
         ),
@@ -692,6 +713,34 @@ def view_ddls(
             f"FROM {fq} WHERE created_at IS NOT NULL "
             f"GROUP BY day, case_type, channel, dealer, division, category, subcategory, "
             f"vehicle_model"
+        ),
+        # Task 28 (RFP 4.59, C1-9/10): response ranking per notified dealer or
+        # department, day grain (by the day the target was notified) so any
+        # week/month window sums from it. One row per escalation_targets entry.
+        # `replied_on_time` was decided at mapping time (2 working hours, the
+        # inbox calendar). Resolution time is calendar hours notified -> resolved,
+        # as v_dealer_escalation does. `dealer` is the target's own slug for a
+        # dealer row (so a dealer scope can never see another dealer's row), and
+        # the case's dealer label for a department row.
+        "v_escalation_response": (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_escalation_response` AS "
+            f"SELECT day, case_type, channel, dealer, target_type, target, "
+            f"COUNT(*) AS notified, "
+            f"COUNTIF(on_time) AS replied_on_time, "
+            f"COUNTIF(resolved_at IS NOT NULL) AS resolved, "
+            f"COALESCE(SUM(IF(resolved_at >= notified_at, "
+            f"TIMESTAMP_DIFF(resolved_at, notified_at, MINUTE) / 60.0, NULL)), 0.0) "
+            f"AS resolution_hours_sum, "
+            f"COUNTIF(resolved_at >= notified_at) AS resolution_timed "
+            f"FROM (SELECT DATE(t.notified_at{_tz}) AS day, "
+            f"COALESCE(c.case_type, 'Unknown') AS case_type, c.channel AS channel, "
+            f"IF(t.target_type = 'dealer', t.target, c.dealer) AS dealer, "
+            f"t.target_type AS target_type, t.target AS target, "
+            f"t.replied_on_time AS on_time, c.resolved_at AS resolved_at, "
+            f"t.notified_at AS notified_at "
+            f"FROM {fq} AS c, UNNEST(c.escalation_targets) AS t "
+            f"WHERE t.notified_at IS NOT NULL) "
+            f"GROUP BY day, case_type, channel, dealer, target_type, target"
         ),
         "v_category_by_vehicle_model": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_category_by_vehicle_model` AS "

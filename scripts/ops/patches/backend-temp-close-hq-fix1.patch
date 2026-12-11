@@ -1,0 +1,274 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/case_fields_router.py b/backend/apps/backend/src/chatbot/features/chat/case_fields_router.py
+index 3fe58cfc..4420a5b1 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/case_fields_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/case_fields_router.py
+@@ -16,7 +16,7 @@ from __future__ import annotations
+ from typing import TYPE_CHECKING, Any
+ 
+ import structlog
+-from fastapi import APIRouter, Depends, HTTPException
++from fastapi import APIRouter, Depends, Header, HTTPException
+ from pydantic import BaseModel, Field
+ 
+ from chatbot.features.authz.data_scope import (
+@@ -24,13 +24,14 @@ from chatbot.features.authz.data_scope import (
+     build_scope_dependency,
+     conversation_dimensions,
+ )
+-from chatbot.features.authz.deps import require_permission
++from chatbot.features.authz.deps import require_permission, resolve_session_user_id
+ from chatbot.features.chat.case_fields import (
+     CASE_FIELDS,
+     InvalidCaseField,
+     validate,
+     validate_dealer_slug,
+ )
++from chatbot.features.chat.audit_events import EVENT_STATUS_CHANGE, record_event
+ from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
+ 
+ if TYPE_CHECKING:
+@@ -60,6 +61,7 @@ def build_case_fields_router(
+     validator: TokenValidator,
+     settings: Settings,
+     dealer_store: DealerStore | None = None,
++    audit: Any | None = None,
+ ) -> APIRouter:
+     router = APIRouter(tags=["case-fields"])
+     may_view = require_permission(
+@@ -129,6 +131,9 @@ def build_case_fields_router(
+         body: CaseFieldsBody,
+         scope: Scope = Depends(data_scope),
+         pii: PiiPolicy = Depends(pii_policy),
++        x_chatwoot_access_token: str | None = Header(default=None),
++        x_chatwoot_client: str | None = Header(default=None),
++        x_chatwoot_uid: str | None = Header(default=None),
+     ) -> dict[str, Any]:
+         _guard()
+         current = None
+@@ -156,22 +161,16 @@ def build_case_fields_router(
+                 # shown to the operator who has to fix it.
+                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+ 
+-        # Task 29: a temp close must say why. The reason may arrive in the same
+-        # write or already be on the case; a blank/cleared one does not count.
+-        if updates.get("case_state") == "TEMP_CLOSED":
+-            reason = updates["temp_close_reason"] if "temp_close_reason" in updates else None
+-            if "temp_close_reason" not in updates:
+-                if current is None:
+-                    try:
+-                        current = await chatwoot_read(conv_id)
+-                    except Exception:
+-                        _log.warning("case_fields_read_failed", conv_id=conv_id)
+-                reason = ((current or {}).get("custom_attributes") or {}).get("temp_close_reason")
+-            if not (reason or "").strip():
+-                raise HTTPException(
+-                    status_code=400,
+-                    detail="A temp close needs a reason: set temp_close_reason.",
+-                )
++        # Task 29: a temp close must say why, IN THE SAME WRITE. A reason left
++        # on the case by an earlier temp close does not count (it would label a
++        # new temp close with an old story), and neither does a blank one.
++        if updates.get("case_state") == "TEMP_CLOSED" and not (
++            updates.get("temp_close_reason") or ""
++        ).strip():
++            raise HTTPException(
++                status_code=400,
++                detail="A temp close needs a reason: send temp_close_reason in the same write.",
++            )
+ 
+         # Wave 2 Task 28: a dealer-scoped caller may not re-attribute a case
+         # to a dealer outside their scope (nor clear it, which would also
+@@ -188,6 +187,23 @@ def build_case_fields_router(
+             )
+         if updates:
+             await chatwoot_merge_attributes(conv_id, updates)
++        if updates.get("case_state") == "TEMP_CLOSED":
++            # Who parked the case, on the same trail the status webhook writes.
++            # The reason text is free text, so it is deliberately not copied
++            # here; it lives on the case's temp_close_reason attribute.
++            actor_id = await resolve_session_user_id(
++                settings, validator, x_chatwoot_access_token, x_chatwoot_client, x_chatwoot_uid
++            )
++            await record_event(
++                audit,
++                event_type=EVENT_STATUS_CHANGE,
++                target=f"case:{conv_id}",
++                ticket_id=conv_id,
++                to_state="TEMP_CLOSED",
++                from_state=str(((current or {}).get("custom_attributes") or {}).get("case_state") or ""),
++                actor_user_id=actor_id,
++                remarks="temp closed (reason on the case)",
++            )
+         return {"conversation_id": conv_id, "updated": sorted(updates), "status": "ok"}
+ 
+     return router
+diff --git a/backend/apps/backend/src/chatbot/features/chat/router.py b/backend/apps/backend/src/chatbot/features/chat/router.py
+index 60c510e1..3d1dd8b6 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/router.py
+@@ -950,6 +950,18 @@ class ChatRouter:
+         if self._audit_log is None:
+             return
+         to_state = _chatwoot_state(payload.conversation.status)
++        # Task 29: parking a case (snooze) after the agent recorded a
++        # TEMP_CLOSED must not turn it back into WIP -- neither the attribute
++        # nor the audit trail, so the two never contradict each other. Open /
++        # pending / resolved still supersede it.
++        ticketing = getattr(self.orchestrator, "_ticketing_port", None)
++        if (
++            to_state is CaseState.WIP
++            and (payload.conversation.status or "").lower() == "snoozed"
++            and hasattr(ticketing, "_request")
++            and await self._case_state_attr(ticketing, conv_id) == CaseState.TEMP_CLOSED.value
++        ):
++            return
+         entries = await self._audit_log.list_for_ticket(conv_id)
+         from_state = entries[-1].to_state if entries else ""
+         sender = payload.sender
+@@ -1001,16 +1013,6 @@ class ChatRouter:
+         try:
+             ticketing = self.orchestrator._ticketing_port
+             if hasattr(ticketing, "_merge_custom_attributes"):
+-                # Task 29: parking a case (snooze) after the agent recorded a
+-                # TEMP_CLOSED must not turn it back into WIP. Open / pending /
+-                # resolved still supersede it.
+-                if (
+-                    to_state is CaseState.WIP
+-                    and (payload.conversation.status or "").lower() == "snoozed"
+-                    and await self._case_state_attr(ticketing, conv_id)
+-                    == CaseState.TEMP_CLOSED.value
+-                ):
+-                    return
+                 await ticketing._merge_custom_attributes(
+                     conv_id, {CHATWOOT_CASE_STATE_ATTR: to_state.value}
+                 )
+diff --git a/backend/apps/backend/src/chatbot/features/chat/wip_fields.py b/backend/apps/backend/src/chatbot/features/chat/wip_fields.py
+index e3275576..0e8d51d7 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/wip_fields.py
++++ b/backend/apps/backend/src/chatbot/features/chat/wip_fields.py
+@@ -1,12 +1,12 @@
+-"""Task 26b -- ensure the three WIP conversation-attribute definitions exist.
++"""Task 26b -- ensure the WIP conversation-attribute definitions exist.
+ 
+ Weekly/Monthly WIP complaint lists read `delay_reason`, `wip_action_taken` and
+ `wip_next_action` from the Chatwoot conversation custom attributes. Chatwoot
+ renders an editable sidebar field for an attribute only when a DEFINITION
+-exists, so without these three an agent has nowhere to type them.
++exists, so without these an agent has nowhere to type them.
+ 
+ WHAT THIS DOES. At boot, one GET of the account's conversation-attribute
+-definitions, then one POST for each of the three keys that is missing. Nothing
++definitions, then one POST for each key in WIP_ATTRIBUTES that is missing. Nothing
+ else.
+ 
+ WHAT THIS NEVER DOES. It never PATCHes, PUTs or DELETEs, and never touches any
+@@ -17,7 +17,7 @@ already exists is left exactly as an operator made it.
+ 
+ IDEMPOTENCY. List-then-create by `attribute_key`, restricted to the
+ conversation_attribute model (a contact attribute sharing a key does not count
+-as present). A second boot finds all three and writes nothing.
++as present). A second boot finds them all and writes nothing.
+ 
+ TYPES. `delay_reason` is free text, not a list: `case_fields.py` accepts any
+ text for it (no closed value list exists) and `chatwoot-config/
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+index 035f9909..943199e0 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+@@ -172,7 +172,7 @@ def _sla_bucket_case_sql(sla_targets_json: str) -> str:
+ # So human involvement is inferred from the three signals the warehouse
+ # actually carries per case: a human assignee (`agent_id`, Chatwoot's
+ # `meta.assignee.id`), the `escalate` label the AI handoff writes, and
+-# `escalated_to` for a dealer escalation. One SQL fragment
++# `escalated_to` for a dealer or HQ escalation. One SQL fragment
+ # (`_HUMAN_TOUCH_SQL`), used by all four reports, so they cannot drift into
+ # four slightly different definitions of the same word.
+ #
+@@ -200,14 +200,14 @@ _AGENT_RESOLVED_SQL = f"({_RESOLVED_SQL} AND {_HUMAN_TOUCH_SQL})"
+ AI_DEFLECTION_DEFINITION = (
+     "Deflected means the case reached resolved status with NO human "
+     "involvement at all -- no human assignee, no escalate label, no dealer "
+-    "escalation. A conversation the bot answered before a human took over is "
++    "or HQ (internal department) escalation. A conversation the bot answered before a human took over is "
+     "NOT deflected. Human involvement is inferred from assignment, not from "
+     "message authorship."
+ )
+ 
+ AI_RESOLUTION_BASIS = (
+     "AI-resolved means resolved with no human assignee, no escalate label and "
+-    "no dealer escalation. Deliberately NOT derived from resolved_by, which "
++    "no dealer or HQ (internal department) escalation. Deliberately NOT derived from resolved_by, which "
+     "is computed from Chatwoot status alone and means resolved-vs-open rather "
+     "than AI-vs-human. A human who replied without ever being assigned counts "
+     "here as AI-resolved; Chatwoot first_reply_created_at is also set by "
+@@ -816,7 +816,9 @@ def view_ddls(
+             f"FROM {fq} "
+             f"GROUP BY ROLLUP(month, division, concern_level_1, concern_level_2)"
+         ),
+-        # Task 29: day grain (any week/month window sums from it) and carries
++        # Task 29: widened ADDITIVELY -- `month` stays (Proton's Power BI Trend
++        # page reads this view directly) beside the new day grain (any
++        # week/month window sums from it); it also carries
+         # `division` -- the series are per (state, escalated_to, division), so a
+         # consumer must SUM across divisions, never overwrite one with another.
+         # `escalated_to` is dealer | hq | none; `temp_closed` is its own state.
+@@ -830,7 +832,8 @@ def view_ddls(
+         # them a state would invent a trend.
+         "v_case_state_trend": (
+             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_case_state_trend` AS "
+-            f"SELECT {d_created} AS day, "
++            f"SELECT FORMAT_DATE('%Y-%m', {d_created}) AS month, "
++            f"{d_created} AS day, "
+             f"CASE WHEN case_state IS NULL OR TRIM(case_state) = '' THEN 'unknown' "
+             f"WHEN UPPER(case_state) = 'WIP' THEN 'wip' "
+             f"WHEN UPPER(case_state) = 'TEMP_CLOSED' THEN 'temp_closed' "
+@@ -840,7 +843,7 @@ def view_ddls(
+             f"COALESCE(division, 'Unknown') AS division, channel, dealer, "
+             f"COUNT(*) AS cases "
+             f"FROM {fq} WHERE created_at IS NOT NULL "
+-            f"GROUP BY day, case_state, escalated_to, division, channel, dealer"
++            f"GROUP BY month, day, case_state, escalated_to, division, channel, dealer"
+         ),
+         # ── P8 task 8: the four AI performance reports (§4.56 ①-④ plus the
+         # satisfaction split). See `_HUMAN_TOUCH_SQL` above for why none of
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/mapping.py b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+index 36cfc8a3..9a2b4297 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/mapping.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+@@ -564,6 +564,10 @@ def _escalated_to(dealer: str | None, targets: list[dict[str, Any]]) -> str:
+     A bare `dept_` label is NOT an escalation (routing stamps it too); only a
+     notified department target -- the escalation record, or labels plus the
+     case-level notified-at stamp -- counts.
++
++    Intended widening (Task 29): a dealer TARGET with no `dealer_` label now
++    also counts as `dealer` (before, only the label did), so a case notified
++    to a dealer through the record alone is not reported as `hq`.
+     """
+     if dealer or any(t["target_type"] == "dealer" for t in targets):
+         return "dealer"
+@@ -675,9 +679,10 @@ def map_chatwoot_conversation_to_row(
+         ),
+         case_detail=_case_field(custom_attrs, "case_detail"),
+         case_state=_case_field(custom_attrs, "case_state"),
+-        # Derived from the label, not read from an attribute: the dealer label
+-        # is what actually routed the escalation, so it cannot disagree with
+-        # itself. "hq" is unreachable by construction until Q5 is answered.
++        # Derived from the escalation record, never read from the attribute:
++        # what was actually notified cannot disagree with itself, and a
++        # hand-set `escalated_to` (the fields PATCH accepts `hq`) is ignored.
++        # `hq` = a department target and no dealer (see _escalated_to).
+         escalated_to=_escalated_to(dealer, esc_targets),
+         vehicle_plate=_case_field(custom_attrs, "vehicle_plate"),
+         vehicle_chassis=_case_field(custom_attrs, "vehicle_chassis"),
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index 0d49362f..4ad80851 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -1324,6 +1324,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+                     authz_validator,
+                     settings,
+                     dealer_store=dealer_store,
++                    audit=audit_log,
+                 )
+             )
+ 

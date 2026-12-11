@@ -1,8 +1,8 @@
 diff --git a/backend/apps/backend/src/chatbot/features/chat/kb_suggest_router.py b/backend/apps/backend/src/chatbot/features/chat/kb_suggest_router.py
-index 5c846053..19f1bda8 100644
+index 5c846053..1b40a6c9 100644
 --- a/backend/apps/backend/src/chatbot/features/chat/kb_suggest_router.py
 +++ b/backend/apps/backend/src/chatbot/features/chat/kb_suggest_router.py
-@@ -10,21 +10,37 @@ existing Chatwoot agent-assist panel renders them as-is):
+@@ -10,21 +10,38 @@ existing Chatwoot agent-assist panel renders them as-is):
  
  If the live store or its embedding is unavailable the endpoint falls back to
  Vertex-only and never errors.
@@ -31,7 +31,8 @@ index 5c846053..19f1bda8 100644
  
 +
 +def _is_agent_search(source: str | None) -> bool:
-+    """Task 33 fix 1: a customer's message or a typing draft is dropped here,
++    """Task 33 fix 1: logging is opt-in. Only `source=search` is logged; an
++    untagged call, a customer's message or a typing draft is dropped here,
 +    before the session is resolved or anything is written."""
 +    from chatbot.features.metrics.kb_search_log import is_agent_search  # noqa: PLC0415
 +
@@ -41,7 +42,7 @@ index 5c846053..19f1bda8 100644
  _SNIPPET = 280
  
  
-@@ -32,6 +48,10 @@ def build_kb_suggest_router(
+@@ -32,6 +49,10 @@ def build_kb_suggest_router(
      knowledge_port: KnowledgePort,
      live_faq_store: LiveFaqPort | None = None,
      embedder: Embedder | None = None,
@@ -52,7 +53,7 @@ index 5c846053..19f1bda8 100644
  ) -> APIRouter:
      router = APIRouter(tags=["kb"])
      # Agent drafts ride in ?q= -- keep them out of the uvicorn access log, with
-@@ -40,14 +60,17 @@ def build_kb_suggest_router(
+@@ -40,14 +61,17 @@ def build_kb_suggest_router(
  
      install_customer360_access_log_redaction()
  
@@ -74,7 +75,7 @@ index 5c846053..19f1bda8 100644
              # `query` is passed raw for the authored-keywords signal that
              # `faq_keyword_weight` blends in; without it the tunable is inert.
              # This path is not normalised at all (see the register's note on the
-@@ -55,7 +78,7 @@ def build_kb_suggest_router(
+@@ -55,7 +79,7 @@ def build_kb_suggest_router(
              hits = await live_faq_store.search(query_embedding, limit, query_text=query)
          except Exception as e:
              _log.error("live_faq_suggest_failed", query_length=len(query), error=str(e))
@@ -83,7 +84,7 @@ index 5c846053..19f1bda8 100644
          return [
              {
                  "id": entry.id,
-@@ -73,17 +96,73 @@ def build_kb_suggest_router(
+@@ -73,17 +97,73 @@ def build_kb_suggest_router(
                  "score": round(score, 4),
              }
              for entry, score in hits
@@ -160,7 +161,7 @@ index 5c846053..19f1bda8 100644
  
          articles = await knowledge_port.search_kb(query, limit)
          vertex_suggestions = [
-@@ -106,6 +185,23 @@ def build_kb_suggest_router(
+@@ -106,6 +186,23 @@ def build_kb_suggest_router(
                  seen.add(key)
              merged.append(item)
  
@@ -499,10 +500,10 @@ index 7ef6ac75..7d435d75 100644
          period_query: PeriodQuery,
 diff --git a/backend/apps/backend/src/chatbot/features/metrics/kb_search_log.py b/backend/apps/backend/src/chatbot/features/metrics/kb_search_log.py
 new file mode 100644
-index 00000000..2196b721
+index 00000000..4171e8e6
 --- /dev/null
 +++ b/backend/apps/backend/src/chatbot/features/metrics/kb_search_log.py
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,390 @@
 +"""Agent KB search log (Task 33, RFP 4.56-8 "KB improvement").
 +
 +"Many agents searched X and no FAQ answered it" is the most direct signal of a
@@ -531,14 +532,17 @@ index 00000000..2196b721
 +logged at all -- there is no one to count, and "distinct agents" is the whole
 +gap rule.
 +
-+**Only explicit agent searches.** `source` (optional query param) says which
-+surface asked. Only a call with no source or `source=search` is logged. The
-+composer's automatic lookup of a customer's message (`customer_message`) and
-+its lookup of the agent's half-typed reply (`draft`) are dropped before
-+anything is written -- not even the session is resolved: they carry names,
-+addresses and vehicle details in free text that no masker can be trusted to
-+catch, and they are not searches an agent chose to make. Any other source is
-+dropped the same way, so a new surface is never logged by accident.
++**Only explicit agent searches: logging is opt-in.** `source` (optional query
++param) says which surface asked. Only a call with `source=search` is logged.
++Everything else is dropped before anything is written -- not even the session
++is resolved: no source at all, the composer's automatic lookup of a
++customer's message (`customer_message`), its lookup of the agent's half-typed
++reply (`draft`), and any other source. Those lookups carry names, addresses
++and vehicle details in free text that no masker can be trusted to catch, and
++they are not searches an agent chose to make. The fork's composer calls send
++no source today, so opt-in is what keeps them out if the fork starts sending
++the session headers before it tags them; a surface that wants its searches
++counted must send `source=search`.
 +
 +**PII.** The query is masked before it is stored, in three layers (fix
 +round 1, after a review found plates, glued phones and spaced ICs leaking):
@@ -591,7 +595,7 @@ index 00000000..2196b721
 +_log = structlog.get_logger(__name__)
 +
 +KB_SEARCH_GAPS_VIEW = "v_kb_search_gaps"
-+# The one `source` an explicit agent search may carry (or none at all).
++# The one `source` that is logged: an explicit agent search. Opt-in.
 +AGENT_SEARCH_SOURCE = "search"
 +_MAX_QUERY = 200
 +_MAX_SOURCE = 32
@@ -748,9 +752,9 @@ index 00000000..2196b721
 +
 +
 +def is_agent_search(source: str | None) -> bool:
-+    """Only an explicit agent search is ever logged: no source, or `search`.
-+    `customer_message`, `draft` and anything else are dropped at write time."""
-+    return normalise_source(source) in (None, AGENT_SEARCH_SOURCE)
++    """Only an explicit agent search (`source=search`) is ever logged. No
++    source, `customer_message`, `draft` and anything else are dropped."""
++    return normalise_source(source) == AGENT_SEARCH_SOURCE
 +
 +
 +# --- the record and the port ----------------------------------------------------
@@ -834,9 +838,10 @@ index 00000000..2196b721
 +    "A gap is an agent search, normalised (phone numbers, e-mails, IDs and plates "
 +    "masked; case and punctuation ignored), made by at least {min_agents} "
 +    "different agents in the period where no search found a live FAQ at or above "
-+    "the score floor (KB_SCORE_FLOOR). Only explicit searches from an "
-+    "identified agent session are logged: the automatic lookups of a customer "
-+    "message or of a reply being typed are never stored. A search made while "
++    "the score floor (KB_SCORE_FLOOR). Only explicit searches (a surface "
++    "that marks its calls as an agent search) from an identified agent session "
++    "are logged: the automatic lookups of a customer message or of a reply "
++    "being typed, and any untagged call, are never stored. A search made while "
 +    "the FAQ store was unavailable counts neither way. A gap is a prompt for a "
 +    "human check against the FAQ list, not a verdict."
 +)
@@ -862,7 +867,7 @@ index 00000000..2196b721
 +        f"MAX(top_hit_score) AS best_score "
 +        f"FROM `{project}.{dataset}.{table}` "
 +        # Nothing else is written (is_agent_search); the view says so too.
-+        f"WHERE COALESCE(source, '{AGENT_SEARCH_SOURCE}') = '{AGENT_SEARCH_SOURCE}' "
++        f"WHERE source = '{AGENT_SEARCH_SOURCE}' "
 +        f"GROUP BY day, query, agent_id"
 +    )
 +

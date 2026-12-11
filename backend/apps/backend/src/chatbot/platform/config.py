@@ -439,6 +439,14 @@ class Settings(BaseSettings):
     # Off = no view, 404.
     response_attainment_enabled: bool = False
 
+    # Task 34 (RFP 4.73, 4.69-2): agent attendance and After-Call Work over a
+    # period. Mounts POST /routing/presence/session (the SPA records the
+    # caller's sign-in / sign-out in the Firestore `agent_sessions`
+    # collection, never in presence_events) and GET /admin/workforce/history
+    # (per agent and Kuala Lumpur day: worked, first login, last logout,
+    # minutes per status, ACW minutes). Off = both 404 and nothing is written.
+    workforce_history_enabled: bool = False
+
     # Bot-metrics export: SMTP settings for emailing scheduled reports
     smtp_host: str = ""
     smtp_port: int = 587

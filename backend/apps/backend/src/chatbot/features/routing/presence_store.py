@@ -151,7 +151,8 @@ class PresenceEventStore:
     collection. All I/O runs via ``asyncio.to_thread`` so the async FastAPI
     event loop is never blocked, and every read fails open (logged,
     empty/``None`` result) -- a Firestore hiccup must not break presence
-    reporting.
+    reporting. The one exception is ``window()``, the attendance history's
+    period read, which raises (see its docstring for why).
 
     **Query shape differs by method, deliberately.**
 
@@ -320,6 +321,55 @@ class PresenceEventStore:
         except Exception as e:
             _log.error("presence_store_recent_failed", agent_id=agent_id, error=str(e))
             return []
+
+    async def window(
+        self, agent_id: int, start: datetime, end: datetime
+    ) -> tuple[PresenceEvent | None, list[PresenceEvent]]:
+        """`(carried, events)` for the attendance history (Task 34): the
+        latest event before `start` (the status already in force when the
+        range opens, or `None`) and every event in `[start, end)`, oldest
+        first.
+
+        **This read raises on a Firestore failure**, the one read on this
+        store that does. Every other read fails open because a routing
+        decision or a live tile must not die with Firestore; a period report
+        is the opposite case -- an outage rendered as "no events" would print
+        a quarter of blanks that reads as "nobody worked". The history
+        router turns the exception into a 503.
+
+        Both queries are bounded by agent and time, never the agent's whole
+        history: the carried lookup is the same fixed-size
+        `order_by("at", DESCENDING).limit(...)` as `_latest_at_or_before`,
+        and the range read has both ends in the query. Both are served by
+        the existing `(agent_id ASC, at DESC)` composite index -- no new index.
+        """
+
+        def _query() -> tuple[PresenceEvent | None, list[PresenceEvent]]:
+            collection = self._collection()
+            before = (
+                collection.where("agent_id", "==", agent_id)
+                .where("at", "<", start)
+                .order_by("at", direction=firestore.Query.DESCENDING)
+                .limit(_LATEST_QUERY_LIMIT)
+                .stream()
+            )
+            earlier = [e for e in (_from_document(d) for d in before) if e is not None]
+            earlier = [e for e in earlier if e.at < start]
+            carried = max(earlier, key=lambda e: e.at) if earlier else None
+
+            inside = (
+                collection.where("agent_id", "==", agent_id)
+                .where("at", ">=", start)
+                .where("at", "<", end)
+                .order_by("at", direction=firestore.Query.DESCENDING)
+                .stream()
+            )
+            events = [e for e in (_from_document(d) for d in inside) if e is not None]
+            events = [e for e in events if start <= e.at < end]
+            events.sort(key=lambda e: e.at)
+            return carried, events
+
+        return await asyncio.to_thread(_query)
 
     async def elapsed_in_current_status(self, agent_id: int, now: datetime) -> timedelta | None:
         """How long `agent_id` has been in its current (latest) status as of `now`.

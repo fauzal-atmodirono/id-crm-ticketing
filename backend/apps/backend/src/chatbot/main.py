@@ -1659,6 +1659,31 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             )
         )
 
+    # Task 34 (RFP 4.73, 4.69-2): the attendance history and the session log
+    # that feeds it. Mounted only with its flag, so an unenabled tenant gets
+    # FastAPI's own 404 on both paths -- the fork's sign-in/sign-out post
+    # treats that as "nothing to record" and the History tab stays hidden.
+    # Here, after the RBAC block, for the same reason as the routers above;
+    # handed the SAME presence store, catalogue and fetcher instances, plus
+    # the app's one fallback `session_validator` so the session endpoint can
+    # identify the caller with RBAC off too.
+    if settings.workforce_history_enabled:
+        from chatbot.features.routing.workforce_history import (
+            build_workforce_history_router,
+        )
+
+        app.include_router(
+            build_workforce_history_router(
+                settings,
+                authz_repo,
+                authz_validator,
+                session_validator=session_validator,
+                presence_fetcher=_routing_presence,
+                presence_store=_presence_event_store,
+                status_store=_custom_status_store,
+            )
+        )
+
     # Seeding the catalogue (the eight §4.17 names plus `acw` and `offline`,
     # ten documents) is create-only -- an operator who re-tinted "Lunch" keeps
     # their edit across restarts, the same discipline as

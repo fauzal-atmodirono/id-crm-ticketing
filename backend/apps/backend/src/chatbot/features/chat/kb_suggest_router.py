@@ -34,7 +34,8 @@ _log = structlog.get_logger(__name__)
 
 
 def _is_agent_search(source: str | None) -> bool:
-    """Task 33 fix 1: a customer's message or a typing draft is dropped here,
+    """Task 33 fix 1: logging is opt-in. Only `source=search` is logged; an
+    untagged call, a customer's message or a typing draft is dropped here,
     before the session is resolved or anything is written."""
     from chatbot.features.metrics.kb_search_log import is_agent_search  # noqa: PLC0415
 

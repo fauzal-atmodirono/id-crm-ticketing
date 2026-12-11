@@ -1,9 +1,8 @@
 """Task 33 (RFP 4.56-8): agent KB searches are logged, and KB gaps reported.
 
-`GET /kb/suggest` is the agent's FAQ search (the composer strip, typing
-suggestions, the agent-assist panel); the customer-facing bot never calls it.
-With KB_SEARCH_LOG_ENABLED on, each search made from an identified agent
-session is written -- masked and normalised -- to the BigQuery table
+`GET /kb/suggest` is the agent's FAQ search; the customer-facing bot never
+calls it. With KB_SEARCH_LOG_ENABLED on, each explicit search (`source=search`)
+made from an identified agent session is written -- masked and normalised -- to the BigQuery table
 `kb_search_log`, after the response, so a slow or failed write never touches
 the search. `v_kb_search_gaps` and `GET /metrics/ai-kb-gaps` then report the
 queries at least KB_GAP_MIN_AGENTS different agents searched with no FAQ
@@ -138,6 +137,9 @@ _MASKED_BEFORE_FIX1 = [
 ]
 
 
+# The one source that is logged (logging is opt-in).
+_SEARCH = {"source": "search"}
+
 # --- the /kb/suggest hook -------------------------------------------------------------
 
 
@@ -226,7 +228,7 @@ def _suggest_app(
 @pytest.mark.parametrize(("raw", "secrets"), _LEAKED_BEFORE_FIX1 + _MASKED_BEFORE_FIX1)
 def test_kb_search_is_logged_with_pii_masked(raw: str, secrets: list[str]) -> None:
     log = _Log()
-    r = _suggest_app(log).get("/kb/suggest", params={"q": raw}, headers=_SESSION)
+    r = _suggest_app(log).get("/kb/suggest", params={"q": raw, **_SEARCH}, headers=_SESSION)
     assert r.status_code == 200
     (rec,) = log.records
     for secret in secrets:
@@ -260,7 +262,7 @@ def test_model_names_survive_masking(raw: str, kept: str) -> None:
 def test_a_logged_search_carries_the_hit_the_floor_and_the_agent() -> None:
     log = _Log()
     raw = "warranty for WXY 1234, call me on +60 12-345 6789"
-    r = _suggest_app(log).get("/kb/suggest", params={"q": raw}, headers=_SESSION)
+    r = _suggest_app(log).get("/kb/suggest", params={"q": raw, **_SEARCH}, headers=_SESSION)
     assert r.status_code == 200
     assert r.json()["suggestions"][0]["id"] == "faq-7"  # the response is unchanged
     (rec,) = log.records
@@ -272,14 +274,14 @@ def test_a_logged_search_carries_the_hit_the_floor_and_the_agent() -> None:
     assert rec.top_hit_score == pytest.approx(0.8123)
     assert rec.faq_above_floor is True
     assert rec.score_floor == 0.55
-    assert rec.source is None
+    assert rec.source == "search"
     assert rec.searched_at.tzinfo is not None
 
 
 def test_a_hit_below_the_configured_floor_is_not_an_faq_answer() -> None:
     log = _Log()
     _suggest_app(log, live=_Live([(_FAQ, 0.6)]), floor=0.7).get(
-        "/kb/suggest", params={"q": "warranty"}, headers=_SESSION
+        "/kb/suggest", params={"q": "warranty", **_SEARCH}, headers=_SESSION
     )
     assert log.records[0].faq_above_floor is False
     assert log.records[0].top_hit_score == pytest.approx(0.6)
@@ -291,7 +293,7 @@ def test_a_vertex_only_answer_is_not_an_faq_and_has_no_score() -> None:
     )
     log = _Log()
     _suggest_app(log, live=_Live([]), vertex=_Vertex([article])).get(
-        "/kb/suggest", params={"q": "torque spec"}, headers=_SESSION
+        "/kb/suggest", params={"q": "torque spec", **_SEARCH}, headers=_SESSION
     )
     (rec,) = log.records
     assert rec.faq_above_floor is False
@@ -303,7 +305,7 @@ def test_a_vertex_only_answer_is_not_an_faq_and_has_no_score() -> None:
 def test_a_search_while_the_faq_store_is_down_is_neither_a_hit_nor_a_gap() -> None:
     log = _Log()
     _suggest_app(log, live=_Live([], fail=True)).get(
-        "/kb/suggest", params={"q": "warranty"}, headers=_SESSION
+        "/kb/suggest", params={"q": "warranty", **_SEARCH}, headers=_SESSION
     )
     assert log.records[0].faq_above_floor is None
 
@@ -315,13 +317,28 @@ def test_customer_messages_and_typing_drafts_are_never_logged(source: str) -> No
     """Fix 1 (5): a customer's own message and a typed reply draft carry names
     and addresses the masker cannot catch, so they are dropped before anything
     is written -- not even the session is looked up. Only an explicit agent
-    search (no source, or source=search) is logged."""
+    search (source=search) is logged."""
     log = _Log()
     validator = _Validator()
     r = _suggest_app(log, validator=validator).get(
         "/kb/suggest",
         params={"q": "Mr Tan at 12 Jalan Ampang", "source": source},
         headers=_SESSION,
+    )
+    assert r.status_code == 200 and r.json()["suggestions"]
+    assert log.records == []
+    assert validator.calls == []
+
+
+def test_an_untagged_search_is_not_logged() -> None:
+    """Logging is opt-in: the fork's composer lookups (the customer's message,
+    the agent's typing draft) carry no source today, so a call with no source
+    is never logged -- even with a full agent session -- and the session is
+    not even resolved."""
+    log = _Log()
+    validator = _Validator()
+    r = _suggest_app(log, validator=validator).get(
+        "/kb/suggest", params={"q": "Mr Tan at 12 Jalan Ampang"}, headers=_SESSION
     )
     assert r.status_code == 200 and r.json()["suggestions"]
     assert log.records == []
@@ -339,7 +356,9 @@ def test_an_explicit_agent_search_is_logged() -> None:
 def test_an_anonymous_search_is_not_logged() -> None:
     log = _Log()
     validator = _Validator()
-    r = _suggest_app(log, validator=validator).get("/kb/suggest", params={"q": "warranty"})
+    r = _suggest_app(log, validator=validator).get(
+        "/kb/suggest", params={"q": "warranty", **_SEARCH}
+    )
     assert r.status_code == 200
     assert log.records == [] and validator.calls == []
 
@@ -347,19 +366,21 @@ def test_an_anonymous_search_is_not_logged() -> None:
 def test_a_session_that_does_not_resolve_is_not_logged() -> None:
     log = _Log()
     _suggest_app(log, validator=_Validator(user_id=None)).get(
-        "/kb/suggest", params={"q": "warranty"}, headers=_SESSION
+        "/kb/suggest", params={"q": "warranty", **_SEARCH}, headers=_SESSION
     )
     assert log.records == []
 
 
 def test_an_empty_query_is_not_logged() -> None:
     log = _Log()
-    _suggest_app(log).get("/kb/suggest", params={"q": "   "}, headers=_SESSION)
+    _suggest_app(log).get("/kb/suggest", params={"q": "   ", **_SEARCH}, headers=_SESSION)
     assert log.records == []
 
 
 def test_a_failed_write_never_breaks_the_search() -> None:
-    r = _suggest_app(_Log(fail=True)).get("/kb/suggest", params={"q": "warranty"}, headers=_SESSION)
+    r = _suggest_app(_Log(fail=True)).get(
+        "/kb/suggest", params={"q": "warranty", **_SEARCH}, headers=_SESSION
+    )
     assert r.status_code == 200
     assert r.json()["suggestions"]
 
@@ -372,7 +393,7 @@ def test_flag_off_writes_nothing() -> None:
     app.include_router(
         build_kb_suggest_router(_Vertex(), _Live([(_FAQ, 0.8)]), _Embedder(), validator=validator)
     )
-    r = TestClient(app).get("/kb/suggest", params={"q": "warranty"}, headers=_SESSION)
+    r = TestClient(app).get("/kb/suggest", params={"q": "warranty", **_SEARCH}, headers=_SESSION)
     assert r.status_code == 200 and r.json()["suggestions"][0]["id"] == "faq-7"
     assert validator.calls == []
     port = build_kb_search_log_port(
@@ -459,7 +480,7 @@ def test_the_gap_view_is_day_grain_per_query_and_agent() -> None:
     assert "COUNTIF(faq_above_floor IS NOT NULL) AS faq_checked" in sql
     # Only explicit agent searches count (nothing else is stored, but the view
     # says so too).
-    assert "COALESCE(source, 'search') = 'search'" in sql
+    assert "WHERE source = 'search'" in sql
 
 
 class _Job:

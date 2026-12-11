@@ -26,14 +26,17 @@ Chatwoot session triplet the fork already sends to the report endpoints
 logged at all -- there is no one to count, and "distinct agents" is the whole
 gap rule.
 
-**Only explicit agent searches.** `source` (optional query param) says which
-surface asked. Only a call with no source or `source=search` is logged. The
-composer's automatic lookup of a customer's message (`customer_message`) and
-its lookup of the agent's half-typed reply (`draft`) are dropped before
-anything is written -- not even the session is resolved: they carry names,
-addresses and vehicle details in free text that no masker can be trusted to
-catch, and they are not searches an agent chose to make. Any other source is
-dropped the same way, so a new surface is never logged by accident.
+**Only explicit agent searches: logging is opt-in.** `source` (optional query
+param) says which surface asked. Only a call with `source=search` is logged.
+Everything else is dropped before anything is written -- not even the session
+is resolved: no source at all, the composer's automatic lookup of a
+customer's message (`customer_message`), its lookup of the agent's half-typed
+reply (`draft`), and any other source. Those lookups carry names, addresses
+and vehicle details in free text that no masker can be trusted to catch, and
+they are not searches an agent chose to make. The fork's composer calls send
+no source today, so opt-in is what keeps them out if the fork starts sending
+the session headers before it tags them; a surface that wants its searches
+counted must send `source=search`.
 
 **PII.** The query is masked before it is stored, in three layers (fix
 round 1, after a review found plates, glued phones and spaced ICs leaking):
@@ -86,7 +89,7 @@ if TYPE_CHECKING:
 _log = structlog.get_logger(__name__)
 
 KB_SEARCH_GAPS_VIEW = "v_kb_search_gaps"
-# The one `source` an explicit agent search may carry (or none at all).
+# The one `source` that is logged: an explicit agent search. Opt-in.
 AGENT_SEARCH_SOURCE = "search"
 _MAX_QUERY = 200
 _MAX_SOURCE = 32
@@ -243,9 +246,9 @@ def normalise_source(source: str | None) -> str | None:
 
 
 def is_agent_search(source: str | None) -> bool:
-    """Only an explicit agent search is ever logged: no source, or `search`.
-    `customer_message`, `draft` and anything else are dropped at write time."""
-    return normalise_source(source) in (None, AGENT_SEARCH_SOURCE)
+    """Only an explicit agent search (`source=search`) is ever logged. No
+    source, `customer_message`, `draft` and anything else are dropped."""
+    return normalise_source(source) == AGENT_SEARCH_SOURCE
 
 
 # --- the record and the port ----------------------------------------------------
@@ -329,9 +332,10 @@ KB_SEARCH_GAPS_BASIS_TEMPLATE = (
     "A gap is an agent search, normalised (phone numbers, e-mails, IDs and plates "
     "masked; case and punctuation ignored), made by at least {min_agents} "
     "different agents in the period where no search found a live FAQ at or above "
-    "the score floor (KB_SCORE_FLOOR). Only explicit searches from an "
-    "identified agent session are logged: the automatic lookups of a customer "
-    "message or of a reply being typed are never stored. A search made while "
+    "the score floor (KB_SCORE_FLOOR). Only explicit searches (a surface "
+    "that marks its calls as an agent search) from an identified agent session "
+    "are logged: the automatic lookups of a customer message or of a reply "
+    "being typed, and any untagged call, are never stored. A search made while "
     "the FAQ store was unavailable counts neither way. A gap is a prompt for a "
     "human check against the FAQ list, not a verdict."
 )
@@ -357,7 +361,7 @@ def kb_search_gaps_view_ddl(
         f"MAX(top_hit_score) AS best_score "
         f"FROM `{project}.{dataset}.{table}` "
         # Nothing else is written (is_agent_search); the view says so too.
-        f"WHERE COALESCE(source, '{AGENT_SEARCH_SOURCE}') = '{AGENT_SEARCH_SOURCE}' "
+        f"WHERE source = '{AGENT_SEARCH_SOURCE}' "
         f"GROUP BY day, query, agent_id"
     )
 

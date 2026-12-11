@@ -434,22 +434,27 @@ def _optional_bool(value: object) -> bool | None:
 
 
 def _chatwoot_reopen_count(conv: dict[str, object]) -> int | None:
-    """Read reopen_count from Chatwoot additional_attributes (written by an
-    external write-back integration, when one is configured).
+    """Read reopen_count from the Chatwoot conversation.
 
-    Returns None when the key is absent, the dict is missing, or the value is
-    not a valid integer — never raises.
+    The agent service writes it to ``custom_attributes`` (``sync.py``
+    ``record_conversation_status``), so that is preferred. Older rows, and any
+    external write-back integration, used ``additional_attributes``; that stays
+    as a fallback so past counts are not lost.
+
+    Returns None when neither holds a valid integer -- never raises.
     """
-    add = conv.get("additional_attributes")
-    if not isinstance(add, dict):
-        return None
-    raw = add.get("reopen_count")
-    if raw is None:
-        return None
-    try:
-        return int(raw)
-    except (ValueError, TypeError):
-        return None
+    for key in ("custom_attributes", "additional_attributes"):
+        attrs = conv.get(key)
+        if not isinstance(attrs, dict):
+            continue
+        raw = attrs.get("reopen_count")
+        if raw is None:
+            continue
+        try:
+            return int(raw)
+        except (ValueError, TypeError):
+            continue
+    return None
 
 
 def map_chatwoot_conversation_to_row(

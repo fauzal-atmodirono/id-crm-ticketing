@@ -1,0 +1,373 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] Move SLA Policies into Escalation Routing as an "SLA targets" tab
+
+SLA Policies (patch 0025) and the escalation ladder both set "how long
+before someone is chased", but lived on two admin pages. The SLA page is
+now the fifth tab of Escalation Routing, embedded unchanged: same fields,
+same requests, same backend permission (sla.manage).
+
+- ProtonSlaPoliciesPage.vue gains an `embedded` prop: no H1, no own
+  padding/scroll when shown inside the tab.
+- ProtonEscalationRoutingPage.vue adds the "SLA targets" tab, gated like
+  the old sidebar item (feature sla_policies + permission sla.manage). The
+  tab bar now sits outside the PIC/dealer loading state, and the SLA tab
+  renders before it, so a role with sla.manage but no escalation.manage
+  (403 on the routing lists) still reaches its SLA form.
+- Sidebar.vue drops the "SLA Policies" item. Escalation Routing shows to
+  escalation.manage OR the old SLA gate; an SLA-only user's link opens
+  ?tab=sla directly. RSA Incident Log keeps its sla.manage gate.
+- dashboard.routes.js: /proton/sla-policies redirects to
+  /proton/escalation-routing?tab=sla, so bookmarks keep working.
+
+SLA breach detection, SLA reports, the header chip and SLA emails are
+backend/other-page features and are untouched.
+
+---
+diff --git a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+index 2077c6f..c4ac567 100644
+--- a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
++++ b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+@@ -74,6 +74,10 @@ const isFeatureEnabledonAccount = useMapGetter(
+ const { hasFeature: protonHasFeature, t: tTerm } = useCustomFeatures();
+ const { hasPermission: protonHasPermission } = useProtonPermissions();
+ const { isSuperadmin } = useCustomFeatures();
++// Patch 0131: the gate the old "SLA Policies" item had, now used to show
++// Escalation Routing (whose "SLA targets" tab holds that page).
++const canEditSla = () =>
++  protonHasFeature('sla_policies') && protonHasPermission('sla.manage');
+ // P9 tasks 2/3: alert on a new inbound customer message in the window the
+ // agent is actually looking at. Installed from the sidebar because the sidebar
+ // is mounted on every dashboard page; no-ops unless `inbound_alerts` is in
+@@ -541,16 +545,8 @@ const menuItems = computed(() => {
+     // check beside it -- never in place of it. The two answer different
+     // questions: hasFeature is the vendor's "is this in the product at
+     // all", hasPermission is the tenant admin's "who may use it".
+-    ...(protonHasFeature('sla_policies') && protonHasPermission('sla.manage')
+-      ? [
+-          {
+-            name: 'SlaPolicies',
+-            icon: 'i-lucide-timer',
+-            label: 'SLA Policies',
+-            to: accountScopedRoute('proton_sla_policies'),
+-          },
+-        ]
+-      : []),
++    // Patch 0131: SLA Policies has no item of its own any more -- it is the
++    // "SLA targets" tab of Escalation Routing, below.
+     ...(protonHasFeature('audit_log') && protonHasPermission('audit.view')
+       ? [
+           {
+@@ -572,14 +568,21 @@ const menuItems = computed(() => {
+           },
+         ]
+       : []),
+-    ...(protonHasFeature('escalation_routing') &&
+-    protonHasPermission('escalation.manage')
++    // Patch 0131: shown to whoever could open either of its parts. A role
++    // with sla.manage but not escalation.manage lands straight on its tab.
++    ...((protonHasFeature('escalation_routing') &&
++      protonHasPermission('escalation.manage')) ||
++    canEditSla()
+       ? [
+           {
+             name: 'EscalationRouting',
+             icon: 'i-lucide-route',
+             label: 'Escalation Routing',
+-            to: accountScopedRoute('proton_escalation_routing'),
++            to: accountScopedRoute(
++              'proton_escalation_routing',
++              {},
++              protonHasPermission('escalation.manage') ? {} : { tab: 'sla' }
++            ),
+           },
+         ]
+       : []),
+diff --git a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+index f92a482..3fa31e2 100644
+--- a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
++++ b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+@@ -34,10 +34,15 @@ export default {
+           meta: { permissions: ['administrator', 'agent', 'custom_role'] },
+         },
+         {
++          // Patch 0131: SLA Policies is now the "SLA targets" tab of
++          // Escalation Routing; old links and bookmarks land there.
+           path: 'proton/sla-policies',
+           name: 'proton_sla_policies',
+-          component: () => import('../../views/ProtonSlaPoliciesPage.vue'),
+-          meta: { permissions: ['administrator'] },
++          redirect: to => ({
++            name: 'proton_escalation_routing',
++            params: to.params,
++            query: { tab: 'sla' },
++          }),
+         },
+         {
+           path: 'proton/audit-log',
+diff --git a/app/javascript/dashboard/views/ProtonEscalationRoutingPage.vue b/app/javascript/dashboard/views/ProtonEscalationRoutingPage.vue
+index 49806ac..a898505 100644
+--- a/app/javascript/dashboard/views/ProtonEscalationRoutingPage.vue
++++ b/app/javascript/dashboard/views/ProtonEscalationRoutingPage.vue
+@@ -8,10 +8,18 @@
+   four tabs (?tab= in the URL), lists that open a side drawer to edit, and an
+   Overview that says what is misconfigured. This file is the shell: it loads
+   everything once and hands it to the tabs in ./escalationRouting/.
++
++  Patch 0131 adds a fifth tab, "SLA targets": the old SLA Policies page,
++  embedded unchanged, so the response/resolution timers sit beside the ladder
++  timers. It is gated exactly as its sidebar item was (feature sla_policies +
++  permission sla.manage) and it loads on its own, so it still works for a role
++  that may edit SLA but gets a 403 on the PIC/dealer lists.
+ -->
+ <script>
+ import { useAlert } from 'dashboard/composables';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
++import SlaTargetsTab from './ProtonSlaPoliciesPage.vue';
+ import { listPics, listDealers, adminRequest } from 'dashboard/api/protonAdmin';
+ import OverviewTab from './escalationRouting/OverviewTab.vue';
+ import DepartmentsTab from './escalationRouting/DepartmentsTab.vue';
+@@ -19,8 +27,6 @@ import DealersTab from './escalationRouting/DealersTab.vue';
+ import LadderTab from './escalationRouting/LadderTab.vue';
+ import { DEALER_ROLES, LADDER_PATH } from './escalationRouting/routingHelpers';
+ 
+-const TABS = ['overview', 'departments', 'dealers', 'ladder'];
+-
+ const EMPTY_LADDER_FORM = {
+   enabled: false,
+   dry_run: true,
+@@ -33,10 +39,11 @@ const EMPTY_LADDER_FORM = {
+ 
+ export default {
+   name: 'ProtonEscalationRoutingPage',
+-  components: { OverviewTab, DepartmentsTab, DealersTab, LadderTab },
++  components: { OverviewTab, DepartmentsTab, DealersTab, LadderTab, SlaTargetsTab },
+   setup() {
+-    const { t } = useCustomFeatures();
+-    return { t };
++    const { t, hasFeature } = useCustomFeatures();
++    const { hasPermission } = useProtonPermissions();
++    return { t, hasFeature, hasPermission };
+   },
+   data() {
+     return {
+@@ -57,7 +64,13 @@ export default {
+   computed: {
+     tab() {
+       const q = this.$route?.query?.tab;
+-      return TABS.includes(q) ? q : 'overview';
++      return this.tabs.some(item => item.id === q) ? q : 'overview';
++    },
++    // Same gate the old "SLA Policies" sidebar item had. Both answers load
++    // asynchronously, so ?tab=sla falls back to Overview for a moment and
++    // switches once they arrive.
++    canEditSla() {
++      return this.hasFeature('sla_policies') && this.hasPermission('sla.manage');
+     },
+     // Built on every render so a term dictionary that finishes loading after
+     // mount (useCustomFeatures loads fail-open, async) still reaches labels.
+@@ -83,6 +96,7 @@ export default {
+         { id: 'departments', label: 'Departments', count: this.pics.length },
+         { id: 'dealers', label: this.labels.partnerPlural, count: this.dealers.length },
+         { id: 'ladder', label: 'Ladder' },
++        ...(this.canEditSla ? [{ id: 'sla', label: 'SLA targets' }] : []),
+       ];
+     },
+   },
+@@ -218,81 +232,79 @@ export default {
+         </p>
+       </header>
+ 
+-      <div v-if="loading" class="py-10 text-sm text-center text-n-slate-11">Loading…</div>
+-      <div v-else-if="errored" class="py-10 text-sm text-center text-n-slate-11">
+-        Could not load escalation routing.
+-      </div>
+-
+-      <template v-else>
+-        <div role="tablist" aria-label="Escalation Routing sections" class="flex flex-wrap gap-1 border-b border-n-weak">
+-          <button
+-            v-for="(item, index) in tabs"
+-            :id="`er-tab-${item.id}`"
+-            :key="item.id"
+-            :ref="`tab-${item.id}`"
+-            type="button"
+-            role="tab"
+-            :aria-selected="tab === item.id"
+-            :aria-controls="`er-panel-${item.id}`"
+-            :tabindex="tab === item.id ? 0 : -1"
+-            class="px-3.5 py-2.5 -mb-px text-sm border-b-2"
+-            :class="tab === item.id ? 'font-medium text-n-slate-12 border-n-brand' : 'text-n-slate-11 border-transparent hover:text-n-slate-12'"
+-            @click="selectTab(item.id)"
+-            @keydown="onTabKey($event, index)"
++      <div role="tablist" aria-label="Escalation Routing sections" class="flex flex-wrap gap-1 border-b border-n-weak">
++        <button
++          v-for="(item, index) in tabs"
++          :id="`er-tab-${item.id}`"
++          :key="item.id"
++          :ref="`tab-${item.id}`"
++          type="button"
++          role="tab"
++          :aria-selected="tab === item.id"
++          :aria-controls="`er-panel-${item.id}`"
++          :tabindex="tab === item.id ? 0 : -1"
++          class="px-3.5 py-2.5 -mb-px text-sm border-b-2"
++          :class="tab === item.id ? 'font-medium text-n-slate-12 border-n-brand' : 'text-n-slate-11 border-transparent hover:text-n-slate-12'"
++          @click="selectTab(item.id)"
++          @keydown="onTabKey($event, index)"
++        >
++          {{ item.label }}
++          <span
++            v-if="item.count !== undefined"
++            class="ml-1.5 px-1.5 py-px text-xs rounded-full"
++            :class="tab === item.id ? 'bg-n-blue-3 text-n-blue-11' : 'bg-n-alpha-2 text-n-slate-11'"
+           >
+-            {{ item.label }}
+-            <span
+-              v-if="item.count !== undefined"
+-              class="ml-1.5 px-1.5 py-px text-xs rounded-full"
+-              :class="tab === item.id ? 'bg-n-blue-3 text-n-blue-11' : 'bg-n-alpha-2 text-n-slate-11'"
+-            >
+-              {{ item.count }}
+-            </span>
+-          </button>
+-        </div>
++            {{ item.count }}
++          </span>
++        </button>
++      </div>
+ 
+-        <div :id="`er-panel-${tab}`" role="tabpanel" :aria-labelledby="`er-tab-${tab}`">
+-          <OverviewTab
+-            v-if="tab === 'overview'"
+-            :pics="pics"
+-            :dealers="dealers"
+-            :effective="ladderEffective"
+-            :in-flight="inFlight"
+-            :in-flight-error="inFlightError"
+-            :loading-in-flight="loadingInFlight"
+-            :labels="labels"
+-            :state-label="inFlightLabel"
+-            @open-record="openFromOverview"
+-            @open-tab="selectTab"
+-          />
+-          <DepartmentsTab
+-            v-else-if="tab === 'departments'"
+-            :pics="pics"
+-            :can-add="!dealerScoped"
+-            :open-id="openRecord.kind === 'pic' ? openRecord.id : ''"
+-            @opened="clearOpenRecord"
+-            @saved="refresh"
+-          />
+-          <DealersTab
+-            v-else-if="tab === 'dealers'"
+-            :dealers="dealers"
+-            :roles="dealerRoles"
+-            :labels="labels"
+-            :can-add="!dealerScoped && !departmentScoped"
+-            :open-id="openRecord.kind === 'dealer' ? openRecord.id : ''"
+-            @opened="clearOpenRecord"
+-            @saved="refresh"
+-          />
+-          <LadderTab
+-            v-else
+-            :form="ladderForm"
+-            :effective="ladderEffective"
+-            :dealers="dealers"
+-            :labels="labels"
+-            @saved="loadLadder"
+-          />
++      <div :id="`er-panel-${tab}`" role="tabpanel" :aria-labelledby="`er-tab-${tab}`">
++        <SlaTargetsTab v-if="tab === 'sla'" embedded />
++        <div v-else-if="loading" class="py-10 text-sm text-center text-n-slate-11">Loading…</div>
++        <div v-else-if="errored" class="py-10 text-sm text-center text-n-slate-11">
++          Could not load escalation routing.
+         </div>
+-      </template>
++        <OverviewTab
++          v-else-if="tab === 'overview'"
++          :pics="pics"
++          :dealers="dealers"
++          :effective="ladderEffective"
++          :in-flight="inFlight"
++          :in-flight-error="inFlightError"
++          :loading-in-flight="loadingInFlight"
++          :labels="labels"
++          :state-label="inFlightLabel"
++          @open-record="openFromOverview"
++          @open-tab="selectTab"
++        />
++        <DepartmentsTab
++          v-else-if="tab === 'departments'"
++          :pics="pics"
++          :can-add="!dealerScoped"
++          :open-id="openRecord.kind === 'pic' ? openRecord.id : ''"
++          @opened="clearOpenRecord"
++          @saved="refresh"
++        />
++        <DealersTab
++          v-else-if="tab === 'dealers'"
++          :dealers="dealers"
++          :roles="dealerRoles"
++          :labels="labels"
++          :can-add="!dealerScoped && !departmentScoped"
++          :open-id="openRecord.kind === 'dealer' ? openRecord.id : ''"
++          @opened="clearOpenRecord"
++          @saved="refresh"
++        />
++        <LadderTab
++          v-else
++          :form="ladderForm"
++          :effective="ladderEffective"
++          :dealers="dealers"
++          :labels="labels"
++          @saved="loadLadder"
++        />
++      </div>
+     </div>
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/views/ProtonSlaPoliciesPage.vue b/app/javascript/dashboard/views/ProtonSlaPoliciesPage.vue
+index b970c82..1c6c206 100644
+--- a/app/javascript/dashboard/views/ProtonSlaPoliciesPage.vue
++++ b/app/javascript/dashboard/views/ProtonSlaPoliciesPage.vue
+@@ -4,7 +4,11 @@
+      unset fields on an inbox row inherit from the tenant default rather
+      than requiring every field to be re-entered per inbox (shown via
+      placeholder text, not auto-filled values, so "unset" stays distinguishable
+-     from "explicitly set to the same value"). -->
++     from "explicitly set to the same value").
++
++     Patch 0131: this page now lives as the "SLA targets" tab of Escalation
++     Routing (`embedded`), beside the ladder, so every escalation timer is set
++     in one place. The old /proton/sla-policies route redirects there. -->
+ <script>
+ import { useAlert } from 'dashboard/composables';
+ import { listInboxes } from 'dashboard/api/protonKnowledge';
+@@ -27,6 +31,11 @@ const EMPTY_FORM = {
+ 
+ export default {
+   name: 'ProtonSlaPoliciesPage',
++  props: {
++    // Rendered inside Escalation Routing: the host page owns the padding,
++    // scroll and the H1, so this drops its own.
++    embedded: { type: Boolean, default: false },
++  },
+   data() {
+     return {
+       inboxes: [],
+@@ -88,11 +97,11 @@ export default {
+ </script>
+ 
+ <template>
+-  <div class="w-full h-full p-6 overflow-y-auto">
+-    <h1 class="mb-1 text-lg font-medium text-n-slate-12">SLA Policies</h1>
++  <div :class="embedded ? 'w-full' : 'w-full h-full p-6 overflow-y-auto'">
++    <h1 v-if="!embedded" class="mb-1 text-lg font-medium text-n-slate-12">SLA Policies</h1>
+     <p class="mb-6 text-sm text-n-slate-11">
+-      Edit the tenant-wide default, or override it for a specific inbox. Unset fields inherit from
+-      the tenant default.
++      How fast agents must first reply to a customer and resolve the case. Edit the tenant-wide
++      default, or override it for a specific inbox. Unset fields inherit from the tenant default.
+     </p>
+ 
+     <div class="mb-4">

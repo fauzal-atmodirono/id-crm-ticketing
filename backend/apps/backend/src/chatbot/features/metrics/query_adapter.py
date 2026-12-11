@@ -83,7 +83,10 @@ from chatbot.features.authz.data_scope import (
 )
 from chatbot.features.metrics.bigquery_schema import (
     AI_DRAFT_ACCURACY_BASIS,
+    AI_DRAFT_ACCURACY_VIEW,
+    AI_DRAFT_OUTCOMES,
     AI_HANDOFF_REASON_STAMPED_BASIS,
+    AI_HANDOFF_REASONS_VIEW,
     DATED_AGGREGATE_VIEWS,
     KL_TIMEZONE,
     RESPONSE_ATTAINMENT_BASIS,
@@ -225,10 +228,6 @@ def _in_period(day: Any, period: PeriodRange) -> bool:
 
 _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
 
-# Task 33 views (flag-gated in bigquery_schema.view_ddls).
-AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
-AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
-DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
 # Task 32 views (flag-gated in bigquery_schema.view_ddls).
 COMPLAINT_RANKING_VIEW = "v_complaint_ranking"
 COMPLAINT_PEAK_HOURS_VIEW = "v_complaint_peak_hours"
@@ -1611,7 +1610,7 @@ class BigQueryMetricsQuery:
             return float(num) / den if den and num is not None else None
 
         rows = []
-        for outcome in DRAFT_OUTCOMES:
+        for outcome in AI_DRAFT_OUTCOMES:
             b = by_outcome.get(outcome)
             drafts = int(b.drafts or 0) if b else 0
             rows.append(

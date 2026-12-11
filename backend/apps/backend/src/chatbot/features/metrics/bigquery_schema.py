@@ -231,6 +231,12 @@ AI_HANDOFF_REASON_BASIS = (
     "never folded into another reason."
 )
 
+# Task 33: the two flag-gated AI report views and the draft outcomes the
+# agent service stamps. Defined here, with their DDL; every reader imports them.
+AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
+AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
+AI_DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
+
 # Task 33 (RFP 4.56-4): the AI's OWN handoff reason, stamped by the agent
 # service. Read by `v_ai_handoff_reasons`, which replaces the subcategory proxy
 # above in the ai-performance `escalation_reasons` block when
@@ -255,6 +261,7 @@ AI_HANDOFF_REASON_LABELS: dict[str, str] = {
     "needs_specialist": "Needs a specialist",
     "uncertain": "AI unsure of the answer",
     "model_no_action": "AI gave no decision",
+    "unrecognised_action": "AI chose an unknown action",
     "ai_unavailable": "AI unavailable",
     "ai_empty_reply": "AI gave an empty reply",
     "other": "Other",
@@ -1319,8 +1326,8 @@ def view_ddls(
             )
             + " ELSE ai_handoff_reason END"
         )
-        ddls["v_ai_handoff_reasons"] = (
-            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_ai_handoff_reasons` AS "
+        ddls[AI_HANDOFF_REASONS_VIEW] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.{AI_HANDOFF_REASONS_VIEW}` AS "
             f"SELECT day, channel, handoff_reason_code, handoff_reason, cases, "
             f"SUM(cases) OVER (PARTITION BY day, channel) AS escalated_cases, "
             f"SAFE_DIVIDE(cases, SUM(cases) OVER (PARTITION BY day, channel)) "
@@ -1345,8 +1352,9 @@ def view_ddls(
     # reopened" once reopen tracking is on (unlike `v_ai_accuracy`, which
     # waits for an explicit 0 that is never written).
     if ai_draft_accuracy_report_enabled:
-        ddls["v_ai_draft_accuracy"] = (
-            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_ai_draft_accuracy` AS "
+        outcomes = ", ".join(_sql_string(o) for o in AI_DRAFT_OUTCOMES)
+        ddls[AI_DRAFT_ACCURACY_VIEW] = (
+            f"CREATE OR REPLACE VIEW `{project}.{dataset}.{AI_DRAFT_ACCURACY_VIEW}` AS "
             f"SELECT {d_created} AS day, channel, "
             f"COALESCE(agent_id, 'Unassigned') AS agent_id, "
             f"ai_draft_outcome AS draft_outcome, "
@@ -1356,7 +1364,7 @@ def view_ddls(
             f"COUNTIF(ai_draft_similarity IS NOT NULL) AS scored, "
             f"SUM(ai_draft_similarity) AS similarity_sum, "
             f"{_sql_string(AI_DRAFT_ACCURACY_BASIS)} AS accuracy_basis "
-            f"FROM {fq} WHERE ai_draft_outcome IN ('as_is', 'edited', 'discarded') "
+            f"FROM {fq} WHERE ai_draft_outcome IN ({outcomes}) "
             f"GROUP BY day, channel, agent_id, draft_outcome, accuracy_basis"
         )
 

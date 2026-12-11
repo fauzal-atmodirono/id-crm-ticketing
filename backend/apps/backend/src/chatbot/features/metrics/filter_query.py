@@ -24,6 +24,12 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Query
 
+from chatbot.features.metrics.bigquery_schema import (
+    AI_DRAFT_ACCURACY_VIEW,
+    AI_HANDOFF_REASONS_VIEW,
+)
+from chatbot.features.metrics.kb_search_log import KB_SEARCH_GAPS_VIEW
+
 # Which dimension each filter maps to, and which views actually carry it.
 # Derived from the view definitions in bigquery_schema.py -- a filter is only
 # offered where the column genuinely exists, so "supported" never means
@@ -86,11 +92,11 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # Task 33: AI handoffs by stamped reason are grouped by day and channel
     # only -- an AI handoff has no assignee yet at handoff time, so agent_id is
     # not offered. Draft accuracy carries the case assignee as well.
-    "v_ai_handoff_reasons": frozenset({"channel"}),
-    "v_ai_draft_accuracy": frozenset({"agent_id", "channel"}),
+    AI_HANDOFF_REASONS_VIEW: frozenset({"channel"}),
+    AI_DRAFT_ACCURACY_VIEW: frozenset({"agent_id", "channel"}),
     # The KB search log has no channel, dealer or department, and a gap is
     # "many different agents" -- an agent filter would defeat it. No filters.
-    "v_kb_search_gaps": frozenset(),
+    KB_SEARCH_GAPS_VIEW: frozenset(),
     # Task 32: the complaint ranking, its peak hours and the first-response
     # attainment carry the case channel and dealer only. No agent_id (ranking
     # complaints or a channel's target by assignee is a different question)

@@ -12,9 +12,10 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from google.cloud import bigquery
 
 import chatbot.main as main_module
-from chatbot.features.metrics.kb_search_log import NoOpKbSearchLog
+from chatbot.features.metrics import kb_search_log
 
 
 @pytest.fixture(autouse=True)
@@ -49,14 +50,47 @@ def _boot(monkeypatch: pytest.MonkeyPatch, **env: str) -> tuple[Any, list[dict[s
     return main_module.bootstrap_application(), calls
 
 
+class _Writer:
+    async def record(self, rec: Any) -> None:  # pragma: no cover - never called here
+        return None
+
+
+class _OfflineBigQuery:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def __getattr__(self, name: str) -> Any:
+        raise AssertionError(f"BigQuery.{name} called at boot")
+
+
 def test_the_search_log_reaches_kb_suggest_when_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    _app, calls = _boot(monkeypatch, KB_SEARCH_LOG_ENABLED="true", METRICS_PROVIDER="noop")
+    """A real writer (a fake one here: no BigQuery in tests) is wired with the
+    app's session validator and the configured floor."""
+    writer = _Writer()
+    monkeypatch.setattr(kb_search_log, "build_kb_search_log_port", lambda _s: writer)
+    # The warehouse adapters build their clients at boot: a stub that can do
+    # nothing, so nothing here can reach BigQuery.
+    monkeypatch.setattr(bigquery, "Client", _OfflineBigQuery)
+    _app, calls = _boot(
+        monkeypatch,
+        KB_SEARCH_LOG_ENABLED="true",
+        METRICS_PROVIDER="bigquery",
+        BIGQUERY_PROJECT_ID="test-project",
+    )
     (kwargs,) = calls
-    # No warehouse here, so the port is the no-op -- but it IS wired, with a
-    # session validator, so a bigquery tenant logs.
-    assert isinstance(kwargs["search_log"], NoOpKbSearchLog)
+    assert kwargs["search_log"] is writer
     assert kwargs["validator"] is not None
     assert kwargs["score_floor"] == 0.55
+
+
+def test_without_a_warehouse_the_search_log_is_not_wired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 1 (7): METRICS_PROVIDER is not bigquery, so the writer would be the
+    no-op. Wiring it would spend a Chatwoot /profile lookup per search on a
+    log that discards everything -- so /kb/suggest is built as before."""
+    _app, calls = _boot(monkeypatch, KB_SEARCH_LOG_ENABLED="true", METRICS_PROVIDER="noop")
+    assert calls == [{}]
 
 
 def test_flag_off_builds_kb_suggest_exactly_as_before(monkeypatch: pytest.MonkeyPatch) -> None:

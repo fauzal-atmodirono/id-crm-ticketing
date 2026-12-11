@@ -19,6 +19,7 @@ from chatbot.features.chat.case_fields import InvalidCaseField
 from chatbot.features.chat.case_fields import validate as validate_case_field
 from chatbot.features.chat.csat import UNATTRIBUTED_AGENT
 from chatbot.features.chat.escalation_targets import notified_targets, parse_targets
+from chatbot.features.metrics.bigquery_schema import AI_DRAFT_OUTCOMES
 from chatbot.features.metrics.business_hours import working_minutes_between
 
 _log = structlog.get_logger(__name__)
@@ -609,7 +610,6 @@ def _escalated_to(dealer: str | None, targets: list[dict[str, Any]]) -> str:
 
 
 _AI_REASON_CODE = re.compile(r"[^a-z0-9]+")
-AI_DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
 
 
 def _ai_handoff_reason(value: object) -> str | None:

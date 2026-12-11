@@ -5,13 +5,12 @@ missing FAQ, and nothing recorded agent searches: `v_ai_kb_improvement` could
 only guess from the bot's own Unresolved Query classifications.
 
 **Which path is logged, and why only that one.** `GET /kb/suggest` is the
-agent's FAQ search -- the composer's suggestion strip (on the latest customer
-message and on the agent's typing draft) and the agent-assist panel. It is the
-only retrieval path that scores live FAQ entries against a floor, so it is the
-only place "did an FAQ answer this?" exists to record. The customer-facing bot
-does not call it: the WhatsApp `/chat/turn` agent, `/assist/suggest` and the
-copilot ground on `KnowledgePort.search_kb` (Vertex + merged live FAQ), which
-carries no score and no agent identity. Those are not logged.
+agent's FAQ search. It is the only retrieval path that scores live FAQ entries
+against a floor, so it is the only place "did an FAQ answer this?" exists to
+record. The customer-facing bot does not call it: the WhatsApp `/chat/turn`
+agent, `/assist/suggest` and the copilot ground on `KnowledgePort.search_kb`
+(Vertex + merged live FAQ), which carries no score and no agent identity.
+Those are not logged.
 
 **Where it goes, and why.** Straight to a BigQuery table (`kb_search_log`)
 through `insert_rows_json`, the pattern `faq_feedback_adapter` already uses: no
@@ -25,17 +24,42 @@ Chatwoot session triplet the fork already sends to the report endpoints
 (`x-chatwoot-access-token` / `-client` / `-uid`), resolved with the shared
 `TokenValidator` (a cache hit after the first call). An anonymous call is not
 logged at all -- there is no one to count, and "distinct agents" is the whole
-gap rule. `source` (optional query param) says which surface asked; the
-automatic lookup of a CUSTOMER's message is recorded but not counted as an
-agent search, or one message seen by three agents would read as a gap.
+gap rule.
 
-**PII.** The query is masked before it is stored, with the repo's display
-masker (`privacy.pii.mask_pii_text`: phone, e-mail, MyKad IC, card, VIN,
-passport) plus a vehicle-plate shape it does not cover. A masked token is
-replaced whole by `<masked>` -- the masker keeps the last digits for display,
-and a log needs none of them -- and a plate by `<plate>`. Then the text is
-lower-cased, punctuation dropped and whitespace collapsed, so the same search
-typed twice groups as one query.
+**Only explicit agent searches.** `source` (optional query param) says which
+surface asked. Only a call with no source or `source=search` is logged. The
+composer's automatic lookup of a customer's message (`customer_message`) and
+its lookup of the agent's half-typed reply (`draft`) are dropped before
+anything is written -- not even the session is resolved: they carry names,
+addresses and vehicle details in free text that no masker can be trusted to
+catch, and they are not searches an agent chose to make. Any other source is
+dropped the same way, so a new surface is never logged by accident.
+
+**PII.** The query is masked before it is stored, in three layers (fix
+round 1, after a review found plates, glued phones and spaced ICs leaking):
+
+1. Separators. `: ; / = #` become spaces, and so do `.` and `-` between a
+   letter and a digit or between two digit groups (outside an e-mail), so
+   `hp:0123456789`, `no.0123456789`, `012/345/6789` and `wxy-1234` reach the
+   maskers as plain tokens.
+2. The repo's display masker (`privacy.pii.mask_pii_text`: phone, e-mail,
+   MyKad IC, card, VIN, passport) and a vehicle-plate rule it does not have:
+   one to three letters and one to four digits, glued (`wxy1234`, `W1234X`) or
+   spaced (`wxy 1234`, `w 1234 x`), in any case. A masked token is replaced
+   whole by `<masked>` -- the masker keeps the last digits for display, and a
+   log needs none of them -- and a plate by `<plate>`.
+3. A backstop: any token with six or more digits in a row, and any run of
+   number tokens holding six or more digits between them (`900101 14 5678`,
+   `012 345 6789`), becomes `<masked>`.
+
+Over-masking is accepted (`abs2`, `rm 500` and a full date are masked);
+leaking is not. Two exceptions keep the report readable: Proton model names
+(`_MODEL_NAMES`: X50, X70, X90, S70, e.MAS 5/7, with or without a space or a
+dot) are never plates, and a common short word before a one- or two-digit
+number (`at 10`, `no 2`) is not a plate. Then the text is lower-cased,
+punctuation dropped and whitespace collapsed, so the same search typed twice
+groups as one query, and cut to 200 characters on a word boundary so a
+placeholder is never cut in half.
 
 Gated by KB_SEARCH_LOG_ENABLED (default off: no port, no identity lookup, no
 table, no view) and needs METRICS_PROVIDER=bigquery.
@@ -62,9 +86,8 @@ if TYPE_CHECKING:
 _log = structlog.get_logger(__name__)
 
 KB_SEARCH_GAPS_VIEW = "v_kb_search_gaps"
-# The fork's automatic lookup of the latest customer message (patch 0056). It
-# is the customer's text, not an agent's search, so it never makes a gap.
-CUSTOMER_MESSAGE_SOURCE = "customer_message"
+# The one `source` an explicit agent search may carry (or none at all).
+AGENT_SEARCH_SOURCE = "search"
 _MAX_QUERY = 200
 _MAX_SOURCE = 32
 
@@ -87,39 +110,142 @@ KB_SEARCH_LOG_SCHEMA: list[bigquery.SchemaField] = [
 
 # --- normalisation -------------------------------------------------------------
 
-# Malaysian plate shapes the display masker does not cover, kept narrow so a
-# model name (X50, S70, e.MAS 7) or "at 10" is never taken for one: two or
-# three capitals + up to four digits (+ a suffix letter), "W 1234 B", or a
-# lower-case plate typed as one word ("vab1234").
-_PLATE = re.compile(
-    r"(?<![A-Za-z0-9.])"
-    r"(?:[A-Z]{2,3}[ -]?\d{1,4}[A-Z]?|[A-Z] \d{1,4} [A-Z]{1,3}|[a-z]{2,3}\d{1,4}[a-z]?)"
-    r"(?![A-Za-z0-9])"
+# Layer 1: separators that glue PII to a label or to itself.
+_HARD_SEPARATORS = re.compile(r"[:;/=#]")
+_SOFT_SEPARATORS = re.compile(r"(?<=[A-Za-z])[.-](?=\d)|(?<=\d)[.-](?=[A-Za-z])|(?<=\d)[.-](?=\d)")
+
+# Layer 2: Malaysian plates the display masker does not cover. Model names
+# are compared with spaces and dots removed; the longer names cannot take a
+# plate's shape and are listed so the allowlist reads as the whole range.
+_MODEL_NAMES = frozenset(
+    {"x50", "x70", "x90", "s70", "emas5", "emas7"}
+    | {"saga", "persona", "iriz", "exora", "preve", "ertiga"}
 )
-_PLATE_SENTINEL = ""
+_GLUED_PLATE = re.compile(r"[a-z]{1,3}\d{1,4}[a-z]{0,3}")
+_PLATE_LETTERS = re.compile(r"[a-z]{1,3}")
+_PLATE_NUMBER = re.compile(r"\d{1,4}")
+_PLATE_SUFFIX = re.compile(r"[a-z]")
+# A common short word before a 1-2 digit number ("at 10", "no 2", "rm 50") is
+# not a plate. A longer number after it still is: plates win ties.
+_SHORT_NUMBER = 2
+_NOT_PLATE_WORDS = frozenset(
+    {
+        "a", "am", "an", "and", "are", "as", "at", "be", "by", "can", "day",
+        "do", "for", "get", "go", "has", "hr", "if", "in", "is", "it", "km",
+        "me", "my", "no", "now", "of", "on", "or", "per", "pm", "rm", "so",
+        "the", "to", "up", "us", "via", "vs", "we", "yes",
+        "ada", "apa", "dan", "di", "ke", "nak", "utk", "yg",
+    }
+)  # fmt: skip
+
+# Layer 3: the digit backstop.
+_LONG_DIGITS = re.compile(r"\d{6,}")
+_BACKSTOP_DIGITS = 6
+
+_MASKED = "<masked>"
+_PLATE = "<plate>"
 _MASKED_SHAPE = re.compile(rf"[{MASK}*]")
 _NON_WORD = re.compile(r"[^\w]+")
 
 
+def _separate(text: str) -> str:
+    """Layer 1. An e-mail keeps its dots and dashes for the e-mail masker."""
+    tokens = _HARD_SEPARATORS.sub(" ", text).split()
+    return " ".join(t if "@" in t else _SOFT_SEPARATORS.sub(" ", t) for t in tokens)
+
+
+def _is_model(*parts: str) -> bool:
+    return "".join(parts) in _MODEL_NAMES
+
+
+def _mask_plates(words: list[str]) -> list[str]:
+    """Layer 2 over the cleaned words (placeholders pass through)."""
+    out: list[str] = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        prev = words[i - 1] if i else ""
+        if _GLUED_PLATE.fullmatch(word) and not _is_model(word):
+            out.append(_PLATE)
+            i += 1
+            continue
+        if (
+            _PLATE_LETTERS.fullmatch(word)
+            and _PLATE_NUMBER.fullmatch(nxt)
+            and not _is_model(word, nxt)
+            and not (prev == "e" and _is_model(prev, word, nxt))  # "e mas 7"
+            and not (word in _NOT_PLATE_WORDS and len(nxt) <= _SHORT_NUMBER)
+        ):
+            out.append(_PLATE)
+            i += 2
+            if i < len(words) and _PLATE_SUFFIX.fullmatch(words[i]):
+                i += 1  # "w 1234 x": the suffix letter is part of the plate
+            continue
+        out.append(word)
+        i += 1
+    return out
+
+
+def _mask_digit_runs(words: list[str]) -> list[str]:
+    """Layer 3: no six digits survive, together or split across tokens."""
+    out: list[str] = []
+    run: list[str] = []
+
+    def flush() -> None:
+        if sum(len(w) for w in run) >= _BACKSTOP_DIGITS:
+            out.append(_MASKED)
+        else:
+            out.extend(run)
+        run.clear()
+
+    for word in words:
+        if word.isdigit():
+            run.append(word)
+            continue
+        flush()
+        out.append(_MASKED if _LONG_DIGITS.search(word) else word)
+    flush()
+    return out
+
+
+def _cap(words: list[str]) -> str:
+    """<= 200 characters, cut between words so a placeholder stays whole."""
+    kept: list[str] = []
+    length = 0
+    for word in words:
+        add = len(word) + (1 if kept else 0)
+        if length + add > _MAX_QUERY:
+            if not kept:  # one word longer than the cap: never a placeholder
+                kept.append(word[:_MAX_QUERY])
+            break
+        kept.append(word)
+        length += add
+    return " ".join(kept)
+
+
 def normalise_kb_query(text: str) -> str:
     """Masked, lower-cased, punctuation-free, whitespace-collapsed, <= 200."""
-    masked = _PLATE.sub(f" {_PLATE_SENTINEL} ", mask_pii_text(text or ""))
     words: list[str] = []
-    for token in masked.split():
-        if _PLATE_SENTINEL in token:
-            words.append("<plate>")
-        elif _MASKED_SHAPE.search(token):
-            words.append("<masked>")
+    for token in mask_pii_text(_separate(text or "")).split():
+        if _MASKED_SHAPE.search(token):
+            words.append(_MASKED)
         else:
             word = _NON_WORD.sub("", token.lower())
             if word:
                 words.append(word)
-    return " ".join(words)[:_MAX_QUERY].strip()
+    return _cap(_mask_digit_runs(_mask_plates(words)))
 
 
 def normalise_source(source: str | None) -> str | None:
     code = _NON_WORD.sub("_", (source or "").strip().lower()).strip("_")[:_MAX_SOURCE]
     return code or None
+
+
+def is_agent_search(source: str | None) -> bool:
+    """Only an explicit agent search is ever logged: no source, or `search`.
+    `customer_message`, `draft` and anything else are dropped at write time."""
+    return normalise_source(source) in (None, AGENT_SEARCH_SOURCE)
 
 
 # --- the record and the port ----------------------------------------------------
@@ -203,11 +329,11 @@ KB_SEARCH_GAPS_BASIS_TEMPLATE = (
     "A gap is an agent search, normalised (phone numbers, e-mails, IDs and plates "
     "masked; case and punctuation ignored), made by at least {min_agents} "
     "different agents in the period where no search found a live FAQ at or above "
-    "the score floor (KB_SCORE_FLOOR). Only searches from an identified agent "
-    "session are logged. The automatic lookup of a customer own message is not "
-    "an agent search, and a search made while the FAQ store was unavailable "
-    "counts neither way. Draft-typing searches are partial sentences, so a gap "
-    "is a prompt for a human check against the FAQ list, not a verdict."
+    "the score floor (KB_SCORE_FLOOR). Only explicit searches from an "
+    "identified agent session are logged: the automatic lookups of a customer "
+    "message or of a reply being typed are never stored. A search made while "
+    "the FAQ store was unavailable counts neither way. A gap is a prompt for a "
+    "human check against the FAQ list, not a verdict."
 )
 
 
@@ -230,7 +356,8 @@ def kb_search_gaps_view_ddl(
         f"COUNTIF(faq_above_floor IS NOT NULL) AS faq_checked, "
         f"MAX(top_hit_score) AS best_score "
         f"FROM `{project}.{dataset}.{table}` "
-        f"WHERE COALESCE(source, '') != '{CUSTOMER_MESSAGE_SOURCE}' "
+        # Nothing else is written (is_agent_search); the view says so too.
+        f"WHERE COALESCE(source, '{AGENT_SEARCH_SOURCE}') = '{AGENT_SEARCH_SOURCE}' "
         f"GROUP BY day, query, agent_id"
     )
 

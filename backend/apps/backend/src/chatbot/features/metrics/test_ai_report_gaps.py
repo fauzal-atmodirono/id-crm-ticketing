@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from chatbot.features.metrics.bigquery_schema import (
+    AI_HANDOFF_REASON_LABELS,
     CONVERSATIONS_SCHEMA,
     view_ddls,
     view_ddls_for_settings,
@@ -137,6 +138,28 @@ def test_flag_off_creates_neither_view() -> None:
     ddls = view_ddls("p", "d")
     assert "v_ai_handoff_reasons" not in ddls
     assert "v_ai_draft_accuracy" not in ddls
+
+
+# Every code agent/app/services/ai_handoff_reason.py can stamp (that service
+# cannot be imported from here; this list is its contract).
+_AGENT_REASON_CODES = {
+    "help_request",
+    "negative_sentiment",
+    "keyword",
+    "unknown_retry_limit",
+    "sales_lead",
+    "needs_specialist",
+    "uncertain",
+    "model_no_action",
+    "unrecognised_action",
+    "ai_unavailable",
+    "ai_empty_reply",
+    "other",
+}
+
+
+def test_every_code_the_agent_stamps_has_a_label() -> None:
+    assert set(AI_HANDOFF_REASON_LABELS) == _AGENT_REASON_CODES
 
 
 def test_the_handoff_view_counts_ai_handoffs_by_reason_only() -> None:

@@ -334,9 +334,11 @@ def _wire_agent_assist(
         else None
     )
 
-    if settings.kb_search_log_enabled:
+    if settings.kb_search_log_enabled and settings.metrics_provider == "bigquery":
         # Task 33 (RFP 4.56-8): log identified agent searches for the KB-gaps
         # report. Off (the default) = the router is built exactly as before.
+        # Without a warehouse the writer would be the no-op, and wiring it
+        # would still spend a Chatwoot /profile lookup per search: not wired.
         from chatbot.features.metrics.kb_search_log import (  # noqa: PLC0415
             build_kb_search_log_port,
         )

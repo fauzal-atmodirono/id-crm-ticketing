@@ -15,6 +15,7 @@ the BigQuery client are all fakes.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
@@ -80,6 +81,61 @@ def test_the_same_search_normalises_to_the_same_query(a: str, b: str) -> None:
 
 def test_a_long_query_is_truncated() -> None:
     assert len(normalise_kb_query("word " * 200)) <= 200
+
+
+@pytest.mark.parametrize("tail", [" 0123456789", " WXY 1234", " ali@gmail.com"])
+def test_the_cap_never_cuts_a_placeholder(tail: str) -> None:
+    """Fix 1 (4): the 200-character cap falls on a word boundary, so a
+    placeholder is kept whole or dropped whole, never cut to `<mas`."""
+    q = normalise_kb_query("x" * 195 + tail)
+    assert len(q) <= 200
+    assert q == "x" * 195
+    assert all(t in ("<masked>", "<plate>") for t in re.findall(r"<[^ ]*", q))
+
+
+# Fix 1 (1): every shape the review ran. The first block leaked before fix 1;
+# the second was already masked and must stay masked. Each entry is the raw
+# query and the fragments that must not survive normalisation.
+_LEAKED_BEFORE_FIX1 = [
+    ("wxy 1234", ["wxy", "1234"]),
+    ("w 1234 x", ["1234"]),
+    ("Wxy 1234", ["wxy", "1234"]),
+    ("Wxy1234", ["wxy", "1234"]),
+    ("wxy-1234", ["wxy", "1234"]),
+    ("W1234X", ["w1234x", "1234"]),
+    ("hp:0123456789", ["0123456789", "6789"]),
+    ("no.0123456789", ["0123456789", "6789"]),
+    ("phone 012/345/6789", ["345", "6789"]),
+    ("0123456789/0198765432", ["6789", "5432"]),
+    ("ic 900101 14 5678", ["900101", "5678"]),
+    ("123456789", ["123456789", "6789"]),
+]
+_MASKED_BEFORE_FIX1 = [
+    ("customer 0123456789 towing", ["0123456789", "6789"]),
+    ("+60 12-345 6789 towing", ["345", "6789"]),
+    ("ali@gmail.com refund", ["ali", "gmail"]),
+    ("email:ali.b@proton.com.my", ["ali", "com"]),
+    ("900101-14-5678", ["900101", "5678"]),
+    ("900101145678", ["900101", "5678"]),
+    ("ic:900101145678", ["900101", "5678"]),
+    ("WXY 1234", ["wxy", "1234"]),
+    ("W 1234 X", ["1234"]),
+    ("VBA1234", ["vba", "1234"]),
+    ("vba1234", ["vba", "1234"]),
+    ("VBA 1234 A", ["vba", "1234"]),
+    ("QAA1234A", ["qaa", "1234"]),
+    ("WA 1234 B", ["1234"]),
+    ("60123456789", ["6789"]),
+    ("012-3456789", ["6789"]),
+    ("call 012 345 6789 now", ["345", "6789"]),
+    ("plate WXY1234 towing cost", ["wxy", "1234"]),
+    ("tel:+60123456789", ["6789"]),
+    ("wa.me/60123456789", ["6789"]),
+    ("(012) 345 6789", ["345", "6789"]),
+    ("ali@gmail", ["ali", "gmail"]),
+    ("1HGCM82633A004352 chassis", ["hgcm", "4352"]),
+    ("0123456789,0198765432", ["6789", "5432"]),
+]
 
 
 # --- the /kb/suggest hook -------------------------------------------------------------
@@ -167,7 +223,41 @@ def _suggest_app(
     return TestClient(app)
 
 
-def test_kb_search_is_logged_with_pii_masked() -> None:
+@pytest.mark.parametrize(("raw", "secrets"), _LEAKED_BEFORE_FIX1 + _MASKED_BEFORE_FIX1)
+def test_kb_search_is_logged_with_pii_masked(raw: str, secrets: list[str]) -> None:
+    log = _Log()
+    r = _suggest_app(log).get("/kb/suggest", params={"q": raw}, headers=_SESSION)
+    assert r.status_code == 200
+    (rec,) = log.records
+    for secret in secrets:
+        assert secret not in rec.query, (raw, rec.query)
+    assert not re.search(r"\d{4,}", rec.query), (raw, rec.query)
+    assert "<masked>" in rec.query or "<plate>" in rec.query, (raw, rec.query)
+
+
+@pytest.mark.parametrize(
+    ("raw", "kept"),
+    [
+        ("x50", "x50"),
+        ("X70 price", "x70 price"),
+        ("x90 launch", "x90 launch"),
+        ("s70", "s70"),
+        ("S70 at 10 km", "s70 at 10 km"),
+        ("e.mas 7", "emas 7"),
+        ("e.MAS 5 range", "emas 5 range"),
+        ("e mas 7", "e mas 7"),
+        ("emas7 charging", "emas7 charging"),
+        ("proton saga 2024", "proton saga 2024"),
+        ("Persona 1.6 vs Iriz", "persona 1 6 vs iriz"),
+        ("Exora Preve Ertiga", "exora preve ertiga"),
+        ("service at 10", "service at 10"),
+    ],
+)
+def test_model_names_survive_masking(raw: str, kept: str) -> None:
+    assert normalise_kb_query(raw) == kept
+
+
+def test_a_logged_search_carries_the_hit_the_floor_and_the_agent() -> None:
     log = _Log()
     raw = "warranty for WXY 1234, call me on +60 12-345 6789"
     r = _suggest_app(log).get("/kb/suggest", params={"q": raw}, headers=_SESSION)
@@ -218,12 +308,32 @@ def test_a_search_while_the_faq_store_is_down_is_neither_a_hit_nor_a_gap() -> No
     assert log.records[0].faq_above_floor is None
 
 
-def test_the_source_param_is_recorded() -> None:
+@pytest.mark.parametrize(
+    "source", ["customer_message", "Customer_Message", "draft", "DRAFT", "panel"]
+)
+def test_customer_messages_and_typing_drafts_are_never_logged(source: str) -> None:
+    """Fix 1 (5): a customer's own message and a typed reply draft carry names
+    and addresses the masker cannot catch, so they are dropped before anything
+    is written -- not even the session is looked up. Only an explicit agent
+    search (no source, or source=search) is logged."""
+    log = _Log()
+    validator = _Validator()
+    r = _suggest_app(log, validator=validator).get(
+        "/kb/suggest",
+        params={"q": "Mr Tan at 12 Jalan Ampang", "source": source},
+        headers=_SESSION,
+    )
+    assert r.status_code == 200 and r.json()["suggestions"]
+    assert log.records == []
+    assert validator.calls == []
+
+
+def test_an_explicit_agent_search_is_logged() -> None:
     log = _Log()
     _suggest_app(log).get(
-        "/kb/suggest", params={"q": "warranty", "source": "Customer_Message"}, headers=_SESSION
+        "/kb/suggest", params={"q": "warranty", "source": "Search"}, headers=_SESSION
     )
-    assert log.records[0].source == "customer_message"
+    assert log.records[0].source == "search"
 
 
 def test_an_anonymous_search_is_not_logged() -> None:
@@ -347,8 +457,9 @@ def test_the_gap_view_is_day_grain_per_query_and_agent() -> None:
     assert "GROUP BY day, query, agent_id" in sql
     assert "COUNTIF(faq_above_floor) AS faq_hits" in sql
     assert "COUNTIF(faq_above_floor IS NOT NULL) AS faq_checked" in sql
-    # The automatic lookup of a customer's own message is not an agent search.
-    assert "'customer_message'" in sql
+    # Only explicit agent searches count (nothing else is stored, but the view
+    # says so too).
+    assert "COALESCE(source, 'search') = 'search'" in sql
 
 
 class _Job:

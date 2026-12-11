@@ -75,8 +75,13 @@ from chatbot.features.metrics.ai_cost import (
     build_ai_cost_report,
     build_ai_cost_usage_port,
 )
+from chatbot.features.metrics.bigquery_schema import (
+    AI_DRAFT_ACCURACY_VIEW,
+    AI_HANDOFF_REASONS_VIEW,
+)
 from chatbot.features.metrics.filter_query import MetricFiltersQuery
 from chatbot.features.metrics.freshness import batch_freshness, stamp_freshness
+from chatbot.features.metrics.kb_search_log import KB_SEARCH_GAPS_VIEW
 from chatbot.features.metrics.period import previous_period
 from chatbot.features.metrics.period_query import (
     PeriodQuery,
@@ -95,11 +100,6 @@ if TYPE_CHECKING:
 # Task 31: the view /metrics/csat-by-agent reads (its filters are validated
 # against it even when the port is a canned one).
 CSAT_BY_AGENT_VIEW = "v_csat_by_agent"
-# Task 33: the views /metrics/ai-escalation-reasons and /metrics/ai-draft-accuracy
-# read, for the same up-front filter validation.
-AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
-AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
-KB_SEARCH_GAPS_VIEW = "v_kb_search_gaps"
 # Task 32: the views /metrics/complaint-ranking and /metrics/response-attainment
 # read (both complaint views carry the same filter columns).
 COMPLAINT_RANKING_VIEW = "v_complaint_ranking"

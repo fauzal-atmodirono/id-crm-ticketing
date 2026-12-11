@@ -32,6 +32,15 @@ if TYPE_CHECKING:
 
 _log = structlog.get_logger(__name__)
 
+
+def _is_agent_search(source: str | None) -> bool:
+    """Task 33 fix 1: a customer's message or a typing draft is dropped here,
+    before the session is resolved or anything is written."""
+    from chatbot.features.metrics.kb_search_log import is_agent_search  # noqa: PLC0415
+
+    return is_agent_search(source)
+
+
 _SNIPPET = 280
 
 
@@ -182,6 +191,7 @@ def build_kb_suggest_router(
             and x_chatwoot_access_token
             and x_chatwoot_client
             and x_chatwoot_uid
+            and _is_agent_search(source)
         ):
             background_tasks.add_task(
                 _log_search,

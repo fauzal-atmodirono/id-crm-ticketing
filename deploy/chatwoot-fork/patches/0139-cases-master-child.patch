@@ -1,0 +1,213 @@
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index f6e8b57..9b2c629 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -37,6 +37,7 @@
+ // `undefined`/`NaN` — ProtonCasesTable.vue renders a null field as a blank
+ // cell.
+ import ConversationApi from 'dashboard/api/inbox/conversation';
++import { parseCaseNumber } from 'dashboard/helper/protonCaseLinks';
+ 
+ const RESULTS_PER_PAGE = 25;
+ // Hard cap so a very large real account can't turn one page load into an
+@@ -263,6 +264,9 @@ export function mapConversationToCaseRow(conversation) {
+         conversation.meta.assignee &&
+         conversation.meta.assignee.name
+     ),
++    // 0139: a child case stores its master's display id here (patch 0138's
++    // parser reads it as a number; anything unreadable is not a link).
++    masterCaseId: parseCaseNumber(customAttributes.master_case_id),
+     // 0116: the contact's name and phone (meta.sender, embedded like the
+     // custom attributes above). Read by the Cases search box only; no column.
+     contactName: blankToNull(
+diff --git a/app/javascript/dashboard/api/specs/protonCases.spec.js b/app/javascript/dashboard/api/specs/protonCases.spec.js
+index bb29bb2..d72bb7d 100644
+--- a/app/javascript/dashboard/api/specs/protonCases.spec.js
++++ b/app/javascript/dashboard/api/specs/protonCases.spec.js
+@@ -1,4 +1,4 @@
+-import { isCreatedInDateRange } from '../protonCases';
++import { isCreatedInDateRange, mapConversationToCaseRow } from '../protonCases';
+ 
+ // The day bounds are the browser's LOCAL calendar day. Every instant below is
+ // built with local-time constructors, so the spec holds in any runner zone.
+@@ -37,3 +37,22 @@ describe('isCreatedInDateRange', () => {
+     expect(isCreatedInDateRange(epoch(2026, 11, 12, 0, 0), day, '')).toBe(true);
+   });
+ });
++
++describe('mapConversationToCaseRow master link', () => {
++  it('maps master_case_id to masterCaseId', () => {
++    const row = mapConversationToCaseRow({
++      id: 5,
++      custom_attributes: { master_case_id: '300' },
++    });
++    expect(row.masterCaseId).toBe(300);
++    expect(
++      mapConversationToCaseRow({ id: 6, custom_attributes: {} }).masterCaseId
++    ).toBeNull();
++    expect(
++      mapConversationToCaseRow({
++        id: 7,
++        custom_attributes: { master_case_id: 'abc' },
++      }).masterCaseId
++    ).toBeNull();
++  });
++});
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index 957f0a7..0c8fb06 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -76,6 +76,8 @@ export default {
+       dateFrom: '',
+       dateTo: '',
+       showMoreFilters: false,
++      // 0139: child cases are hidden on the compact Cases page until asked.
++      showChildren: false,
+     };
+   },
+   computed: {
+@@ -110,6 +112,7 @@ export default {
+         this.dealerFilter !== ALL,
+         Boolean(this.dateFrom),
+         Boolean(this.dateTo),
++        this.showChildren,
+       ].filter(Boolean).length;
+     },
+     channelOptions() {
+@@ -118,8 +121,22 @@ export default {
+     dealerOptions() {
+       return filterOptions(this.cases, 'dealer');
+     },
++    // 0139: master display id -> how many LOADED rows are its children.
++    // Counts only the cases already fetched, never a call per row.
++    childCounts() {
++      const counts = {};
++      this.cases.forEach(row => {
++        if (row.masterCaseId) {
++          counts[row.masterCaseId] = (counts[row.masterCaseId] || 0) + 1;
++        }
++      });
++      return counts;
++    },
+     filteredCases() {
+       return this.cases.filter(row => {
++        if (this.compact && !this.showChildren && row.masterCaseId) {
++          return false;
++        }
+         if (
+           this.divisionFilter !== ALL &&
+           row.division !== this.divisionFilter
+@@ -218,6 +235,12 @@ export default {
+       this.searchQuery = '';
+       this.dateFrom = '';
+       this.dateTo = '';
++      this.showChildren = false;
++    },
++    childLabel(row) {
++      const n = this.childCounts[row.id] || 0;
++      if (!n) return '';
++      return n === 1 ? '1 child' : `${n} children`;
+     },
+     // Age as "3d"; the tooltip carries the created date.
+     formatAge(row) {
+@@ -277,6 +300,7 @@ export default {
+       </button>
+       <button
+         type="button"
++        data-test="reset-filters"
+         class="px-3 py-2 text-sm text-n-slate-11 hover:underline"
+         @click="resetFilters"
+       >
+@@ -376,6 +400,14 @@ export default {
+           </option>
+         </select>
+       </div>
++      <label class="flex items-center gap-2 text-sm text-n-slate-12">
++        <input
++          v-model="showChildren"
++          type="checkbox"
++          data-test="show-children"
++        />
++        Show child cases
++      </label>
+     </div>
+ 
+     <p v-if="!cases.length" class="text-sm text-n-slate-11">No cases yet.</p>
+@@ -422,6 +454,20 @@ export default {
+               <div class="text-xs text-n-slate-10">
+                 {{ row.channel ?? '—' }}
+               </div>
++              <div
++                v-if="row.masterCaseId"
++                data-test="child-of"
++                class="text-xs text-n-slate-11"
++              >
++                Child of #{{ row.masterCaseId }}
++              </div>
++              <div
++                v-else-if="childLabel(row)"
++                data-test="child-count"
++                class="text-xs text-n-slate-11"
++              >
++                {{ childLabel(row) }}
++              </div>
+             </td>
+             <td class="px-3 py-2 whitespace-nowrap">
+               <div class="text-n-slate-12">{{ row.contactName ?? '—' }}</div>
+diff --git a/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js b/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
+index 654ab6e..e91f846 100644
+--- a/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
++++ b/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
+@@ -65,4 +65,52 @@ describe('ProtonCasesTable', () => {
+     expect(wrapper.find('thead').text()).toContain('Purchased From');
+     expect(wrapper.findAll('tbody tr')).toHaveLength(3);
+   });
++
++  describe('master and child cases', () => {
++    const family = [
++      { id: 300, status: 'open', createdAt: 1700000000 },
++      { id: 301, status: 'open', masterCaseId: 300, createdAt: 1700000000 },
++      { id: 302, status: 'open', masterCaseId: 300, createdAt: 1700000000 },
++      { id: 400, status: 'open', createdAt: 1700000000 },
++    ];
++
++    it('child rows show "Child of #N"', async () => {
++      const wrapper = mountTable({ compact: true, cases: family });
++      await wrapper.find('[data-test="more-filters"]').trigger('click');
++      await wrapper.find('[data-test="show-children"]').setValue(true);
++      expect(wrapper.find('tbody').text()).toContain('Child of #300');
++      expect(wrapper.findAll('[data-test="child-of"]')).toHaveLength(2);
++    });
++
++    it('masters show "N children"', () => {
++      const wrapper = mountTable({ compact: true, cases: family });
++      const text = wrapper.find('tbody').text();
++      expect(text).toContain('2 children');
++      expect(text).not.toContain('Child of');
++      const single = mountTable({ compact: true, cases: family.slice(0, 2) });
++      expect(single.find('tbody').text()).toContain('1 child');
++      expect(single.find('tbody').text()).not.toContain('1 children');
++    });
++
++    it('My cases hides children by default', async () => {
++      const wrapper = mountTable({ compact: true, cases: family });
++      expect(wrapper.findAll('tbody tr')).toHaveLength(2);
++      await wrapper.find('[data-test="more-filters"]').trigger('click');
++      expect(wrapper.find('[data-test="more-filters"]').text()).toBe(
++        'More filters'
++      );
++      await wrapper.find('[data-test="show-children"]').setValue(true);
++      expect(wrapper.findAll('tbody tr')).toHaveLength(4);
++      expect(wrapper.find('[data-test="more-filters"]').text()).toBe(
++        'More filters (1)'
++      );
++      await wrapper.find('[data-test="reset-filters"]').trigger('click');
++      expect(wrapper.findAll('tbody tr')).toHaveLength(2);
++    });
++
++    it('the full layout keeps showing children', () => {
++      const wrapper = mountTable({ cases: family });
++      expect(wrapper.findAll('tbody tr')).toHaveLength(4);
++    });
++  });
+ });

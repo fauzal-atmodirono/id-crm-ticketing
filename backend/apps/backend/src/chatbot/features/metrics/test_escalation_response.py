@@ -265,6 +265,30 @@ def test_a_legacy_case_without_the_attribute_keeps_the_single_target_rule():
     assert _targets(row)["dealer:kl"]["replied_on_time"] is True
 
 
+def test_a_case_seeded_after_its_first_reply_credits_the_seeded_target():
+    # Review N3: the AI escalated to the department (no record), the PIC
+    # answered (case stamp), then a dialog round seeded the department at the
+    # original time and added the dealer. The agent writes no marker when the
+    # case had no record, so the legacy rule credits the department; an empty
+    # marker would have turned its real answer into a miss.
+    original = _iso(2026, 12, 7, 10, 0)
+    common = {
+        "escalation_notified_at": original,
+        "escalation_notified_targets": {
+            "dept:fakedept": original,
+            "dealer:kl": _iso(2026, 12, 7, 15, 0),
+        },
+        "escalation_replied_at": _iso(2026, 12, 7, 10, 30),
+    }
+    got = _targets(_mapped(_INBOX, **common))
+    assert got["department:fakedept"]["replied_on_time"] is True
+    assert got["department:fakedept"]["reply_working_minutes"] == 30
+    assert got["dealer:kl"]["replied_on_time"] is None  # notified after the stamp
+
+    marked = _targets(_mapped(_INBOX, **common, escalation_replied_targets={}))
+    assert marked["department:fakedept"]["replied_on_time"] is False  # what `{}` did
+
+
 def test_an_inbox_with_no_hours_falls_back_to_calendar_minutes():
     notified = _iso(2026, 12, 7, 1, 0)
     row = _mapped(

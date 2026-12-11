@@ -10,6 +10,7 @@ Fixtures are @proton.test addresses and fake departments; nothing is sent.
 import json
 
 import httpx
+import pytest
 import respx
 
 from app.clients.deps import get_proton_config_client
@@ -348,6 +349,88 @@ async def test_a_failed_contacts_lookup_writes_no_marker(monkeypatch):
 
     assert _replied_targets(written) is None
     assert any("escalation_replied_at" in w for w in _attr_writes(written))
+    get_proton_config_client.cache_clear()
+
+
+_NO_RECORD_SENDERS = [
+    # a dealer contact: credited if a record existed
+    pytest.param("owner@proton.test", "Sorted.", id="dealer"),
+    pytest.param("staff@proton.test", "Sorted.", id="staff"),
+    pytest.param(
+        "owner@proton.test", f"{escalation_replies.FORWARD_BANNER}\n\nhi", id="forward-echo"
+    ),
+]
+
+
+@pytest.mark.parametrize(("sender", "content"), _NO_RECORD_SENDERS)
+@respx.mock
+async def test_a_reply_on_a_case_with_no_targets_record_writes_no_marker(
+    monkeypatch, sender, content
+):
+    # No escalation_notified_targets yet (the AI's EscalationNotifier writes
+    # none). An empty marker would make the case read post-fix the moment a
+    # dialog round seeds a record, and the target that really answered first
+    # would then be ranked a miss. No marker: the case stays legacy.
+    _enable(monkeypatch)
+    written = _stub(
+        attrs={"escalation_notified_at": "2026-12-07T10:00:00+00:00"}, contacts=_CONTACTS
+    )
+
+    await escalation_replied_link(sender, content)
+
+    assert _replied_targets(written) is None
+    assert any("escalation_replied_at" in w for w in _attr_writes(written))
+    get_proton_config_client.cache_clear()
+
+
+@pytest.mark.parametrize("team", [False, True])
+@respx.mock
+async def test_a_case_seeded_later_keeps_the_legacy_credit_for_its_first_replier(
+    monkeypatch, team
+):
+    # Likely Proton flow (review N3): the AI escalates to the department PIC (no
+    # record written), the PIC answers, then an agent adds the dealer through the
+    # Escalate dialog, whose round seeds the department into the record at the
+    # ORIGINAL time. The backend's legacy rule credits the department with the
+    # case stamp only while escalation_replied_targets is ABSENT; neither the
+    # first reply nor the dealer's later one may add it.
+    _enable(monkeypatch, team=team)
+    monkeypatch.setattr(get_settings(), "team_reply_forward_enabled", False)
+    original = "2026-12-07T10:00:00+00:00"
+    state = {"escalation_notified_at": original}
+    written = _stub(attrs=state, contacts=_CONTACTS)
+
+    def _conversation(request):
+        return httpx.Response(
+            200,
+            json={
+                "id": 42,
+                "custom_attributes": dict(state),
+                "meta": {"sender": {"email": "customer@proton.test"}},
+            },
+        )
+
+    def _set_attrs(request):
+        state.update(json.loads(request.read())["custom_attributes"])
+        return httpx.Response(200, json={})
+
+    respx.get(_CASE).mock(side_effect=_conversation)
+    respx.post(f"{_CASE}/custom_attributes").mock(side_effect=_set_attrs)
+
+    await escalation_replied_link("pic@proton.test")  # the department answers first
+    assert state.get("escalation_replied_at")
+    assert "escalation_replied_targets" not in state
+
+    # The dialog round seeds the earlier department at the original time and
+    # adds the dealer now.
+    state["escalation_notified_targets"] = {
+        "dept:fakedept": original,
+        "dealer:kl": "2026-12-07T15:00:00+00:00",
+    }
+    await escalation_replied_link("owner@proton.test")  # the dealer's later reply
+
+    assert _replied_targets(written) is None
+    assert "escalation_replied_targets" not in state  # still legacy
     get_proton_config_client.cache_clear()
 
 

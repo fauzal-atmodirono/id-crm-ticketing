@@ -1,0 +1,1422 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/kb_suggest_router.py b/backend/apps/backend/src/chatbot/features/chat/kb_suggest_router.py
+index 5c846053..4f2aff1d 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/kb_suggest_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/kb_suggest_router.py
+@@ -10,18 +10,25 @@ existing Chatwoot agent-assist panel renders them as-is):
+ 
+ If the live store or its embedding is unavailable the endpoint falls back to
+ Vertex-only and never errors.
++
++Task 33 (RFP 4.56-8): with a `search_log` wired (KB_SEARCH_LOG_ENABLED), a
++search made from an identified agent session is also logged, masked, for the
++KB-gaps report -- after the response, never in its way. See
++`features/metrics/kb_search_log.py`. Without one, nothing here changes.
+ """
+ 
+ from __future__ import annotations
+ 
++from datetime import UTC, datetime
+ from typing import TYPE_CHECKING, Any
+ 
+ import structlog
+-from fastapi import APIRouter
++from fastapi import APIRouter, BackgroundTasks, Header
+ 
+ if TYPE_CHECKING:
+     from chatbot.features.chat.adapters.live_faq import Embedder
+     from chatbot.features.chat.ports import KnowledgePort, LiveFaqPort
++    from chatbot.features.metrics.kb_search_log import KbSearchLogPort
+ 
+ _log = structlog.get_logger(__name__)
+ 
+@@ -32,6 +39,10 @@ def build_kb_suggest_router(
+     knowledge_port: KnowledgePort,
+     live_faq_store: LiveFaqPort | None = None,
+     embedder: Embedder | None = None,
++    *,
++    search_log: KbSearchLogPort | None = None,
++    validator: Any | None = None,
++    score_floor: float = 0.55,
+ ) -> APIRouter:
+     router = APIRouter(tags=["kb"])
+     # Agent drafts ride in ?q= -- keep them out of the uvicorn access log, with
+@@ -40,14 +51,17 @@ def build_kb_suggest_router(
+ 
+     install_customer360_access_log_redaction()
+ 
+-    async def _live_faq_suggestions(query: str, limit: int) -> list[dict[str, Any]]:
+-        """Semantic live-FAQ hits, or [] if the store/embedder is unavailable."""
++    async def _live_faq_search(query: str, limit: int) -> tuple[list[dict[str, Any]], bool]:
++        """Semantic live-FAQ hits ([] if the store/embedder is unavailable), and
++        whether the answer is trustworthy: `ok` is False only when a configured
++        store could not be asked, so the search log can tell "no FAQ answered"
++        from "the FAQ store was down"."""
+         if live_faq_store is None or embedder is None:
+-            return []
++            return [], live_faq_store is None
+         try:
+             query_embedding = await embedder.embed(query)
+             if not query_embedding:
+-                return []
++                return [], False
+             # `query` is passed raw for the authored-keywords signal that
+             # `faq_keyword_weight` blends in; without it the tunable is inert.
+             # This path is not normalised at all (see the register's note on the
+@@ -55,7 +69,7 @@ def build_kb_suggest_router(
+             hits = await live_faq_store.search(query_embedding, limit, query_text=query)
+         except Exception as e:
+             _log.error("live_faq_suggest_failed", query_length=len(query), error=str(e))
+-            return []
++            return [], False
+         return [
+             {
+                 "id": entry.id,
+@@ -73,17 +87,73 @@ def build_kb_suggest_router(
+                 "score": round(score, 4),
+             }
+             for entry, score in hits
+-        ]
++        ], True
++
++    async def _log_search(
++        query: str,
++        source: str | None,
++        live: list[dict[str, Any]],
++        live_ok: bool,
++        merged: list[dict[str, Any]],
++        session: tuple[str, str, str],
++    ) -> None:
++        """Background task: resolve the agent, mask the query, write one row.
++        Never raises -- a logging failure is the log's problem, not the
++        agent's."""
++        from chatbot.features.metrics.kb_search_log import (  # noqa: PLC0415
++            KbSearchRecord,
++            normalise_kb_query,
++            normalise_source,
++        )
++
++        try:
++            identity = await validator.resolve_identity(*session)  # type: ignore[union-attr]
++            if identity is None:
++                return
++            normalised = normalise_kb_query(query)
++            if not normalised:
++                return
++            top = merged[0] if merged else {}
++            # A live FAQ hit is named by its id; a Vertex document has none, so
++            # by its URL, else its title. Only live hits carry a score.
++            top_id = top.get("id") or top.get("url") or top.get("title")
++            await search_log.record(  # type: ignore[union-attr]
++                KbSearchRecord(
++                    searched_at=datetime.now(UTC),
++                    agent_id=str(identity[0]),
++                    query=normalised,
++                    top_hit_id=str(top_id) if top_id else None,
++                    top_hit_source=top.get("source_type") or None,
++                    top_hit_score=top.get("score"),
++                    faq_above_floor=(
++                        any((h.get("score") or 0.0) >= score_floor for h in live)
++                        if live_ok
++                        else None
++                    ),
++                    score_floor=score_floor,
++                    source=normalise_source(source),
++                )
++            )
++        except Exception as e:
++            _log.error("kb_search_log_failed", error=str(e))
+ 
+     @router.get("/kb/suggest")
+-    async def suggest(q: str = "", limit: int = 3) -> dict[str, Any]:
++    async def suggest(
++        background_tasks: BackgroundTasks,
++        q: str = "",
++        limit: int = 3,
++        source: str | None = None,
++        x_chatwoot_access_token: str | None = Header(default=None),
++        x_chatwoot_client: str | None = Header(default=None),
++        x_chatwoot_uid: str | None = Header(default=None),
++    ) -> dict[str, Any]:
+         query = q.strip()
+         if not query:
+             return {"query": "", "suggestions": []}
+ 
+         # Live FAQ (semantic) first, then Vertex Search. Live hits rank ahead so
+         # CRM edits win; Vertex fills the remaining slots.
+-        live_suggestions = await _live_faq_suggestions(query, limit)
++        live_suggestions, live_ok = await _live_faq_search(query, limit)
+ 
+         articles = await knowledge_port.search_kb(query, limit)
+         vertex_suggestions = [
+@@ -106,6 +176,22 @@ def build_kb_suggest_router(
+                 seen.add(key)
+             merged.append(item)
+ 
++        if (
++            search_log is not None
++            and validator is not None
++            and x_chatwoot_access_token
++            and x_chatwoot_client
++            and x_chatwoot_uid
++        ):
++            background_tasks.add_task(
++                _log_search,
++                query,
++                source,
++                live_suggestions,
++                live_ok,
++                merged,
++                (x_chatwoot_access_token, x_chatwoot_client, x_chatwoot_uid),
++            )
+         return {"query": query, "suggestions": merged[:limit]}
+ 
+     return router
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+index 943199e0..c9014ee7 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+@@ -96,6 +96,13 @@ CONVERSATIONS_SCHEMA: list[bigquery.SchemaField] = [
+             bigquery.SchemaField("replied_on_time", "BOOLEAN"),
+         ],
+     ),
++    # Task 33 (RFP 4.56-4/-5): stamped by the agent service, additive and
++    # NULLABLE like Task 28 -- every older row has none, and NULL means "the
++    # AI never handed this case off" / "no judged draft", never zero.
++    bigquery.SchemaField("ai_handoff_reason", "STRING", mode="NULLABLE"),
++    bigquery.SchemaField("ai_handoff_at", "TIMESTAMP", mode="NULLABLE"),
++    bigquery.SchemaField("ai_draft_outcome", "STRING", mode="NULLABLE"),
++    bigquery.SchemaField("ai_draft_similarity", "FLOAT64", mode="NULLABLE"),
+ ]
+ 
+ 
+@@ -223,6 +230,51 @@ AI_HANDOFF_REASON_BASIS = (
+     "never folded into another reason."
+ )
+ 
++# Task 33 (RFP 4.56-4): the AI's OWN handoff reason, stamped by the agent
++# service. Read by `v_ai_handoff_reasons`, which replaces the subcategory proxy
++# above in the ai-performance `escalation_reasons` block when
++# `ai_handoff_reason_report_enabled` is on.
++AI_HANDOFF_REASON_STAMPED_BASIS = (
++    "Reason is the AI own handoff reason, stamped on the case by the agent "
++    "service the first time the AI hands it to a human. The first reason wins: "
++    "a case the AI hands off twice counts once, under its first reason. A human "
++    "escalation (an agent adding the escalate or a dealer label) carries no AI "
++    "reason and is not counted. Cases are bucketed by the day they were "
++    "created. Cases handed off before the stamp was switched on have no reason "
++    "and are not counted, so a period that starts earlier under-counts."
++)
++# The stamped codes, as the report prints them. An unknown code (an operator
++# who edited the attribute by hand) is printed as written, never dropped.
++AI_HANDOFF_REASON_LABELS: dict[str, str] = {
++    "help_request": "Customer asked for a human",
++    "negative_sentiment": "Negative sentiment",
++    "keyword": "Escalation keyword",
++    "unknown_retry_limit": "Could not answer after retries",
++    "sales_lead": "Sales lead",
++    "needs_specialist": "Needs a specialist",
++    "uncertain": "AI unsure of the answer",
++    "model_no_action": "AI gave no decision",
++    "ai_unavailable": "AI unavailable",
++    "ai_empty_reply": "AI gave an empty reply",
++    "other": "Other",
++}
++
++# Task 33 (RFP 4.56-5): suggest-mode draft acceptance.
++AI_DRAFT_ACCURACY_BASIS = (
++    "Each suggest-mode AI draft is judged on the human first public reply "
++    "after it: as_is when the reply is the draft (ignoring whitespace, case and "
++    "bold or italic marks), edited when at least the configured share of its "
++    "words survive in order (AI_DRAFT_EDITED_MIN_SIMILARITY, default 0.6), "
++    "discarded otherwise or when the case is resolved with no reply after the "
++    "draft. A case counts its latest judged draft. Not reopened reads a case "
++    "with no recorded reopen as not reopened, which is only true while reopen "
++    "tracking (REOPEN_TRACKING_ENABLED) is on; a case still open has not had "
++    "the chance to be reopened. agent_id is the current assignee, not "
++    "necessarily who sent the reply. A signature appended to replies lowers "
++    "the similarity of an otherwise unchanged draft."
++)
++
++
+ # Wave 2 task 27 (FIX-47): §4.56 ⑤ accuracy, ⑦ root cause, ⑧ KB improvement.
+ # Each is built on the nearest signal the warehouse really carries, and says
+ # so on every row.
+@@ -319,6 +371,8 @@ def view_ddls(
+     anomaly_hourly_enabled: bool = False,
+     anomaly_hourly_zscore_k: float = 3.5,
+     anomaly_hourly_min_baseline: int = 5,
++    ai_handoff_reason_report_enabled: bool = False,
++    ai_draft_accuracy_report_enabled: bool = False,
+ ) -> dict[str, str]:
+     """The CREATE OR REPLACE VIEW statements for the Looker tiles.
+ 
+@@ -339,6 +393,10 @@ def view_ddls(
+     parameters rather than constants for the reason P8 established: a view
+     that hardcodes a value the operator believes they configured is inert
+     configuration.
++
++    ``ai_handoff_reason_report_enabled`` / ``ai_draft_accuracy_report_enabled``
++    (Task 33) gate `v_ai_handoff_reasons` / `v_ai_draft_accuracy` the same way:
++    off, the key set is exactly what it was before.
+     """
+     fq = f"`{project}.{dataset}.{table}`"
+     bucket_case = _sla_bucket_case_sql(sla_targets_json)
+@@ -1147,6 +1205,65 @@ def view_ddls(
+             f"FROM base b LEFT JOIN cur c USING (channel, hour_of_day)"
+         )
+ 
++    # ── Task 33 (RFP 4.56-4): AI handoffs by the AI's OWN stamped reason.
++    #
++    # The same row shape as `v_ai_escalation_reasons` (day, handoff_reason,
++    # cases, escalated_cases, share_of_escalations, handoff_reason_basis) plus
++    # `channel` and the raw `handoff_reason_code`, so the Bot report's existing
++    # block renders it unchanged when ai-performance reads it instead. Only
++    # cases the AI handed off -- `ai_handoff_reason IS NOT NULL` -- so a human
++    # escalation, which carries no stamp, is never counted as an AI one. The
++    # share is within the day and channel.
++    if ai_handoff_reason_report_enabled:
++        label = (
++            "CASE ai_handoff_reason "
++            + " ".join(
++                f"WHEN {_sql_string(code)} THEN {_sql_string(text)}"
++                for code, text in AI_HANDOFF_REASON_LABELS.items()
++            )
++            + " ELSE ai_handoff_reason END"
++        )
++        ddls["v_ai_handoff_reasons"] = (
++            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_ai_handoff_reasons` AS "
++            f"SELECT day, channel, handoff_reason_code, handoff_reason, cases, "
++            f"SUM(cases) OVER (PARTITION BY day, channel) AS escalated_cases, "
++            f"SAFE_DIVIDE(cases, SUM(cases) OVER (PARTITION BY day, channel)) "
++            f"AS share_of_escalations, "
++            f"handoff_reason_basis FROM ("
++            f"SELECT {d_created} AS day, channel, "
++            f"ai_handoff_reason AS handoff_reason_code, "
++            f"{label} AS handoff_reason, "
++            f"COUNT(*) AS cases, "
++            f"{_sql_string(AI_HANDOFF_REASON_STAMPED_BASIS)} AS handoff_reason_basis "
++            f"FROM {fq} WHERE ai_handoff_reason IS NOT NULL "
++            f"GROUP BY day, channel, handoff_reason_code, handoff_reason, "
++            f"handoff_reason_basis)"
++        )
++
++    # ── Task 33 (RFP 4.56-5): suggest-mode draft acceptance, with the reopen
++    # outcome of each case. One row per (day, channel, assignee, outcome).
++    # `scored`/`similarity_sum` let a window re-average the similarity without
++    # averaging averages (a resolve-time discard has no similarity). The
++    # `COALESCE(reopen_count, 0) = 0` reading is deliberate and printed in the
++    # basis: the reopen writer only ever writes on a reopen, so NULL is "never
++    # reopened" once reopen tracking is on (unlike `v_ai_accuracy`, which
++    # waits for an explicit 0 that is never written).
++    if ai_draft_accuracy_report_enabled:
++        ddls["v_ai_draft_accuracy"] = (
++            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_ai_draft_accuracy` AS "
++            f"SELECT {d_created} AS day, channel, "
++            f"COALESCE(agent_id, 'Unassigned') AS agent_id, "
++            f"ai_draft_outcome AS draft_outcome, "
++            f"COUNT(*) AS drafts, "
++            f"COUNTIF(COALESCE(reopen_count, 0) = 0) AS not_reopened, "
++            f"COUNTIF(reopen_count > 0) AS reopened, "
++            f"COUNTIF(ai_draft_similarity IS NOT NULL) AS scored, "
++            f"SUM(ai_draft_similarity) AS similarity_sum, "
++            f"{_sql_string(AI_DRAFT_ACCURACY_BASIS)} AS accuracy_basis "
++            f"FROM {fq} WHERE ai_draft_outcome IN ('as_is', 'edited', 'discarded') "
++            f"GROUP BY day, channel, agent_id, draft_outcome, accuracy_basis"
++        )
++
+     return ddls
+ 
+ 
+@@ -1181,6 +1298,12 @@ def view_ddls_for_settings(settings: Any) -> dict[str, str]:
+         anomaly_hourly_enabled=settings.anomaly_hourly_enabled,
+         anomaly_hourly_zscore_k=settings.anomaly_hourly_zscore_k,
+         anomaly_hourly_min_baseline=settings.anomaly_hourly_min_baseline,
++        ai_handoff_reason_report_enabled=getattr(
++            settings, "ai_handoff_reason_report_enabled", False
++        ),
++        ai_draft_accuracy_report_enabled=getattr(
++            settings, "ai_draft_accuracy_report_enabled", False
++        ),
+     )
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/filter_query.py b/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
+index 0aed2810..cba48c7c 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
+@@ -83,6 +83,14 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
+     # dealer or department column, so those filters are a 400 here (and the
+     # endpoint refuses a dealer/department-scoped caller outright).
+     "v_csat_by_agent": frozenset({"agent_id", "channel"}),
++    # Task 33: AI handoffs by stamped reason are grouped by day and channel
++    # only -- an AI handoff has no assignee yet at handoff time, so agent_id is
++    # not offered. Draft accuracy carries the case assignee as well.
++    "v_ai_handoff_reasons": frozenset({"channel"}),
++    "v_ai_draft_accuracy": frozenset({"agent_id", "channel"}),
++    # The KB search log has no channel, dealer or department, and a gap is
++    # "many different agents" -- an agent filter would defeat it. No filters.
++    "v_kb_search_gaps": frozenset(),
+ }
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+index 7ef6ac75..25d30572 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+@@ -1,5 +1,6 @@
+ """GET /metrics/{departments,callcenter,lifecycle,dealer-escalation,sla-buckets,
+-case-aging,volume-by-type,ai-cost,csat-by-agent} — gated report reads.
++case-aging,volume-by-type,ai-cost,csat-by-agent,ai-escalation-reasons,
++ai-draft-accuracy,ai-kb-gaps} — gated report reads.
+ 
+ Agent/PIC-level aggregates, so x-api-key gated (unlike /metrics/dashboard).
+ 
+@@ -94,6 +95,11 @@ if TYPE_CHECKING:
+ # Task 31: the view /metrics/csat-by-agent reads (its filters are validated
+ # against it even when the port is a canned one).
+ CSAT_BY_AGENT_VIEW = "v_csat_by_agent"
++# Task 33: the views /metrics/ai-escalation-reasons and /metrics/ai-draft-accuracy
++# read, for the same up-front filter validation.
++AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
++AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
++KB_SEARCH_GAPS_VIEW = "v_kb_search_gaps"
+ 
+ 
+ async def _ai_cost_payload(
+@@ -438,6 +444,77 @@ def build_metrics_insights_router(
+         }
+         return _stamp_batch_freshness(payload, settings)
+ 
++    @router.get("/metrics/ai-escalation-reasons", dependencies=unscoped_only)
++    async def ai_escalation_reasons(
++        period_query: PeriodQuery,
++        filters: MetricFiltersQuery,
++        x_api_key: str | None = Header(default=None),
++    ) -> dict[str, Any]:
++        """Task 33 (RFP 4.56-4): AI handoffs by the AI's OWN reason, stamped on
++        the case by the agent service, from `v_ai_handoff_reasons`. Rows are
++        summed over the window, largest first, each with its share of every AI
++        handoff; `handoffs` is the denominator. A human escalation is never
++        counted.
++
++        `unscoped_only` (the view has no dealer or department column);
++        filterable by `channel` only, any other filter is a 400. A failed read
++        is `scopes.rows.status == "unavailable"`, never an empty `ok`. 404
++        without `ai_handoff_reason_report_enabled` (the view does not exist)."""
++        _require_key(x_api_key)
++        if not getattr(settings, "ai_handoff_reason_report_enabled", False):
++            raise HTTPException(
++                status_code=404, detail="The AI escalation reasons report is not enabled"
++            )
++        period = parse_period_or_400(period_query)
++        filters.predicates_for(AI_HANDOFF_REASONS_VIEW)
++        metrics = await port.fetch_ai_escalation_reasons(period, filters)
++        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
++
++    @router.get("/metrics/ai-draft-accuracy", dependencies=unscoped_only)
++    async def ai_draft_accuracy(
++        period_query: PeriodQuery,
++        filters: MetricFiltersQuery,
++        x_api_key: str | None = Header(default=None),
++    ) -> dict[str, Any]:
++        """Task 33 (RFP 4.56-5): what happened to suggest-mode AI drafts, from
++        `v_ai_draft_accuracy` -- one row per outcome (as_is / edited /
++        discarded) with its share of all drafts, how many of those cases were
++        not reopened, and the average similarity. `drafts` is the denominator.
++
++        `unscoped_only`; filterable by `agent_id` and `channel`, any other
++        filter is a 400. A failed read is `unavailable`. 404 without
++        `ai_draft_accuracy_report_enabled`."""
++        _require_key(x_api_key)
++        if not getattr(settings, "ai_draft_accuracy_report_enabled", False):
++            raise HTTPException(
++                status_code=404, detail="The AI draft accuracy report is not enabled"
++            )
++        period = parse_period_or_400(period_query)
++        filters.predicates_for(AI_DRAFT_ACCURACY_VIEW)
++        metrics = await port.fetch_ai_draft_accuracy(period, filters)
++        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
++
++    @router.get("/metrics/ai-kb-gaps", dependencies=unscoped_only)
++    async def ai_kb_gaps(
++        period_query: PeriodQuery,
++        filters: MetricFiltersQuery,
++        x_api_key: str | None = Header(default=None),
++    ) -> dict[str, Any]:
++        """Task 33 (RFP 4.56-8): agent KB searches no FAQ answers, from the
++        agent search log (`v_kb_search_gaps`): each masked, normalised query
++        searched by at least `min_agents` different agents in the window with
++        no live FAQ above the score floor -- a candidate for a new FAQ.
++
++        `unscoped_only`; takes no filter (any is a 400). A failed read is
++        `unavailable`. 404 without `kb_search_log_enabled`."""
++        _require_key(x_api_key)
++        if not getattr(settings, "kb_search_log_enabled", False):
++            raise HTTPException(status_code=404, detail="The KB search log is not enabled")
++        period = parse_period_or_400(period_query)
++        filters.predicates_for(KB_SEARCH_GAPS_VIEW)
++        metrics = await port.fetch_ai_kb_gaps(period, filters)
++        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
++
+     @router.get("/metrics/ai-cost", dependencies=unscoped_only)
+     async def ai_cost(
+         period_query: PeriodQuery,
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/kb_search_log.py b/backend/apps/backend/src/chatbot/features/metrics/kb_search_log.py
+new file mode 100644
+index 00000000..4cb0e699
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/metrics/kb_search_log.py
+@@ -0,0 +1,259 @@
++"""Agent KB search log (Task 33, RFP 4.56-8 "KB improvement").
++
++"Many agents searched X and no FAQ answered it" is the most direct signal of a
++missing FAQ, and nothing recorded agent searches: `v_ai_kb_improvement` could
++only guess from the bot's own Unresolved Query classifications.
++
++**Which path is logged, and why only that one.** `GET /kb/suggest` is the
++agent's FAQ search -- the composer's suggestion strip (on the latest customer
++message and on the agent's typing draft) and the agent-assist panel. It is the
++only retrieval path that scores live FAQ entries against a floor, so it is the
++only place "did an FAQ answer this?" exists to record. The customer-facing bot
++does not call it: the WhatsApp `/chat/turn` agent, `/assist/suggest` and the
++copilot ground on `KnowledgePort.search_kb` (Vertex + merged live FAQ), which
++carries no score and no agent identity. Those are not logged.
++
++**Where it goes, and why.** Straight to a BigQuery table (`kb_search_log`)
++through `insert_rows_json`, the pattern `faq_feedback_adapter` already uses: no
++new store, no new sync job, and the metrics sync's `ensure_views` creates the
++table and the gap view next to the others. The write runs after the response
++(a FastAPI background task, in a thread), so a slow or failed insert can never
++delay or break the agent's search.
++
++**Who searched.** Only a search from an identified agent session is logged: the
++Chatwoot session triplet the fork already sends to the report endpoints
++(`x-chatwoot-access-token` / `-client` / `-uid`), resolved with the shared
++`TokenValidator` (a cache hit after the first call). An anonymous call is not
++logged at all -- there is no one to count, and "distinct agents" is the whole
++gap rule. `source` (optional query param) says which surface asked; the
++automatic lookup of a CUSTOMER's message is recorded but not counted as an
++agent search, or one message seen by three agents would read as a gap.
++
++**PII.** The query is masked before it is stored, with the repo's display
++masker (`privacy.pii.mask_pii_text`: phone, e-mail, MyKad IC, card, VIN,
++passport) plus a vehicle-plate shape it does not cover. A masked token is
++replaced whole by `<masked>` -- the masker keeps the last digits for display,
++and a log needs none of them -- and a plate by `<plate>`. Then the text is
++lower-cased, punctuation dropped and whitespace collapsed, so the same search
++typed twice groups as one query.
++
++Gated by KB_SEARCH_LOG_ENABLED (default off: no port, no identity lookup, no
++table, no view) and needs METRICS_PROVIDER=bigquery.
++"""
++
++# ruff: noqa: S608  # DDL generation: project/dataset/table are internal config
++
++from __future__ import annotations
++
++import asyncio
++import re
++from dataclasses import dataclass
++from datetime import datetime
++from typing import TYPE_CHECKING, Any, Protocol
++
++import structlog
++from google.cloud import bigquery
++
++from chatbot.features.privacy.pii import MASK, mask_pii_text
++
++if TYPE_CHECKING:
++    from chatbot.platform.config import Settings
++
++_log = structlog.get_logger(__name__)
++
++KB_SEARCH_GAPS_VIEW = "v_kb_search_gaps"
++# The fork's automatic lookup of the latest customer message (patch 0056). It
++# is the customer's text, not an agent's search, so it never makes a gap.
++CUSTOMER_MESSAGE_SOURCE = "customer_message"
++_MAX_QUERY = 200
++_MAX_SOURCE = 32
++
++KB_SEARCH_LOG_SCHEMA: list[bigquery.SchemaField] = [
++    bigquery.SchemaField("searched_at", "TIMESTAMP", mode="REQUIRED"),
++    bigquery.SchemaField("agent_id", "STRING", mode="REQUIRED"),
++    # Masked and normalised (normalise_kb_query); never the raw text.
++    bigquery.SchemaField("query", "STRING", mode="REQUIRED"),
++    bigquery.SchemaField("top_hit_id", "STRING", mode="NULLABLE"),
++    bigquery.SchemaField("top_hit_source", "STRING", mode="NULLABLE"),
++    # Live FAQ hits only: the Vertex search returns no score.
++    bigquery.SchemaField("top_hit_score", "FLOAT64", mode="NULLABLE"),
++    # Whether any live FAQ scored at or above `score_floor`. NULL = the FAQ
++    # store could not be asked (outage): neither an answer nor a gap.
++    bigquery.SchemaField("faq_above_floor", "BOOL", mode="NULLABLE"),
++    bigquery.SchemaField("score_floor", "FLOAT64", mode="NULLABLE"),
++    bigquery.SchemaField("source", "STRING", mode="NULLABLE"),
++]
++
++
++# --- normalisation -------------------------------------------------------------
++
++# Malaysian plate shapes the display masker does not cover, kept narrow so a
++# model name (X50, S70, e.MAS 7) or "at 10" is never taken for one: two or
++# three capitals + up to four digits (+ a suffix letter), "W 1234 B", or a
++# lower-case plate typed as one word ("vab1234").
++_PLATE = re.compile(
++    r"(?<![A-Za-z0-9.])"
++    r"(?:[A-Z]{2,3}[ -]?\d{1,4}[A-Z]?|[A-Z] \d{1,4} [A-Z]{1,3}|[a-z]{2,3}\d{1,4}[a-z]?)"
++    r"(?![A-Za-z0-9])"
++)
++_PLATE_SENTINEL = ""
++_MASKED_SHAPE = re.compile(rf"[{MASK}*]")
++_NON_WORD = re.compile(r"[^\w]+")
++
++
++def normalise_kb_query(text: str) -> str:
++    """Masked, lower-cased, punctuation-free, whitespace-collapsed, <= 200."""
++    masked = _PLATE.sub(f" {_PLATE_SENTINEL} ", mask_pii_text(text or ""))
++    words: list[str] = []
++    for token in masked.split():
++        if _PLATE_SENTINEL in token:
++            words.append("<plate>")
++        elif _MASKED_SHAPE.search(token):
++            words.append("<masked>")
++        else:
++            word = _NON_WORD.sub("", token.lower())
++            if word:
++                words.append(word)
++    return " ".join(words)[:_MAX_QUERY].strip()
++
++
++def normalise_source(source: str | None) -> str | None:
++    code = _NON_WORD.sub("_", (source or "").strip().lower()).strip("_")[:_MAX_SOURCE]
++    return code or None
++
++
++# --- the record and the port ----------------------------------------------------
++
++
++@dataclass(frozen=True)
++class KbSearchRecord:
++    searched_at: datetime
++    agent_id: str
++    query: str
++    top_hit_id: str | None
++    top_hit_source: str | None
++    top_hit_score: float | None
++    faq_above_floor: bool | None
++    score_floor: float | None
++    source: str | None
++
++    def as_row(self) -> dict[str, Any]:
++        return {
++            "searched_at": self.searched_at.isoformat(),
++            "agent_id": self.agent_id,
++            "query": self.query,
++            "top_hit_id": self.top_hit_id,
++            "top_hit_source": self.top_hit_source,
++            "top_hit_score": self.top_hit_score,
++            "faq_above_floor": self.faq_above_floor,
++            "score_floor": self.score_floor,
++            "source": self.source,
++        }
++
++
++class KbSearchLogPort(Protocol):
++    async def record(self, rec: KbSearchRecord) -> None:
++        """Best-effort: persist one search. Must never raise."""
++        ...
++
++
++class NoOpKbSearchLog:
++    async def record(self, rec: KbSearchRecord) -> None:  # noqa: ARG002
++        return None
++
++
++class BigQueryKbSearchLog:
++    def __init__(self, settings: Settings, *, client: Any | None = None) -> None:
++        self._table = (
++            f"{settings.bigquery_project_id}.{settings.bigquery_dataset}."
++            f"{getattr(settings, 'bigquery_kb_search_log_table', 'kb_search_log')}"
++        )
++        self._client = client or bigquery.Client(project=settings.bigquery_project_id)
++
++    def _insert(self, rec: KbSearchRecord) -> None:
++        try:
++            errors = self._client.insert_rows_json(self._table, [rec.as_row()])
++            if errors:
++                _log.error("kb_search_log_insert_errors", errors=errors)
++        except Exception as e:  # best-effort: logging must never break a search
++            _log.error("kb_search_log_insert_failed", error=str(e))
++
++    async def record(self, rec: KbSearchRecord) -> None:
++        await asyncio.to_thread(self._insert, rec)
++
++
++def build_kb_search_log_port(settings: Settings) -> KbSearchLogPort:
++    """The BigQuery writer when the log is on and there is a warehouse, else a
++    no-op. A client that will not initialise falls back to the no-op: the
++    search itself must keep working."""
++    if (
++        getattr(settings, "kb_search_log_enabled", False)
++        and settings.metrics_provider == "bigquery"
++    ):
++        try:
++            return BigQueryKbSearchLog(settings)
++        except Exception as e:
++            _log.error("kb_search_log_init_failed_falling_back_to_noop", error=str(e))
++    return NoOpKbSearchLog()
++
++
++# --- the table and the gap view ---------------------------------------------------------
++
++KB_SEARCH_GAPS_BASIS_TEMPLATE = (
++    "A gap is an agent search, normalised (phone numbers, e-mails, IDs and plates "
++    "masked; case and punctuation ignored), made by at least {min_agents} "
++    "different agents in the period where no search found a live FAQ at or above "
++    "the score floor (KB_SCORE_FLOOR). Only searches from an identified agent "
++    "session are logged. The automatic lookup of a customer own message is not "
++    "an agent search, and a search made while the FAQ store was unavailable "
++    "counts neither way. Draft-typing searches are partial sentences, so a gap "
++    "is a prompt for a human check against the FAQ list, not a verdict."
++)
++
++
++def kb_search_gaps_view_ddl(
++    project: str, dataset: str, table: str = "kb_search_log", reporting_timezone: str = "UTC"
++) -> str:
++    """`v_kb_search_gaps`: one row per (day, query, agent) -- day grain, so the
++    period read can roll it up and count DISTINCT agents over the window (a
++    per-day distinct count cannot be summed). `faq_checked` separates "no FAQ
++    above the floor" from "the FAQ store was down"."""
++    from chatbot.features.metrics.bigquery_schema import _validate_timezone  # noqa: PLC0415
++
++    zone = _validate_timezone(reporting_timezone)
++    tz = "" if zone == "UTC" else f", '{zone}'"
++    return (
++        f"CREATE OR REPLACE VIEW `{project}.{dataset}.{KB_SEARCH_GAPS_VIEW}` AS "
++        f"SELECT DATE(searched_at{tz}) AS day, query, agent_id, "
++        f"COUNT(*) AS searches, "
++        f"COUNTIF(faq_above_floor) AS faq_hits, "
++        f"COUNTIF(faq_above_floor IS NOT NULL) AS faq_checked, "
++        f"MAX(top_hit_score) AS best_score "
++        f"FROM `{project}.{dataset}.{table}` "
++        f"WHERE COALESCE(source, '') != '{CUSTOMER_MESSAGE_SOURCE}' "
++        f"GROUP BY day, query, agent_id"
++    )
++
++
++def ensure_kb_search_log(client: Any, settings: Settings) -> None:
++    """Create `kb_search_log` (if missing) and then `v_kb_search_gaps`, when the
++    log is on. Best-effort like the quality/feedback tables: a failure is
++    logged, never raised, and the view is only attempted after its table."""
++    if not getattr(settings, "kb_search_log_enabled", False):
++        return
++    project, dataset = settings.bigquery_project_id, settings.bigquery_dataset
++    table = getattr(settings, "bigquery_kb_search_log_table", "kb_search_log")
++    try:
++        client.create_table(
++            bigquery.Table(f"{project}.{dataset}.{table}", schema=KB_SEARCH_LOG_SCHEMA),
++            exists_ok=True,
++        )
++    except Exception as e:
++        _log.warning("ensure_table_failed", table=table, error=str(e))
++        return
++    try:
++        client.query(
++            kb_search_gaps_view_ddl(project, dataset, table, settings.reporting_timezone)
++        ).result()
++    except Exception as e:
++        _log.warning("ensure_view_failed", view=KB_SEARCH_GAPS_VIEW, error=str(e))
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/mapping.py b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+index 64877448..ea1704e4 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/mapping.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+@@ -143,6 +143,17 @@ class ConversationRow:
+     # on every real reply from a sender who belongs to exactly one notified
+     # target. Absent on a case nobody has answered since that agent shipped.
+     escalation_replied_targets: str | None = None
++    # Task 33 (RFP 4.56-4): the AI's own handoff, stamped once by the agent
++    # service (agent/app/services/ai_handoff_reason.py) as a short code. None
++    # on a case the AI never handed off -- including every human escalation.
++    ai_handoff_reason: str | None = None
++    ai_handoff_at: str | None = None
++    # Task 33 (RFP 4.56-5): what happened to the latest suggest-mode AI draft
++    # (agent/app/services/ai_draft_outcome.py): as_is / edited / discarded,
++    # and the word-level similarity of the human reply (None for a draft
++    # discarded at resolve). None on a case with no judged draft.
++    ai_draft_outcome: str | None = None
++    ai_draft_similarity: float | None = None
+ 
+ 
+ def channel_from_external_id(external_id: str | None) -> str:
+@@ -583,6 +594,39 @@ def _escalated_to(dealer: str | None, targets: list[dict[str, Any]]) -> str:
+     return "none"
+ 
+ 
++_AI_REASON_CODE = re.compile(r"[^a-z0-9]+")
++AI_DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
++
++
++def _ai_handoff_reason(value: object) -> str | None:
++    """The stamped AI handoff reason as a short snake_case code (<= 64 chars).
++
++    The agent service writes one of a closed set of codes; an operator who
++    edits the attribute by hand may not. Normalising here keeps a hand-written
++    value groupable instead of one row per spelling. Empty reads as absent.
++    """
++    if value is None or isinstance(value, (dict, list)):
++        return None
++    code = _AI_REASON_CODE.sub("_", str(value).strip().lower()).strip("_")[:64]
++    return code or None
++
++
++def _ai_draft_outcome(value: object) -> str | None:
++    code = str(value or "").strip().lower()
++    return code if code in AI_DRAFT_OUTCOMES else None
++
++
++def _ai_draft_similarity(value: object) -> float | None:
++    """A 0..1 similarity, or None: anything else is a bad write, not a score."""
++    if value is None or isinstance(value, bool):
++        return None
++    try:
++        score = float(str(value).strip())
++    except ValueError:
++        return None
++    return round(score, 4) if 0.0 <= score <= 1.0 else None
++
++
+ def map_chatwoot_conversation_to_row(
+     conv: dict[str, object], inbox: dict[str, object] | None = None
+ ) -> ConversationRow | None:
+@@ -714,6 +758,10 @@ def map_chatwoot_conversation_to_row(
+         escalation_replied_targets=json.dumps(replied_targets, sort_keys=True)
+         if isinstance(raw_replied, dict)
+         else None,
++        ai_handoff_reason=_ai_handoff_reason(custom_attrs.get("ai_handoff_reason")),
++        ai_handoff_at=_iso_attr(custom_attrs.get("ai_handoff_at")),
++        ai_draft_outcome=_ai_draft_outcome(custom_attrs.get("ai_draft_outcome")),
++        ai_draft_similarity=_ai_draft_similarity(custom_attrs.get("ai_draft_similarity")),
+     )
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+index 1769a3e3..e99d9f77 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+@@ -82,6 +82,8 @@ from chatbot.features.authz.data_scope import (
+     scope_predicates,
+ )
+ from chatbot.features.metrics.bigquery_schema import (
++    AI_DRAFT_ACCURACY_BASIS,
++    AI_HANDOFF_REASON_STAMPED_BASIS,
+     DATED_AGGREGATE_VIEWS,
+     EXTRA_DIMENSION_VIEWS,
+     EXTRA_FILTER_DIMENSIONS,
+@@ -89,11 +91,21 @@ from chatbot.features.metrics.bigquery_schema import (
+     windowed_aggregate_sql,
+ )
+ from chatbot.features.metrics.filter_query import FILTER_COLUMNS
++from chatbot.features.metrics.kb_search_log import (
++    KB_SEARCH_GAPS_BASIS_TEMPLATE,
++    KB_SEARCH_GAPS_VIEW,
++)
+ from chatbot.features.metrics.query_port import (
+     AI_PERFORMANCE_VIEWS,
+     AfterHoursFirstResponseRow,
+     AfterHoursMetrics,
+     AfterHoursVolumeRow,
++    AiDraftAccuracyBucket,
++    AiDraftAccuracyMetrics,
++    AiDraftAccuracyRow,
++    AiEscalationReasonBucket,
++    AiEscalationReasonRow,
++    AiEscalationReasonsMetrics,
+     AiPerformanceMetrics,
+     AnomalyRow,
+     BlockScope,
+@@ -126,6 +138,9 @@ from chatbot.features.metrics.query_port import (
+     FallbackRow,
+     FirstResponseRow,
+     HourlyAnomalyRow,
++    KbGapBucket,
++    KbGapRow,
++    KbGapsMetrics,
+     LifecycleMetrics,
+     MockMetricsQuery,
+     NpsByAgentRow,
+@@ -200,6 +215,11 @@ def _in_period(day: Any, period: PeriodRange) -> bool:
+ 
+ _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
+ 
++# Task 33 views (flag-gated in bigquery_schema.view_ddls).
++AI_HANDOFF_REASONS_VIEW = "v_ai_handoff_reasons"
++AI_DRAFT_ACCURACY_VIEW = "v_ai_draft_accuracy"
++DRAFT_OUTCOMES = ("as_is", "edited", "discarded")
++
+ 
+ def _jsonable_row(row: dict[str, Any]) -> dict[str, Any]:
+     """Dates to ISO strings so the row survives `json.dumps` without a custom
+@@ -1268,7 +1288,12 @@ class BigQueryMetricsQuery:
+         require_unrestricted(current_scope(), "The AI performance report")
+         blocks: dict[str, list[dict]] = {}
+         scopes: dict[str, BlockScope] = {}
+-        for key, view in AI_PERFORMANCE_VIEWS.items():
++        views = dict(AI_PERFORMANCE_VIEWS)
++        if getattr(self._settings, "ai_handoff_reason_report_enabled", False):
++            # Task 33: the AI's own stamped reason, same row shape (plus
++            # channel and the raw code), replaces the subcategory proxy.
++            views["escalation_reasons"] = AI_HANDOFF_REASONS_VIEW
++        for key, view in views.items():
+             sql = f"SELECT * FROM `{self._prefix}.{view}`"  # noqa: S608
+             config = None
+             if period is not None:
+@@ -1306,6 +1331,202 @@ class BigQueryMetricsQuery:
+     async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
+         return await asyncio.to_thread(self._fetch_ai_performance_sync, period)
+ 
++    def _windowed_block(
++        self,
++        view: str,
++        row_type: Callable[..., _T],
++        period: PeriodRange | None,
++        filters: Any | None,
++        rollup: str,
++    ) -> tuple[list[_T], BlockScope]:
++        """A day-grain view summed over the window by `rollup` -- the
++        csat-by-agent shape: filters and scope on the view's own columns, the
++        window as bound `@start`/`@end`, `unavailable` on a failed read."""
++        if period is None:
++            rows, ok = self._query_block(view, row_type, filters, rollup=rollup)
++            return rows, (
++                _UNFILTERED_SCOPE
++                if ok
++                else BlockScope(status="unavailable", period=None, supported_granularity=None)
++            )
++        rows, ok = self._query_block(
++            view,
++            row_type,
++            filters,
++            source=(
++                f"(SELECT * FROM `{self._prefix}.{view}` "  # noqa: S608
++                "WHERE day BETWEEN @start AND @end)"
++            ),
++            bound=self._range_job_config(period).query_parameters,
++            rollup=rollup,
++        )
++        return rows, BlockScope(
++            status="ok" if ok else "unavailable", period=period, supported_granularity=None
++        )
++
++    def _fetch_ai_escalation_reasons_sync(
++        self, period: PeriodRange | None = None, filters: Any | None = None
++    ) -> AiEscalationReasonsMetrics:
++        buckets, scope = self._windowed_block(
++            AI_HANDOFF_REASONS_VIEW,
++            AiEscalationReasonBucket,
++            period,
++            filters,
++            "SELECT handoff_reason_code, handoff_reason, SUM(cases) AS cases "
++            "FROM ({inner}) GROUP BY handoff_reason_code, handoff_reason",
++        )
++        total = sum(int(b.cases or 0) for b in buckets)
++        rows = sorted(
++            (
++                AiEscalationReasonRow(
++                    handoff_reason_code=str(b.handoff_reason_code),
++                    handoff_reason=str(b.handoff_reason),
++                    cases=int(b.cases or 0),
++                    share_of_handoffs=int(b.cases or 0) / total if total else None,
++                )
++                for b in buckets
++            ),
++            key=lambda r: (-r.cases, r.handoff_reason_code),
++        )
++        metrics = AiEscalationReasonsMetrics(
++            rows=rows, handoffs=total, basis=AI_HANDOFF_REASON_STAMPED_BASIS
++        )
++        metrics.attach_scopes({"rows": scope})
++        return metrics
++
++    async def fetch_ai_escalation_reasons(
++        self, period: PeriodRange | None = None, filters: Any | None = None
++    ) -> AiEscalationReasonsMetrics:
++        """AI handoffs by the AI's own stamped reason (Task 33, RFP 4.56-4),
++        from `v_ai_handoff_reasons` (flag `ai_handoff_reason_report_enabled`).
++        Filterable by channel only; the view has no dealer, department or
++        agent, so it cannot be scoped."""
++        return await asyncio.to_thread(self._fetch_ai_escalation_reasons_sync, period, filters)
++
++    def _fetch_ai_draft_accuracy_sync(
++        self, period: PeriodRange | None = None, filters: Any | None = None
++    ) -> AiDraftAccuracyMetrics:
++        buckets, scope = self._windowed_block(
++            AI_DRAFT_ACCURACY_VIEW,
++            AiDraftAccuracyBucket,
++            period,
++            filters,
++            "SELECT draft_outcome, SUM(drafts) AS drafts, "
++            "SUM(not_reopened) AS not_reopened, SUM(reopened) AS reopened, "
++            "SUM(scored) AS scored, SUM(similarity_sum) AS similarity_sum "
++            "FROM ({inner}) GROUP BY draft_outcome",
++        )
++        if scope.status == "unavailable":
++            metrics = AiDraftAccuracyMetrics(rows=[], drafts=0, basis=AI_DRAFT_ACCURACY_BASIS)
++            metrics.attach_scopes({"rows": scope})
++            return metrics
++        by_outcome = {str(b.draft_outcome): b for b in buckets}
++        total = sum(int(b.drafts or 0) for b in buckets)
++
++        def _rate(num: float | None, den: int) -> float | None:
++            return float(num) / den if den and num is not None else None
++
++        rows = []
++        for outcome in DRAFT_OUTCOMES:
++            b = by_outcome.get(outcome)
++            drafts = int(b.drafts or 0) if b else 0
++            rows.append(
++                AiDraftAccuracyRow(
++                    draft_outcome=outcome,
++                    drafts=drafts,
++                    share_of_drafts=_rate(drafts, total),
++                    not_reopened=int(b.not_reopened or 0) if b else 0,
++                    reopened=int(b.reopened or 0) if b else 0,
++                    not_reopened_rate=_rate(b.not_reopened, drafts) if b else None,
++                    avg_similarity=_rate(b.similarity_sum, int(b.scored or 0)) if b else None,
++                )
++            )
++        metrics = AiDraftAccuracyMetrics(rows=rows, drafts=total, basis=AI_DRAFT_ACCURACY_BASIS)
++        metrics.attach_scopes({"rows": scope})
++        return metrics
++
++    async def fetch_ai_draft_accuracy(
++        self, period: PeriodRange | None = None, filters: Any | None = None
++    ) -> AiDraftAccuracyMetrics:
++        """Suggest-mode draft acceptance (Task 33, RFP 4.56-5) from
++        `v_ai_draft_accuracy` (flag `ai_draft_accuracy_report_enabled`): one
++        row per outcome (as_is / edited / discarded), each with its share of
++        all drafts, how many of those cases were not reopened, and the average
++        similarity. Filterable by agent and channel; not scopable."""
++        return await asyncio.to_thread(self._fetch_ai_draft_accuracy_sync, period, filters)
++
++    def _fetch_ai_kb_gaps_sync(
++        self, period: PeriodRange | None = None, filters: Any | None = None
++    ) -> KbGapsMetrics:
++        min_agents = max(1, int(getattr(self._settings, "kb_gap_min_agents", 3)))
++        # The view is one row per (day, query, agent); DISTINCT agents are only
++        # countable over the window, so the gap rule is applied here, once,
++        # with the minimum bound -- and re-checked on the rows below so a
++        # drifted view can never widen what counts as a gap.
++        rollup = (
++            "SELECT query, COUNT(DISTINCT agent_id) AS agents, SUM(searches) AS searches, "
++            "SUM(faq_hits) AS faq_hits, SUM(faq_checked) AS faq_checked, "
++            "MAX(best_score) AS best_score FROM ({inner}) GROUP BY query "
++            "HAVING COUNT(DISTINCT agent_id) >= @min_agents AND SUM(faq_hits) = 0 "
++            "AND SUM(faq_checked) > 0 "
++            "ORDER BY agents DESC, searches DESC, query LIMIT 200"
++        )
++        floor_param = bigquery.ScalarQueryParameter("min_agents", "INT64", min_agents)
++        if period is None:
++            buckets, ok = self._query_block(
++                KB_SEARCH_GAPS_VIEW, KbGapBucket, filters, bound=[floor_param], rollup=rollup
++            )
++            scope = (
++                _UNFILTERED_SCOPE
++                if ok
++                else BlockScope(status="unavailable", period=None, supported_granularity=None)
++            )
++        else:
++            buckets, ok = self._query_block(
++                KB_SEARCH_GAPS_VIEW,
++                KbGapBucket,
++                filters,
++                source=(
++                    f"(SELECT * FROM `{self._prefix}.{KB_SEARCH_GAPS_VIEW}` "  # noqa: S608
++                    "WHERE day BETWEEN @start AND @end)"
++                ),
++                bound=[*self._range_job_config(period).query_parameters, floor_param],
++                rollup=rollup,
++            )
++            scope = BlockScope(
++                status="ok" if ok else "unavailable", period=period, supported_granularity=None
++            )
++        rows = [
++            KbGapRow(
++                query=str(b.query),
++                agents=int(b.agents or 0),
++                searches=int(b.searches or 0),
++                best_score=float(b.best_score) if b.best_score is not None else None,
++            )
++            for b in buckets
++            if int(b.agents or 0) >= min_agents
++            and int(b.faq_hits or 0) == 0
++            and int(b.faq_checked or 0) > 0
++        ]
++        rows.sort(key=lambda r: (-r.agents, -r.searches, r.query))
++        metrics = KbGapsMetrics(
++            rows=rows,
++            min_agents=min_agents,
++            basis=KB_SEARCH_GAPS_BASIS_TEMPLATE.format(min_agents=min_agents),
++        )
++        metrics.attach_scopes({"rows": scope})
++        return metrics
++
++    async def fetch_ai_kb_gaps(
++        self, period: PeriodRange | None = None, filters: Any | None = None
++    ) -> KbGapsMetrics:
++        """Agent KB searches no FAQ answers (Task 33, RFP 4.56-8), from
++        `v_kb_search_gaps` (flag `kb_search_log_enabled`): queries searched by
++        at least `kb_gap_min_agents` distinct agents in the window where no
++        search found a live FAQ above the floor. No filter applies (the log
++        has no channel, dealer or department) and it cannot be scoped."""
++        return await asyncio.to_thread(self._fetch_ai_kb_gaps_sync, period, filters)
++
+ 
+ def build_metrics_query_port(settings: Settings) -> MetricsQueryPort:
+     """Pick the read-side implementation from settings (reuses metrics_provider).
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_port.py b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+index acc521bd..1e0831c5 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_port.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+@@ -757,6 +757,103 @@ class CsatByAgentMetrics(_ScopedMetrics):
+     ranking_min_samples: int
+ 
+ 
++@dataclass(frozen=True)
++class AiEscalationReasonBucket:
++    """`v_ai_handoff_reasons` summed over the window, as read from BigQuery."""
++
++    handoff_reason_code: str
++    handoff_reason: str
++    cases: int
++
++
++@dataclass(frozen=True)
++class AiEscalationReasonRow:
++    """One AI handoff reason over the window (Task 33, RFP 4.56-4).
++
++    `cases` always travels with its share; `share_of_handoffs` is of every AI
++    handoff in the window (and filter), None when there were none."""
++
++    handoff_reason_code: str
++    handoff_reason: str
++    cases: int
++    share_of_handoffs: float | None
++
++
++@dataclass(frozen=True)
++class AiEscalationReasonsMetrics(_ScopedMetrics):
++    rows: list[AiEscalationReasonRow]
++    handoffs: int
++    basis: str
++
++
++@dataclass(frozen=True)
++class AiDraftAccuracyBucket:
++    """`v_ai_draft_accuracy` summed over the window, as read from BigQuery.
++    `similarity_sum`/`scored` re-average the similarity: never an average of
++    daily averages."""
++
++    draft_outcome: str
++    drafts: int
++    not_reopened: int
++    reopened: int
++    scored: int
++    similarity_sum: float | None
++
++
++@dataclass(frozen=True)
++class AiDraftAccuracyRow:
++    """One draft outcome over the window (Task 33, RFP 4.56-5). Always one row
++    per outcome, as_is / edited / discarded, zero when none. Rates are None,
++    never 0, when their denominator is 0."""
++
++    draft_outcome: str
++    drafts: int
++    share_of_drafts: float | None
++    not_reopened: int
++    reopened: int
++    not_reopened_rate: float | None
++    avg_similarity: float | None
++
++
++@dataclass(frozen=True)
++class AiDraftAccuracyMetrics(_ScopedMetrics):
++    rows: list[AiDraftAccuracyRow]
++    drafts: int
++    basis: str
++
++
++@dataclass(frozen=True)
++class KbGapBucket:
++    """`v_kb_search_gaps` rolled up per query over the window, as read."""
++
++    query: str
++    agents: int
++    searches: int
++    faq_hits: int
++    faq_checked: int
++    best_score: float | None
++
++
++@dataclass(frozen=True)
++class KbGapRow:
++    """One KB gap (Task 33, RFP 4.56-8): a masked, normalised agent search made
++    by `agents` different agents in the window with no live FAQ above the
++    floor. `best_score` is the closest FAQ match seen (below the floor), None
++    when only non-FAQ sources answered."""
++
++    query: str
++    agents: int
++    searches: int
++    best_score: float | None
++
++
++@dataclass(frozen=True)
++class KbGapsMetrics(_ScopedMetrics):
++    rows: list[KbGapRow]
++    min_agents: int
++    basis: str
++
++
+ @dataclass(frozen=True)
+ class DepartmentsMetrics(_ScopedMetrics):
+     dept_pic: list[DeptPicRow]
+@@ -828,6 +925,17 @@ class MetricsQueryPort(Protocol):
+     async def fetch_ai_performance(
+         self, period: PeriodRange | None = None
+     ) -> AiPerformanceMetrics: ...
++    # Task 33. Flag-gated views (`v_ai_handoff_reasons`, `v_ai_draft_accuracy`)
++    # with no dealer/department column: unscoped callers only.
++    async def fetch_ai_escalation_reasons(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> AiEscalationReasonsMetrics: ...
++    async def fetch_ai_draft_accuracy(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> AiDraftAccuracyMetrics: ...
++    async def fetch_ai_kb_gaps(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> KbGapsMetrics: ...
+ 
+ 
+ _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
+@@ -1195,6 +1303,57 @@ class MockMetricsQuery:
+         metrics.attach_scopes({key: self._scope for key in AI_PERFORMANCE_VIEWS})
+         return metrics
+ 
++    async def fetch_ai_escalation_reasons(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> AiEscalationReasonsMetrics:
++        del period, filters
++        rows = (
++            []
++            if self._degraded
++            else [
++                AiEscalationReasonRow("help_request", "Customer asked for a human", 6, 0.75),
++                AiEscalationReasonRow("negative_sentiment", "Negative sentiment", 2, 0.25),
++            ]
++        )
++        metrics = AiEscalationReasonsMetrics(
++            rows=rows, handoffs=sum(r.cases for r in rows), basis="canned dev fixture"
++        )
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
++    async def fetch_ai_draft_accuracy(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> AiDraftAccuracyMetrics:
++        del period, filters
++        rows = (
++            []
++            if self._degraded
++            else [
++                AiDraftAccuracyRow("as_is", 5, 0.5, 5, 0, 1.0, 1.0),
++                AiDraftAccuracyRow("edited", 3, 0.3, 2, 1, 2 / 3, 0.8),
++                AiDraftAccuracyRow("discarded", 2, 0.2, 1, 1, 0.5, 0.2),
++            ]
++        )
++        metrics = AiDraftAccuracyMetrics(
++            rows=rows, drafts=sum(r.drafts for r in rows), basis="canned dev fixture"
++        )
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
++    async def fetch_ai_kb_gaps(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> KbGapsMetrics:
++        del period, filters
++        metrics = KbGapsMetrics(
++            rows=[]
++            if self._degraded
++            else [KbGapRow("towing cost outside klang valley", 4, 9, 0.41)],
++            min_agents=3,
++            basis="canned dev fixture",
++        )
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
+     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:
+         del period  # mock always returns the same canned payload
+         metrics = AfterHoursMetrics(
+@@ -1386,6 +1545,30 @@ class EmptyMetricsQuery:
+         metrics.attach_scopes({key: self._scope for key in AI_PERFORMANCE_VIEWS})
+         return metrics
+ 
++    async def fetch_ai_escalation_reasons(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> AiEscalationReasonsMetrics:
++        del period, filters
++        metrics = AiEscalationReasonsMetrics(rows=[], handoffs=0, basis="")
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
++    async def fetch_ai_draft_accuracy(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> AiDraftAccuracyMetrics:
++        del period, filters
++        metrics = AiDraftAccuracyMetrics(rows=[], drafts=0, basis="")
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
++    async def fetch_ai_kb_gaps(
++        self, period: PeriodRange | None = None, filters: object | None = None
++    ) -> KbGapsMetrics:
++        del period, filters
++        metrics = KbGapsMetrics(rows=[], min_agents=0, basis="")
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
+     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:
+         del period
+         metrics = AfterHoursMetrics(volume=[], first_response=[])
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/sync.py b/backend/apps/backend/src/chatbot/features/metrics/sync.py
+index befa9155..8a039b95 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/sync.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/sync.py
+@@ -25,6 +25,7 @@ from chatbot.features.metrics.bigquery_schema import (
+     view_ddls_for_settings,
+ )
+ from chatbot.features.metrics.faq_schema import FAQ_FEEDBACK_SCHEMA
++from chatbot.features.metrics.kb_search_log import ensure_kb_search_log
+ from chatbot.features.metrics.mapping import (
+     ConversationRow,
+     apply_working_hours,
+@@ -338,6 +339,9 @@ def ensure_views(settings: Settings) -> None:
+         except Exception as e:
+             _log.warning("ai_cost_views_failed", error=str(e))
+     _ensure_quality_and_feedback(client, settings)
++    # Task 33: the agent KB search log and its gap view (KB_SEARCH_LOG_ENABLED
++    # only; best-effort, never fails the sync job).
++    ensure_kb_search_log(client, settings)
+     if failed_views:
+         raise RuntimeError(
+             f"ensure_views: {len(failed_views)} view(s) failed: {', '.join(failed_views)}"
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index 4ad80851..4d6b758d 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -321,6 +321,7 @@ def _wire_agent_assist(
+     assignment_store: object,
+     timing_store: object,
+     validator: object | None = None,
++    session_validator: object | None = None,
+ ) -> None:
+     """Wire the agent-assist FAQ routers: kb-suggest (Vertex Search + live FAQ
+     semantic merge), faq-feedback, and the real-time FAQ admin CRUD.
+@@ -333,7 +334,27 @@ def _wire_agent_assist(
+         else None
+     )
+ 
+-    app.include_router(build_kb_suggest_router(knowledge_port, live_faq_store, embedder))
++    if settings.kb_search_log_enabled:
++        # Task 33 (RFP 4.56-8): log identified agent searches for the KB-gaps
++        # report. Off (the default) = the router is built exactly as before.
++        from chatbot.features.metrics.kb_search_log import (  # noqa: PLC0415
++            build_kb_search_log_port,
++        )
++
++        app.include_router(
++            build_kb_suggest_router(
++                knowledge_port,
++                live_faq_store,
++                embedder,
++                search_log=build_kb_search_log_port(settings),
++                # The app's one session validator (RBAC's, else the fallback),
++                # never a second instance: its profile cache is per instance.
++                validator=session_validator,
++                score_floor=settings.kb_score_floor,
++            )
++        )
++    else:
++        app.include_router(build_kb_suggest_router(knowledge_port, live_faq_store, embedder))
+     faq_rating_store = build_faq_rating_store(settings)
+     app.include_router(build_faq_admin_router(live_faq_store, settings, faq_rating_store))
+     app.include_router(build_kb_documents_router(settings))
+@@ -1109,6 +1130,12 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+         from chatbot.features.authz.identity import TokenValidator as _SharedTokenValidator  # noqa: PLC0415
+ 
+         shared_token_validator = _SharedTokenValidator(settings)
++    # The consumers that need a session identity with RBAC off as well (the
++    # custom-features switchboard, Task 33's KB search log) share ONE
++    # instance: RBAC's when it built one, else this single fallback.
++    from chatbot.features.authz.identity import TokenValidator as _FallbackTokenValidator
++
++    session_validator = shared_token_validator or _FallbackTokenValidator(settings)
+ 
+     # --- Agent-assist FAQ ---
+     _wire_agent_assist(
+@@ -1122,6 +1149,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+         assignment_store=_shared_assignment_store,
+         timing_store=_shared_timing_store,
+         validator=shared_token_validator,  # type: ignore[arg-type]
++        session_validator=session_validator,
+     )
+ 
+     # Merge CRM-authored live-FAQ into the KB that /assist + Copilot ground on,
+@@ -1927,7 +1955,6 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+     # Mounted unconditionally, unlike the RBAC admin routers: the switchboard
+     # is a platform-level authority that exists whether or not a tenant has
+     # opted into RBAC, and the SPA reads it on every page load.
+-    from chatbot.features.authz.identity import TokenValidator as _CustomFeaturesTokenValidator
+     from chatbot.features.tenant_config.custom_features_router import (
+         build_custom_features_router,
+     )
+@@ -1935,7 +1962,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+     app.include_router(
+         build_custom_features_router(
+             custom_feature_store,
+-            shared_token_validator or _CustomFeaturesTokenValidator(settings),
++            session_validator,
+             settings,
+         )
+     )
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index 805e9c5b..967e38d2 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -401,6 +401,26 @@ class Settings(BaseSettings):
+     # Bot-metrics Phase 5 (FAQ feedback recording)
+     bigquery_faq_feedback_table: str = "faq_feedback"
+ 
++    # Task 33 (RFP 4.56-4): creates v_ai_handoff_reasons (AI handoffs grouped
++    # by the reason the agent service stamps, AI_HANDOFF_REASON_STAMP_ENABLED)
++    # and mounts GET /metrics/ai-escalation-reasons; the ai-performance
++    # `escalation_reasons` block then reads it instead of the case
++    # subcategory. Off = no view, 404, ai-performance byte-identical.
++    ai_handoff_reason_report_enabled: bool = False
++    # Task 33 (RFP 4.56-5): creates v_ai_draft_accuracy (suggest-mode drafts by
++    # outcome, stamped by the agent's AI_DRAFT_OUTCOME_ENABLED) and mounts GET
++    # /metrics/ai-draft-accuracy. Off = no view, 404.
++    ai_draft_accuracy_report_enabled: bool = False
++    # Task 33 (RFP 4.56-8): log agent KB searches (GET /kb/suggest with the
++    # agent's Chatwoot session) to BigQuery `bigquery_kb_search_log_table`,
++    # masked, and mount GET /metrics/ai-kb-gaps over v_kb_search_gaps. Needs
++    # metrics_provider=bigquery. Off = nothing logged, no table, no view, 404.
++    kb_search_log_enabled: bool = False
++    # A query is a KB gap when at least this many DISTINCT agents searched it
++    # in the period and none of those searches found an FAQ above the floor.
++    kb_gap_min_agents: int = 3
++    bigquery_kb_search_log_table: str = "kb_search_log"
++
+     # Bot-metrics export: SMTP settings for emailing scheduled reports
+     smtp_host: str = ""
+     smtp_port: int = 587

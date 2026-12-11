@@ -1,0 +1,399 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py b/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py
+index 3fb01f87..163fee63 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalate_dialog_router.py
+@@ -125,7 +125,7 @@ if TYPE_CHECKING:
+     from chatbot.features.authz.repository import AuthzRepository
+     from chatbot.features.chat.escalation_notifier import EscalationNotifier
+     from chatbot.features.chat.escalation_router import _AddLabel, _CWRequest, _MergeAttrs
+-    from chatbot.features.chat.pic_store import DealerStore, PicStore
++    from chatbot.features.chat.pic_store import CustomerDealerStore, DealerStore, PicStore
+     from chatbot.platform.config import Settings
+ 
+ _log = structlog.get_logger(__name__)
+@@ -133,6 +133,10 @@ _log = structlog.get_logger(__name__)
+ _LABEL_PREFIX = {"dept": "dept_", "dealer": "dealer_"}
+ _KIND_WORD = {"dept": "department", "dealer": "dealer"}
+ 
++# The dialog opens on an agent's click: the customer-records lookup (one or two
++# Firestore reads) may take at most this long, then the dialog opens without it.
++_MAPPING_LOOKUP_SECONDS = 1.5
++
+ 
+ class EscalateIn(BaseModel):
+     departments: list[str] = Field(default_factory=list, max_length=10)
+@@ -259,6 +263,7 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
+     pic_store: PicStore | None,
+     dealer_store: DealerStore | None,
+     merge_attributes: _MergeAttrs,
++    customer_dealer_store: CustomerDealerStore | None = None,
+     add_label: _AddLabel,
+     post_private_note: Callable[[str, str], Awaitable[Any]],
+     repo: AuthzRepository | None = None,
+@@ -390,6 +395,31 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
+         # said (dealer_ask.py, AI_ASK_DEALER_ENABLED). Same rule as the
+         # department: only an option the dialog can actually send to.
+         suggested_dealer = _slug(attrs.get("suggested_dealer"))
++        suggested_dealer = suggested_dealer if suggested_dealer in options["dealer"] else ""
++        dealer_source = "ai" if suggested_dealer else None
++        if not suggested_dealer and customer_dealer_store is not None:
++            # Task 17: no AI dealer -> the dealer Proton's own customer records
++            # give for this phone / plate. Fail-open and bounded: any error or
++            # timeout simply means no suggestion.
++            try:
++                mapped = _slug(
++                    await asyncio.wait_for(
++                        customer_dealer_store.find_dealer(
++                            content.customer_phone, content.vehicle_plate
++                        ),
++                        timeout=_MAPPING_LOOKUP_SECONDS,
++                    )
++                )
++            except Exception as exc:
++                _log.warning(
++                    "escalate_dialog_customer_dealer_lookup_failed",
++                    conv_id=conv_id,
++                    error_type=type(exc).__name__,
++                    error=str(exc),
++                )
++                mapped = ""
++            if mapped in options["dealer"]:
++                suggested_dealer, dealer_source = mapped, "mapping"
+         customer_dealer = _slug(attrs.get("caller_dealer"))
+         customer_dealer_or_none = customer_dealer if customer_dealer in options["dealer"] else None
+         labels = conv.get("labels")
+@@ -410,9 +440,10 @@ def build_escalate_dialog_router(  # noqa: PLR0915 - route factory, nested handl
+             "departments": _listed(options["dept"]),
+             "dealers": _listed(options["dealer"], first=customer_dealer_or_none),
+             "suggested_department": suggested if suggested in options["dept"] else None,
+-            "suggested_dealer": (
+-                suggested_dealer if suggested_dealer in options["dealer"] else None
+-            ),
++            "suggested_dealer": suggested_dealer or None,
++            # "ai" | "mapping" | null: the dialog shows "AI suggests" or
++            # "From customer records" next to the pre-selected dealer.
++            "suggested_dealer_source": dealer_source if suggested_dealer else None,
+             "customer_dealer": customer_dealer_or_none,
+             # A label counted by R29 on a case with no stamp has no time:
+             # null, which the dialog shows as a plain "Notified".
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_content.py b/backend/apps/backend/src/chatbot/features/chat/escalation_content.py
+index d58fe400..c6b7a9da 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_content.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_content.py
+@@ -312,6 +312,7 @@ async def _assemble(
+         customer_email=str(sender.get("email") or "") or None,
+         vehicle=vehicle,
+         vehicle_model=model,
++        vehicle_plate=plate,
+         channel=await _channel(request, conv_id, conv),
+         priority=priority.capitalize() or None,
+         agent_name=agent_name,
+diff --git a/backend/apps/backend/src/chatbot/features/chat/escalation_email.py b/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
+index 20533d54..71c1b4bf 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
++++ b/backend/apps/backend/src/chatbot/features/chat/escalation_email.py
+@@ -61,6 +61,7 @@ class EscalationContent:
+     agent_message: str | None = None
+     escalated_at: str | None = None  # "10 Dec 2026, 09:12"
+     customer_in_reply_to: str | None = None
++    vehicle_plate: str | None = None  # "DMO 1101" alone, for lookups
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py b/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py
+index 23e563b5..d34af08b 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/pic_admin_router.py
+@@ -22,7 +22,11 @@ from chatbot.features.chat.audit_events import (
+     changed_fields,
+     record_event,
+ )
+-from chatbot.features.chat.pic_store import DEALER_ROLES
++from chatbot.features.chat.pic_store import (
++    DEALER_ROLES,
++    customer_phone_key,
++    customer_plate_key,
++)
+ from chatbot.features.chat.whatsapp_numbers import (
+     invalid_numbers,
+     normalize_e164,
+@@ -35,7 +39,12 @@ if TYPE_CHECKING:
+ 
+     from chatbot.features.authz.identity import TokenValidator
+     from chatbot.features.authz.repository import AuthzRepository
+-    from chatbot.features.chat.pic_store import DealerStore, PicStore, ProtonNetStore
++    from chatbot.features.chat.pic_store import (
++        CustomerDealerStore,
++        DealerStore,
++        PicStore,
++        ProtonNetStore,
++    )
+     from chatbot.features.chat.ports import AuditLogPort
+     from chatbot.platform.config import Settings
+ 
+@@ -137,6 +146,12 @@ def _row_problem(slug: str, addresses: list[str], numbers: list[str], settings:
+     """First reason a CSV row cannot be saved, or None (same rules as the PUTs)."""
+     if not _SLUG_RE.match(slug):
+         return "slug must be lowercase letters, digits, - or _ (no spaces)"
++    # The example row of docs/client-materials/templates/*.csv: an upload that
++    # still carries it must not create a junk routing record.
++    if slug.startswith("example-") or any(
++        (a or "").strip().lower().endswith("@example.com") for a in addresses
++    ):
++        return "this is the template's example row; replace or delete it"
+     problem = _first_bad_address(addresses, settings)
+     if problem:
+         return problem
+@@ -245,6 +260,7 @@ def build_pic_admin_router(
+     pronet_store: ProtonNetStore | None = None,
+     on_write: Callable[[], None] | None = None,
+     audit: AuditLogPort | None = None,
++    customer_dealer_store: CustomerDealerStore | None = None,
+ ) -> APIRouter:
+     router = APIRouter(prefix="/admin/escalation", tags=["escalation-admin"])
+ 
+@@ -560,6 +576,72 @@ def build_pic_admin_router(
+             _changed()
+         return _bulk_result(len(valid), errors, partial)
+ 
++    if customer_dealer_store is not None:
++
++        @router.post("/customer-dealers/bulk", dependencies=[Depends(manage_escalation)])
++        async def bulk_import_customer_dealers(
++            file: UploadFile = File(...),
++            partial: bool = False,
++            actor: Actor = Depends(caller),
++            scope: Scope = Depends(data_scope),
++        ) -> dict:
++            """CSV import of the customer -> dealer mapping:
++            `phone,plate,dealer_slug`. A row needs a phone or a plate (or
++            both; each becomes one lookup key) and a `dealer_slug` that exists
++            in the dealer list. UPSERT: a key already mapped is repointed;
++            keys absent from the CSV are NOT deleted. Same all-or-nothing /
++            `?partial=true` semantics and response shape as the other bulk
++            imports.
++            """
++            rows = _read_csv_rows(
++                await file.read(), ("dealer_slug",), settings.kb_max_upload_bytes
++            )
++            errors: list[dict[str, Any]] = []
++            valid: list[tuple[str, str]] = []
++            known: dict[str, bool] = {}
++            accepted_rows = 0
++            for i, row in rows:
++                slug = _cell(row, "dealer_slug").lower()
++                phone, plate = _cell(row, "phone"), _cell(row, "plate")
++                reason = _row_problem(slug, [], [], settings)
++                if reason is None and not phone and not plate:
++                    reason = "a phone or a plate is required"
++                if reason is None and phone and customer_phone_key(phone) is None:
++                    reason = f"{phone}: not a valid phone number"
++                if reason is None and plate and customer_plate_key(plate) is None:
++                    reason = f"{plate}: not a valid plate"
++                if reason is None:
++                    if slug not in known:
++                        known[slug] = await dealer_store.get(slug) is not None
++                    if not known[slug]:
++                        reason = f"unknown dealer slug '{slug}'"
++                if reason is None and not scope.allows("dealer_slugs", slug):
++                    reason = f"{slug} is outside your data scope"
++                if reason:
++                    errors.append({"row": i, "reason": reason})
++                    continue
++                accepted_rows += 1
++                for key in (customer_phone_key(phone), customer_plate_key(plate)):
++                    if key:
++                        valid.append((key, slug))
++            if errors and not partial:
++                raise HTTPException(
++                    status_code=422,
++                    detail={"message": "nothing imported: fix these rows", "errors": errors},
++                )
++            for key, slug in valid:
++                before = await _current(customer_dealer_store, key)
++                await customer_dealer_store.set(key, slug)
++                await _audit(
++                    actor,
++                    "customer-dealer",
++                    key,
++                    before,
++                    await _current(customer_dealer_store, key),
++                    "imported",
++                )
++            return _bulk_result(accepted_rows, errors, partial)
++
+     # --- PRO-NET regional contacts ------------------------------------------
+     # Their own resource rather than fields on a dealer: the same Area/
+     # Regional Manager and HOD are CC'd on every dealer in their region, so
+diff --git a/backend/apps/backend/src/chatbot/features/chat/pic_store.py b/backend/apps/backend/src/chatbot/features/chat/pic_store.py
+index 4ffa7a26..8b69cb30 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/pic_store.py
++++ b/backend/apps/backend/src/chatbot/features/chat/pic_store.py
+@@ -7,12 +7,14 @@ exactly: one document per key, asyncio.to_thread for I/O, fail-open.
+ from __future__ import annotations
+ 
+ import asyncio
++import re
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any
+ 
+ import structlog
+ from google.cloud import firestore
+ 
++from chatbot.features.chat.phone_number import normalise_phone_number
+ from chatbot.features.chat.whatsapp_numbers import split_numbers
+ 
+ if TYPE_CHECKING:
+@@ -23,6 +25,7 @@ _log = structlog.get_logger(__name__)
+ _PIC_COLLECTION = "escalation_pics"
+ _DEALER_COLLECTION = "escalation_dealers"
+ _PRONET_COLLECTION = "escalation_pronet"
++_CUSTOMER_DEALER_COLLECTION = "escalation_customer_dealers"
+ 
+ # The four dealer-side roles Proton's escalation matrix addresses, in the
+ # order the ladder climbs them: steps 1-2 reach the CRE and the Sales/
+@@ -524,3 +527,102 @@ class ProtonNetStore:
+         except Exception as e:
+             _log.error("pronet_store_list_failed", error=str(e))
+             return []
++
++
++@dataclass
++class CustomerDealerRecord:
++    """One customer identifier (normalised phone or plate) -> dealer slug."""
++
++    key: str  # "phone:+60123456789" or "plate:DMO1101"
++    dealer: str
++
++
++def customer_phone_key(raw: str | None) -> str | None:
++    """Store key for a phone, via the CRM's Malaysian normaliser, or None."""
++    number = normalise_phone_number(raw)
++    return f"phone:{number}" if number else None
++
++
++def customer_plate_key(raw: str | None) -> str | None:
++    """Store key for a plate: upper-case, spaces/hyphens/punctuation removed
++    (Customer 360's ``_plate_key`` rule), or None when nothing is left."""
++    plate = re.sub(r"[^0-9A-Z]", "", (raw or "").upper())
++    return f"plate:{plate}" if plate else None
++
++
++class CustomerDealerStore:
++    """Customer phone / vehicle plate -> dealer slug (Proton's own records,
++    uploaded as CSV). Same one-document-per-key, to_thread, fail-open shape as
++    the stores above; a read failure means "no mapping", never an error."""
++
++    def __init__(self, settings: Settings) -> None:
++        self._settings = settings
++
++    def _client(self) -> firestore.Client:
++        client = getattr(self, "_cached_client", None)
++        if client is None:
++            client = firestore.Client(
++                project=self._settings.firestore_project_id,
++                database=self._settings.firestore_database_id,
++            )
++            self._cached_client = client
++        return client
++
++    def _doc_ref(self, key: str) -> firestore.DocumentReference:
++        return self._client().collection(_CUSTOMER_DEALER_COLLECTION).document(key)
++
++    async def get(self, key: str) -> CustomerDealerRecord | None:
++        try:
++            snap = await asyncio.to_thread(self._doc_ref(key).get)
++            if not snap.exists:
++                return None
++            data = snap.to_dict() or {}
++            return CustomerDealerRecord(
++                key=str(data.get("key", key)), dealer=str(data.get("dealer", ""))
++            )
++        except Exception as e:
++            _log.error("customer_dealer_store_get_failed", error=str(e))
++            return None
++
++    async def set(self, key: str, dealer: str) -> None:
++        try:
++            await asyncio.to_thread(self._doc_ref(key).set, {"key": key, "dealer": dealer})
++        except Exception as e:
++            _log.error("customer_dealer_store_set_failed", error=str(e))
++
++    async def delete(self, key: str) -> None:
++        try:
++            await asyncio.to_thread(self._doc_ref(key).delete)
++        except Exception as e:
++            _log.error("customer_dealer_store_delete_failed", error=str(e))
++
++    async def list_all(self) -> list[CustomerDealerRecord]:
++        try:
++            client = self._client()
++            snaps = await asyncio.to_thread(
++                lambda: list(client.collection(_CUSTOMER_DEALER_COLLECTION).stream())
++            )
++            out: list[CustomerDealerRecord] = []
++            for snap in snaps:
++                data = snap.to_dict() or {}
++                if data.get("key"):
++                    out.append(
++                        CustomerDealerRecord(
++                            key=str(data["key"]), dealer=str(data.get("dealer", ""))
++                        )
++                    )
++            return out
++        except Exception as e:
++            _log.error("customer_dealer_store_list_failed", error=str(e))
++            return []
++
++    async def find_dealer(self, phone: str | None, plate: str | None) -> str | None:
++        """The mapped dealer slug: phone first, then plate; None when neither
++        is on file. Raw values are accepted; they are normalised here."""
++        for key in (customer_phone_key(phone), customer_plate_key(plate)):
++            if key is None:
++                continue
++            rec = await self.get(key)
++            if rec is not None and rec.dealer:
++                return rec.dealer
++        return None
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index da990611..3fceec1c 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -51,7 +51,12 @@ from chatbot.features.chat.phone.handoff_target import validate_handoff_target_s
+ from chatbot.features.chat.phone.retention import start_recording_retention_job
+ from chatbot.features.chat.pic_registry import build_pic_registry
+ from chatbot.features.chat.escalation_ladder import start_ladder_scheduler
+-from chatbot.features.chat.pic_store import DealerStore, PicStore, ProtonNetStore
++from chatbot.features.chat.pic_store import (
++    CustomerDealerStore,
++    DealerStore,
++    PicStore,
++    ProtonNetStore,
++)
+ from chatbot.features.chat.ports import (
+     ChatPort,
+     ConversationLogPort,
+@@ -553,6 +558,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+ 
+     pic_store = PicStore(settings)
+     dealer_store = DealerStore(settings)
++    customer_dealer_store = CustomerDealerStore(settings)
+     # Shared so the admin router's writes invalidate the escalation router's cache.
+     from chatbot.features.chat.escalation_router import ContactsCache  # noqa: PLC0415
+ 
+@@ -1253,6 +1259,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+                 settings,
+                 # The ladder's regional CC list. Same permission, same page.
+                 pronet_store=ProtonNetStore(settings),
++                customer_dealer_store=customer_dealer_store,
+                 on_write=escalation_contacts_cache.invalidate,
+                 audit=audit_log,
+             )
+@@ -1408,6 +1415,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+                 settings=settings,
+                 pic_store=pic_store,
+                 dealer_store=dealer_store,
++                customer_dealer_store=customer_dealer_store,
+                 # Merge-safe writers: a bare POST would replace every other
+                 # attribute / label on the conversation.
+                 merge_attributes=chatwoot_client._merge_custom_attributes,

@@ -140,6 +140,7 @@ import random
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlencode
@@ -210,7 +211,7 @@ def conference_twiml(room: str, status_callback: str) -> str:
         f"{_XML}<Response><Dial><Conference"
         ' startConferenceOnEnter="true" endConferenceOnExit="false" beep="false"'
         f" statusCallback={quoteattr(status_callback)}"
-        ' statusCallbackEvent="leave" statusCallbackMethod="POST">'
+        ' statusCallbackEvent="join leave" statusCallbackMethod="POST">'
         f"{escape(room)}</Conference></Dial></Response>"
     )
 
@@ -526,8 +527,11 @@ class HoldTransferController:
         clock: Callable[[], float] = time.time,
         teams: TeamDirectory | None = None,
         crm: Any | None = None,
+        call_queue: Any | None = None,
     ) -> None:
         self._settings = settings
+        # Task 30: the shared call queue store (talk time of held calls).
+        self._call_queue = call_queue
         self._teams = teams
         self._crm = crm
         self._cc = call_control
@@ -604,9 +608,37 @@ class HoldTransferController:
         except Exception as e:
             _log.error("hold_transfer_call_ended_hook_failed", caller_sid=caller_sid, error=str(e))
 
+    async def on_conference_join(self, caller_sid: str, leg_sid: str, timestamp: str = "") -> None:
+        """Task 30: an agent leg entered the room -- start its talk clock.
+        Fail-open; the caller's own join is not talk time."""
+        if self._call_queue is None or not leg_sid or leg_sid == caller_sid:
+            return
+        try:
+            at = _event_epoch(timestamp)
+            await self._call_queue.note_conference_join(
+                caller_sid, leg_sid, datetime.fromtimestamp(at if at is not None else self._clock(), UTC)
+            )
+        except Exception as e:
+            _log.warning("hold_transfer_talk_join_failed", caller_sid=caller_sid, error=str(e))
+
+    async def _close_talk(self, caller_sid: str, legs: Any, epoch: float | None = None) -> None:
+        """Task 30: fold each leg's time in the room into the visit's talk
+        time. Fail-open; a store error never changes the call."""
+        if self._call_queue is None:
+            return
+        try:
+            at = datetime.fromtimestamp(epoch if epoch is not None else self._clock(), UTC)
+            for leg in legs:
+                await self._call_queue.add_conference_talk(caller_sid, leg, at)
+        except Exception as e:
+            _log.warning("hold_transfer_talk_close_failed", caller_sid=caller_sid, error=str(e))
+
     async def _teardown(self, s: CallSession, *, end_caller: bool) -> list[int]:
         """End every agent leg and a ringing transfer, optionally the caller,
         drop the session. Returns the agents released (for ACW)."""
+        # Task 30: the call is over for every leg still in the room (their own
+        # leave events find no session after the delete below).
+        await self._close_talk(s.caller_sid, list(s.legs))
         # One concurrent round: this runs inline on Twilio webhooks (hold/next,
         # caller-status, conference leave), so the wait must not grow with the
         # number of agent legs or ringing team legs.
@@ -1504,6 +1536,7 @@ class HoldTransferController:
         if leaver_sid not in s.legs:
             return []
         agent = s.legs.pop(leaver_sid)
+        await self._close_talk(s.caller_sid, [leaver_sid], _event_epoch(event_timestamp))
         if s.legs or s.transfer:
             # Others still on, or the caller waits for a ringing target.
             if s.legs and s.owner_agent_id == agent:
@@ -1578,6 +1611,10 @@ def build_hold_transfer_webhooks_router(
     @router.post("/webhooks/phone/conference-status")
     async def conference_status(request: Request, background_tasks: BackgroundTasks) -> dict:
         params, caller_sid = await _verified(request)
+        if params.get("StatusCallbackEvent") == "participant-join" and caller_sid:
+            await controller.on_conference_join(
+                caller_sid, params.get("CallSid", ""), params.get("Timestamp", "")
+            )
         if params.get("StatusCallbackEvent") == "participant-leave" and caller_sid:
             _acw(
                 background_tasks,

@@ -466,3 +466,90 @@ async def test_misdial_endpoint_needs_a_session(store: CallQueueStore) -> None:
     client, _ = _misdial_client(store)
     res = client.post("/voice/agent/call/misdial", json={"call_sid": _AGENT_LEG})
     assert res.status_code == 401
+
+
+# --- Task 30 fix: talk time of held and transferred calls ----------------------
+
+_HELD_CALLER = "CAcccccccccccccccccccccccccccccccc"
+_AGENT_A = "CAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+_AGENT_B = "CA77777777777777777777777777777777"
+_EPOCH0 = 1_800_000_000.0
+
+
+def _ts(offset: float) -> str:
+    from email.utils import format_datetime  # noqa: PLC0415
+
+    return format_datetime(datetime.fromtimestamp(_EPOCH0 + offset, UTC), usegmt=True)
+
+
+def _conf(w, event: str, leg: str, offset: float) -> None:
+    res = w.twilio_post(
+        f"/webhooks/phone/conference-status?caller_sid={_HELD_CALLER}",
+        {"CallSid": leg, "StatusCallbackEvent": event, "Timestamp": _ts(offset)},
+    )
+    assert res.status_code == 200
+
+
+async def test_held_call_talk_time_covers_the_agent_conference(store: CallQueueStore) -> None:
+    from chatbot.features.chat.phone.test_hold_transfer import _World  # noqa: PLC0415
+
+    w = _World()
+    w.controller._call_queue = store
+    await store.enter(_HELD_CALLER, urgent=False, now=datetime.fromtimestamp(_EPOCH0 - 50, UTC))
+    # The agent talked 30 s before hold: dial-status wrote that at hold time.
+    await store.close(_HELD_CALLER, "answered", datetime.fromtimestamp(_EPOCH0 - 20, UTC))
+    await store.record_talk(_HELD_CALLER, talk_seconds=30, answered_at=None, hangup_at=None)
+    assert w.agent("hold", {"call_sid": _AGENT_A}).status_code == 200
+    w.dial_status("completed")
+    _conf(w, "participant-join", _AGENT_A, 0)
+    _conf(w, "participant-leave", _AGENT_A, 90)  # last agent out ends the call
+    v = await store.get(_HELD_CALLER)
+    assert v is not None and v.talk_seconds == 30 + 90  # pre-hold kept, conference added
+    assert v.hangup_at == datetime.fromtimestamp(_EPOCH0 + 90, UTC)
+    # A redelivered leave never counts the leg twice.
+    _conf(w, "participant-leave", _AGENT_A, 200)
+    v = await store.get(_HELD_CALLER)
+    assert v is not None and v.talk_seconds == 120
+
+
+async def test_transferred_call_talk_time_sums_both_agents(store: CallQueueStore) -> None:
+    from chatbot.features.chat.phone.test_hold_transfer import _World  # noqa: PLC0415
+
+    w = _World()
+    w.controller._call_queue = store
+    await store.enter(_HELD_CALLER, urgent=False, now=datetime.fromtimestamp(_EPOCH0 - 50, UTC))
+    await store.close(_HELD_CALLER, "answered", datetime.fromtimestamp(_EPOCH0 - 20, UTC))
+    w.agent("transfer", {"call_sid": _AGENT_A, "target_agent_id": 23, "mode": "warm"})
+    w.dial_status()
+    _conf(w, "participant-join", _AGENT_A, 0)
+    w.twilio_post(
+        f"/webhooks/phone/transfer/answer?caller_sid={_HELD_CALLER}", {"CallSid": _AGENT_B}
+    )
+    _conf(w, "participant-join", _AGENT_B, 60)
+    _conf(w, "participant-leave", _AGENT_A, 100)  # first agent: 100 s
+    mid = await store.get(_HELD_CALLER)
+    assert mid is not None and mid.talk_seconds == 100
+    _conf(w, "participant-leave", _AGENT_B, 160)  # second agent: 100 s
+    v = await store.get(_HELD_CALLER)
+    assert v is not None and v.talk_seconds == 200
+
+
+async def test_caller_hangup_while_held_counts_the_agent_still_in_the_room(
+    store: CallQueueStore,
+) -> None:
+    from chatbot.features.chat.phone.test_hold_transfer import _World  # noqa: PLC0415
+
+    w = _World()
+    w.controller._call_queue = store
+    w.controller._clock = lambda: _EPOCH0 + 45
+    await store.enter(_HELD_CALLER, urgent=False, now=datetime.fromtimestamp(_EPOCH0 - 50, UTC))
+    await store.close(_HELD_CALLER, "answered", datetime.fromtimestamp(_EPOCH0 - 20, UTC))
+    w.agent("hold", {"call_sid": _AGENT_A})
+    w.dial_status("completed")
+    _conf(w, "participant-join", _AGENT_A, 0)
+    w.twilio_post(
+        f"/webhooks/phone/caller-status?caller_sid={_HELD_CALLER}",
+        {"CallSid": _HELD_CALLER, "CallStatus": "completed"},
+    )
+    v = await store.get(_HELD_CALLER)
+    assert v is not None and v.talk_seconds == 45

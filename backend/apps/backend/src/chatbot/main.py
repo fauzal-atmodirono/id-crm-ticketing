@@ -977,6 +977,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             on_call_ended=_hold_transfer_call_ended,
             teams=_team_directory,
             crm=_team_crm,
+            call_queue=_call_queue_store_for(app, settings),
         )
         app.include_router(build_hold_transfer_webhooks_router(settings, _hold_transfer))
 

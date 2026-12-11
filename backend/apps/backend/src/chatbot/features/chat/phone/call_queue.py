@@ -37,6 +37,7 @@ alters one).
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
@@ -86,6 +87,9 @@ class CallQueueVisit(Base):
     in_working_hours: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     is_rsa: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     misdial: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Hold/transfer: {agent leg CallSid: epoch it joined the conference}, for
+    # legs still in the room. Folded into talk_seconds when the leg leaves.
+    conf_joins: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 # `create_all` skips an existing table, so the Task 30 columns are added at
@@ -99,6 +103,7 @@ _TASK30_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("in_working_hours", "BOOLEAN", "BOOLEAN"),
     ("is_rsa", "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0"),
     ("misdial", "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("conf_joins", "TEXT", "TEXT"),
 )
 
 
@@ -342,6 +347,50 @@ class CallQueueStore:
             _log.warning("call_queue_record_talk_failed", error_type=type(exc).__name__)
             return False
 
+    async def note_conference_join(self, call_sid: str, leg_sid: str, at: datetime) -> bool:
+        """An agent leg joined the hold/transfer conference at `at`. First
+        write per leg wins (a redelivered join keeps the original time).
+        Fail-open."""
+        try:
+            async with self._sessions() as session:
+                row = await session.get(CallQueueVisit, call_sid)
+                if row is None:
+                    return False
+                joins = json.loads(row.conf_joins or "{}")
+                joins.setdefault(leg_sid, at.timestamp())
+                row.conf_joins = json.dumps(joins)
+                await session.commit()
+                return True
+        except Exception as exc:
+            _log.warning("call_queue_conf_join_failed", error_type=type(exc).__name__)
+            return False
+
+    async def add_conference_talk(self, call_sid: str, leg_sid: str, at: datetime) -> bool:
+        """An agent leg left the conference (or the call ended) at `at`: ADD
+        the time since it joined to `talk_seconds` (so the pre-hold segment the
+        dial-status wrote is kept, not replaced) and stamp `hangup_at`. A leg
+        is counted once (its join is consumed); a transfer therefore sums its
+        agent legs. False when there is no join to close. Fail-open."""
+        try:
+            async with self._sessions() as session:
+                row = await session.get(CallQueueVisit, call_sid)
+                if row is None:
+                    return False
+                joins = json.loads(row.conf_joins or "{}")
+                joined = joins.pop(leg_sid, None)
+                if joined is None:
+                    return False
+                row.talk_seconds = (row.talk_seconds or 0) + int(
+                    max(0.0, at.timestamp() - float(joined))
+                )
+                row.hangup_at = at
+                row.conf_joins = json.dumps(joins)
+                await session.commit()
+                return True
+        except Exception as exc:
+            _log.warning("call_queue_conf_talk_failed", error_type=type(exc).__name__)
+            return False
+
     async def stamp_rsa(self, call_sid: str) -> bool:
         """Mark a visit as the RSA line (set only, never cleared). Fail-open."""
         return await self._flag(call_sid, is_rsa=True)
@@ -434,8 +483,10 @@ class CallQueueStore:
         return round(sum(talks) / len(talks), 1) if talks else 0.0
 
     def _kpis(self, items: list[tuple[QueueVisit, str | None]], prefix: str) -> dict[str, Any]:
-        """Queue KPIs over `items` (already misdial-free). The answered-within
-        percentage is of OFFERED calls (a service level), 0.0 when none."""
+        """Queue KPIs over `items` (already misdial-free).
+        `answered_within_target_pct` is answered-within-target divided by
+        OFFERED calls (the service-level definition; label it "of offered
+        calls"), 0.0 when none were offered."""
         waits = [v.answered_after_seconds or 0.0 for v, o in items if o == "answered"]
         within = sum(1 for w in waits if w <= self._target)
         offered = len(items)

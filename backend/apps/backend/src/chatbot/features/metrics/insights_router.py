@@ -1,5 +1,5 @@
 """GET /metrics/{departments,callcenter,lifecycle,dealer-escalation,sla-buckets,
-case-aging,volume-by-type,ai-cost} — gated report reads.
+case-aging,volume-by-type,ai-cost,csat-by-agent} — gated report reads.
 
 Agent/PIC-level aggregates, so x-api-key gated (unlike /metrics/dashboard).
 
@@ -90,6 +90,10 @@ if TYPE_CHECKING:
     from chatbot.features.chat.phone.call_queue import CallQueueStore
     from chatbot.features.metrics.query_port import MetricsQueryPort
     from chatbot.platform.config import Settings
+
+# Task 31: the view /metrics/csat-by-agent reads (its filters are validated
+# against it even when the port is a canned one).
+CSAT_BY_AGENT_VIEW = "v_csat_by_agent"
 
 
 async def _ai_cost_payload(
@@ -205,6 +209,8 @@ def build_metrics_insights_router(
     # read the session.
     scoped = [Depends(build_report_scope_dependency(settings, port))]
     unscoped_only = [Depends(build_unscoped_only_dependency(settings, "This report"))]
+    # (Task 31 /metrics/csat-by-agent is `unscoped_only` too: v_csat_by_agent
+    # has no dealer/department column.)
 
     def _require_key(x_api_key: str | None) -> None:
         key = settings.metrics_api_key
@@ -323,6 +329,34 @@ def build_metrics_insights_router(
         _require_key(x_api_key)
         period = parse_period_or_400(period_query)
         metrics = await port.fetch_escalation_response(period, filters, case_type)
+        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+
+    @router.get("/metrics/csat-by-agent", dependencies=unscoped_only)
+    async def csat_by_agent(
+        period_query: PeriodQuery,
+        filters: MetricFiltersQuery,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Task 31 (RFP 4.63/4.72): CSAT per agent per channel, from
+        `v_csat_by_agent` -- which now includes the survey taken after a
+        human-handled phone call, attributed to the agent who answered.
+
+        `unscoped_only`: the view has no dealer or department column, so a
+        scoped caller cannot be narrowed and is refused (403), like every other
+        unscopable report. Filterable by `agent_id` and `channel`; any other
+        supplied filter is a 400. Every row carries `responses` next to its
+        average, and below `ranking_min_samples` it is listed but not ranked.
+        A failed read is `scopes.rows.status == "unavailable"`, never an empty
+        `ok`. The view only exists with `csat_by_agent_enabled`, so the route
+        is a 404 without it."""
+        _require_key(x_api_key)
+        if not getattr(settings, "csat_by_agent_enabled", False):
+            raise HTTPException(status_code=404, detail="Per-agent CSAT is not enabled")
+        period = parse_period_or_400(period_query)
+        # A 400 for an unsupported filter whatever the port (a canned port
+        # would otherwise accept and ignore it).
+        filters.predicates_for(CSAT_BY_AGENT_VIEW)
+        metrics = await port.fetch_csat_by_agent(period, filters)
         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
 
     @router.get("/metrics/sla-buckets", dependencies=unscoped_only)

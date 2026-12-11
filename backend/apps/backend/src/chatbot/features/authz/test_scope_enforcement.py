@@ -429,6 +429,41 @@ async def test_ai_cost_and_unfilterable_reports_refuse_a_scoped_caller(tmp_path)
         assert client.get(f"/metrics/{path}", headers=headers).status_code == 403, path
 
 
+async def test_csat_by_agent_refuses_a_scoped_caller_and_serves_an_unrestricted_one(
+    tmp_path,
+) -> None:
+    """Task 31: v_csat_by_agent has no dealer/department column, so a scoped
+    caller cannot be narrowed: 403, never the tenant-wide ranking. An
+    unrestricted caller is served."""
+    repo = await _repo_with_scoped_user(tmp_path, Scope.build(dealer_slugs=["kl"]))
+    settings = scoped_settings(
+        metrics_api_key=METRICS_KEY, metrics_provider="bigquery", csat_by_agent_enabled=True
+    )
+    fake = _ScopeHonouringClient(
+        {
+            "v_csat_by_agent": [
+                {
+                    "agent_id": "29", "channel": "Phone", "cases": 3,
+                    "respondents": 2, "satisfied": 2, "score_sum": 9.0,
+                }
+            ]
+        }
+    )
+    client = _report_client(repo, BigQueryMetricsQuery(settings, client=fake), settings)
+
+    scoped = client.get(
+        "/metrics/csat-by-agent", headers={"x-api-key": METRICS_KEY, **session("scoped")}
+    )
+    assert scoped.status_code == 403
+    assert fake.queries == []  # refused before any read
+
+    admin = client.get(
+        "/metrics/csat-by-agent", headers={"x-api-key": METRICS_KEY, **session("admin")}
+    )
+    assert admin.status_code == 200
+    assert [r["agent_id"] for r in admin.json()["rows"]] == ["29"]
+
+
 def test_only_provably_filtered_report_routes_take_the_scoped_dependency() -> None:
     """Sweep guard: EVERY insights route declares a scope stance (`scoped`
     or `unscoped_only`), and a route may bind the scope (so serve a scoped

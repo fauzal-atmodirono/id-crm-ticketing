@@ -716,6 +716,48 @@ class EscalationResponseMetrics(_ScopedMetrics):
 
 
 @dataclass(frozen=True)
+class CsatByAgentBucket:
+    """`v_csat_by_agent` re-aggregated over the requested window, as read from
+    BigQuery. `score_sum` is SUM(daily avg_score x daily respondents): the
+    daily averages are re-weighted, never averaged."""
+
+    agent_id: str
+    channel: str
+    cases: int
+    respondents: int
+    satisfied: int
+    score_sum: float | None
+
+
+@dataclass(frozen=True)
+class CsatByAgentRow:
+    """One agent on one channel over the window (Task 31, RFP 4.63/4.72).
+
+    `responses` always travels with `avg_score`: a per-agent score without
+    its sample size is not shown. `avg_score`/`satisfied_rate` are None with
+    no ratings, never 0. `rank_in_channel` is None for an agent below the
+    ranking minimum (`is_rankable` false) -- suppressed from the ranking,
+    never from the listing. The view has no agent name and no NPS
+    (`v_nps_by_agent` is its own view), so neither is here."""
+
+    agent_id: str
+    channel: str
+    cases: int
+    responses: int
+    avg_score: float | None
+    satisfied: int
+    satisfied_rate: float | None
+    is_rankable: bool
+    rank_in_channel: int | None
+
+
+@dataclass(frozen=True)
+class CsatByAgentMetrics(_ScopedMetrics):
+    rows: list[CsatByAgentRow]
+    ranking_min_samples: int
+
+
+@dataclass(frozen=True)
 class DepartmentsMetrics(_ScopedMetrics):
     dept_pic: list[DeptPicRow]
     reopen: list[ReopenRow]
@@ -776,6 +818,9 @@ class MetricsQueryPort(Protocol):
         filters: object | None = None,
         case_type: str | None = None,
     ) -> EscalationResponseMetrics: ...
+    async def fetch_csat_by_agent(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CsatByAgentMetrics: ...
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics: ...
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
@@ -1104,6 +1149,19 @@ class MockMetricsQuery:
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 
+    async def fetch_csat_by_agent(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CsatByAgentMetrics:
+        del period, filters
+        metrics = CsatByAgentMetrics(
+            rows=[]
+            if self._degraded
+            else [CsatByAgentRow("29", "Phone", 20, 12, 4.5, 10, 10 / 12, True, 1)],
+            ranking_min_samples=10,
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
     ) -> TagVolumeMetrics:
@@ -1303,6 +1361,14 @@ class EmptyMetricsQuery:
     ) -> EscalationResponseMetrics:
         del period, filters, case_type
         metrics = EscalationResponseMetrics(rows=[])
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_csat_by_agent(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CsatByAgentMetrics:
+        del period, filters
+        metrics = CsatByAgentMetrics(rows=[], ranking_min_samples=0)
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 

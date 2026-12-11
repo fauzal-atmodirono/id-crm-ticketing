@@ -79,6 +79,10 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # Task 29: the case-state trend carries channel and dealer (and division,
     # which is a series dimension in the payload, not a filter).
     "v_case_state_trend": frozenset({"channel", "dealer"}),
+    # Task 31: per-agent CSAT is grouped by day, agent and channel only. No
+    # dealer or department column, so those filters are a 400 here (and the
+    # endpoint refuses a dealer/department-scoped caller outright).
+    "v_csat_by_agent": frozenset({"agent_id", "channel"}),
 }
 
 

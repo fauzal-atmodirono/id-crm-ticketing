@@ -68,6 +68,7 @@ must keep its code path for this status; it is not hypothetical.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -111,6 +112,9 @@ from chatbot.features.metrics.query_port import (
     EscalationResponseMetrics,
     EscalationResponseRow,
     ComplaintTypeRow,
+    CsatByAgentBucket,
+    CsatByAgentMetrics,
+    CsatByAgentRow,
     CsatRow,
     DashboardMetrics,
     DealerEscalationMetrics,
@@ -1016,6 +1020,104 @@ class BigQueryMetricsQuery:
         return await asyncio.to_thread(
             self._fetch_escalation_response_sync, period, filters, case_type
         )
+
+    def _fetch_csat_by_agent_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> CsatByAgentMetrics:
+        view = "v_csat_by_agent"
+        # The view is one row per (day, agent, channel). Its additive counts
+        # sum across days; its daily average does not, so it is re-weighted by
+        # that day's respondents into a score sum. Its own per-day rank is
+        # meaningless for a window and is recomputed below.
+        rollup = (
+            "SELECT agent_id, channel, SUM(cases) AS cases, "
+            "SUM(respondents) AS respondents, SUM(satisfied) AS satisfied, "
+            "SUM(avg_score * respondents) AS score_sum "
+            "FROM ({inner}) GROUP BY agent_id, channel"
+        )
+        if period is None:
+            rows, ok = self._query_block(view, CsatByAgentBucket, filters, rollup=rollup)
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            rows, ok = self._query_block(
+                view,
+                CsatByAgentBucket,
+                filters,
+                source=(
+                    f"(SELECT * FROM `{self._prefix}.{view}` "  # noqa: S608
+                    "WHERE day BETWEEN @start AND @end)"
+                ),
+                bound=self._range_job_config(period).query_parameters,
+                rollup=rollup,
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        floor = int(self._settings.csat_ranking_min_samples)
+
+        def _rate(num: float | None, den: int) -> float | None:
+            # None, never 0, for "no ratings": 0 would read as the worst score.
+            return float(num) / den if den and num is not None else None
+
+        built = [
+            CsatByAgentRow(
+                agent_id=str(b.agent_id),
+                channel=str(b.channel),
+                cases=int(b.cases or 0),
+                responses=int(b.respondents or 0),
+                avg_score=_rate(b.score_sum, int(b.respondents or 0)),
+                satisfied=int(b.satisfied or 0),
+                satisfied_rate=_rate(b.satisfied, int(b.respondents or 0)),
+                is_rankable=int(b.respondents or 0) >= floor and int(b.respondents or 0) > 0,
+                rank_in_channel=None,
+            )
+            for b in rows
+        ]
+        # Per channel: rankable rows by average (ties share a rank, like the
+        # view's RANK()), then the unranked ones by volume.
+        built.sort(
+            key=lambda r: (
+                r.channel,
+                not r.is_rankable,
+                -(r.avg_score or 0.0),
+                -r.responses,
+                r.agent_id,
+            )
+        )
+        out: list[CsatByAgentRow] = []
+        position: dict[str, int] = {}
+        last: dict[str, tuple[float | None, int]] = {}
+        for r in built:
+            if not r.is_rankable:
+                out.append(r)
+                continue
+            position[r.channel] = position.get(r.channel, 0) + 1
+            prev = last.get(r.channel)
+            rank = prev[1] if prev is not None and prev[0] == r.avg_score else position[r.channel]
+            last[r.channel] = (r.avg_score, rank)
+            out.append(dataclasses.replace(r, rank_in_channel=rank))
+        metrics = CsatByAgentMetrics(rows=out, ranking_min_samples=floor)
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_csat_by_agent(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> CsatByAgentMetrics:
+        """Per-agent CSAT from `v_csat_by_agent` (flag `csat_by_agent_enabled`).
+
+        Every row carries its responses next to its average, and an agent below
+        `csat_ranking_min_samples` is listed but not ranked (`is_rankable`
+        false, `rank_in_channel` None) -- the same rule the view applies per
+        day, applied here over the whole window. `agent_id` is the agent the
+        score is attributed to (mapping.py: the `csat_agent_<id>` tag when the
+        survey stamped one, else the assignee). Filterable by agent and channel
+        only; the view has no dealer or department, so it cannot be scoped.
+        """
+        return await asyncio.to_thread(self._fetch_csat_by_agent_sync, period, filters)
 
     def _fetch_sla_buckets_sync(
         self, period: PeriodRange | None = None, filters: Any | None = None

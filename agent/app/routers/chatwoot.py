@@ -14,6 +14,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from app.config import get_settings
 from app.security import verify_chatwoot_signature
 from app.services import (
+    ai_draft_outcome,
     bounce_handler,
     case_ref,
     dept_suggestion,
@@ -113,6 +114,10 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
         # arrived. The DSN lands in this same Email inbox, so it is read here
         # rather than needing a dedicated bounce mailbox.
         background_tasks.add_task(bounce_handler.maybe_handle_bounce, payload)
+        # Task 33 (RFP 4.56-5): a human's first public reply after an AI
+        # suggest-mode draft decides that draft's outcome. Reads only.
+        if settings_flags.ai_draft_outcome_enabled:
+            background_tasks.add_task(ai_draft_outcome.maybe_record_draft_outcome, payload)
         # RFP 4.20: private notes that transcribe voice notes and read
         # photos/videos/PDFs. Queued LAST (final review M4): Starlette runs a
         # request's background tasks one after another, and this one makes
@@ -133,6 +138,9 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
             background_tasks.add_task(master_child.maybe_unlink_reopened_child, payload)
         if settings_flags.lifecycle_enabled and payload.get("status") == "resolved":
             background_tasks.add_task(lifecycle.on_human_resolved, payload)
+        # Task 33: a draft nobody replied with by resolve time was discarded.
+        if settings_flags.ai_draft_outcome_enabled and payload.get("status") == "resolved":
+            background_tasks.add_task(ai_draft_outcome.maybe_record_discarded_draft, payload)
     else:
         logger.info("chatwoot_webhook: unhandled event %r, ignoring", event)
 

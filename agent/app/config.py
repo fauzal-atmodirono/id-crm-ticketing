@@ -217,6 +217,26 @@ class Settings(BaseSettings):
     # so the reopen rate has been a chart of zeroes. Default off.
     reopen_tracking_enabled: bool = False
 
+    # Task 33 (RFP 4.56-4): when the AI itself hands a conversation to a human,
+    # stamp a short normalised `ai_handoff_reason` (+ `ai_handoff_at`) on it
+    # (app/services/ai_handoff_reason.py). First write wins, an operator value
+    # is never overwritten, a human escalation stamps nothing. The backend's
+    # metrics sync carries it into BigQuery. Default off: nothing written.
+    ai_handoff_reason_stamp_enabled: bool = False
+
+    # Task 33 (RFP 4.56-5): judge each suggest-mode AI draft (the private
+    # "Suggested reply" note) against the human's first public reply after it
+    # -- `as_is` / `edited` / `discarded` -- and stamp `ai_draft_outcome`,
+    # `ai_draft_similarity` and `ai_draft_message_id` on the conversation
+    # (app/services/ai_draft_outcome.py). A case resolved with no human reply
+    # after the draft is `discarded`. Reads messages, writes attributes, never
+    # posts anything. Default off: nothing read or written.
+    ai_draft_outcome_enabled: bool = False
+    # Word-level similarity (0-1) at or above which a changed reply counts as
+    # `edited` rather than `discarded`. 0.6 keeps a draft that lost its second
+    # half (0.67) or gained a greeting as edited.
+    ai_draft_edited_min_similarity: float = 0.6
+
     # Suggest-only AI escalation-department nudge (app/services/dept_suggestion.py):
     # on an incoming customer message to an Email-channel conversation with no
     # dept_* label yet, classify it against the departments that actually have

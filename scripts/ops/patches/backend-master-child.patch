@@ -100,10 +100,10 @@ index cf9f76b7..2de64d0b 100644
          # unresolved rung: consider only rungs that outlive a reply.
 diff --git a/backend/apps/backend/src/chatbot/features/chat/master_child.py b/backend/apps/backend/src/chatbot/features/chat/master_child.py
 new file mode 100644
-index 00000000..a00129e7
+index 00000000..85f9a336
 --- /dev/null
 +++ b/backend/apps/backend/src/chatbot/features/chat/master_child.py
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,309 @@
 +"""Master and child cases: the shared rules. Pure, except two small Chatwoot
 +helpers that take the request function as an argument.
 +
@@ -129,6 +129,12 @@ index 00000000..a00129e7
 +master; a resolved case is neither linked nor unlinked (its history is
 +closed); a case already under one master must be unlinked before it is
 +linked to another, so a re-link is always two recorded acts.
++
++**Two changes come from the agent, not from here** (agent/app/services/
++master_child.py): resolving a master resolves its open children, and a child
++that goes from resolved back to open or pending (its customer wrote again) is
++unlinked -- ``master_case_id`` set to null, a private note on both cases.
++Every engine reads the link live, so that child is a normal case at once.
 +
 +**Flag.** ``MASTER_CHILD_CASES_ENABLED`` off means ``is_child_case`` is
 +always False: a ``master_case_id`` typed by hand, or left behind after the

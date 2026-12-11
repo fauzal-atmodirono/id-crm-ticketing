@@ -1,0 +1,1239 @@
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index 9b2c629..f213654 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -267,6 +267,19 @@ export function mapConversationToCaseRow(conversation) {
+     // 0139: a child case stores its master's display id here (patch 0138's
+     // parser reads it as a number; anything unreadable is not a link).
+     masterCaseId: parseCaseNumber(customAttributes.master_case_id),
++    // 0145: the Weekly Report's WIP list columns. All four are conversation
++    // custom attributes the backend already reads (metrics/mapping.py:
++    // vehicle_model, delay_reason, wip_action_taken, wip_next_action). No fork
++    // editor writes the last three today (only the backend's case fields
++    // endpoint does), so they stay blank until filled. The model
++    // falls back to the contact's own vehicle_model, as the customer pop-card
++    // does. Nothing set -> null -> an em dash in the table.
++    vehicleModel:
++      blankToNull(customAttributes.vehicle_model) ||
++      blankToNull(senderAttributes.vehicle_model),
++    delayReason: blankToNull(customAttributes.delay_reason),
++    actionTaken: blankToNull(customAttributes.wip_action_taken),
++    nextAction: blankToNull(customAttributes.wip_next_action),
+     // 0116: the contact's name and phone (meta.sender, embedded like the
+     // custom attributes above). Read by the Cases search box only; no column.
+     contactName: blankToNull(
+diff --git a/app/javascript/dashboard/api/specs/protonCases.spec.js b/app/javascript/dashboard/api/specs/protonCases.spec.js
+index d72bb7d..09bd352 100644
+--- a/app/javascript/dashboard/api/specs/protonCases.spec.js
++++ b/app/javascript/dashboard/api/specs/protonCases.spec.js
+@@ -56,3 +56,35 @@ describe('mapConversationToCaseRow master link', () => {
+     ).toBeNull();
+   });
+ });
++
++describe('mapConversationToCaseRow WIP fields (0145)', () => {
++  it('reads model, delay reason, action taken and next action', () => {
++    const row = mapConversationToCaseRow({
++      id: 1,
++      custom_attributes: {
++        vehicle_model: 'X70',
++        delay_reason: 'Waiting for parts',
++        wip_action_taken: 'Part ordered',
++        wip_next_action: 'Fit part',
++      },
++    });
++    expect(row).toMatchObject({
++      vehicleModel: 'X70',
++      delayReason: 'Waiting for parts',
++      actionTaken: 'Part ordered',
++      nextAction: 'Fit part',
++    });
++  });
++
++  it('falls back to the contact vehicle model, and to null when blank', () => {
++    const row = mapConversationToCaseRow({
++      id: 2,
++      custom_attributes: { delay_reason: '  ' },
++      meta: { sender: { custom_attributes: { vehicle_model: 'S70' } } },
++    });
++    expect(row.vehicleModel).toBe('S70');
++    expect(row.delayReason).toBeNull();
++    expect(row.actionTaken).toBeNull();
++    expect(row.nextAction).toBeNull();
++  });
++});
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index 0c8fb06..b1f4c3a 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -8,7 +8,9 @@
+      Chatwoot API calls of its own. Columns and filters are the client's own
+      WIP-table shape (see the Package D design doc): Case ID, Division,
+      Concern, Purchased From, Escalated To, Car Plate, Aging (days), Agent,
+-     Status; filterable by division, case type, status, channel, dealer.
++     Status (patch 0145 adds Channel, Customer, Model, Delay reason, Action
++     taken and Next action after Car Plate, for the Weekly Report's WIP
++     list; the compact layout is untouched); filterable by division, case type, status, channel, dealer.
+ 
+      Legacy conversations are the normal case: any of the above fields may
+      be null (see protonCases.js's field-provenance comment for why), so
+@@ -132,6 +134,12 @@ export default {
+       });
+       return counts;
+     },
++    // 0145b: true when none of the shown cases has a value for a WIP field.
++    wipFieldsAllBlank() {
++      return this.filteredCases.every(
++        row => !row.delayReason && !row.actionTaken && !row.nextAction
++      );
++    },
+     filteredCases() {
+       return this.cases.filter(row => {
+         if (this.compact && !this.showChildren && row.masterCaseId) {
+@@ -661,6 +669,17 @@ export default {
+               Escalated To
+             </th>
+             <th class="px-3 py-2 font-medium whitespace-nowrap">Car Plate</th>
++            <!-- 0145: Appendix C2's weekly WIP list columns -->
++            <th class="px-3 py-2 font-medium whitespace-nowrap">Channel</th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">Customer</th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">Model</th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">
++              Delay reason
++            </th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">
++              Action taken
++            </th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">Next action</th>
+             <th class="px-3 py-2 font-medium whitespace-nowrap text-right">
+               Aging (days)
+             </th>
+@@ -700,6 +719,18 @@ export default {
+             <td class="px-3 py-2 whitespace-nowrap">
+               {{ row.carPlate ?? '—' }}
+             </td>
++            <td class="px-3 py-2 whitespace-nowrap">
++              {{ row.channel ?? '—' }}
++            </td>
++            <td class="px-3 py-2 whitespace-nowrap">
++              {{ row.contactName ?? '—' }}
++            </td>
++            <td class="px-3 py-2 whitespace-nowrap">
++              {{ row.vehicleModel ?? '—' }}
++            </td>
++            <td class="px-3 py-2">{{ row.delayReason ?? '—' }}</td>
++            <td class="px-3 py-2">{{ row.actionTaken ?? '—' }}</td>
++            <td class="px-3 py-2">{{ row.nextAction ?? '—' }}</td>
+             <td class="px-3 py-2 text-right whitespace-nowrap tabular-nums">
+               {{ row.agingDays ?? '—' }}
+             </td>
+@@ -713,5 +744,13 @@ export default {
+         </tbody>
+       </table>
+     </div>
++    <p
++      v-if="filteredCases.length && wipFieldsAllBlank"
++      data-test="wip-fields-note"
++      class="mt-2 text-xs text-n-slate-10"
++    >
++      Delay reason, action taken and next action are filled from the case's WIP
++      fields.
++    </p>
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js b/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
+index e91f846..3137785 100644
+--- a/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
++++ b/app/javascript/dashboard/components/widgets/specs/ProtonCasesTable.spec.js
+@@ -66,6 +66,38 @@ describe('ProtonCasesTable', () => {
+     expect(wrapper.findAll('tbody tr')).toHaveLength(3);
+   });
+ 
++  it('full layout carries the WIP columns; compact does not (0145)', () => {
++    const full = mountTable().find('thead').text();
++    [
++      'Channel',
++      'Customer',
++      'Model',
++      'Delay reason',
++      'Action taken',
++      'Next action',
++    ].forEach(label => expect(full).toContain(label));
++    const compact = mountTable({ compact: true }).find('thead').text();
++    ['Channel', 'Model', 'Delay reason', 'Action taken', 'Next action'].forEach(
++      label => expect(compact).not.toContain(label)
++    );
++  });
++
++  it('full layout notes blank WIP fields; compact never shows the note', () => {
++    // The shared rows have none of the three WIP fields.
++    expect(mountTable().find('[data-test="wip-fields-note"]').text()).toContain(
++      "filled from the case's WIP fields"
++    );
++    const filled = mountTable({
++      cases: [{ id: 9, status: 'open', delayReason: 'Parts' }],
++    });
++    expect(filled.find('[data-test="wip-fields-note"]').exists()).toBe(false);
++    expect(
++      mountTable({ compact: true })
++        .find('[data-test="wip-fields-note"]')
++        .exists()
++    ).toBe(false);
++  });
++
+   describe('master and child cases', () => {
+     const family = [
+       { id: 300, status: 'open', createdAt: 1700000000 },
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index 8dd7aa4..b9c49c7 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -46,13 +46,26 @@ import ProtonCallCentrePlaceholder from './components/proton/ProtonCallCentrePla
+ import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+ import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
++import BarChart from 'shared/components/charts/BarChart.vue';
+ import {
+   getVolumeByType,
+   getLifecycle,
+   getDepartments,
+   getCallCentre,
++  getCaseAging,
+   protonBackendHeaders,
+ } from 'dashboard/api/protonMetrics';
++import { currentOf } from 'dashboard/helper/reportQuery';
++import {
++  fourWeekWindow,
++  inquiriesByChannel,
++  inquiriesByDivisionChange,
++  fmtChange,
++  agingByDivisionCollection,
++  agingChartOptions,
++  isInquiry,
++  caseTypesSeen,
++} from './components/proton/weeklyC2';
+ import {
+   SCOPE_STATUS,
+   scopeEmptyMessage,
+@@ -106,6 +119,8 @@ const erroredPeriod = ref(null);
+ const nextPeriodLoad = useLatestRequest();
+ const nextDepartmentsLoad = useLatestRequest();
+ const nextCallCentreLoad = useLatestRequest();
++const nextWeeksLoad = useLatestRequest();
++const nextAgingLoad = useLatestRequest();
+ 
+ async function loadPeriodScoped() {
+   const isLatest = nextPeriodLoad();
+@@ -129,6 +144,99 @@ async function loadPeriodScoped() {
+ }
+ 
+ 
++// ── Appendix C2: 4-week inquiries by channel ─────────────────────────────
++// One extra /metrics/volume-by-type request at week granularity, from the
++// Monday 3 weeks before the period's last week to the period's end (patch
++// 0145). It carries no filters: volume-by-type declares none.
++const weeklyVolume = ref(null);
++const loadingWeeks = ref(true);
++const erroredWeeks = ref(null);
++const fourWeeks = computed(() => fourWeekWindow(period.value));
++
++async function loadWeeks() {
++  const isLatest = nextWeeksLoad();
++  loadingWeeks.value = true;
++  erroredWeeks.value = null;
++  const window = fourWeekWindow(reportQuery.value.period);
++  if (!window) {
++    weeklyVolume.value = null;
++    loadingWeeks.value = false;
++    return;
++  }
++  try {
++    const result = await getVolumeByType({
++      period: window.period,
++      filters: {},
++    });
++    if (!isLatest()) return;
++    weeklyVolume.value = result;
++  } catch (e) {
++    if (!isLatest()) return;
++    erroredWeeks.value = e.message || 'Failed to load the 4-week inquiries';
++    useAlert('Failed to load 4-week inquiries: ' + erroredWeeks.value);
++  } finally {
++    if (isLatest()) loadingWeeks.value = false;
++  }
++}
++
++const weeklyScopeStatus = computed(
++  () =>
++    weeklyVolume.value?.scopes?.volume?.current?.status ??
++    SCOPE_STATUS.UNAVAILABLE
++);
++const inquiryChannelRows = computed(() => {
++  if (!fourWeeks.value || !scopeHasRenderableRows(weeklyScopeStatus.value)) {
++    return [];
++  }
++  return inquiriesByChannel(
++    currentOf(weeklyVolume.value)?.volume ?? [],
++    fourWeeks.value.weeks
++  );
++});
++const partialLastWeek = computed(() => {
++  const to = period.value?.to;
++  return Boolean(to) && localDate(to).getDay() !== 0;
++});
++const fourWeekSubtitle = computed(() => {
++  const weeks = fourWeeks.value?.weeks;
++  if (!weeks) return '';
++  const lastKey = weeks[weeks.length - 1].key;
++  const base = `Inquiries only, 4 weeks ending with the week of ${period.value.to} (${lastKey}).`;
++  return partialLastWeek.value
++    ? `${base} The last week is partial: it stops at the period's end.`
++    : base;
++});
++
++// ── Appendix C2: outstanding by aging x division ─────────────────────────
++const agingRows = ref([]);
++const agingScope = ref(ALL_TIME);
++const loadingAging = ref(true);
++const erroredAging = ref(null);
++
++async function loadAging() {
++  const isLatest = nextAgingLoad();
++  loadingAging.value = true;
++  erroredAging.value = null;
++  try {
++    // A current-backlog snapshot: no from/to, so every open case counts.
++    const result = await getCaseAging({
++      filters: reportQuery.value.filters,
++    });
++    if (!isLatest()) return;
++    agingRows.value = result?.cases ?? [];
++    agingScope.value = result?.scopes?.cases?.status ?? ALL_TIME;
++  } catch (e) {
++    if (!isLatest()) return;
++    erroredAging.value = e.message || 'Failed to load case aging';
++    useAlert('Failed to load case aging: ' + erroredAging.value);
++  } finally {
++    if (isLatest()) loadingAging.value = false;
++  }
++}
++const agingCollection = computed(() =>
++  agingByDivisionCollection(agingRows.value)
++);
++
+ // Missing `scopes.volume` (an old backend deployed ahead of Task 3/the SPA,
+ // or genuinely absent for any other reason) defaults to UNAVAILABLE, not OK
+ // -- fork patches and the backend deploy independently, so a response that
+@@ -167,6 +275,40 @@ const volumeTotal = computed(() =>
+   volumeRows.value.reduce((sum, r) => sum + (r.volume ?? 0), 0)
+ );
+ 
++// ── Appendix C2: inquiries by division, this period vs previous ──────────
++const currentVolumeRows = computed(() =>
++  scopeHasRenderableRows(volumeScopeStatus.value)
++    ? (volumeByType.value?.current?.volume ?? [])
++    : []
++);
++const weeklyVolumeRows = computed(
++  () => currentOf(weeklyVolume.value)?.volume ?? []
++);
++const noInquiryMessage = rows =>
++  `No inquiry-type cases found (case types seen: ${caseTypesSeen(rows).join(', ')})`;
++const divisionNoInquiry = computed(
++  () =>
++    currentVolumeRows.value.length > 0 &&
++    !currentVolumeRows.value.some(isInquiry)
++);
++const channelNoInquiry = computed(
++  () =>
++    scopeHasRenderableRows(weeklyScopeStatus.value) &&
++    weeklyVolumeRows.value.length > 0 &&
++    !weeklyVolumeRows.value.some(isInquiry)
++);
++const inquiryDivisionRows = computed(() => {
++  if (!scopeHasRenderableRows(volumeScopeStatus.value)) return [];
++  const previous =
++    volumePreviousScopeStatus.value === SCOPE_STATUS.OK
++      ? (volumeByType.value?.previous?.volume ?? [])
++      : null;
++  return inquiriesByDivisionChange(
++    volumeByType.value?.current?.volume ?? [],
++    previous
++  );
++});
++
+ const channelMix = computed(() => {
+   const byChannel = new Map();
+   volumeRows.value.forEach(row => {
+@@ -447,12 +589,16 @@ async function downloadReport(format) {
+ }
+ 
+ watch(reportQuery, () => {
++  loadWeeks();
++  loadAging();
+   loadPeriodScoped();
+   loadDepartments();
+   loadCallCentre();
+ });
+ 
+ onMounted(() => {
++  loadWeeks();
++  loadAging();
+   loadPeriodScoped();
+   loadDepartments();
+   loadCallCentre();
+@@ -684,6 +830,165 @@ onMounted(() => {
+     </template>
+   </div>
+ 
++  <!-- Section: Inquiries by channel, 4 weeks (Appendix C2-1, patch 0145) ── -->
++  <div
++    data-test="inquiries-by-channel"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Inquiries by Channel — 4 weeks
++      </h3>
++      <ProtonScopeBadge :status="weeklyScopeStatus" />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">{{ fourWeekSubtitle }}</p>
++    <woot-loading-state
++      v-if="loadingWeeks"
++      class="text-xs"
++      message="Loading 4-week inquiries…"
++    />
++    <div v-else-if="erroredWeeks" class="text-sm text-n-slate-10">
++      {{ erroredWeeks }}
++    </div>
++    <div
++      v-else-if="!inquiryChannelRows.length"
++      class="flex items-center justify-center h-16 text-sm text-n-slate-10"
++    >
++      {{
++        channelNoInquiry
++          ? noInquiryMessage(weeklyVolumeRows)
++          : scopeEmptyMessage(weeklyScopeStatus)
++      }}
++    </div>
++    <div v-else class="overflow-x-auto">
++      <table class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Channel
++            </th>
++            <th
++              v-for="week in inquiryChannelRows[0].weeks"
++              :key="week.key"
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right whitespace-nowrap"
++            >
++              {{ week.key }}
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++              Share (last week)
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="row in inquiryChannelRows"
++            :key="row.channel"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-4 text-n-slate-12 whitespace-nowrap">
++              {{ row.channel }}
++            </td>
++            <td
++              v-for="week in row.weeks"
++              :key="week.key"
++              class="py-2 pr-4 text-n-slate-12 text-right tabular-nums whitespace-nowrap"
++            >
++              {{ fmtNum(week.volume, 0) }}
++              <span class="ml-1 text-xs text-n-slate-10">
++                {{ fmtChange(week.wowPct) }}
++              </span>
++            </td>
++            <td class="py-2 text-n-slate-12 text-right tabular-nums">
++              {{ fmtPct(row.lastWeekShare) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++      <p class="mt-2 text-xs text-n-slate-10">
++        The percentage beside each week is the change from the week before.
++      </p>
++    </div>
++  </div>
++
++  <!-- Section: Inquiries by division, change (Appendix C2-2, patch 0145) ── -->
++  <div
++    data-test="inquiries-by-division"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Inquiries by Division
++      </h3>
++      <ProtonScopeBadge :status="volumeScopeStatus" />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">
++      Inquiries only, this period against the previous period of the same
++      length.
++    </p>
++    <woot-loading-state
++      v-if="loadingPeriod"
++      class="text-xs"
++      message="Loading inquiries by division…"
++    />
++    <div v-else-if="erroredPeriod" class="text-sm text-n-slate-10">
++      {{ erroredPeriod }}
++    </div>
++    <div
++      v-else-if="!inquiryDivisionRows.length"
++      class="flex items-center justify-center h-16 text-sm text-n-slate-10"
++    >
++      {{
++        divisionNoInquiry
++          ? noInquiryMessage(currentVolumeRows)
++          : scopeEmptyMessage(volumeScopeStatus)
++      }}
++    </div>
++    <div v-else class="overflow-x-auto">
++      <table class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              Division
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              This period
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Previous period
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++              Change
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="row in inquiryDivisionRows"
++            :key="row.division"
++            class="border-b border-n-container last:border-0"
++          >
++            <td class="py-2 pr-4 text-n-slate-12 whitespace-nowrap">
++              {{ row.division }}
++            </td>
++            <td class="py-2 pr-4 text-n-slate-12 text-right tabular-nums">
++              {{ fmtNum(row.current, 0) }}
++            </td>
++            <td class="py-2 pr-4 text-n-slate-12 text-right tabular-nums">
++              {{ fmtNum(row.previous, 0) }}
++            </td>
++            <td class="py-2 text-n-slate-12 text-right tabular-nums">
++              {{ row.isNew ? 'new' : fmtChange(row.changePct) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++    </div>
++  </div>
++
+   <!-- Section: Case Status Trend (lifecycle state_trend) ────── -->
+   <div
+     class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+@@ -1244,12 +1549,52 @@ onMounted(() => {
+   <!-- Section: Work-in-Progress / Case Aging (All Time, reused 0034) ────── -->
+   <div class="mb-6">
+     <p class="text-xs text-n-slate-10 mb-2">
+-      Car plate, purchased-from dealer and delay reason are not yet columns on
+-      this table — see per-case detail below for what's captured today.
++      Channel, customer, model, delay reason, action taken and next action for
++      each case are in the per-case detail below.
+     </p>
+     <ProtonWipAgingSection :scope-status="periodScope" />
+   </div>
+ 
++  <!-- Section: Outstanding by aging x division (Appendix C2-10, patch 0145) -->
++  <div
++    data-test="aging-by-division"
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex items-center gap-2 mb-1">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Outstanding by Aging × Division
++      </h3>
++      <ProtonScopeBadge :status="agingScope" />
++    </div>
++    <p class="text-xs text-n-slate-10 mb-4">Open cases now, by age.</p>
++    <woot-loading-state
++      v-if="loadingAging"
++      class="text-xs"
++      message="Loading case aging…"
++    />
++    <div v-else-if="erroredAging" class="text-sm text-n-slate-10">
++      {{ erroredAging }}
++    </div>
++    <div
++      v-else-if="agingScope === SCOPE_STATUS.UNAVAILABLE"
++      class="text-sm text-n-slate-10"
++    >
++      {{ scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE) }}
++    </div>
++    <div
++      v-else-if="!agingCollection"
++      class="flex items-center justify-center h-16 text-sm text-n-slate-10"
++    >
++      No open cases to age
++    </div>
++    <div v-else class="h-64">
++      <BarChart
++        :collection="agingCollection"
++        :chart-options="agingChartOptions"
++      />
++    </div>
++  </div>
++
+   <!-- Section: Per-Case Detail ───────────────────────────────── -->
+   <div
+     class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+@@ -1294,11 +1639,9 @@ onMounted(() => {
+       >
+         {{ scopeEmptyMessage(SCOPE_STATUS.OK) }}
+       </div>
+-      <ProtonCasesTable
+-        v-else
+-        :cases="weekCases"
+-        hide-search-and-dates
+-      />
++      <div v-else data-test="weekly-cases">
++        <ProtonCasesTable :cases="weekCases" hide-search-and-dates />
++      </div>
+     </template>
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/weeklyC2.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/weeklyC2.js
+new file mode 100644
+index 0000000..8f7e015
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/weeklyC2.js
+@@ -0,0 +1,229 @@
++// weeklyC2.js — OUR file (patch 0145). Pure helpers behind the Weekly Report's
++// Appendix C2 blocks: the 4-week inquiry-by-channel table, the per-division
++// change table and the outstanding aging x division chart. No fetching here;
++// the page passes in rows it already loaded, so every rule below is testable
++// on its own.
++
++const WEEKS = 4;
++
++const pad2 = n => String(n).padStart(2, '0');
++
++function isoDate(d) {
++  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
++}
++
++function localDate(iso) {
++  const [y, m, d] = iso.split('-').map(Number);
++  return new Date(y, m - 1, d);
++}
++
++function addDays(d, n) {
++  const date = new Date(d.getFullYear(), d.getMonth(), d.getDate());
++  date.setDate(date.getDate() + n);
++  return date;
++}
++
++function mondayOf(d) {
++  const day = d.getDay();
++  return addDays(d, day === 0 ? -6 : 1 - day);
++}
++
++// ISO year + ISO week as "2026-W50": the key the backend's week buckets use
++// (query_adapter.py `_BUCKET_FORMAT["week"]` = "%G-W%V").
++export function isoWeekKey(date) {
++  // The week's Thursday decides which ISO year it belongs to.
++  const thursday = addDays(date, 3 - ((date.getDay() + 6) % 7));
++  const firstThursday = new Date(thursday.getFullYear(), 0, 4);
++  const week =
++    1 +
++    Math.round(
++      ((thursday - firstThursday) / 86400000 -
++        3 +
++        ((firstThursday.getDay() + 6) % 7)) /
++        7
++    );
++  return `${thursday.getFullYear()}-W${pad2(week)}`;
++}
++
++// The 4 ISO weeks (Mon-Sun) ending with the week that contains the period's
++// last day. One /metrics/volume-by-type request covers all of them: from the
++// Monday 3 weeks before, to the period's own end, at week granularity. For a
++// Mon-Sun week period that is exactly the selected week plus the 3 before it;
++// for a month or a custom range the last bucket is the week the period ends
++// in (partial when the period's last day is not a Sunday).
++export function fourWeekWindow(period) {
++  if (!period?.to) return null;
++  const lastMonday = mondayOf(localDate(period.to));
++  const mondays = [];
++  for (let i = WEEKS - 1; i >= 0; i -= 1) {
++    mondays.push(addDays(lastMonday, -7 * i));
++  }
++  return {
++    period: {
++      from: isoDate(mondays[0]),
++      to: period.to,
++      granularity: 'week',
++    },
++    weeks: mondays.map(monday => ({
++      key: isoWeekKey(monday),
++      start: isoDate(monday),
++    })),
++  };
++}
++
++// A case type counts as an inquiry when it starts with "inquir" or "enquir"
++// (case-insensitive): Inquiry, Enquiry, Inquiries... Tenants can edit their
++// case type names, so an exact match would silently drop them.
++export function isInquiryType(caseType) {
++  return /^(inquir|enquir)/i.test(String(caseType ?? '').trim());
++}
++
++export function isInquiry(row) {
++  return isInquiryType(row?.case_type);
++}
++
++// Distinct case types seen in rows, for the "none matched" message.
++export function caseTypesSeen(rows) {
++  return Array.from(
++    new Set((rows ?? []).map(row => row?.case_type ?? 'Unknown'))
++  ).sort();
++}
++
++// Change in percent, or null when the earlier figure was zero (nothing to
++// compare to) or either side is missing.
++export function changePct(current, previous) {
++  if (current == null || previous == null || previous === 0) return null;
++  return ((current - previous) / previous) * 100;
++}
++
++// rows: volume-by-type rows ({ bucket, channel, case_type, division, volume }).
++// -> [{ channel, weeks: [{ key, volume, wowPct }], lastWeekShare }] with only
++// inquiries, sorted by the last week's volume (then the 4-week total).
++export function inquiriesByChannel(rows, weeks) {
++  const byChannel = new Map();
++  (rows ?? []).filter(isInquiry).forEach(row => {
++    const bucket = row.bucket ?? row.month;
++    const index = weeks.findIndex(week => week.key === bucket);
++    if (index === -1) return;
++    const channel = row.channel ?? 'Unknown';
++    if (!byChannel.has(channel))
++      byChannel.set(
++        channel,
++        weeks.map(() => 0)
++      );
++    byChannel.get(channel)[index] += row.volume ?? 0;
++  });
++  const lastTotal = Array.from(byChannel.values()).reduce(
++    (sum, counts) => sum + counts[counts.length - 1],
++    0
++  );
++  return Array.from(byChannel.entries())
++    .map(([channel, counts]) => ({
++      channel,
++      weeks: counts.map((volume, i) => ({
++        key: weeks[i].key,
++        volume,
++        wowPct: i === 0 ? null : changePct(volume, counts[i - 1]),
++      })),
++      total: counts.reduce((a, b) => a + b, 0),
++      lastWeekShare:
++        lastTotal > 0 ? counts[counts.length - 1] / lastTotal : null,
++    }))
++    .sort(
++      (a, b) =>
++        b.weeks[b.weeks.length - 1].volume -
++          a.weeks[a.weeks.length - 1].volume || b.total - a.total
++    );
++}
++
++function inquiryTotalsByDivision(rows) {
++  const totals = new Map();
++  (rows ?? []).filter(isInquiry).forEach(row => {
++    const division = row.division ?? 'Unknown';
++    totals.set(division, (totals.get(division) ?? 0) + (row.volume ?? 0));
++  });
++  return totals;
++}
++
++// Inquiries per division: this period, the previous period and the change.
++// previousRows null = the previous period could not be loaded (change null).
++export function inquiriesByDivisionChange(currentRows, previousRows) {
++  const current = inquiryTotalsByDivision(currentRows);
++  const previous = previousRows ? inquiryTotalsByDivision(previousRows) : null;
++  const divisions = new Set([...current.keys(), ...(previous?.keys() ?? [])]);
++  return Array.from(divisions)
++    .map(division => {
++      const now = current.get(division) ?? 0;
++      const before = previous ? (previous.get(division) ?? 0) : null;
++      return {
++        division,
++        current: now,
++        previous: before,
++        changePct: changePct(now, before),
++        isNew: before === 0 && now > 0,
++      };
++    })
++    .sort(
++      (a, b) => b.current - a.current || a.division.localeCompare(b.division)
++    );
++}
++
++// "+20%", "-50%", "0%" (whole percent, same as the page's other deltas).
++export function fmtChange(pct) {
++  if (pct == null || Number.isNaN(pct)) return '—';
++  const rounded = Math.round(pct) || 0;
++  return `${rounded > 0 ? '+' : ''}${rounded}%`;
++}
++
++const AGING_COLORS = [
++  '#22c55e',
++  '#84cc16',
++  '#f59e0b',
++  '#f97316',
++  '#ef4444',
++  '#a855f7',
++];
++
++// case-aging rows ({ division, bucket_label, age_days }) -> a stacked bar
++// collection: one column per division, one series per aging bucket (ordered
++// by the smallest age seen in each, so the oldest bucket comes last).
++export function agingByDivisionCollection(rows) {
++  if (!rows?.length) return null;
++  const divisions = [];
++  const bucketAge = new Map();
++  rows.forEach(row => {
++    const division = row.division ?? '—';
++    if (!divisions.includes(division)) divisions.push(division);
++    const bucket = row.bucket_label ?? '—';
++    const age = Number(row.age_days);
++    const known = bucketAge.get(bucket);
++    const value = Number.isNaN(age) ? Infinity : age;
++    if (known === undefined || value < known) bucketAge.set(bucket, value);
++  });
++  const buckets = Array.from(bucketAge.keys()).sort(
++    (a, b) => bucketAge.get(a) - bucketAge.get(b) || a.localeCompare(b)
++  );
++  return {
++    labels: divisions,
++    datasets: buckets.map((bucket, i) => ({
++      label: bucket,
++      backgroundColor: AGING_COLORS[i % AGING_COLORS.length],
++      data: divisions.map(
++        division =>
++          rows.filter(
++            row =>
++              (row.division ?? '—') === division &&
++              (row.bucket_label ?? '—') === bucket
++          ).length
++      ),
++    })),
++  };
++}
++
++export const agingChartOptions = {
++  plugins: { legend: { display: true, position: 'bottom' } },
++  scales: {
++    x: { stacked: true },
++    y: { stacked: true, beginAtZero: true },
++  },
++};
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+new file mode 100644
+index 0000000..0f7e387
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+@@ -0,0 +1,378 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonWeeklyReport from '../ProtonWeeklyReport.vue';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import {
++  getVolumeByType,
++  getLifecycle,
++  getDepartments,
++  getCallCentre,
++  getCaseAging,
++} from 'dashboard/api/protonMetrics';
++import { fetchAllCases } from 'dashboard/api/protonCases';
++import {
++  fourWeekWindow,
++  isoWeekKey,
++  isInquiryType,
++} from '../components/proton/weeklyC2';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/composables/useProtonConfig', () => ({
++  useProtonConfig: () => ({ backendUrl: 'http://backend', backendKey: 'k' }),
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getVolumeByType: vi.fn(),
++  getLifecycle: vi.fn(),
++  getDepartments: vi.fn(),
++  getCallCentre: vi.fn(),
++  getCaseAging: vi.fn(),
++  protonBackendHeaders: () => ({}),
++}));
++vi.mock('dashboard/api/protonCases', async importOriginal => ({
++  ...(await importOriginal()),
++  fetchAllCases: vi.fn(),
++}));
++// The chart is canvas based; the stub prints the collection it was given.
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: {
++    name: 'BarChart',
++    props: ['collection', 'chartOptions'],
++    template:
++      '<pre data-test="bar-chart">{{ JSON.stringify(collection) }}</pre>',
++  },
++}));
++
++// Sun 13 Dec 2026 ends the selected week (Mon 7 Dec); the 4 weeks are
++// 16 Nov, 23 Nov, 30 Nov and 7 Dec.
++const PERIOD = { from: '2026-12-07', to: '2026-12-13' };
++const WINDOW = fourWeekWindow({ ...PERIOD, granularity: 'week' });
++const [W1, W2, W3, W4] = WINDOW.weeks.map(week => week.key);
++
++const volume = (bucket, channel, caseType, division, count) => ({
++  bucket,
++  channel,
++  case_type: caseType,
++  division,
++  volume: count,
++});
++
++const okScope = { current: { status: 'ok' }, previous: { status: 'ok' } };
++
++function respond() {
++  getVolumeByType.mockImplementation(async query => {
++    if (query?.period?.granularity === 'week') {
++      return {
++        current: {
++          volume: [
++            volume(W1, 'WhatsApp', 'Inquiry', 'Sales', 10),
++            volume(W2, 'WhatsApp', 'Inquiry', 'Sales', 12),
++            volume(W3, 'WhatsApp', 'Inquiry', 'Sales', 6),
++            volume(W4, 'WhatsApp', 'Inquiry', 'Sales', 9),
++            volume(W4, 'Email', 'Inquiry', 'Service', 3),
++            volume(W4, 'WhatsApp', 'Complaint', 'Sales', 99),
++          ],
++        },
++        scopes: { volume: okScope },
++      };
++    }
++    return {
++      current: {
++        volume: [
++          volume(W4, 'WhatsApp', 'Inquiry', 'Sales', 30),
++          volume(W4, 'Email', 'Inquiry', 'Service', 10),
++          volume(W4, 'WhatsApp', 'Complaint', 'Sales', 5),
++        ],
++      },
++      previous: {
++        volume: [
++          volume(W3, 'WhatsApp', 'Inquiry', 'Sales', 20),
++          volume(W3, 'Email', 'Inquiry', 'Service', 10),
++        ],
++      },
++      deltas: { volume: 25 },
++      scopes: { volume: okScope },
++    };
++  });
++  getLifecycle.mockResolvedValue({
++    current: { state_trend: [] },
++    scopes: { state_trend: okScope },
++  });
++  getDepartments.mockResolvedValue({});
++  getCallCentre.mockResolvedValue({});
++  getCaseAging.mockResolvedValue({
++    cases: [
++      {
++        conversation_id: 1,
++        division: 'Sales',
++        bucket_label: '0-3 days',
++        age_days: 1,
++      },
++      {
++        conversation_id: 2,
++        division: 'Sales',
++        bucket_label: '0-3 days',
++        age_days: 2,
++      },
++      {
++        conversation_id: 3,
++        division: 'Sales',
++        bucket_label: '8+ days',
++        age_days: 12,
++      },
++      {
++        conversation_id: 4,
++        division: 'Service',
++        bucket_label: '8+ days',
++        age_days: 9,
++      },
++    ],
++  });
++  fetchAllCases.mockResolvedValue({
++    rows: [
++      {
++        id: 41,
++        status: 'open',
++        channel: 'WhatsApp',
++        contactName: 'Aina',
++        vehicleModel: 'X70',
++        delayReason: 'Waiting for parts',
++        actionTaken: 'Part ordered',
++        nextAction: 'Fit part on Friday',
++        division: 'Service',
++        createdAt: Math.floor(new Date(2026, 11, 8, 10).getTime() / 1000),
++      },
++      {
++        id: 42,
++        status: 'open',
++        createdAt: Math.floor(new Date(2026, 11, 9, 10).getTime() / 1000),
++      },
++    ],
++    truncated: false,
++    fetchedCount: 2,
++    totalCount: 2,
++  });
++}
++
++const mountPage = async () => {
++  const { state } = useReportFilters();
++  state.preset = 'custom';
++  state.customFrom = PERIOD.from;
++  state.customTo = PERIOD.to;
++  const wrapper = mount(ProtonWeeklyReport, {
++    global: {
++      mocks: { $route: { params: { accountId: 1 } } },
++      stubs: {
++        ReportHeader: true,
++        ReportFilterBar: true,
++        V4Button: true,
++        ProtonDealerEscalationSection: true,
++        ProtonSlaComplianceSection: true,
++        ProtonWipAgingSection: true,
++        ProtonCallCentrePlaceholder: true,
++        'woot-loading-state': true,
++        'router-link': { template: '<a><slot /></a>' },
++      },
++    },
++  });
++  await flushPromises();
++  return wrapper;
++};
++
++describe('ProtonWeeklyReport (Appendix C2)', () => {
++  beforeEach(() => {
++    [
++      getVolumeByType,
++      getLifecycle,
++      getDepartments,
++      getCallCentre,
++      getCaseAging,
++      fetchAllCases,
++    ].forEach(mock => mock.mockReset());
++    respond();
++  });
++
++  it('week keys match the backend ISO buckets', () => {
++    expect([W1, W2, W3, W4]).toEqual([
++      '2026-W47',
++      '2026-W48',
++      '2026-W49',
++      '2026-W50',
++    ]);
++    expect(isoWeekKey(new Date(2026, 0, 1))).toBe('2026-W01');
++    expect(isoWeekKey(new Date(2027, 0, 1))).toBe('2026-W53');
++  });
++
++  it('inquiries by channel shows 4 weeks with week-over-week %', async () => {
++    const wrapper = await mountPage();
++    // One request, week granularity, from the Monday 3 weeks back.
++    expect(getVolumeByType).toHaveBeenCalledWith({
++      period: { from: '2026-11-16', to: '2026-12-13', granularity: 'week' },
++      filters: {},
++    });
++    const block = wrapper.find('[data-test="inquiries-by-channel"]');
++    expect(block.exists()).toBe(true);
++    const head = block.find('thead').text();
++    [W1, W2, W3, W4].forEach(key => expect(head).toContain(key));
++    const rows = block.findAll('tbody tr');
++    expect(rows).toHaveLength(2);
++    const whatsapp = rows[0].text();
++    expect(whatsapp).toContain('WhatsApp');
++    expect(whatsapp).toContain('+20%');
++    expect(whatsapp).toContain('-50%');
++    expect(whatsapp).toContain('+50%');
++    // Share of the last week: 9 of 12 inquiries; complaints are excluded.
++    expect(whatsapp).toContain('75.0%');
++    expect(block.text()).not.toContain('99');
++    // The subtitle says which weeks these are.
++    expect(block.text()).toContain('4 weeks');
++  });
++
++  it('inquiries by division shows per-division change', async () => {
++    const wrapper = await mountPage();
++    const block = wrapper.find('[data-test="inquiries-by-division"]');
++    expect(block.exists()).toBe(true);
++    const rows = block.findAll('tbody tr');
++    expect(rows).toHaveLength(2);
++    expect(rows[0].text()).toContain('Sales');
++    expect(rows[0].text()).toContain('30');
++    expect(rows[0].text()).toContain('20');
++    expect(rows[0].text()).toContain('+50%');
++    expect(rows[1].text()).toContain('Service');
++    expect(rows[1].text()).toContain('0%');
++  });
++
++  it('WIP list has channel, customer, model, delay reason, action taken, next action', async () => {
++    const wrapper = await mountPage();
++    const table = wrapper.find('[data-test="weekly-cases"]');
++    expect(table.exists()).toBe(true);
++    const head = table.find('thead').text();
++    [
++      'Channel',
++      'Customer',
++      'Model',
++      'Delay reason',
++      'Action taken',
++      'Next action',
++    ].forEach(label => expect(head).toContain(label));
++    const first = wrapper
++      .findAll('tbody tr')
++      .find(r => r.text().includes('#41'));
++    const text = first.text();
++    [
++      'WhatsApp',
++      'Aina',
++      'X70',
++      'Waiting for parts',
++      'Part ordered',
++      'Fit part on Friday',
++    ].forEach(value => expect(text).toContain(value));
++    // A case with none of them renders dashes, not blanks or "undefined".
++    const second = wrapper
++      .findAll('tbody tr')
++      .find(r => r.text().includes('#42'));
++    expect(second.text()).not.toContain('undefined');
++    expect(
++      second.findAll('td').filter(td => td.text() === '—').length
++    ).toBeGreaterThanOrEqual(6);
++  });
++
++  it('outstanding by aging × division chart', async () => {
++    const wrapper = await mountPage();
++    const block = wrapper.find('[data-test="aging-by-division"]');
++    expect(block.exists()).toBe(true);
++    const collection = JSON.parse(block.find('[data-test="bar-chart"]').text());
++    expect(collection.labels).toEqual(['Sales', 'Service']);
++    const byLabel = Object.fromEntries(
++      collection.datasets.map(set => [set.label, set.data])
++    );
++    expect(byLabel['0-3 days']).toEqual([2, 0]);
++    expect(byLabel['8+ days']).toEqual([1, 1]);
++    // Oldest bucket last.
++    expect(collection.datasets.map(set => set.label)).toEqual([
++      '0-3 days',
++      '8+ days',
++    ]);
++  });
++
++  it('aging block is a current snapshot: no from/to, All time badge', async () => {
++    const wrapper = await mountPage();
++    expect(getCaseAging).toHaveBeenCalledWith({ filters: expect.any(Object) });
++    expect(getCaseAging.mock.calls[0][0].period).toBeUndefined();
++    const block = wrapper.find('[data-test="aging-by-division"]');
++    expect(block.text()).toContain('All time');
++    expect(block.text()).toContain('Open cases now, by age');
++  });
++
++  it('aging block honours an unavailable scope', async () => {
++    getCaseAging.mockResolvedValue({
++      cases: [],
++      scopes: { cases: { status: 'unavailable' } },
++    });
++    const wrapper = await mountPage();
++    const block = wrapper.find('[data-test="aging-by-division"]');
++    expect(block.find('[data-test="bar-chart"]').exists()).toBe(false);
++    expect(block.text()).toContain('Temporarily unavailable');
++  });
++
++  it('inquiry matches Inquiry, Enquiry and Inquiries', () => {
++    ['Inquiry', 'Enquiry', 'Inquiries', 'ENQUIRIES', ' inquiry '].forEach(
++      type => expect(isInquiryType(type)).toBe(true)
++    );
++    ['Complaint', 'INQ', '', null].forEach(type =>
++      expect(isInquiryType(type)).toBe(false)
++    );
++  });
++
++  it('a tenant that names the type Enquiry still gets both tables', async () => {
++    const original = getVolumeByType.getMockImplementation();
++    getVolumeByType.mockImplementation(async query => {
++      const result = await original(query);
++      const rename = rows =>
++        rows?.map(r => ({
++          ...r,
++          case_type: r.case_type === 'Inquiry' ? 'Enquiry' : r.case_type,
++        }));
++      return {
++        ...result,
++        current: { volume: rename(result.current.volume) },
++        previous: result.previous && { volume: rename(result.previous.volume) },
++      };
++    });
++    const wrapper = await mountPage();
++    expect(
++      wrapper.find('[data-test="inquiries-by-channel"]').findAll('tbody tr')
++    ).toHaveLength(2);
++    expect(
++      wrapper.find('[data-test="inquiries-by-division"]').findAll('tbody tr')
++    ).toHaveLength(2);
++  });
++
++  it('rows with no inquiry-type case say which case types were seen', async () => {
++    getVolumeByType.mockImplementation(async () => ({
++      current: {
++        volume: [
++          volume(W4, 'WhatsApp', 'Complaint', 'Sales', 5),
++          volume(W4, 'Email', 'Feedback', 'Service', 2),
++        ],
++      },
++      previous: { volume: [] },
++      scopes: { volume: okScope },
++    }));
++    const wrapper = await mountPage();
++    ['inquiries-by-channel', 'inquiries-by-division'].forEach(name => {
++      const block = wrapper.find(`[data-test="${name}"]`);
++      expect(block.find('table').exists()).toBe(false);
++      expect(block.text()).toContain(
++        'No inquiry-type cases found (case types seen: Complaint, Feedback)'
++      );
++    });
++  });
++
++  it('WIP note shows only when every case has no WIP field', async () => {
++    const wrapper = await mountPage();
++    // Case 41 has all three, so no note.
++    expect(wrapper.find('[data-test="wip-fields-note"]').exists()).toBe(false);
++  });
++});

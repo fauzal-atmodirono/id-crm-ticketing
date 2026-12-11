@@ -1,0 +1,2765 @@
+diff --git a/app/javascript/dashboard/api/protonAlerts.js b/app/javascript/dashboard/api/protonAlerts.js
+index aa3f73e..783564e 100644
+--- a/app/javascript/dashboard/api/protonAlerts.js
++++ b/app/javascript/dashboard/api/protonAlerts.js
+@@ -57,3 +57,19 @@ export function putAlertDefault(event, rule) {
+     body: rule,
+   });
+ }
++
++// GET /admin/anomaly-thresholds -> { daily, hourly, bounds }: per grain the
++// zscore_k / min_baseline in force, `source` ('admin' | 'env') and the
++// deployment `env` pair a reset returns to. `alerts.manage`; 404 when
++// ANOMALY_THRESHOLDS_ADMIN_ENABLED is off.
++export function getAnomalyThresholds() {
++  return adminRequest('/admin/anomaly-thresholds');
++}
++
++// PUT /admin/anomaly-thresholds with { daily?, hourly? }: an object sets that
++// grain, null returns it to the deployment default, an omitted grain is left
++// alone. Answers with the same shape as the GET; a bad value is a 422 whose
++// detail is a plain sentence.
++export function putAnomalyThresholds(body) {
++  return adminRequest('/admin/anomaly-thresholds', { method: 'PUT', body });
++}
+diff --git a/app/javascript/dashboard/api/protonMetrics.js b/app/javascript/dashboard/api/protonMetrics.js
+index 944c3cc..b1826e8 100644
+--- a/app/javascript/dashboard/api/protonMetrics.js
++++ b/app/javascript/dashboard/api/protonMetrics.js
+@@ -229,6 +229,59 @@ export function getCsatByAgent(query) {
+   );
+ }
+ 
++// GET /metrics/complaint-ranking -> { ranking: [{ rank, division, category,
++// subcategory, cases, share_pct }], peak_hours: [{ day_of_week, day_name,
++// hour_of_day, volume }] (busiest first, Kuala Lumpur), complaints, timezone,
++// scopes: { ranking, peak_hours } }. complaints is null when the ranking could
++// not be read. Channel and dealer filters. 404 when COMPLAINT_RANKING_ENABLED
++// is off, 403 for a department-scoped caller.
++export function getComplaintRanking(query) {
++  return metricsRequest(
++    `/metrics/complaint-ranking${reportQueryString('complaint-ranking', query)}`
++  );
++}
++
++// GET /metrics/response-attainment -> { rows: [{ channel, target_minutes,
++// cases, responded, unanswered, overdue, in_flight, closed_unanswered, met,
++// attainment }], clock ('working' | 'calendar'), timezone, basis,
++// scopes: { rows } }. A channel with no target has null target_minutes, met,
++// overdue, in_flight, closed_unanswered and attainment. Channel and dealer
++// filters. 404 when RESPONSE_ATTAINMENT_ENABLED is off, 403 for a
++// department-scoped caller.
++export function getResponseAttainment(query) {
++  return metricsRequest(
++    `/metrics/response-attainment${reportQueryString('response-attainment', query)}`
++  );
++}
++
++// The three RFP 4.56 AI reports with their own endpoints. Each answers
++// { rows, <denominator>, basis, scopes: { rows } } and 404s when its flag is
++// off. Period only from this page (see reportQuery.js).
++// GET /metrics/ai-escalation-reasons -> rows: [{ handoff_reason_code,
++//   handoff_reason, cases, share_of_handoffs }], handoffs, basis.
++export function getAiEscalationReasons(query) {
++  return metricsRequest(
++    `/metrics/ai-escalation-reasons${reportQueryString('ai-escalation-reasons', query)}`
++  );
++}
++
++// GET /metrics/ai-draft-accuracy -> rows: one per draft_outcome (as_is /
++//   edited / discarded) with drafts, share_of_drafts, not_reopened, reopened,
++//   not_reopened_rate, avg_similarity; drafts, basis.
++export function getAiDraftAccuracy(query) {
++  return metricsRequest(
++    `/metrics/ai-draft-accuracy${reportQueryString('ai-draft-accuracy', query)}`
++  );
++}
++
++// GET /metrics/ai-kb-gaps -> rows: [{ query, agents, searches, best_score }],
++//   min_agents, basis. 404 when KB_SEARCH_LOG_ENABLED is off.
++export function getAiKbGaps(query) {
++  return metricsRequest(
++    `/metrics/ai-kb-gaps${reportQueryString('ai-kb-gaps', query)}`
++  );
++}
++
+ // GET /metrics/ai-performance -> { blocks: { resolution, ai_vs_human, csat,
+ // escalation_reasons, accuracy, deflection, root_cause, kb_improvement },
+ // scopes } -- the eight RFP 4.56 AI performance reports. Rows keep their own
+diff --git a/app/javascript/dashboard/api/specs/protonMetrics.spec.js b/app/javascript/dashboard/api/specs/protonMetrics.spec.js
+index 0d17996..ed0775b 100644
+--- a/app/javascript/dashboard/api/specs/protonMetrics.spec.js
++++ b/app/javascript/dashboard/api/specs/protonMetrics.spec.js
+@@ -8,6 +8,11 @@ import {
+   getSlaBuckets,
+   getCaseAging,
+   getAiPerformance,
++  getComplaintRanking,
++  getResponseAttainment,
++  getAiEscalationReasons,
++  getAiDraftAccuracy,
++  getAiKbGaps,
+ } from '../protonMetrics';
+ 
+ vi.mock('dashboard/composables/useProtonConfig', () => ({
+@@ -54,6 +59,11 @@ const everyReportCall = {
+   'sla-buckets': getSlaBuckets,
+   'case-aging': getCaseAging,
+   'ai-performance': getAiPerformance,
++  'complaint-ranking': getComplaintRanking,
++  'response-attainment': getResponseAttainment,
++  'ai-escalation-reasons': getAiEscalationReasons,
++  'ai-draft-accuracy': getAiDraftAccuracy,
++  'ai-kb-gaps': getAiKbGaps,
+ };
+ 
+ describe('protonMetrics report requests', () => {
+diff --git a/app/javascript/dashboard/components/proton/ProtonAnomalyThresholds.vue b/app/javascript/dashboard/components/proton/ProtonAnomalyThresholds.vue
+new file mode 100644
+index 0000000..63bb77a
+--- /dev/null
++++ b/app/javascript/dashboard/components/proton/ProtonAnomalyThresholds.vue
+@@ -0,0 +1,215 @@
++<!-- ProtonAnomalyThresholds.vue — OUR file (RFP 4.79). The channel-volume
++     anomaly detector's thresholds, edited in the CRM instead of env, from
++     GET/PUT /admin/anomaly-thresholds. Shown on the Alert preferences page
++     under the account defaults, to holders of `alerts.manage`.
++
++     Two grains, each with its own pair: the daily detector (which also drives
++     the daily anomaly email) and the hourly one. Per grain the page shows the
++     values in force, where they come from ("Set here" for an admin override,
++     "Deployment default" for env) and the deployment pair a reset returns to.
++     The input bounds are the backend's own (`bounds` in the response), not a
++     copy. "Reset to default" sends null for that grain only; Save sends that
++     grain only, so editing one never rewrites the other.
++
++     Hidden on 404 (ANOMALY_THRESHOLDS_ADMIN_ENABLED off) and 403 (no
++     `alerts.manage`). A 422's detail is shown inline under the grain it is
++     about: the backend never echoes input, so the sentence is safe to show. -->
++<script setup>
++import { ref, reactive, computed, onMounted } from 'vue';
++import {
++  getAnomalyThresholds,
++  putAnomalyThresholds,
++} from 'dashboard/api/protonAlerts';
++
++const GRAINS = [
++  {
++    key: 'daily',
++    title: 'Daily',
++    help: 'Compares each channel’s volume for the day with the same weekday before. Also decides the daily anomaly email.',
++  },
++  {
++    key: 'hourly',
++    title: 'Hourly',
++    help: 'Compares the latest complete hour with the same hour on earlier days.',
++  },
++];
++const SOURCES = { admin: 'Set here', env: 'Deployment default' };
++const HIDDEN_STATUSES = [403, 404];
++
++const loading = ref(true);
++const hidden = ref(false);
++const loadError = ref('');
++const state = ref(null);
++const forms = reactive({});
++const saving = ref('');
++const errors = reactive({});
++
++function apply(response) {
++  state.value = response;
++  GRAINS.forEach(({ key }) => {
++    const g = response?.[key] ?? {};
++    forms[key] = {
++      zscore_k: g.zscore_k ?? '',
++      min_baseline: g.min_baseline ?? '',
++    };
++  });
++}
++
++onMounted(async () => {
++  try {
++    apply(await getAnomalyThresholds());
++  } catch (e) {
++    hidden.value = HIDDEN_STATUSES.includes(e?.status);
++    if (!hidden.value) {
++      loadError.value = e?.message || 'Could not load the anomaly thresholds.';
++    }
++  } finally {
++    loading.value = false;
++  }
++});
++
++const kBounds = computed(() => state.value?.bounds?.zscore_k ?? {});
++const floorBounds = computed(() => state.value?.bounds?.min_baseline ?? {});
++const boundsText = computed(() => {
++  const k = kBounds.value;
++  const f = floorBounds.value;
++  const parts = [];
++  if (k.max != null) {
++    const low = k.exclusive_min != null ? `above ${k.exclusive_min}` : '';
++    parts.push(
++      `k must be ${[low, `at most ${k.max}`].filter(Boolean).join(' and ')}`
++    );
++  }
++  if (f.min != null && f.max != null) {
++    parts.push(`the minimum baseline must be ${f.min} to ${f.max} cases`);
++  }
++  return parts.length ? `${parts.join('; ')}.` : '';
++});
++
++const sourceText = key => SOURCES[state.value?.[key]?.source] ?? '—';
++const envText = key => {
++  const env = state.value?.[key]?.env;
++  return env
++    ? `Deployment default: k ${env.zscore_k}, minimum ${env.min_baseline}`
++    : '';
++};
++const isOverride = key => state.value?.[key]?.source === 'admin';
++
++async function put(key, body) {
++  saving.value = key;
++  errors[key] = '';
++  try {
++    apply(await putAnomalyThresholds(body));
++  } catch (e) {
++    errors[key] = e?.message || 'Could not save the thresholds.';
++  } finally {
++    saving.value = '';
++  }
++}
++
++const save = key => {
++  const form = forms[key];
++  // Numbers, not strings. An empty or unparseable box is sent as null and
++  // the backend answers with a 422 sentence naming the field.
++  const num = v =>
++    v === '' || v == null || Number.isNaN(Number(v)) ? null : Number(v);
++  return put(key, {
++    [key]: {
++      zscore_k: num(form.zscore_k),
++      min_baseline: num(form.min_baseline),
++    },
++  });
++};
++const reset = key => put(key, { [key]: null });
++</script>
++
++<template>
++  <div>
++    <section v-if="!hidden" data-test="anomaly-thresholds" class="mt-8">
++      <h2 class="text-lg font-medium text-n-slate-12">Anomaly thresholds</h2>
++      <p class="mt-1 mb-4 text-sm text-n-slate-11">
++        When a channel's volume counts as unusual: more than k standard
++        deviations above its usual level, and only once that usual level reaches
++        the minimum baseline. A higher k or minimum means fewer alerts.
++      </p>
++      <div v-if="loading" class="text-sm text-n-slate-11">Loading…</div>
++      <p v-else-if="loadError" class="text-sm text-n-slate-11">
++        {{ loadError }}
++      </p>
++      <template v-else>
++        <p v-if="boundsText" class="mb-3 text-xs text-n-slate-10">
++          {{ boundsText }}
++        </p>
++        <div
++          v-for="g in GRAINS"
++          :key="g.key"
++          :data-test="`thresholds-${g.key}`"
++          class="p-4 mb-3 rounded-lg border border-n-weak"
++        >
++          <div class="flex justify-between items-center gap-3">
++            <h3 class="text-sm font-medium text-n-slate-12">{{ g.title }}</h3>
++            <span data-test="source" class="text-xs text-n-slate-10">
++              {{ sourceText(g.key) }}
++            </span>
++          </div>
++          <p class="mt-1 text-xs text-n-slate-11">{{ g.help }}</p>
++          <div class="flex flex-wrap gap-4 items-end mt-3">
++            <label class="text-xs text-n-slate-11">
++              k (standard deviations)
++              <input
++                v-model="forms[g.key].zscore_k"
++                data-test="k-input"
++                type="number"
++                step="0.1"
++                :min="kBounds.exclusive_min"
++                :max="kBounds.max"
++                class="block mt-1 w-28 text-sm rounded-lg border-n-weak"
++              />
++            </label>
++            <label class="text-xs text-n-slate-11">
++              Minimum baseline (cases)
++              <input
++                v-model="forms[g.key].min_baseline"
++                data-test="floor-input"
++                type="number"
++                step="1"
++                :min="floorBounds.min"
++                :max="floorBounds.max"
++                class="block mt-1 w-28 text-sm rounded-lg border-n-weak"
++              />
++            </label>
++            <div class="flex gap-2 items-center ml-auto">
++              <button
++                v-if="isOverride(g.key)"
++                data-test="reset"
++                type="button"
++                class="px-3 py-1 text-xs rounded-lg border border-n-weak text-n-slate-11"
++                :disabled="saving === g.key"
++                @click="reset(g.key)"
++              >
++                Reset to default
++              </button>
++              <button
++                data-test="save"
++                type="button"
++                class="px-3 py-1 text-xs text-white rounded-lg bg-n-brand"
++                :disabled="saving === g.key"
++                @click="save(g.key)"
++              >
++                {{ saving === g.key ? 'Saving…' : 'Save' }}
++              </button>
++            </div>
++          </div>
++          <p class="mt-2 text-xs text-n-slate-10">{{ envText(g.key) }}</p>
++          <p
++            v-if="errors[g.key]"
++            data-test="error"
++            class="mt-2 text-xs text-n-ruby-11"
++          >
++            {{ errors[g.key] }}
++          </p>
++        </div>
++      </template>
++    </section>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/components/proton/specs/ProtonAnomalyThresholds.spec.js b/app/javascript/dashboard/components/proton/specs/ProtonAnomalyThresholds.spec.js
+new file mode 100644
+index 0000000..50a131b
+--- /dev/null
++++ b/app/javascript/dashboard/components/proton/specs/ProtonAnomalyThresholds.spec.js
+@@ -0,0 +1,143 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonAnomalyThresholds from '../ProtonAnomalyThresholds.vue';
++import {
++  getAnomalyThresholds,
++  putAnomalyThresholds,
++} from 'dashboard/api/protonAlerts';
++
++vi.mock('dashboard/api/protonAlerts', () => ({
++  getAnomalyThresholds: vi.fn(),
++  putAnomalyThresholds: vi.fn(),
++}));
++
++// GET/PUT /admin/anomaly-thresholds as the backend answers both
++// (anomaly_thresholds_router._state).
++const state = (daily = {}, hourly = {}) => ({
++  daily: {
++    zscore_k: 3,
++    min_baseline: 20,
++    source: 'env',
++    env: { zscore_k: 3, min_baseline: 20 },
++    ...daily,
++  },
++  hourly: {
++    zscore_k: 3.5,
++    min_baseline: 5,
++    source: 'env',
++    env: { zscore_k: 3.5, min_baseline: 5 },
++    ...hourly,
++  },
++  bounds: {
++    zscore_k: { exclusive_min: 0, max: 10 },
++    min_baseline: { min: 1, max: 100000 },
++  },
++});
++const httpError = (status, message = `HTTP ${status}`) =>
++  Object.assign(new Error(message), { status });
++
++const mountIt = async () => {
++  const wrapper = mount(ProtonAnomalyThresholds);
++  await flushPromises();
++  return wrapper;
++};
++const grain = (wrapper, name) =>
++  wrapper.find(`[data-test="thresholds-${name}"]`);
++
++describe('ProtonAnomalyThresholds', () => {
++  beforeEach(() => {
++    getAnomalyThresholds.mockReset();
++    putAnomalyThresholds.mockReset();
++  });
++
++  it('shows each grain with its source and the deployment defaults', async () => {
++    getAnomalyThresholds.mockResolvedValue(
++      state({ zscore_k: 2.5, min_baseline: 30, source: 'admin' })
++    );
++    const wrapper = await mountIt();
++    const daily = grain(wrapper, 'daily');
++    expect(daily.find('[data-test="k-input"]').element.value).toBe('2.5');
++    expect(daily.find('[data-test="floor-input"]').element.value).toBe('30');
++    expect(daily.find('[data-test="source"]').text()).toBe('Set here');
++    expect(daily.text()).toContain('Deployment default: k 3, minimum 20');
++    const hourly = grain(wrapper, 'hourly');
++    expect(hourly.find('[data-test="source"]').text()).toBe(
++      'Deployment default'
++    );
++    // Bounds come from the response.
++    expect(daily.find('[data-test="k-input"]').attributes('max')).toBe('10');
++    expect(daily.find('[data-test="floor-input"]').attributes('min')).toBe('1');
++    expect(wrapper.text()).toContain('above 0 and at most 10');
++  });
++
++  it.each([
++    ['404 (switched off)', 404],
++    ['403 (no alerts.manage)', 403],
++  ])('is hidden on %s', async (_, status) => {
++    getAnomalyThresholds.mockRejectedValue(httpError(status));
++    const wrapper = await mountIt();
++    expect(wrapper.find('[data-test="anomaly-thresholds"]').exists()).toBe(
++      false
++    );
++  });
++
++  it('saves one grain only, as numbers', async () => {
++    getAnomalyThresholds.mockResolvedValue(state());
++    putAnomalyThresholds.mockResolvedValue(
++      state({}, { zscore_k: 4, min_baseline: 8, source: 'admin' })
++    );
++    const wrapper = await mountIt();
++    const hourly = grain(wrapper, 'hourly');
++    await hourly.find('[data-test="k-input"]').setValue('4');
++    await hourly.find('[data-test="floor-input"]').setValue('8');
++    await hourly.find('[data-test="save"]').trigger('click');
++    await flushPromises();
++    expect(putAnomalyThresholds).toHaveBeenCalledWith({
++      hourly: { zscore_k: 4, min_baseline: 8 },
++    });
++    expect(grain(wrapper, 'hourly').find('[data-test="source"]').text()).toBe(
++      'Set here'
++    );
++  });
++
++  it('reset to default sends null for that grain', async () => {
++    getAnomalyThresholds.mockResolvedValue(
++      state({ zscore_k: 2, source: 'admin' })
++    );
++    putAnomalyThresholds.mockResolvedValue(state());
++    const wrapper = await mountIt();
++    await grain(wrapper, 'daily').find('[data-test="reset"]').trigger('click');
++    await flushPromises();
++    expect(putAnomalyThresholds).toHaveBeenCalledWith({ daily: null });
++    const daily = grain(wrapper, 'daily');
++    expect(daily.find('[data-test="k-input"]').element.value).toBe('3');
++    expect(daily.find('[data-test="source"]').text()).toBe(
++      'Deployment default'
++    );
++  });
++
++  it('reset is not offered when the grain already follows the deployment', async () => {
++    getAnomalyThresholds.mockResolvedValue(state());
++    const wrapper = await mountIt();
++    expect(grain(wrapper, 'daily').find('[data-test="reset"]').exists()).toBe(
++      false
++    );
++  });
++
++  it('a 422 detail is shown inline under that grain', async () => {
++    getAnomalyThresholds.mockResolvedValue(state());
++    putAnomalyThresholds.mockRejectedValue(
++      httpError(422, 'daily: zscore_k must be above 0 and at most 10.')
++    );
++    const wrapper = await mountIt();
++    const daily = grain(wrapper, 'daily');
++    await daily.find('[data-test="k-input"]').setValue('50');
++    await daily.find('[data-test="save"]').trigger('click');
++    await flushPromises();
++    expect(grain(wrapper, 'daily').find('[data-test="error"]').text()).toBe(
++      'daily: zscore_k must be above 0 and at most 10.'
++    );
++    expect(grain(wrapper, 'hourly').find('[data-test="error"]').exists()).toBe(
++      false
++    );
++  });
++});
+diff --git a/app/javascript/dashboard/helper/reportQuery.js b/app/javascript/dashboard/helper/reportQuery.js
+index a26af0b..3350294 100644
+--- a/app/javascript/dashboard/helper/reportQuery.js
++++ b/app/javascript/dashboard/helper/reportQuery.js
+@@ -77,6 +77,20 @@ export const ENDPOINT_FILTERS = {
+   // this block under a bar that shows no filter. Period only until the
+   // Agents bar offers those filters.
+   'csat-by-agent': [],
++  // Complaint ranking and peak hours (RFP 4.70): v_complaint_ranking and
++  // v_complaint_peak_hours both carry channel and dealer, nothing else.
++  'complaint-ranking': ['channel', 'dealer'],
++  // First-response attainment (C1-S8): v_response_attainment carries channel
++  // and dealer.
++  'response-attainment': ['channel', 'dealer'],
++  // The AI reports on the Bot report (RFP 4.56). ai-escalation-reasons takes
++  // `channel` and ai-draft-accuracy `agent_id` and `channel` on the backend,
++  // and ai-kb-gaps nothing. Period only for now, like csat-by-agent: the Bot
++  // report's other sections take no filter, so offering one on its bar would
++  // leave them unfiltered under it.
++  'ai-escalation-reasons': [],
++  'ai-draft-accuracy': [],
++  'ai-kb-gaps': [],
+ };
+ 
+ export const PERIOD_PRESETS = [
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue
+index 5daa5b2..56c7aac 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue
+@@ -9,6 +9,7 @@ import ReportHeader from './components/ReportHeader.vue';
+ import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ProtonBotSection from './components/proton/ProtonBotSection.vue';
+ import ProtonAiPerformanceSection from './components/proton/ProtonAiPerformanceSection.vue';
++import ProtonAiReportsSection from './components/proton/ProtonAiReportsSection.vue';
+ 
+ export default {
+   name: 'BotReports',
+@@ -20,6 +21,7 @@ export default {
+     ReportFilterBar,
+     ProtonBotSection,
+     ProtonAiPerformanceSection,
++    ProtonAiReportsSection,
+   },
+   data() {
+     return {
+@@ -111,11 +113,20 @@ export default {
+ 
+     <ReportFilterBar
+       caption="Applies to the Proton sections below"
+-      :endpoints="['dashboard', 'callcenter', 'ai-performance']"
++      :endpoints="[
++        'dashboard',
++        'callcenter',
++        'ai-performance',
++        'ai-escalation-reasons',
++        'ai-draft-accuracy',
++        'ai-kb-gaps',
++      ]"
+     />
+ 
+     <ProtonBotSection />
+ 
+     <ProtonAiPerformanceSection />
++
++    <ProtonAiReportsSection />
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+index 66e204b..f5813ba 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+@@ -8,7 +8,11 @@ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
+ import ReportExportButton from './components/proton/ReportExportButton.vue';
+ import ReportFilterNote from './components/proton/ReportFilterNote.vue';
+ import EscalationResponseTable from './components/proton/EscalationResponseTable.vue';
+-import { SCOPE_STATUS } from './components/proton/reportScope';
++import ProtonComplaintRankingSection from './components/proton/ProtonComplaintRankingSection.vue';
++import {
++  SCOPE_STATUS,
++  scopeEmptyMessage,
++} from './components/proton/reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ import { fmtPct } from 'dashboard/helper/reportFormat';
+@@ -26,12 +30,21 @@ const deptPic = ref([]);
+ const reopen = ref([]);
+ const categoryByVehicleModel = ref([]);
+ const complaintTypes = ref([]);
++// Per-block BlockScope from /metrics/departments (`scopes`): a failed read is
++// `unavailable` and must say so rather than draw an empty table.
++const deptScopes = ref({});
+ const error = ref(null);
+ const loading = ref(true);
+ 
+ const { reportQuery } = useReportFilters();
+ const IN_PERIOD = SCOPE_STATUS.OK;
+ const ALL_TIME = SCOPE_STATUS.UNFILTERED;
++const UNAVAILABLE_TEXT = scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE);
++// A block with no scope from the backend keeps the status it always showed.
++const scopeOf = (block, fallback) =>
++  deptScopes.value?.[block]?.status ?? fallback;
++const isUnavailable = block =>
++  deptScopes.value?.[block]?.status === SCOPE_STATUS.UNAVAILABLE;
+ 
+ // Patch 0143: re-runs when the shared period / filter bar changes.
+ const nextLoad = useLatestRequest();
+@@ -49,6 +62,7 @@ async function load() {
+     deptPic.value = deptResult.dept_pic ?? [];
+     reopen.value = deptResult.reopen ?? [];
+     categoryByVehicleModel.value = deptResult.category_by_vehicle_model ?? [];
++    deptScopes.value = deptResult.scopes ?? {};
+     complaintTypes.value = callCentreResult.complaint_types ?? [];
+   } catch (e) {
+     if (!isLatest()) return;
+@@ -177,7 +191,12 @@ const sortedCategoryByVehicleModel = computed(() =>
+ <template>
+   <div class="flex flex-col gap-6 px-6 py-5">
+     <ReportFilterBar
+-      :endpoints="['departments', 'callcenter', 'escalation-response']"
++      :endpoints="[
++        'departments',
++        'callcenter',
++        'escalation-response',
++        'complaint-ranking',
++      ]"
+     />
+     <!-- Loading state -->
+     <woot-loading-state
+@@ -201,7 +220,10 @@ const sortedCategoryByVehicleModel = computed(() =>
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Department / PIC Performance
+-          <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ProtonScopeBadge
++            class="ml-2 align-middle"
++            :status="scopeOf('dept_pic', IN_PERIOD)"
++          />
+           <ReportFilterNote endpoint="departments" />
+           <ReportExportButton
+             slug="department-pic-performance"
+@@ -211,9 +233,16 @@ const sortedCategoryByVehicleModel = computed(() =>
+           />
+         </h3>
+ 
++        <div
++          v-if="isUnavailable('dept_pic')"
++          data-test="departments-dept-pic-unavailable"
++          class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++        >
++          {{ UNAVAILABLE_TEXT }}
++        </div>
+         <!-- Empty state -->
+         <div
+-          v-if="!sortedDeptPic.length"
++          v-else-if="!sortedDeptPic.length"
+           class="flex items-center justify-center h-24 text-sm text-n-slate-10"
+         >
+           No department data available
+@@ -292,7 +321,10 @@ const sortedCategoryByVehicleModel = computed(() =>
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Top Departments by Cases
+-          <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ProtonScopeBadge
++            class="ml-2 align-middle"
++            :status="scopeOf('dept_pic', IN_PERIOD)"
++          />
+           <ReportFilterNote endpoint="departments" />
+           <ReportExportButton
+             slug="top-departments-by-cases"
+@@ -302,9 +334,16 @@ const sortedCategoryByVehicleModel = computed(() =>
+           />
+         </h3>
+ 
++        <div
++          v-if="isUnavailable('dept_pic')"
++          data-test="departments-top-departments-unavailable"
++          class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++        >
++          {{ UNAVAILABLE_TEXT }}
++        </div>
+         <!-- Empty state -->
+         <div
+-          v-if="!deptCasesCollection"
++          v-else-if="!deptCasesCollection"
+           class="flex items-center justify-center h-24 text-sm text-n-slate-10"
+         >
+           No department data available
+@@ -327,7 +366,10 @@ const sortedCategoryByVehicleModel = computed(() =>
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Reopen / Case Reopen Rate (CRR)
+-          <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ProtonScopeBadge
++            class="ml-2 align-middle"
++            :status="scopeOf('reopen', IN_PERIOD)"
++          />
+           <ReportFilterNote endpoint="departments" />
+           <ReportExportButton
+             slug="reopen-rate"
+@@ -337,9 +379,16 @@ const sortedCategoryByVehicleModel = computed(() =>
+           />
+         </h3>
+ 
++        <div
++          v-if="isUnavailable('reopen')"
++          data-test="departments-reopen-unavailable"
++          class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++        >
++          {{ UNAVAILABLE_TEXT }}
++        </div>
+         <!-- Empty state -->
+         <div
+-          v-if="!reopen.length"
++          v-else-if="!reopen.length"
+           class="flex items-center justify-center h-24 text-sm text-n-slate-10"
+         >
+           No reopen data available
+@@ -496,13 +545,19 @@ const sortedCategoryByVehicleModel = computed(() =>
+         </div>
+       </div>
+ 
++      <!-- Complaint ranking + peak hours for the period (RFP 4.70) -->
++      <ProtonComplaintRankingSection />
++
+       <!-- Category × Vehicle-model cross-tab -->
+       <div
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Category × {{ t('asset_model') }}
+-          <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          <ProtonScopeBadge
++            class="ml-2 align-middle"
++            :status="scopeOf('category_by_vehicle_model', ALL_TIME)"
++          />
+           <ReportFilterNote data-test="category-unfiltered" unfiltered />
+           <ReportExportButton
+             slug="category-by-model"
+@@ -513,9 +568,16 @@ const sortedCategoryByVehicleModel = computed(() =>
+           />
+         </h3>
+ 
++        <div
++          v-if="isUnavailable('category_by_vehicle_model')"
++          data-test="departments-category-model-unavailable"
++          class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++        >
++          {{ UNAVAILABLE_TEXT }}
++        </div>
+         <!-- Empty state -->
+         <div
+-          v-if="!sortedCategoryByVehicleModel.length"
++          v-else-if="!sortedCategoryByVehicleModel.length"
+           class="flex items-center justify-center h-24 text-sm text-n-slate-10"
+         >
+           No category / {{ t('asset_model', 'lower') }} data available
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+index 9832d91..ecc62fe 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+@@ -29,6 +29,7 @@ import ReportFilterNote from './components/proton/ReportFilterNote.vue';
+ import ReportExportButton from './components/proton/ReportExportButton.vue';
+ import ConcernModelPivot from './components/proton/ConcernModelPivot.vue';
+ import EscalationResponseTable from './components/proton/EscalationResponseTable.vue';
++import ProtonResponseAttainmentSection from './components/proton/ProtonResponseAttainmentSection.vue';
+ import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+@@ -521,7 +522,9 @@ const aqtAhtRows = computed(() => [
+ ]);
+ const trendExportRows = computed(() => seriesRows(trendCollection.value));
+ // The trend reads the six months ending with the selected month, not the month.
+-const trendWindow = computed(() => monthWindow(period.value)?.period ?? 'period');
++const trendWindow = computed(
++  () => monthWindow(period.value)?.period ?? 'period'
++);
+ const escalatedRows = computed(() => [
+   { metric: 'Escalated to a dealer', value: escalatedTotals.value?.dealer },
+   { metric: 'Escalated to HQ', value: escalatedTotals.value?.hq },
+@@ -686,6 +689,7 @@ const scorecardExportRows = computed(() =>
+       'control-items',
+       'escalation-response',
+       'case-state-trend',
++      'response-attainment',
+     ]"
+   />
+ 
+@@ -995,6 +999,9 @@ const scorecardExportRows = computed(() =>
+     </template>
+   </div>
+ 
++  <!-- First-response attainment per channel, next to AQT / AHT ───────── -->
++  <ProtonResponseAttainmentSection />
++
+   <!-- C1-6 Inquiry / complaint / feedback trend ─────────────────────────── -->
+   <div
+     data-test="c1-concern-trend"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index 52064f6..bbb0d44 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -534,11 +534,18 @@ const callLines = computed(() => {
+   ];
+ });
+ 
++// /metrics/departments carries a BlockScope per block (`scopes`): a read that
++// failed is `unavailable` and says so instead of an empty table.
++const DEPT_BLOCKS = ['dept_pic', 'reopen', 'category_by_vehicle_model'];
++const deptUnavailable = block =>
++  departments.value?.scopes?.[block]?.status === SCOPE_STATUS.UNAVAILABLE;
++
+ const allTimeHasAnyRows = computed(
+   () =>
+     deptPicRows.value.length > 0 ||
+     reopenRows.value.length > 0 ||
+-    categoryByVehicleModelRows.value.length > 0
++    categoryByVehicleModelRows.value.length > 0 ||
++    DEPT_BLOCKS.some(deptUnavailable)
+ );
+ const callCentreHasAnyRows = computed(
+   () =>
+@@ -1346,8 +1353,15 @@ onMounted(() => {
+           :loading="loadingDepartments"
+         />
+       </h4>
++      <p
++        v-if="deptUnavailable('dept_pic')"
++        data-test="weekly-dept-pic-unavailable"
++        class="text-sm text-n-slate-10 mb-6"
++      >
++        {{ scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE) }}
++      </p>
+       <div
+-        v-if="deptPicRows.length"
++        v-else-if="deptPicRows.length"
+         data-test="weekly-dept-pic"
+         class="overflow-x-auto mb-6"
+       >
+@@ -1411,7 +1425,14 @@ onMounted(() => {
+           :loading="loadingDepartments"
+         />
+       </h4>
+-      <div v-if="reopenRows.length" class="overflow-x-auto mb-6">
++      <p
++        v-if="deptUnavailable('reopen')"
++        data-test="weekly-reopen-unavailable"
++        class="text-sm text-n-slate-10 mb-6"
++      >
++        {{ scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE) }}
++      </p>
++      <div v-else-if="reopenRows.length" class="overflow-x-auto mb-6">
+         <table class="w-full text-sm text-left">
+           <thead>
+             <tr class="border-b border-n-container">
+@@ -1470,7 +1491,17 @@ onMounted(() => {
+           :loading="loadingDepartments"
+         />
+       </h4>
+-      <div v-if="categoryByVehicleModelRows.length" class="overflow-x-auto">
++      <p
++        v-if="deptUnavailable('category_by_vehicle_model')"
++        data-test="weekly-category-model-unavailable"
++        class="text-sm text-n-slate-10"
++      >
++        {{ scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE) }}
++      </p>
++      <div
++        v-else-if="categoryByVehicleModelRows.length"
++        class="overflow-x-auto"
++      >
+         <table class="w-full text-sm text-left">
+           <thead>
+             <tr class="border-b border-n-container">
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/AnomalyHourTile.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/AnomalyHourTile.vue
+index d5a1bad..b1ff964 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/AnomalyHourTile.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/AnomalyHourTile.vue
+@@ -19,6 +19,13 @@
+ // comparable; `insufficient_volume` and `no_baseline` are left out of the
+ // verdict.
+ //
++// Not synced: when the last warehouse sync ended before the reference hour
++// did, the backend answers `status: not_synced` with every row's volume null
++// (the view would otherwise read an unloaded hour as 0 cases, "normal"). The
++// tile then names the hour and the last sync instead of a total or a verdict,
++// and each channel shows "—". Any null volume makes the total "—" too: a sum
++// that skips an unknown is a smaller number, not a total.
++//
+ // Honest non-numbers: no rows -> "—"; a 404 (hourly detection not switched on,
+ // or an older backend) and `status: unavailable` -> a placeholder, never a
+ // blank tile or a 0.
+@@ -54,6 +61,7 @@ const STATUS_TEXT = {
+   normal: 'Within expected',
+   insufficient_volume: 'Too little traffic to judge',
+   no_baseline: 'No baseline yet',
++  not_synced: 'Not synced yet',
+ };
+ const COMPARABLE = ['normal', 'flagged'];
+ 
+@@ -82,21 +90,23 @@ const lines = computed(() =>
+     const band = bandOf(h);
+     return {
+       channel: h.channel,
+-      cases: h.current_volume,
++      cases: h.current_volume ?? '—',
+       band: band ? `${band.low} – ${band.high}` : '—',
+       status: STATUS_TEXT[h.status] ?? '—',
+     };
+   })
+ );
+ 
+-const total = computed(() =>
+-  hours.value.length
+-    ? hours.value.reduce((s, h) => s + (h.current_volume ?? 0), 0)
+-    : null
+-);
++const total = computed(() => {
++  if (!hours.value.length) return null;
++  if (hours.value.some(h => h.current_volume == null)) return null;
++  return hours.value.reduce((s, h) => s + h.current_volume, 0);
++});
++
++const notSynced = computed(() => result.value?.status === 'not_synced');
+ 
+ const verdict = computed(() => {
+-  if (!hours.value.length) return '';
++  if (!hours.value.length || notSynced.value) return '';
+   const flagged = hours.value.filter(h => h.status === 'flagged');
+   if (flagged.length) {
+     return `Above expected: ${flagged.map(h => h.channel).join(', ')}`;
+@@ -115,12 +125,27 @@ const hourLabel = computed(() => {
+   return zone ? `${hh} ${zone}` : hh;
+ });
+ 
+-// When the figures were last synced, in Kuala Lumpur time, if the backend says.
+-const asOf = computed(() => {
+-  const stamp = result.value?.synced_at ?? result.value?.reference_hour;
++const klStamp = stamp => {
+   const ms = stamp ? Date.parse(stamp) : NaN;
+   const text = Number.isNaN(ms) ? null : formatKlDateTime(ms / 1000);
+   return text ? `${text} KL` : '';
++};
++
++// The reference hour as the backend named it: `reference_hour` is ISO in the
++// reporting zone, so its own HH is the hour; fall back to the rows' hour.
++const notSyncedText = computed(() => {
++  if (!notSynced.value) return '';
++  const match = /T(\d{2}):/.exec(result.value?.reference_hour ?? '');
++  const hh = match ? `${match[1]}:00` : hourLabel.value.split(' ')[0];
++  const zone = result.value?.reporting_timezone;
++  const hour = [hh, zone].filter(Boolean).join(' ') || 'The latest hour';
++  const synced = klStamp(result.value?.synced_at);
++  return `${hour} is not in the warehouse yet — last sync ${synced || 'unknown'}`;
++});
++
++// When the figures were last synced, in Kuala Lumpur time, if the backend says.
++const asOf = computed(() => {
++  return klStamp(result.value?.synced_at ?? result.value?.reference_hour);
+ });
+ </script>
+ 
+@@ -168,6 +193,13 @@ const asOf = computed(() => {
+     </div>
+ 
+     <template v-else>
++      <p
++        v-if="notSyncedText"
++        data-test="anomaly-not-synced"
++        class="text-sm text-n-slate-11 mb-4"
++      >
++        {{ notSyncedText }}
++      </p>
+       <div class="flex flex-wrap gap-8">
+         <div>
+           <p class="text-xs text-n-slate-11">Cases in that hour</p>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiReportsSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiReportsSection.vue
+new file mode 100644
+index 0000000..d3d06ed
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAiReportsSection.vue
+@@ -0,0 +1,337 @@
++<!-- ProtonAiReportsSection.vue — OUR file (RFP 4.56). Three AI reports on the
++     Bot report, each from its own endpoint and each independent of the
++     others:
++
++     - AI escalation reasons (GET /metrics/ai-escalation-reasons): AI
++       handoffs by the reason the AI itself gave, labelled, with each
++       reason's share of all AI handoffs;
++     - AI draft accuracy (GET /metrics/ai-draft-accuracy): what happened to
++       suggest-mode drafts -- sent as is, edited, discarded -- as counts and
++       shares, with how many of those cases stayed closed and the average
++       similarity of what was sent to the draft;
++     - KB gaps (GET /metrics/ai-kb-gaps): agent knowledge searches no FAQ
++       answered, searched by several different agents -- candidates for a new
++       FAQ.
++
++     A block is hidden on 404 (its report switched off) or 403 (a scoped
++     caller); a failed read says "Temporarily unavailable" rather than
++     drawing an empty table; an unmeasured figure is "—", never 0. Each block
++     shows the backend's own `basis` text. Period only (see reportQuery.js). -->
++<script setup>
++import { reactive, computed, watch, onMounted } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import {
++  getAiEscalationReasons,
++  getAiDraftAccuracy,
++  getAiKbGaps,
++} from 'dashboard/api/protonMetrics';
++import { fmtNum, fmtPct } from 'dashboard/helper/reportFormat';
++import { toPercent } from 'dashboard/helper/csvExport';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
++import { SCOPE_STATUS, scopeEmptyMessage } from './reportScope';
++
++const { reportQuery } = useReportFilters();
++
++const HIDDEN_STATUSES = [403, 404];
++
++// One block's state and loader. Each block guards its own stale responses.
++function useBlock(fetcher, failure) {
++  const nextLoad = useLatestRequest();
++  const block = reactive({
++    loading: true,
++    hidden: false,
++    errored: null,
++    result: null,
++  });
++  block.load = async () => {
++    const isLatest = nextLoad();
++    block.loading = true;
++    block.errored = null;
++    try {
++      const response = await fetcher(reportQuery.value);
++      if (!isLatest()) return;
++      block.result = response;
++      block.hidden = false;
++    } catch (e) {
++      if (!isLatest()) return;
++      block.result = null;
++      block.hidden = HIDDEN_STATUSES.includes(e?.status);
++      if (!block.hidden) block.errored = e?.message || failure;
++    } finally {
++      if (isLatest()) block.loading = false;
++    }
++  };
++  return block;
++}
++
++const reasons = useBlock(
++  getAiEscalationReasons,
++  'Failed to load AI escalation reasons'
++);
++const drafts = useBlock(getAiDraftAccuracy, 'Failed to load AI draft accuracy');
++const gaps = useBlock(getAiKbGaps, 'Failed to load KB gaps');
++const BLOCKS = [reasons, drafts, gaps];
++
++const loadAll = () => BLOCKS.forEach(block => block.load());
++onMounted(loadAll);
++watch(reportQuery, loadAll);
++
++const scopeOf = block => block.result?.scopes?.rows?.status ?? SCOPE_STATUS.OK;
++const isUnavailable = block => scopeOf(block) === SCOPE_STATUS.UNAVAILABLE;
++const rowsOf = block =>
++  isUnavailable(block) ? [] : (block.result?.rows ?? []);
++
++const reasonRows = computed(() => rowsOf(reasons));
++const draftRows = computed(() => rowsOf(drafts));
++const gapRows = computed(() => rowsOf(gaps));
++
++const reasonLabel = r => r.handoff_reason || r.handoff_reason_code || '—';
++const OUTCOMES = {
++  as_is: 'Sent as is',
++  edited: 'Edited before sending',
++  discarded: 'Discarded',
++};
++const outcomeLabel = r => OUTCOMES[r.draft_outcome] ?? r.draft_outcome ?? '—';
++
++const handoffsText = computed(
++  () => `${fmtNum(reasons.result?.handoffs, 0)} AI handoffs in this period`
++);
++const draftsText = computed(
++  () => `${fmtNum(drafts.result?.drafts, 0)} AI drafts in this period`
++);
++const gapsIntro = computed(() => {
++  const n = gaps.result?.min_agents;
++  return n
++    ? `Searches made by at least ${n} different agents that no FAQ answered.`
++    : 'Searches made by several agents that no FAQ answered.';
++});
++
++const REASON_COLUMNS = [
++  { header: 'Reason', value: reasonLabel },
++  { header: 'Reason code', key: 'handoff_reason_code' },
++  { header: 'Handoffs', key: 'cases' },
++  { header: 'Share (%)', value: r => toPercent(r.share_of_handoffs) },
++];
++const DRAFT_COLUMNS = [
++  { header: 'Outcome', value: outcomeLabel },
++  { header: 'Drafts', key: 'drafts' },
++  { header: 'Share (%)', value: r => toPercent(r.share_of_drafts) },
++  { header: 'Not reopened', key: 'not_reopened' },
++  { header: 'Not reopened (%)', value: r => toPercent(r.not_reopened_rate) },
++  { header: 'Average similarity', value: r => r.avg_similarity ?? null },
++];
++const GAP_COLUMNS = [
++  { header: 'Search', key: 'query' },
++  { header: 'Distinct agents', key: 'agents' },
++  { header: 'Searches', key: 'searches' },
++  { header: 'Closest FAQ score', value: r => r.best_score ?? null },
++];
++
++const UNAVAILABLE_TEXT = scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE);
++const CARD =
++  'shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5';
++const TH = 'pb-2 pr-4 text-xs font-medium text-n-slate-11';
++</script>
++
++<template>
++  <section class="flex flex-col gap-4">
++    <!-- AI escalation reasons -->
++    <div v-if="!reasons.hidden" data-test="ai-reasons" :class="CARD">
++      <div class="flex flex-wrap items-center gap-2 mb-1">
++        <h3 class="text-sm font-semibold text-n-slate-12">
++          AI Escalation Reasons
++        </h3>
++        <ProtonScopeBadge
++          v-if="reasons.result && !reasons.errored"
++          :status="scopeOf(reasons)"
++        />
++        <ReportFilterNote endpoint="ai-escalation-reasons" />
++        <ReportExportButton
++          slug="ai-escalation-reasons"
++          :columns="REASON_COLUMNS"
++          :rows="reasonRows"
++          :loading="reasons.loading"
++        />
++      </div>
++      <p class="mb-4 text-xs text-n-slate-10">{{ reasons.result?.basis }}</p>
++      <woot-loading-state
++        v-if="reasons.loading"
++        class="text-xs"
++        message="Loading…"
++      />
++      <div v-else-if="reasons.errored" class="text-sm text-n-slate-10">
++        {{ reasons.errored }}
++      </div>
++      <p v-else-if="isUnavailable(reasons)" class="text-sm text-n-slate-10">
++        {{ UNAVAILABLE_TEXT }}
++      </p>
++      <template v-else>
++        <p
++          data-test="ai-reasons-total"
++          class="mb-3 text-sm text-n-slate-12 tabular-nums"
++        >
++          {{ handoffsText }}
++        </p>
++        <p v-if="!reasonRows.length" class="text-sm text-n-slate-10">
++          No AI handoffs in this period.
++        </p>
++        <table v-else class="w-full text-sm text-left">
++          <thead>
++            <tr class="border-b border-n-container">
++              <th :class="TH">Reason</th>
++              <th :class="TH" class="text-right">Handoffs</th>
++              <th :class="TH" class="text-right">Share</th>
++            </tr>
++          </thead>
++          <tbody>
++            <tr
++              v-for="row in reasonRows"
++              :key="row.handoff_reason_code"
++              data-test="ai-reason-row"
++              class="border-b border-n-container last:border-0 text-n-slate-12"
++            >
++              <td class="py-2 pr-4">{{ reasonLabel(row) }}</td>
++              <td class="py-2 pr-4 text-right tabular-nums">
++                {{ fmtNum(row.cases, 0) }}
++              </td>
++              <td class="py-2 pr-4 text-right tabular-nums">
++                {{ fmtPct(row.share_of_handoffs) }}
++              </td>
++            </tr>
++          </tbody>
++        </table>
++      </template>
++    </div>
++
++    <!-- AI draft accuracy -->
++    <div v-if="!drafts.hidden" data-test="ai-draft-accuracy" :class="CARD">
++      <div class="flex flex-wrap items-center gap-2 mb-1">
++        <h3 class="text-sm font-semibold text-n-slate-12">AI Draft Accuracy</h3>
++        <ProtonScopeBadge
++          v-if="drafts.result && !drafts.errored"
++          :status="scopeOf(drafts)"
++        />
++        <ReportFilterNote endpoint="ai-draft-accuracy" />
++        <ReportExportButton
++          slug="ai-draft-accuracy"
++          :columns="DRAFT_COLUMNS"
++          :rows="draftRows"
++          :loading="drafts.loading"
++        />
++      </div>
++      <p class="mb-4 text-xs text-n-slate-10">{{ drafts.result?.basis }}</p>
++      <woot-loading-state
++        v-if="drafts.loading"
++        class="text-xs"
++        message="Loading…"
++      />
++      <div v-else-if="drafts.errored" class="text-sm text-n-slate-10">
++        {{ drafts.errored }}
++      </div>
++      <p v-else-if="isUnavailable(drafts)" class="text-sm text-n-slate-10">
++        {{ UNAVAILABLE_TEXT }}
++      </p>
++      <template v-else>
++        <p class="mb-3 text-sm text-n-slate-12 tabular-nums">
++          {{ draftsText }}
++        </p>
++        <table class="w-full text-sm text-left">
++          <thead>
++            <tr class="border-b border-n-container">
++              <th :class="TH">Outcome</th>
++              <th :class="TH" class="text-right">Drafts</th>
++              <th :class="TH" class="text-right">Share</th>
++              <th :class="TH" class="text-right">Not reopened</th>
++              <th :class="TH" class="text-right">Average similarity</th>
++            </tr>
++          </thead>
++          <tbody>
++            <tr
++              v-for="row in draftRows"
++              :key="row.draft_outcome"
++              data-test="ai-draft-row"
++              class="border-b border-n-container last:border-0 text-n-slate-12"
++            >
++              <td class="py-2 pr-4">{{ outcomeLabel(row) }}</td>
++              <td class="py-2 pr-4 text-right tabular-nums">
++                {{ fmtNum(row.drafts, 0) }}
++              </td>
++              <td class="py-2 pr-4 text-right tabular-nums">
++                {{ fmtPct(row.share_of_drafts) }}
++              </td>
++              <td class="py-2 pr-4 text-right tabular-nums">
++                {{ fmtPct(row.not_reopened_rate) }}
++              </td>
++              <td class="py-2 pr-4 text-right tabular-nums">
++                {{ fmtNum(row.avg_similarity, 2) }}
++              </td>
++            </tr>
++          </tbody>
++        </table>
++      </template>
++    </div>
++
++    <!-- KB gaps -->
++    <div v-if="!gaps.hidden" data-test="ai-kb-gaps" :class="CARD">
++      <div class="flex flex-wrap items-center gap-2 mb-1">
++        <h3 class="text-sm font-semibold text-n-slate-12">Knowledge Gaps</h3>
++        <ProtonScopeBadge
++          v-if="gaps.result && !gaps.errored"
++          :status="scopeOf(gaps)"
++        />
++        <ReportFilterNote endpoint="ai-kb-gaps" />
++        <ReportExportButton
++          slug="ai-kb-gaps"
++          :columns="GAP_COLUMNS"
++          :rows="gapRows"
++          :loading="gaps.loading"
++        />
++      </div>
++      <p class="mb-4 text-xs text-n-slate-10">
++        {{ gapsIntro }} {{ gaps.result?.basis }}
++      </p>
++      <woot-loading-state
++        v-if="gaps.loading"
++        class="text-xs"
++        message="Loading…"
++      />
++      <div v-else-if="gaps.errored" class="text-sm text-n-slate-10">
++        {{ gaps.errored }}
++      </div>
++      <p v-else-if="isUnavailable(gaps)" class="text-sm text-n-slate-10">
++        {{ UNAVAILABLE_TEXT }}
++      </p>
++      <p v-else-if="!gapRows.length" class="text-sm text-n-slate-10">
++        No unanswered searches in this period.
++      </p>
++      <table v-else class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th :class="TH">Search</th>
++            <th :class="TH" class="text-right">Distinct agents</th>
++            <th :class="TH" class="text-right">Searches</th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="row in gapRows"
++            :key="row.query"
++            data-test="ai-kb-gap-row"
++            class="border-b border-n-container last:border-0 text-n-slate-12"
++          >
++            <td class="py-2 pr-4">{{ row.query || '—' }}</td>
++            <td class="py-2 pr-4 text-right tabular-nums">
++              {{ fmtNum(row.agents, 0) }}
++            </td>
++            <td class="py-2 pr-4 text-right tabular-nums">
++              {{ fmtNum(row.searches, 0) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++    </div>
++  </section>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonComplaintRankingSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonComplaintRankingSection.vue
+new file mode 100644
+index 0000000..39a30c1
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonComplaintRankingSection.vue
+@@ -0,0 +1,264 @@
++<!-- ProtonComplaintRankingSection.vue — OUR file (RFP 4.70). Complaint cases
++     only, from GET /metrics/complaint-ranking, on the Departments report next
++     to the all-time complaint-type ranking it narrows to a period:
++
++     - the ranking: rank (ties share a rank, as the backend ranks them),
++       division, category, subcategory, cases and share of all complaints;
++     - peak hours: complaint volume by Kuala Lumpur day of week and hour,
++       busiest first as the backend sorts it. The screen lists the busiest
++       ten; the CSV carries every hour.
++
++     The section is hidden, not shown as an error, when the report does not
++     exist for this tenant or caller: 404 (COMPLAINT_RANKING_ENABLED off) or
++     403 (a department-scoped caller). Each block reads its own scope, so a
++     failed read says "Temporarily unavailable" instead of drawing an empty
++     table, and a missing total is "—", never 0. Channel and dealer filters;
++     any other active bar filter is named by ReportFilterNote. -->
++<script setup>
++import { ref, computed, watch, onMounted } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import { getComplaintRanking } from 'dashboard/api/protonMetrics';
++import { fmtNum, fmtPct } from 'dashboard/helper/reportFormat';
++import { toPercent } from 'dashboard/helper/csvExport';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
++import { SCOPE_STATUS, scopeEmptyMessage } from './reportScope';
++
++const { reportQuery } = useReportFilters();
++const nextLoad = useLatestRequest();
++
++const loading = ref(true);
++const hidden = ref(false);
++const errored = ref(null);
++const result = ref(null);
++
++const HIDDEN_STATUSES = [403, 404];
++const PEAK_TOP_N = 10;
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  errored.value = null;
++  try {
++    const response = await getComplaintRanking(reportQuery.value);
++    if (!isLatest()) return;
++    result.value = response;
++    hidden.value = false;
++  } catch (e) {
++    if (!isLatest()) return;
++    result.value = null;
++    hidden.value = HIDDEN_STATUSES.includes(e?.status);
++    if (!hidden.value) {
++      errored.value = e?.message || 'Failed to load the complaint ranking';
++    }
++  } finally {
++    if (isLatest()) loading.value = false;
++  }
++}
++
++onMounted(load);
++watch(reportQuery, load);
++
++const scopeOf = block =>
++  result.value?.scopes?.[block]?.status ?? SCOPE_STATUS.OK;
++const rankingScope = computed(() => scopeOf('ranking'));
++const peakScope = computed(() => scopeOf('peak_hours'));
++const rankingUnavailable = computed(
++  () => rankingScope.value === SCOPE_STATUS.UNAVAILABLE
++);
++const peakUnavailable = computed(
++  () => peakScope.value === SCOPE_STATUS.UNAVAILABLE
++);
++
++const ranking = computed(() =>
++  rankingUnavailable.value ? [] : (result.value?.ranking ?? [])
++);
++const peakHours = computed(() =>
++  peakUnavailable.value ? [] : (result.value?.peak_hours ?? [])
++);
++const busiestHours = computed(() => peakHours.value.slice(0, PEAK_TOP_N));
++
++const totalText = computed(() => {
++  const n = result.value?.complaints;
++  return `${n == null ? '—' : fmtNum(n, 0)} complaints in this period`;
++});
++
++const pad2 = n => String(n).padStart(2, '0');
++const hourText = h => (h == null ? '—' : `${pad2(h)}:00 – ${pad2(h)}:59`);
++
++const RANKING_COLUMNS = [
++  { header: 'Rank', key: 'rank' },
++  { header: 'Division', key: 'division' },
++  { header: 'Category', key: 'category' },
++  { header: 'Subcategory', key: 'subcategory' },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Share (%)', value: r => toPercent(r.share_pct) },
++];
++const PEAK_COLUMNS = [
++  { header: 'Day (KL)', key: 'day_name' },
++  { header: 'Hour (KL)', value: r => hourText(r.hour_of_day) },
++  { header: 'Complaints', key: 'volume' },
++];
++</script>
++
++<template>
++  <section>
++    <div
++      v-if="!hidden"
++      data-test="complaint-ranking"
++      class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++    >
++      <div class="flex flex-wrap items-center gap-2 mb-1">
++        <h3 class="text-sm font-semibold text-n-slate-12">Complaint Ranking</h3>
++        <ProtonScopeBadge v-if="result && !errored" :status="rankingScope" />
++        <ReportFilterNote endpoint="complaint-ranking" />
++        <ReportExportButton
++          slug="complaint-ranking"
++          :columns="RANKING_COLUMNS"
++          :rows="ranking"
++          :loading="loading"
++        />
++      </div>
++      <p class="mb-4 text-xs text-n-slate-10">
++        Complaint cases only, ranked by concern, with each concern's share of
++        all complaints in this period.
++      </p>
++      <woot-loading-state v-if="loading" class="text-xs" message="Loading…" />
++      <div v-else-if="errored" class="text-sm text-n-slate-10">
++        {{ errored }}
++      </div>
++      <template v-else>
++        <p
++          data-test="complaint-total"
++          class="mb-3 text-sm text-n-slate-12 tabular-nums"
++        >
++          {{ totalText }}
++        </p>
++        <p
++          v-if="rankingUnavailable"
++          data-test="complaint-ranking-unavailable"
++          class="text-sm text-n-slate-10"
++        >
++          {{ scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE) }}
++        </p>
++        <p v-else-if="!ranking.length" class="text-sm text-n-slate-10">
++          No complaints in this period.
++        </p>
++        <div v-else class="overflow-x-auto">
++          <table class="w-full text-sm text-left">
++            <thead>
++              <tr class="border-b border-n-container">
++                <th
++                  class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++                >
++                  Rank
++                </th>
++                <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++                  Division
++                </th>
++                <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++                  Category
++                </th>
++                <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++                  Subcategory
++                </th>
++                <th
++                  class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++                >
++                  Cases
++                </th>
++                <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++                  Share
++                </th>
++              </tr>
++            </thead>
++            <tbody>
++              <tr
++                v-for="(row, idx) in ranking"
++                :key="`${row.division}:${row.category}:${row.subcategory}:${idx}`"
++                data-test="complaint-rank-row"
++                class="border-b border-n-container last:border-0 text-n-slate-12"
++              >
++                <td class="py-2 pr-4 text-right tabular-nums">
++                  {{ row.rank ?? '—' }}
++                </td>
++                <td class="py-2 pr-4">{{ row.division || '—' }}</td>
++                <td class="py-2 pr-4">{{ row.category || '—' }}</td>
++                <td class="py-2 pr-4">{{ row.subcategory || '—' }}</td>
++                <td class="py-2 pr-4 text-right tabular-nums">
++                  {{ fmtNum(row.cases, 0) }}
++                </td>
++                <td class="py-2 text-right tabular-nums">
++                  {{ fmtPct(row.share_pct) }}
++                </td>
++              </tr>
++            </tbody>
++          </table>
++        </div>
++
++        <div class="flex flex-wrap items-center gap-2 mt-6 mb-1">
++          <h4 class="text-sm font-semibold text-n-slate-12">
++            Complaint Peak Hours
++          </h4>
++          <ProtonScopeBadge :status="peakScope" />
++          <ReportExportButton
++            slug="complaint-peak-hours"
++            :columns="PEAK_COLUMNS"
++            :rows="peakHours"
++            :loading="loading"
++          />
++        </div>
++        <p class="mb-3 text-xs text-n-slate-10">
++          Complaints by day of the week and hour, in Kuala Lumpur time, busiest
++          first. The busiest {{ PEAK_TOP_N }} hours are listed; the CSV has
++          every hour.
++        </p>
++        <p
++          v-if="peakUnavailable"
++          data-test="complaint-peak-unavailable"
++          class="text-sm text-n-slate-10"
++        >
++          {{ scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE) }}
++        </p>
++        <p v-else-if="!busiestHours.length" class="text-sm text-n-slate-10">
++          No complaints in this period.
++        </p>
++        <div v-else class="overflow-x-auto">
++          <table class="w-full text-sm text-left">
++            <thead>
++              <tr class="border-b border-n-container">
++                <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++                  Day
++                </th>
++                <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++                  Hour
++                </th>
++                <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++                  Complaints
++                </th>
++              </tr>
++            </thead>
++            <tbody>
++              <tr
++                v-for="row in busiestHours"
++                :key="`${row.day_of_week}:${row.hour_of_day}`"
++                data-test="complaint-peak-row"
++                class="border-b border-n-container last:border-0 text-n-slate-12"
++              >
++                <td class="py-2 pr-4">{{ row.day_name || '—' }}</td>
++                <td class="py-2 pr-4 tabular-nums">
++                  {{ hourText(row.hour_of_day) }}
++                </td>
++                <td class="py-2 text-right tabular-nums">
++                  {{ fmtNum(row.volume, 0) }}
++                </td>
++              </tr>
++            </tbody>
++          </table>
++        </div>
++      </template>
++    </div>
++  </section>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonResponseAttainmentSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonResponseAttainmentSection.vue
+new file mode 100644
+index 0000000..bbc24c4
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonResponseAttainmentSection.vue
+@@ -0,0 +1,228 @@
++<!-- ProtonResponseAttainmentSection.vue — OUR file (RFP Appendix C1-S8).
++     First-response attainment per channel on the Monthly report, from
++     GET /metrics/response-attainment, next to the AQT / AHT trends.
++
++     Attainment is met / (responded + overdue): of the cases whose first
++     response is due, the share answered within the channel's target. The
++     unanswered cases split three ways -- overdue (a miss), in flight (still
++     inside the target, not judged yet) and closed unanswered (closed with no
++     reply inside the target, never judged). A channel with no target shows
++     "—" for target, met, attainment and the three splits, never 0. The
++     backend's own `basis` text and the clock it measured with (working hours
++     or calendar) are shown under the table.
++
++     Hidden, not shown as an error, on 404 (RESPONSE_ATTAINMENT_ENABLED off)
++     and 403 (a department-scoped caller). A failed read says "Temporarily
++     unavailable". Channel and dealer filters. -->
++<script setup>
++import { ref, computed, watch, onMounted } from 'vue';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import { getResponseAttainment } from 'dashboard/api/protonMetrics';
++import { fmtNum, fmtPct } from 'dashboard/helper/reportFormat';
++import { toPercent } from 'dashboard/helper/csvExport';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportExportButton from './ReportExportButton.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
++import { SCOPE_STATUS, scopeEmptyMessage } from './reportScope';
++
++const { reportQuery } = useReportFilters();
++const nextLoad = useLatestRequest();
++
++const loading = ref(true);
++const hidden = ref(false);
++const errored = ref(null);
++const result = ref(null);
++
++const HIDDEN_STATUSES = [403, 404];
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  errored.value = null;
++  try {
++    const response = await getResponseAttainment(reportQuery.value);
++    if (!isLatest()) return;
++    result.value = response;
++    hidden.value = false;
++  } catch (e) {
++    if (!isLatest()) return;
++    result.value = null;
++    hidden.value = HIDDEN_STATUSES.includes(e?.status);
++    if (!hidden.value) {
++      errored.value = e?.message || 'Failed to load first-response attainment';
++    }
++  } finally {
++    if (isLatest()) loading.value = false;
++  }
++}
++
++onMounted(load);
++watch(reportQuery, load);
++
++const scope = computed(
++  () => result.value?.scopes?.rows?.status ?? SCOPE_STATUS.OK
++);
++const unavailable = computed(() => scope.value === SCOPE_STATUS.UNAVAILABLE);
++const rows = computed(() =>
++  unavailable.value ? [] : (result.value?.rows ?? [])
++);
++
++const CLOCKS = {
++  working: 'Working-hours clock',
++  calendar: 'Calendar clock',
++};
++const clockText = computed(() => CLOCKS[result.value?.clock] ?? '');
++
++// A target can be fractional (minutes); whole minutes print without decimals.
++const minutes = n =>
++  n == null || Number.isNaN(Number(n))
++    ? '—'
++    : fmtNum(n, Number.isInteger(Number(n)) ? 0 : 1);
++const count = n => fmtNum(n, 0);
++
++const EXPORT_COLUMNS = [
++  { header: 'Channel', key: 'channel' },
++  { header: 'Target (min)', value: r => r.target_minutes ?? null },
++  { header: 'Cases', key: 'cases' },
++  { header: 'Responded', key: 'responded' },
++  { header: 'Met', value: r => r.met ?? null },
++  { header: 'Attainment (%)', value: r => toPercent(r.attainment) },
++  { header: 'Overdue', value: r => r.overdue ?? null },
++  { header: 'In flight', value: r => r.in_flight ?? null },
++  { header: 'Closed unanswered', value: r => r.closed_unanswered ?? null },
++];
++</script>
++
++<template>
++  <section>
++    <div
++      v-if="!hidden"
++      data-test="response-attainment"
++      class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++    >
++      <div class="flex flex-wrap items-center gap-2 mb-1">
++        <h3 class="text-sm font-semibold text-n-slate-12">
++          First Response Attainment
++        </h3>
++        <ProtonScopeBadge v-if="result && !errored" :status="scope" />
++        <ReportFilterNote endpoint="response-attainment" />
++        <ReportExportButton
++          slug="first-response-attainment"
++          :columns="EXPORT_COLUMNS"
++          :rows="rows"
++          :loading="loading"
++        />
++      </div>
++      <p class="mb-4 text-xs text-n-slate-10">
++        Per channel, the share of cases whose first response was due that were
++        answered within the channel's target.
++      </p>
++      <woot-loading-state v-if="loading" class="text-xs" message="Loading…" />
++      <div v-else-if="errored" class="text-sm text-n-slate-10">
++        {{ errored }}
++      </div>
++      <p
++        v-else-if="unavailable"
++        data-test="attainment-unavailable"
++        class="text-sm text-n-slate-10"
++      >
++        {{ scopeEmptyMessage(SCOPE_STATUS.UNAVAILABLE) }}
++      </p>
++      <p v-else-if="!rows.length" class="text-sm text-n-slate-10">
++        No cases in this period.
++      </p>
++      <template v-else>
++        <div class="overflow-x-auto">
++          <table class="w-full text-sm text-left">
++            <thead>
++              <tr class="border-b border-n-container">
++                <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++                  Channel
++                </th>
++                <th
++                  class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++                >
++                  Target (min)
++                </th>
++                <th
++                  class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++                >
++                  Cases
++                </th>
++                <th
++                  class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++                >
++                  Responded
++                </th>
++                <th
++                  class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++                >
++                  Met
++                </th>
++                <th
++                  class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++                >
++                  Attainment
++                </th>
++                <th
++                  class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++                >
++                  Overdue
++                </th>
++                <th
++                  class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++                >
++                  In flight
++                </th>
++                <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++                  Closed unanswered
++                </th>
++              </tr>
++            </thead>
++            <tbody>
++              <tr
++                v-for="row in rows"
++                :key="row.channel"
++                data-test="attainment-row"
++                class="border-b border-n-container last:border-0 text-n-slate-12"
++              >
++                <td class="py-2 pr-4 whitespace-nowrap">
++                  {{ row.channel || '—' }}
++                </td>
++                <td class="py-2 pr-4 text-right tabular-nums">
++                  {{ minutes(row.target_minutes) }}
++                </td>
++                <td class="py-2 pr-4 text-right tabular-nums">
++                  {{ count(row.cases) }}
++                </td>
++                <td class="py-2 pr-4 text-right tabular-nums">
++                  {{ count(row.responded) }}
++                </td>
++                <td class="py-2 pr-4 text-right tabular-nums">
++                  {{ count(row.met) }}
++                </td>
++                <td class="py-2 pr-4 text-right tabular-nums">
++                  {{ fmtPct(row.attainment) }}
++                </td>
++                <td class="py-2 pr-4 text-right tabular-nums">
++                  {{ count(row.overdue) }}
++                </td>
++                <td class="py-2 pr-4 text-right tabular-nums">
++                  {{ count(row.in_flight) }}
++                </td>
++                <td class="py-2 text-right tabular-nums">
++                  {{ count(row.closed_unanswered) }}
++                </td>
++              </tr>
++            </tbody>
++          </table>
++        </div>
++        <p data-test="attainment-basis" class="mt-3 text-xs text-n-slate-10">
++          <span v-if="clockText">{{ clockText }}. </span>
++          {{ result?.basis }}
++        </p>
++      </template>
++    </div>
++  </section>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/AnomalyHourTile.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/AnomalyHourTile.spec.js
+index 2381017..60ca103 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/AnomalyHourTile.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/AnomalyHourTile.spec.js
+@@ -149,6 +149,48 @@ describe('AnomalyHourTile', () => {
+     expect(wrapper.find('[data-test="anomaly-current"]').exists()).toBe(false);
+   });
+ 
++  it('an hour the warehouse has not reached says so, never 0', async () => {
++    const pending = h => ({
++      ...h,
++      current_volume: null,
++      z_score: null,
++      status: 'not_synced',
++    });
++    getHourlyAnomalies.mockResolvedValue({
++      status: 'not_synced',
++      hours: [pending(HOUR), pending(EMAIL)],
++      anomalies: [],
++      zscore_k: 3.5,
++      min_baseline: 5,
++      reporting_timezone: 'Asia/Kuala_Lumpur',
++      reference_hour: '2026-12-11T14:00:00+08:00',
++      synced_at: '2026-12-11T06:05:00+00:00',
++    });
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-not-synced')).toBe(
++      '14:00 Asia/Kuala_Lumpur is not in the warehouse yet — last sync 2026-12-11 14:05 KL'
++    );
++    expect(text(wrapper, 'anomaly-current')).toBe('—');
++    expect(wrapper.text()).not.toContain('No baseline yet');
++    const rows = wrapper.findAll('[data-test="anomaly-channel"]');
++    expect(rows).toHaveLength(2);
++    rows.forEach(row => {
++      expect(row.text()).toContain('Not synced yet');
++      expect(row.findAll('td')[1].text()).toBe('—');
++    });
++    expect(wrapper.find('[data-test="anomaly-verdict"]').exists()).toBe(false);
++  });
++
++  it('a null volume on any row makes the total unknown', async () => {
++    respond([HOUR, { ...EMAIL, current_volume: null }]);
++    const wrapper = mountTile();
++    await flushPromises();
++    expect(text(wrapper, 'anomaly-current')).toBe('—');
++    const rows = wrapper.findAll('[data-test="anomaly-channel"]');
++    expect(rows[1].findAll('td')[1].text()).toBe('—');
++  });
++
+   it('shows a placeholder when the hourly view is unavailable', async () => {
+     getHourlyAnomalies.mockResolvedValue({ status: 'unavailable', hours: [] });
+     const wrapper = mountTile();
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonAiReportsSection.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonAiReportsSection.spec.js
+new file mode 100644
+index 0000000..5e477a9
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonAiReportsSection.spec.js
+@@ -0,0 +1,211 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonAiReportsSection from '../ProtonAiReportsSection.vue';
++import {
++  getAiEscalationReasons,
++  getAiDraftAccuracy,
++  getAiKbGaps,
++} from 'dashboard/api/protonMetrics';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++import { reportQueryString } from 'dashboard/helper/reportQuery';
++
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getAiEscalationReasons: vi.fn(),
++  getAiDraftAccuracy: vi.fn(),
++  getAiKbGaps: vi.fn(),
++}));
++
++// The three responses as the backend sends them (AiEscalationReasonsMetrics,
++// AiDraftAccuracyMetrics, KbGapsMetrics + _with_scopes).
++const OK_SCOPE = { rows: { status: 'ok' } };
++const REASONS = {
++  rows: [
++    {
++      handoff_reason_code: 'customer_requested',
++      handoff_reason: 'Customer asked for a human',
++      cases: 6,
++      share_of_handoffs: 0.75,
++    },
++    {
++      handoff_reason_code: 'low_confidence',
++      handoff_reason: '',
++      cases: 2,
++      share_of_handoffs: 0.25,
++    },
++  ],
++  handoffs: 8,
++  basis: 'AI handoffs by the reason the AI gave.',
++  scopes: OK_SCOPE,
++};
++const outcome = (name, drafts, share, rate, sim) => ({
++  draft_outcome: name,
++  drafts,
++  share_of_drafts: share,
++  not_reopened: drafts,
++  reopened: 0,
++  not_reopened_rate: rate,
++  avg_similarity: sim,
++});
++const ACCURACY = {
++  rows: [
++    outcome('as_is', 5, 0.5, 1, 1),
++    outcome('edited', 3, 0.3, 1, 0.82),
++    outcome('discarded', 2, 0.2, null, null),
++  ],
++  drafts: 10,
++  basis: 'What happened to suggest-mode drafts.',
++  scopes: OK_SCOPE,
++};
++const GAPS = {
++  rows: [
++    { query: 'warranty transfer', agents: 3, searches: 7, best_score: 0.4 },
++  ],
++  min_agents: 2,
++  basis: 'Agent searches no FAQ answered.',
++  scopes: OK_SCOPE,
++};
++const httpError = status =>
++  Object.assign(new Error(`HTTP ${status}`), { status });
++
++const mountSection = async () => {
++  const wrapper = mount(ProtonAiReportsSection, {
++    global: { stubs: { 'woot-loading-state': true, ProtonScopeBadge: true } },
++  });
++  await flushPromises();
++  return wrapper;
++};
++const cells = (wrapper, test) =>
++  wrapper
++    .findAll(`[data-test="${test}"]`)
++    .map(tr => tr.findAll('td').map(td => td.text()));
++const exportOf = (wrapper, slug) =>
++  wrapper
++    .findAllComponents({ name: 'ReportExportButton' })
++    .find(b => b.props('slug') === slug);
++const csvLine = (button, row) =>
++  button.props('columns').map(c => (c.value ? c.value(row) : row[c.key]));
++
++describe('ProtonAiReportsSection', () => {
++  beforeEach(() => {
++    [getAiEscalationReasons, getAiDraftAccuracy, getAiKbGaps].forEach(m =>
++      m.mockReset()
++    );
++    getAiEscalationReasons.mockResolvedValue(REASONS);
++    getAiDraftAccuracy.mockResolvedValue(ACCURACY);
++    getAiKbGaps.mockResolvedValue(GAPS);
++    resetReportFilters();
++  });
++
++  it('lists the AI handoff reasons by label, falling back to the code', async () => {
++    const wrapper = await mountSection();
++    expect(cells(wrapper, 'ai-reason-row')).toEqual([
++      ['Customer asked for a human', '6', '75.0%'],
++      ['low_confidence', '2', '25.0%'],
++    ]);
++    expect(wrapper.find('[data-test="ai-reasons"]').text()).toContain(
++      'AI handoffs by the reason the AI gave.'
++    );
++    expect(wrapper.find('[data-test="ai-reasons-total"]').text()).toBe(
++      '8 AI handoffs in this period'
++    );
++  });
++
++  it('shows draft outcomes as counts and shares, dashes where unmeasured', async () => {
++    const wrapper = await mountSection();
++    expect(cells(wrapper, 'ai-draft-row')).toEqual([
++      ['Sent as is', '5', '50.0%', '100.0%', '1.00'],
++      ['Edited before sending', '3', '30.0%', '100.0%', '0.82'],
++      ['Discarded', '2', '20.0%', '—', '—'],
++    ]);
++  });
++
++  it('lists the KB gaps with distinct agents and searches', async () => {
++    const wrapper = await mountSection();
++    expect(cells(wrapper, 'ai-kb-gap-row')).toEqual([
++      ['warranty transfer', '3', '7'],
++    ]);
++    expect(wrapper.find('[data-test="ai-kb-gaps"]').text()).toContain(
++      'at least 2 different agents'
++    );
++  });
++
++  it('each block hides on its own 404', async () => {
++    getAiDraftAccuracy.mockRejectedValue(httpError(404));
++    getAiKbGaps.mockRejectedValue(httpError(404));
++    const wrapper = await mountSection();
++    expect(wrapper.find('[data-test="ai-reasons"]').exists()).toBe(true);
++    expect(wrapper.find('[data-test="ai-draft-accuracy"]').exists()).toBe(
++      false
++    );
++    expect(wrapper.find('[data-test="ai-kb-gaps"]').exists()).toBe(false);
++  });
++
++  it('a failed read says unavailable, never an empty table', async () => {
++    getAiEscalationReasons.mockResolvedValue({
++      ...REASONS,
++      rows: [],
++      handoffs: 0,
++      scopes: { rows: { status: 'unavailable' } },
++    });
++    const wrapper = await mountSection();
++    const block = wrapper.find('[data-test="ai-reasons"]');
++    expect(block.text()).toContain('Temporarily unavailable');
++    expect(block.find('[data-test="ai-reasons-total"]').exists()).toBe(false);
++    expect(wrapper.find('[data-test="ai-reason-row"]').exists()).toBe(false);
++  });
++
++  it('other errors show the message, not a blank block', async () => {
++    getAiKbGaps.mockRejectedValue(httpError(500));
++    const wrapper = await mountSection();
++    expect(wrapper.find('[data-test="ai-kb-gaps"]').text()).toContain(
++      'HTTP 500'
++    );
++  });
++
++  it('sends the period and no bar filter, and names an active one', async () => {
++    const wrapper = await mountSection();
++    const { state } = useReportFilters();
++    state.filters.channel = 'WhatsApp';
++    await flushPromises();
++    [
++      ['ai-escalation-reasons', getAiEscalationReasons],
++      ['ai-draft-accuracy', getAiDraftAccuracy],
++      ['ai-kb-gaps', getAiKbGaps],
++    ].forEach(([endpoint, call]) => {
++      const qs = reportQueryString(endpoint, call.mock.calls.at(-1)[0]);
++      expect(qs).toMatch(/from=.*to=/);
++      expect(qs).not.toContain('channel');
++    });
++    expect(wrapper.findAll('[data-test="filter-note"]')).toHaveLength(3);
++    wrapper.unmount();
++  });
++
++  it('CSVs carry percent numbers and blanks for unmeasured cells', async () => {
++    const wrapper = await mountSection();
++    const reasons = exportOf(wrapper, 'ai-escalation-reasons');
++    expect(csvLine(reasons, REASONS.rows[0])).toEqual([
++      'Customer asked for a human',
++      'customer_requested',
++      6,
++      75,
++    ]);
++    const drafts = exportOf(wrapper, 'ai-draft-accuracy');
++    expect(csvLine(drafts, ACCURACY.rows[2])).toEqual([
++      'Discarded',
++      2,
++      20,
++      2,
++      null,
++      null,
++    ]);
++    const gaps = exportOf(wrapper, 'ai-kb-gaps');
++    expect(csvLine(gaps, GAPS.rows[0])).toEqual([
++      'warranty transfer',
++      3,
++      7,
++      0.4,
++    ]);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonComplaintRankingSection.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonComplaintRankingSection.spec.js
+new file mode 100644
+index 0000000..23ff889
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonComplaintRankingSection.spec.js
+@@ -0,0 +1,183 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonComplaintRankingSection from '../ProtonComplaintRankingSection.vue';
++import { getComplaintRanking } from 'dashboard/api/protonMetrics';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++import { reportQueryString } from 'dashboard/helper/reportQuery';
++
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getComplaintRanking: vi.fn(),
++}));
++
++// GET /metrics/complaint-ranking as the backend sends it
++// (ComplaintRankingMetrics + _with_scopes): ranking already ranked (ties
++// share a rank), peak_hours busiest first, share_pct a 0-1 fraction.
++const rankRow = (rank, subcategory, cases, share) => ({
++  rank,
++  division: 'After Sales',
++  category: 'Service',
++  subcategory,
++  cases,
++  share_pct: share,
++});
++const hourRow = (dow, dayName, hour, volume) => ({
++  day_of_week: dow,
++  day_name: dayName,
++  hour_of_day: hour,
++  volume,
++});
++const ok = (extra = {}) => ({
++  ranking: [
++    rankRow(1, 'Delay', 6, 0.6),
++    rankRow(2, 'Rude staff', 2, 0.2),
++    rankRow(2, 'Billing', 2, 0.2),
++  ],
++  peak_hours: [hourRow(2, 'Monday', 10, 5), hourRow(4, 'Wednesday', 9, 3)],
++  complaints: 10,
++  timezone: 'Asia/Kuala_Lumpur',
++  scopes: { ranking: { status: 'ok' }, peak_hours: { status: 'ok' } },
++  ...extra,
++});
++const httpError = status =>
++  Object.assign(new Error(`HTTP ${status}`), { status });
++
++const mountSection = async () => {
++  const wrapper = mount(ProtonComplaintRankingSection, {
++    global: {
++      stubs: { 'woot-loading-state': true, ProtonScopeBadge: true },
++    },
++  });
++  await flushPromises();
++  return wrapper;
++};
++const cells = (wrapper, test) =>
++  wrapper
++    .findAll(`[data-test="${test}"]`)
++    .map(tr => tr.findAll('td').map(td => td.text()));
++
++describe('ProtonComplaintRankingSection', () => {
++  beforeEach(() => {
++    getComplaintRanking.mockReset();
++    resetReportFilters();
++  });
++
++  it('ranks the concerns with their share, ties sharing a rank', async () => {
++    getComplaintRanking.mockResolvedValue(ok());
++    const wrapper = await mountSection();
++    expect(cells(wrapper, 'complaint-rank-row')).toEqual([
++      ['1', 'After Sales', 'Service', 'Delay', '6', '60.0%'],
++      ['2', 'After Sales', 'Service', 'Rude staff', '2', '20.0%'],
++      ['2', 'After Sales', 'Service', 'Billing', '2', '20.0%'],
++    ]);
++    expect(wrapper.find('[data-test="complaint-total"]').text()).toBe(
++      '10 complaints in this period'
++    );
++  });
++
++  it('peak hours read busiest first, in KL day and hour', async () => {
++    getComplaintRanking.mockResolvedValue(ok());
++    const wrapper = await mountSection();
++    expect(cells(wrapper, 'complaint-peak-row')).toEqual([
++      ['Monday', '10:00 – 10:59', '5'],
++      ['Wednesday', '09:00 – 09:59', '3'],
++    ]);
++    expect(wrapper.text()).toContain('Kuala Lumpur time');
++  });
++
++  it.each([
++    ['404 (report switched off)', httpError(404)],
++    ['403 (a scoped caller)', httpError(403)],
++  ])('is hidden on %s', async (_, error) => {
++    getComplaintRanking.mockRejectedValue(error);
++    const wrapper = await mountSection();
++    expect(wrapper.find('[data-test="complaint-ranking"]').exists()).toBe(
++      false
++    );
++    expect(wrapper.text()).toBe('');
++  });
++
++  it('a failed ranking read says unavailable, never an empty table', async () => {
++    getComplaintRanking.mockResolvedValue(
++      ok({
++        ranking: [],
++        complaints: null,
++        scopes: {
++          ranking: { status: 'unavailable' },
++          peak_hours: { status: 'ok' },
++        },
++      })
++    );
++    const wrapper = await mountSection();
++    expect(
++      wrapper.find('[data-test="complaint-ranking-unavailable"]').text()
++    ).toContain('Temporarily unavailable');
++    expect(wrapper.find('[data-test="complaint-rank-row"]').exists()).toBe(
++      false
++    );
++    expect(wrapper.find('[data-test="complaint-total"]').text()).toBe(
++      '— complaints in this period'
++    );
++    // The other block still renders.
++    expect(cells(wrapper, 'complaint-peak-row')).toHaveLength(2);
++  });
++
++  it('a failed peak-hours read says unavailable', async () => {
++    getComplaintRanking.mockResolvedValue(
++      ok({
++        peak_hours: [],
++        scopes: {
++          ranking: { status: 'ok' },
++          peak_hours: { status: 'unavailable' },
++        },
++      })
++    );
++    const wrapper = await mountSection();
++    expect(
++      wrapper.find('[data-test="complaint-peak-unavailable"]').text()
++    ).toContain('Temporarily unavailable');
++  });
++
++  it('sends channel and dealer, and notes a division filter', async () => {
++    getComplaintRanking.mockResolvedValue(ok());
++    const wrapper = await mountSection();
++    const { state } = useReportFilters();
++    state.filters.channel = 'WhatsApp';
++    state.filters.dealer = 'Acme';
++    state.filters.department = 'Sales';
++    await flushPromises();
++    const query = getComplaintRanking.mock.calls.at(-1)[0];
++    const qs = reportQueryString('complaint-ranking', query);
++    expect(qs).toContain('channel=WhatsApp');
++    expect(qs).toContain('dealer=Acme');
++    expect(qs).not.toContain('department');
++    expect(wrapper.find('[data-test="filter-note"]').text()).toBe(
++      'Division filters do not apply to this section'
++    );
++    wrapper.unmount();
++  });
++
++  it('the ranking CSV holds percent numbers and blanks for no share', async () => {
++    getComplaintRanking.mockResolvedValue(
++      ok({ ranking: [rankRow(1, 'Delay', 6, 0.6), rankRow(2, 'X', 0, null)] })
++    );
++    const wrapper = await mountSection();
++    const button = wrapper
++      .findAllComponents({ name: 'ReportExportButton' })
++      .find(b => b.props('slug') === 'complaint-ranking');
++    const columns = button.props('columns');
++    const line = r => columns.map(c => (c.value ? c.value(r) : r[c.key]));
++    expect(columns.map(c => c.header)).toEqual([
++      'Rank',
++      'Division',
++      'Category',
++      'Subcategory',
++      'Cases',
++      'Share (%)',
++    ]);
++    const [first, second] = button.props('rows');
++    expect(line(first)).toEqual([1, 'After Sales', 'Service', 'Delay', 6, 60]);
++    expect(line(second)[5]).toBeNull();
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonResponseAttainmentSection.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonResponseAttainmentSection.spec.js
+new file mode 100644
+index 0000000..d06419f
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/ProtonResponseAttainmentSection.spec.js
+@@ -0,0 +1,174 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonResponseAttainmentSection from '../ProtonResponseAttainmentSection.vue';
++import { getResponseAttainment } from 'dashboard/api/protonMetrics';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++import { reportQueryString } from 'dashboard/helper/reportQuery';
++
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getResponseAttainment: vi.fn(),
++}));
++
++// GET /metrics/response-attainment as the backend sends it
++// (ResponseAttainmentMetrics + _with_scopes). A channel with no target has
++// null target_minutes, met, the three splits and attainment.
++const TARGET_ROW = {
++  channel: 'WhatsApp',
++  target_minutes: 15,
++  cases: 40,
++  responded: 34,
++  unanswered: 6,
++  overdue: 3,
++  in_flight: 2,
++  closed_unanswered: 1,
++  met: 30,
++  attainment: 30 / 37,
++};
++const NO_TARGET_ROW = {
++  channel: 'Email',
++  target_minutes: null,
++  cases: 12,
++  responded: 10,
++  unanswered: 2,
++  overdue: null,
++  in_flight: null,
++  closed_unanswered: null,
++  met: null,
++  attainment: null,
++};
++const BASIS =
++  'Of the cases whose first response is due, the share answered within the channel target.';
++const ok = (extra = {}) => ({
++  rows: [TARGET_ROW, NO_TARGET_ROW],
++  clock: 'working',
++  timezone: 'Asia/Kuala_Lumpur',
++  basis: BASIS,
++  scopes: { rows: { status: 'ok' } },
++  ...extra,
++});
++const httpError = status =>
++  Object.assign(new Error(`HTTP ${status}`), { status });
++
++const mountSection = async () => {
++  const wrapper = mount(ProtonResponseAttainmentSection, {
++    global: {
++      stubs: { 'woot-loading-state': true, ProtonScopeBadge: true },
++    },
++  });
++  await flushPromises();
++  return wrapper;
++};
++const cells = wrapper =>
++  wrapper
++    .findAll('[data-test="attainment-row"]')
++    .map(tr => tr.findAll('td').map(td => td.text()));
++
++describe('ProtonResponseAttainmentSection', () => {
++  beforeEach(() => {
++    getResponseAttainment.mockReset();
++    resetReportFilters();
++  });
++
++  it('one row per channel; a channel with no target is dashes, never 0', async () => {
++    getResponseAttainment.mockResolvedValue(ok());
++    const wrapper = await mountSection();
++    expect(cells(wrapper)).toEqual([
++      ['WhatsApp', '15', '40', '34', '30', '81.1%', '3', '2', '1'],
++      ['Email', '—', '12', '10', '—', '—', '—', '—', '—'],
++    ]);
++  });
++
++  it('shows the basis and the clock under the table', async () => {
++    getResponseAttainment.mockResolvedValue(ok());
++    const wrapper = await mountSection();
++    const note = wrapper.find('[data-test="attainment-basis"]').text();
++    expect(note).toContain(BASIS);
++    expect(note).toContain('Working-hours clock');
++  });
++
++  it('a calendar clock says so', async () => {
++    getResponseAttainment.mockResolvedValue(ok({ clock: 'calendar' }));
++    const wrapper = await mountSection();
++    expect(wrapper.find('[data-test="attainment-basis"]').text()).toContain(
++      'Calendar clock'
++    );
++  });
++
++  it.each([
++    ['404 (report switched off)', httpError(404)],
++    ['403 (a scoped caller)', httpError(403)],
++  ])('is hidden on %s', async (_, error) => {
++    getResponseAttainment.mockRejectedValue(error);
++    const wrapper = await mountSection();
++    expect(wrapper.find('[data-test="response-attainment"]').exists()).toBe(
++      false
++    );
++    expect(wrapper.text()).toBe('');
++  });
++
++  it('a failed read says unavailable, never an empty table', async () => {
++    getResponseAttainment.mockResolvedValue(
++      ok({ rows: [], scopes: { rows: { status: 'unavailable' } } })
++    );
++    const wrapper = await mountSection();
++    expect(
++      wrapper.find('[data-test="attainment-unavailable"]').text()
++    ).toContain('Temporarily unavailable');
++    expect(wrapper.find('[data-test="attainment-row"]').exists()).toBe(false);
++  });
++
++  it('sends channel and dealer, and notes other filters', async () => {
++    getResponseAttainment.mockResolvedValue(ok());
++    const wrapper = await mountSection();
++    const { state } = useReportFilters();
++    state.filters.channel = 'WhatsApp';
++    state.filters.dealer = 'Acme';
++    state.filters.agent_id = '7';
++    await flushPromises();
++    const qs = reportQueryString(
++      'response-attainment',
++      getResponseAttainment.mock.calls.at(-1)[0]
++    );
++    expect(qs).toContain('channel=WhatsApp');
++    expect(qs).toContain('dealer=Acme');
++    expect(qs).not.toContain('agent_id');
++    expect(wrapper.find('[data-test="filter-note"]').text()).toBe(
++      'Agent filters do not apply to this section'
++    );
++    wrapper.unmount();
++  });
++
++  it('the CSV keeps blanks where the screen shows a dash', async () => {
++    getResponseAttainment.mockResolvedValue(ok());
++    const wrapper = await mountSection();
++    const button = wrapper.findComponent({ name: 'ReportExportButton' });
++    const columns = button.props('columns');
++    const line = r => columns.map(c => (c.value ? c.value(r) : r[c.key]));
++    expect(columns.map(c => c.header)).toEqual([
++      'Channel',
++      'Target (min)',
++      'Cases',
++      'Responded',
++      'Met',
++      'Attainment (%)',
++      'Overdue',
++      'In flight',
++      'Closed unanswered',
++    ]);
++    const [measured, none] = button.props('rows');
++    expect(line(measured)).toEqual(['WhatsApp', 15, 40, 34, 30, 81.1, 3, 2, 1]);
++    expect(line(none)).toEqual([
++      'Email',
++      null,
++      12,
++      10,
++      null,
++      null,
++      null,
++      null,
++      null,
++    ]);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
+index 0017948..ec2d9bd 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
+@@ -18,6 +18,10 @@ vi.mock('dashboard/api/protonAdmin', () => ({
+   listDealers: () => Promise.resolve([]),
+ }));
+ vi.mock('dashboard/api/protonMetrics', () => ({
++  // The complaint ranking is off here (404): its own spec covers it.
++  getComplaintRanking: vi.fn(() =>
++    Promise.reject(Object.assign(new Error('Not found'), { status: 404 }))
++  ),
+   getDepartments: vi.fn(),
+   getCallCentre: vi.fn(),
+   getEscalationResponse: vi.fn(),
+@@ -174,3 +178,96 @@ describe('ProtonDepartments PIC names', () => {
+     expect(picColumn('reopen-rate').value({ pic: '6' })).toBe('Agent #6');
+   });
+ });
++
++describe('ProtonDepartments block scopes', () => {
++  const mountPage = async () => {
++    const wrapper = mount(ProtonDepartments, {
++      global: {
++        stubs: {
++          ReportFilterBar: true,
++          ProtonScopeBadge: true,
++          'woot-loading-state': true,
++        },
++      },
++    });
++    await flushPromises();
++    return wrapper;
++  };
++
++  beforeEach(() => {
++    resetReportFilters();
++    getCallCentre.mockResolvedValue({ complaint_types: [] });
++    getEscalationResponse.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++  });
++
++  it('a block the backend could not read says unavailable, not empty', async () => {
++    getDepartments.mockResolvedValue({
++      dept_pic: [],
++      reopen: [],
++      category_by_vehicle_model: [],
++      scopes: {
++        dept_pic: { status: 'unavailable' },
++        reopen: { status: 'unavailable' },
++        category_by_vehicle_model: { status: 'unavailable' },
++      },
++    });
++    const wrapper = await mountPage();
++    ['dept-pic', 'top-departments', 'reopen', 'category-model'].forEach(
++      block => {
++        const el = wrapper.find(
++          `[data-test="departments-${block}-unavailable"]`
++        );
++        expect(el.exists(), block).toBe(true);
++        expect(el.text(), block).toContain('Temporarily unavailable');
++      }
++    );
++    expect(wrapper.text()).not.toContain('No department data available');
++    expect(wrapper.text()).not.toContain('No reopen data available');
++  });
++
++  it('an ok block with no rows still says there is no data', async () => {
++    getDepartments.mockResolvedValue({
++      dept_pic: [],
++      reopen: [],
++      category_by_vehicle_model: [],
++      scopes: {
++        dept_pic: { status: 'ok' },
++        reopen: { status: 'unavailable' },
++        category_by_vehicle_model: { status: 'unfiltered' },
++      },
++    });
++    const wrapper = await mountPage();
++    expect(
++      wrapper.find('[data-test="departments-dept-pic-unavailable"]').exists()
++    ).toBe(false);
++    expect(wrapper.text()).toContain('No department data available');
++    expect(
++      wrapper.find('[data-test="departments-reopen-unavailable"]').exists()
++    ).toBe(true);
++  });
++
++  it('the scope badges follow the backend scopes', async () => {
++    getDepartments.mockResolvedValue({
++      dept_pic: [],
++      reopen: [],
++      category_by_vehicle_model: [],
++      scopes: {
++        dept_pic: { status: 'unavailable' },
++        reopen: { status: 'ok' },
++        category_by_vehicle_model: { status: 'unfiltered' },
++      },
++    });
++    const wrapper = await mountPage();
++    const badgeOf = text =>
++      wrapper
++        .findAll('h3')
++        .find(h => h.text().includes(text))
++        .findComponent({ name: 'ProtonScopeBadge' })
++        .props('status');
++    expect(badgeOf('Department / PIC Performance')).toBe('unavailable');
++    expect(badgeOf('Reopen / Case Reopen Rate')).toBe('ok');
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js
+index 8248f81..28be026 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportControl.spec.js
+@@ -30,6 +30,10 @@ vi.mock('../components/proton/useAgentLabel', () => ({
+   usePicLabel: () => pic => pic ?? '—',
+ }));
+ vi.mock('dashboard/api/protonMetrics', () => ({
++  // The complaint ranking is off here (404): its own spec covers it.
++  getComplaintRanking: vi.fn(() =>
++    Promise.reject(Object.assign(new Error('Not found'), { status: 404 }))
++  ),
+   getSlaBuckets: vi.fn(),
+   getDealerEscalation: vi.fn(),
+   getCaseAging: vi.fn(),
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js
+index 1f643cf..e51c446 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonExportWindows.spec.js
+@@ -32,6 +32,10 @@ vi.mock('../components/proton/useAgentLabel', () => ({
+   usePicLabel: () => pic => pic ?? '—',
+ }));
+ vi.mock('dashboard/api/protonMetrics', () => ({
++  // The complaint ranking is off here (404): its own spec covers it.
++  getComplaintRanking: vi.fn(() =>
++    Promise.reject(Object.assign(new Error('Not found'), { status: 404 }))
++  ),
+   getCallCentre: vi.fn(),
+   getDepartments: vi.fn(),
+   getDashboard: vi.fn(),
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonFilterNotes.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonFilterNotes.spec.js
+index af9239c..99cf0b9 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonFilterNotes.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonFilterNotes.spec.js
+@@ -12,6 +12,10 @@ vi.mock('dashboard/composables/useCustomFeatures', () => ({
+   useCustomFeatures: () => ({ t: key => key }),
+ }));
+ vi.mock('dashboard/api/protonMetrics', () => ({
++  // The complaint ranking is off here (404): its own spec covers it.
++  getComplaintRanking: vi.fn(() =>
++    Promise.reject(Object.assign(new Error('Not found'), { status: 404 }))
++  ),
+   getCallCentre: vi.fn(),
+   getDepartments: vi.fn(),
+ }));
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+index e2d025a..bed5d7e 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+@@ -11,6 +11,7 @@ import {
+   getConcernPivot,
+   getEscalationResponse,
+   getCaseStateTrend,
++  getResponseAttainment,
+ } from 'dashboard/api/protonMetrics';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+ import { listRsaIncidents } from 'dashboard/api/protonRsa';
+@@ -40,6 +41,7 @@ vi.mock('dashboard/api/protonMetrics', () => ({
+   getConcernPivot: vi.fn(),
+   getEscalationResponse: vi.fn(),
+   getCaseStateTrend: vi.fn(),
++  getResponseAttainment: vi.fn(),
+   protonBackendHeaders: () => ({}),
+ }));
+ vi.mock('dashboard/api/protonRsa', () => ({ listRsaIncidents: vi.fn() }));
+@@ -228,6 +230,7 @@ const ALL_MOCKS = [
+   getConcernPivot,
+   getEscalationResponse,
+   getCaseStateTrend,
++  getResponseAttainment,
+ ];
+ 
+ const STUBS = {
+@@ -266,6 +269,36 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+       scopes: { rows: { status: 'ok' } },
+     });
+     getCaseStateTrend.mockResolvedValue(trendResponse());
++    // First-response attainment is off (404) unless a test turns it on.
++    getResponseAttainment.mockRejectedValue(
++      Object.assign(new Error('Not found'), { status: 404 })
++    );
++  });
++
++  it('first-response attainment sits right after the AQT and AHT trends', async () => {
++    getResponseAttainment.mockResolvedValue({
++      rows: [],
++      clock: 'working',
++      timezone: 'Asia/Kuala_Lumpur',
++      basis: '',
++      scopes: { rows: { status: 'ok' } },
++    });
++    const wrapper = await mountPage();
++    const ids = wrapper
++      .findAll('[data-test="c1-aqt-aht"], [data-test="response-attainment"]')
++      .map(el => el.attributes('data-test'));
++    expect(ids).toEqual(['c1-aqt-aht', 'response-attainment']);
++    const html = wrapper.html();
++    expect(html.indexOf('data-test="response-attainment"')).toBeLessThan(
++      html.indexOf('data-test="c1-concern-trend"')
++    );
++  });
++
++  it('first-response attainment is absent when the report is off', async () => {
++    const wrapper = await mountPage();
++    expect(wrapper.find('[data-test="response-attainment"]').exists()).toBe(
++      false
++    );
+   });
+ 
+   afterEach(() => {
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+index 7958c42..49fc3d2 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonWeeklyReport.spec.js
+@@ -697,3 +697,60 @@ describe('ProtonWeeklyReport per-case export times', () => {
+     expect(lines[1]).toContain('Acme Motors');
+   });
+ });
++
++describe('ProtonWeeklyReport Departments & PIC scopes', () => {
++  beforeEach(() => {
++    [
++      getVolumeByType,
++      getLifecycle,
++      getDepartments,
++      getCallCentre,
++      getCaseAging,
++      fetchAllCases,
++      getConcernPivot,
++    ].forEach(mock => mock.mockReset());
++    respond();
++  });
++
++  it('every block the backend could not read says unavailable', async () => {
++    getDepartments.mockResolvedValue({
++      dept_pic: [],
++      reopen: [],
++      category_by_vehicle_model: [],
++      scopes: {
++        dept_pic: { status: 'unavailable' },
++        reopen: { status: 'unavailable' },
++        category_by_vehicle_model: { status: 'unavailable' },
++      },
++    });
++    const wrapper = await mountPage();
++    ['dept-pic', 'reopen', 'category-model'].forEach(block => {
++      const el = wrapper.find(`[data-test="weekly-${block}-unavailable"]`);
++      expect(el.exists(), block).toBe(true);
++      expect(el.text(), block).toContain('Temporarily unavailable');
++    });
++  });
++
++  it('one failed block does not blank the others', async () => {
++    getDepartments.mockResolvedValue({
++      dept_pic: [{ department: 'Service', pic: 'ali', cases: 3 }],
++      reopen: [],
++      category_by_vehicle_model: [],
++      scopes: {
++        dept_pic: { status: 'ok' },
++        reopen: { status: 'unavailable' },
++        category_by_vehicle_model: { status: 'unfiltered' },
++      },
++    });
++    const wrapper = await mountPage();
++    expect(
++      wrapper.findAll('[data-test="weekly-dept-pic"] tbody tr')
++    ).toHaveLength(1);
++    expect(
++      wrapper.find('[data-test="weekly-reopen-unavailable"]').exists()
++    ).toBe(true);
++    expect(
++      wrapper.find('[data-test="weekly-category-model-unavailable"]').exists()
++    ).toBe(false);
++  });
++});
+diff --git a/app/javascript/dashboard/views/ProtonAlertPreferencesPage.vue b/app/javascript/dashboard/views/ProtonAlertPreferencesPage.vue
+index cce2181..f5e982c 100644
+--- a/app/javascript/dashboard/views/ProtonAlertPreferencesPage.vue
++++ b/app/javascript/dashboard/views/ProtonAlertPreferencesPage.vue
+@@ -35,6 +35,7 @@ import {
+   putMyAlertRule,
+   resetMyAlertRule,
+ } from 'dashboard/api/protonAlerts';
++import ProtonAnomalyThresholds from 'dashboard/components/proton/ProtonAnomalyThresholds.vue';
+ 
+ const { hasPermission: protonHasPermission } = useProtonPermissions();
+ 
+@@ -70,6 +71,7 @@ const MODALITY_LABELS = {
+ 
+ export default {
+   name: 'ProtonAlertPreferencesPage',
++  components: { ProtonAnomalyThresholds },
+   data() {
+     return {
+       events: Object.keys(DEFAULT_ALERT_RULES),
+@@ -346,6 +348,9 @@ export default {
+             {{ saving === `default:${event}` ? 'Saving…' : 'Save default' }}
+           </button>
+         </div>
++
++        <!-- Anomaly thresholds: alerts.manage only; hides itself on 404/403. -->
++        <ProtonAnomalyThresholds v-if="canManageDefaults" />
+       </template>
+     </div>
+   </div>

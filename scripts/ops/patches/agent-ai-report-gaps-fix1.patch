@@ -1,0 +1,594 @@
+diff --git a/agent/app/ai/gemini.py b/agent/app/ai/gemini.py
+index 28bc0a77..ca26d7c3 100644
+--- a/agent/app/ai/gemini.py
++++ b/agent/app/ai/gemini.py
+@@ -30,6 +30,10 @@ from app.config import get_settings
+ logger = logging.getLogger(__name__)
+ 
+ _HANDOFF_NO_ACTION_REASON = "model returned no action"
++# Gemini could not be reached (every attempt raised). Kept distinct from
++# "no action" so the handoff-reason report can tell an outage from a model that
++# answered without choosing a tool (app/services/ai_handoff_reason.py).
++_HANDOFF_UNAVAILABLE_REASON = "model unavailable"
+ _MAX_ATTEMPTS = 2  # one try + one retry
+ 
+ 
+@@ -168,7 +172,7 @@ async def decide(
+             logger.warning("gemini.decide: attempt %s/%s failed: %s", attempt, _MAX_ATTEMPTS, exc)
+ 
+     logger.error("gemini.decide: giving up after %s attempts, handing off: %s", _MAX_ATTEMPTS, last_error)
+-    return _handoff_fallback()
++    return _handoff_fallback(reason=_HANDOFF_UNAVAILABLE_REASON)
+ 
+ 
+ async def generate(
+diff --git a/agent/app/config.py b/agent/app/config.py
+index 70f61bce..e5c08027 100644
+--- a/agent/app/config.py
++++ b/agent/app/config.py
+@@ -217,6 +217,26 @@ class Settings(BaseSettings):
+     # so the reopen rate has been a chart of zeroes. Default off.
+     reopen_tracking_enabled: bool = False
+ 
++    # Task 33 (RFP 4.56-4): when the AI itself hands a conversation to a human,
++    # stamp a short normalised `ai_handoff_reason` (+ `ai_handoff_at`) on it
++    # (app/services/ai_handoff_reason.py). First write wins, an operator value
++    # is never overwritten, a human escalation stamps nothing. The backend's
++    # metrics sync carries it into BigQuery. Default off: nothing written.
++    ai_handoff_reason_stamp_enabled: bool = False
++
++    # Task 33 (RFP 4.56-5): judge each suggest-mode AI draft (the private
++    # "Suggested reply" note) against the human's first public reply after it
++    # -- `as_is` / `edited` / `discarded` -- and stamp `ai_draft_outcome`,
++    # `ai_draft_similarity` and `ai_draft_message_id` on the conversation
++    # (app/services/ai_draft_outcome.py). A case resolved with no human reply
++    # after the draft is `discarded`. Reads messages, writes attributes, never
++    # posts anything. Default off: nothing read or written.
++    ai_draft_outcome_enabled: bool = False
++    # Word-level similarity (0-1) at or above which a changed reply counts as
++    # `edited` rather than `discarded`. 0.6 keeps a draft that lost its second
++    # half (0.67) or gained a greeting as edited.
++    ai_draft_edited_min_similarity: float = 0.6
++
+     # Suggest-only AI escalation-department nudge (app/services/dept_suggestion.py):
+     # on an incoming customer message to an Email-channel conversation with no
+     # dept_* label yet, classify it against the departments that actually have
+diff --git a/agent/app/routers/chatwoot.py b/agent/app/routers/chatwoot.py
+index d79c8ddd..6df204c6 100644
+--- a/agent/app/routers/chatwoot.py
++++ b/agent/app/routers/chatwoot.py
+@@ -14,6 +14,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+ from app.config import get_settings
+ from app.security import verify_chatwoot_signature
+ from app.services import (
++    ai_draft_outcome,
+     bounce_handler,
+     case_ref,
+     dept_suggestion,
+@@ -113,6 +114,10 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
+         # arrived. The DSN lands in this same Email inbox, so it is read here
+         # rather than needing a dedicated bounce mailbox.
+         background_tasks.add_task(bounce_handler.maybe_handle_bounce, payload)
++        # Task 33 (RFP 4.56-5): a human's first public reply after an AI
++        # suggest-mode draft decides that draft's outcome. Reads only.
++        if settings_flags.ai_draft_outcome_enabled:
++            background_tasks.add_task(ai_draft_outcome.maybe_record_draft_outcome, payload)
+         # RFP 4.20: private notes that transcribe voice notes and read
+         # photos/videos/PDFs. Queued LAST (final review M4): Starlette runs a
+         # request's background tasks one after another, and this one makes
+@@ -133,6 +138,9 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
+             background_tasks.add_task(master_child.maybe_unlink_reopened_child, payload)
+         if settings_flags.lifecycle_enabled and payload.get("status") == "resolved":
+             background_tasks.add_task(lifecycle.on_human_resolved, payload)
++        # Task 33: a draft nobody replied with by resolve time was discarded.
++        if settings_flags.ai_draft_outcome_enabled and payload.get("status") == "resolved":
++            background_tasks.add_task(ai_draft_outcome.maybe_record_discarded_draft, payload)
+     else:
+         logger.info("chatwoot_webhook: unhandled event %r, ignoring", event)
+ 
+diff --git a/agent/app/services/ai_draft_outcome.py b/agent/app/services/ai_draft_outcome.py
+new file mode 100644
+index 00000000..38aafc8a
+--- /dev/null
++++ b/agent/app/services/ai_draft_outcome.py
+@@ -0,0 +1,246 @@
++"""Suggest-mode draft acceptance (Task 33, RFP 4.56-5 "AI accuracy").
++
++In suggest mode the orchestrator posts the AI's answer as a private note
++(`SUGGESTED_REPLY_PREFIX` + text) and reopens the case for a human, who sends
++the real reply. What happened to the draft is the most direct accuracy signal
++the platform has, and nothing recorded it: the "accuracy" report was a
++reopen-rate proxy on AI-resolved cases, which says nothing about suggest mode.
++
++Two entry points, both background tasks on the account webhook:
++
++* `maybe_record_draft_outcome` (`message_created`): on a human's public reply,
++  find the latest AI draft BEFORE it. If this reply is the first human public
++  reply after that draft, compare the two and stamp the outcome:
++
++  - `as_is`     -- equal once whitespace, case and Markdown emphasis markers are
++                   normalised (an agent copying the rendered note loses the
++                   `**`; that is still the draft, sent as written);
++  - `edited`    -- word-level similarity >= AI_DRAFT_EDITED_MIN_SIMILARITY;
++  - `discarded` -- below it.
++
++* `maybe_record_discarded_draft` (`conversation_status_changed` to resolved):
++  a draft with no human public reply after it when the case is resolved was
++  never used: `discarded`, with no similarity.
++
++Similarity is `difflib.SequenceMatcher` over WORDS, not characters: unrelated
++sentences share most letters, so a character ratio rarely drops below ~0.4 and
++would call a rewrite "edited"; shared words in order is what an edit keeps.
++Default threshold 0.6: an agent who keeps half the draft (ratio 2/3) or wraps
++it in a greeting and a sign-off has edited it; one who keeps a few stock words
++has not. CJK characters count as one word each, since those scripts have no
++spaces to split on.
++
++What is stamped (conversation custom attributes, read by the backend metrics
++sync): `ai_draft_outcome`, `ai_draft_similarity` (2 dp, None for a resolve-time
++discard), `ai_draft_message_id` -- the judged draft. That id is the
++first-write-wins guard PER DRAFT: a draft already judged is never re-judged
++(a redelivered webhook, a second reply, the resolve after a reply), while a
++newer draft on the same case is judged on its own and replaces the stamp.
++Because the write for one draft is always the same value, two tasks racing on
++the same draft write the same thing twice -- harmless, unlike a counter.
++
++Only the orchestrator's drafts count (the note prefix); other private notes
++(media notes, dealer-reply drafts) are not AI customer drafts. A public message
++from the agent bot or one of our lifecycle notices is not a human reply, and
++neither is the AI's own handoff acknowledgement: it is posted with the
++integration user's token, so it reads as a person's message, and the
++orchestrator tags it `content_attributes.proton_ai_handoff` (while this flag is
++on) for exactly this check. It is a tag of its own rather than the lifecycle
++marker because the orchestrator's turn assembly skips lifecycle-marked
++messages; tagging the acknowledgement that way would change which customer
++messages the bot answers next.
++
++A stale webhook (the reply to an OLDER draft, delivered after a newer draft
++was judged) never overwrites the newer stamp: Chatwoot message ids are
++monotonic per account, so a draft whose id is not above the stamped one is
++skipped.
++
++Never posts, never changes a status: it reads messages and writes attributes.
++Gated by AI_DRAFT_OUTCOME_ENABLED (default off: nothing read or written) and
++fail-open: any Chatwoot error is logged and swallowed.
++"""
++
++from __future__ import annotations
++
++import difflib
++import logging
++import re
++from typing import Any
++
++from app.clients.deps import get_chatwoot_client
++from app.config import get_settings
++
++logger = logging.getLogger(__name__)
++
++# The note the orchestrator posts in suggest mode (both decision paths). The
++# orchestrator imports it from here, so the marker cannot drift.
++SUGGESTED_REPLY_PREFIX = "🤖 Suggested reply:\n\n"
++_DRAFT_MARKER = SUGGESTED_REPLY_PREFIX.strip()
++
++# content_attributes key on the orchestrator's handoff acknowledgement.
++AI_HANDOFF_ACK_MARKER = "proton_ai_handoff"
++
++OUTCOME_ATTR = "ai_draft_outcome"
++SIMILARITY_ATTR = "ai_draft_similarity"
++DRAFT_ID_ATTR = "ai_draft_message_id"
++
++AS_IS = "as_is"
++EDITED = "edited"
++DISCARDED = "discarded"
++
++_EMPHASIS = re.compile(r"[*_~`]")
++_WHITESPACE = re.compile(r"\s+")
++# One token per CJK character (no spaces to split on), else runs of letters
++# and digits.
++_TOKEN = re.compile(r"[぀-ヿ㐀-䶿一-鿿가-힯]|[^\W_]+")
++
++
++def normalise(text: str) -> str:
++    """Lower-case, Markdown emphasis markers dropped, whitespace collapsed."""
++    return _WHITESPACE.sub(" ", _EMPHASIS.sub("", text or "")).strip().lower()
++
++
++def similarity(draft: str, reply: str) -> float:
++    """Word-level similarity, 0..1 (difflib ratio over the two token lists)."""
++    a = _TOKEN.findall(normalise(draft))
++    b = _TOKEN.findall(normalise(reply))
++    if not a and not b:
++        return 1.0
++    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
++
++
++def classify(draft: str, reply: str, threshold: float) -> tuple[str, float]:
++    if normalise(draft) == normalise(reply):
++        return AS_IS, 1.0
++    score = round(similarity(draft, reply), 2)
++    return (EDITED if score >= threshold else DISCARDED), score
++
++
++def _int(value: Any) -> int | None:
++    try:
++        return int(value)
++    except (TypeError, ValueError):
++        return None
++
++
++def _is_outgoing(message: dict) -> bool:
++    return message.get("message_type") in (1, "outgoing")
++
++
++def _is_bot(message: dict) -> bool:
++    kind = message.get("sender_type") or (message.get("sender") or {}).get("type") or ""
++    return str(kind).replace("_", "").lower() == "agentbot"
++
++
++def _is_automated(message: dict) -> bool:
++    """Our own public posts: lifecycle notices and the AI handoff ack."""
++    attrs = message.get("content_attributes")
++    return isinstance(attrs, dict) and bool(
++        attrs.get("proton_lifecycle") or attrs.get(AI_HANDOFF_ACK_MARKER)
++    )
++
++
++def is_human_reply(message: dict) -> bool:
++    """A public outgoing message a person wrote (webhook or API shape)."""
++    return (
++        _is_outgoing(message)
++        and not message.get("private")
++        and not _is_bot(message)
++        and not _is_automated(message)
++        and bool((message.get("content") or "").strip())
++    )
++
++
++def _is_draft(message: dict) -> bool:
++    return bool(message.get("private")) and (message.get("content") or "").startswith(
++        _DRAFT_MARKER
++    )
++
++
++def _draft_text(message: dict) -> str:
++    return (message.get("content") or "")[len(_DRAFT_MARKER) :].strip()
++
++
++async def _messages(chatwoot: Any, conversation_id: int) -> list[dict]:
++    raw = await chatwoot.get_messages(conversation_id)
++    items = raw.get("payload") if isinstance(raw, dict) else raw
++    return [m for m in items or [] if isinstance(m, dict) and _int(m.get("id")) is not None]
++
++
++async def _judged_draft_id(chatwoot: Any, conversation_id: int) -> int | None:
++    conversation = await chatwoot.get_conversation(conversation_id)
++    return _int(((conversation or {}).get("custom_attributes") or {}).get(DRAFT_ID_ATTR))
++
++
++def _already_judged(stamped_id: int | None, draft_id: int) -> bool:
++    """This draft, or a newer one, already carries the stamp."""
++    return stamped_id is not None and stamped_id >= draft_id
++
++
++async def maybe_record_draft_outcome(payload: dict) -> None:
++    """`message_created`: judge the latest draft against its first human reply."""
++    settings = get_settings()
++    if not settings.ai_draft_outcome_enabled:
++        return
++    if payload.get("event") not in (None, "message_created") or not is_human_reply(payload):
++        return
++    conversation_id = (payload.get("conversation") or {}).get("id")
++    reply_id = _int(payload.get("id"))
++    if conversation_id is None or reply_id is None:
++        return
++    try:
++        chatwoot = get_chatwoot_client()
++        messages = await _messages(chatwoot, conversation_id)
++        drafts = [m for m in messages if _is_draft(m) and _int(m["id"]) < reply_id]
++        if not drafts:
++            return
++        draft = max(drafts, key=lambda m: _int(m["id"]))
++        draft_id = _int(draft["id"])
++        if any(
++            is_human_reply(m) and draft_id < _int(m["id"]) < reply_id for m in messages
++        ):
++            return  # not the first reply after this draft: it was judged then
++        if _already_judged(await _judged_draft_id(chatwoot, conversation_id), draft_id):
++            return
++        outcome, score = classify(
++            _draft_text(draft),
++            payload.get("content") or "",
++            float(settings.ai_draft_edited_min_similarity),
++        )
++        await chatwoot.set_custom_attributes(
++            conversation_id,
++            {OUTCOME_ATTR: outcome, SIMILARITY_ATTR: score, DRAFT_ID_ATTR: draft_id},
++        )
++    except Exception:
++        logger.exception(
++            "ai_draft_outcome: failed to judge the draft on conversation %s", conversation_id
++        )
++
++
++async def maybe_record_discarded_draft(payload: dict) -> None:
++    """Resolved with no human reply after the latest draft: `discarded`."""
++    if not get_settings().ai_draft_outcome_enabled or payload.get("status") != "resolved":
++        return
++    conversation_id = payload.get("id")
++    if conversation_id is None:
++        return
++    try:
++        chatwoot = get_chatwoot_client()
++        messages = await _messages(chatwoot, conversation_id)
++        drafts = [m for m in messages if _is_draft(m)]
++        if not drafts:
++            return
++        draft_id = max(_int(m["id"]) for m in drafts)
++        if any(is_human_reply(m) and _int(m["id"]) > draft_id for m in messages):
++            return  # replied to: judged on that reply
++        if _already_judged(await _judged_draft_id(chatwoot, conversation_id), draft_id):
++            return
++        await chatwoot.set_custom_attributes(
++            conversation_id,
++            {OUTCOME_ATTR: DISCARDED, SIMILARITY_ATTR: None, DRAFT_ID_ATTR: draft_id},
++        )
++    except Exception:
++        logger.exception(
++            "ai_draft_outcome: failed to record a discarded draft on conversation %s",
++            conversation_id,
++        )
+diff --git a/agent/app/services/ai_handoff_reason.py b/agent/app/services/ai_handoff_reason.py
+new file mode 100644
+index 00000000..21dbd449
+--- /dev/null
++++ b/agent/app/services/ai_handoff_reason.py
+@@ -0,0 +1,112 @@
++"""Stamp the AI's own handoff reason onto the conversation (Task 33, RFP 4.56-4).
++
++The model's reason for handing a conversation to a human used to live only in
++this service's `ai_actions` table, which the reporting warehouse never sees, so
++the "AI escalation reasons" report grouped escalations by the case
++SUBCATEGORY instead -- a classification of the problem, not the reason the AI
++gave up. The least invasive export is the path every other case fact already
++takes: a conversation custom attribute, which the backend's metrics sync
++(`features/metrics/mapping.py`) reads into the `conversations` table on its
++next run. No new table, no new sync job, no second copy of `ai_actions`.
++
++What is written, and when:
++
++* `ai_handoff_reason` -- a short, normalised code (see `reason_for_chat_turn`
++  and `reason_for_decision`), and `ai_handoff_at` (ISO-8601 UTC).
++* Only from the orchestrator's own handoff (`_handoff_to_human_via_chatwoot`),
++  which is the AI's path alone. An agent adding `escalate` or a dealer label
++  is a human escalation and goes nowhere near this module.
++* First write wins: a conversation that already carries a reason -- the AI's
++  from an earlier handoff, or an operator's -- is never overwritten. The
++  first reason is the one that explains why the AI could not finish the case.
++
++Codes are a closed vocabulary on purpose: grouping free text produces one row
++per sentence. The backend `/chat/turn` agent already reasons in a fixed set
++(`HandoffReason` in backend `features/chat/models.py`); those values pass
++through unchanged and anything else it sends is `other`. The legacy
++`gemini.decide` router gives free text, so it is bucketed by WHAT the model
++did (escalate vs hand off vs no action), not by parsing its prose -- except
++the two reasons `gemini.decide` writes itself: "model returned no action"
++(the model answered without choosing a tool: `model_no_action`) and "model
++unavailable" (every Gemini attempt failed: `ai_unavailable`, the same code
++as the chat-agent path's backend outage).
++
++Gated by AI_HANDOFF_REASON_STAMP_ENABLED (default off: nothing read or
++written). Fail-open like every background helper: a Chatwoot error is logged
++and swallowed, and the stamp runs after the reopen, so it can never delay or
++prevent the handoff itself.
++"""
++
++from __future__ import annotations
++
++import logging
++from datetime import datetime, timezone
++from typing import Any
++
++from app.clients.deps import get_chatwoot_client
++from app.config import get_settings
++
++logger = logging.getLogger(__name__)
++
++HANDOFF_REASON_ATTR = "ai_handoff_reason"
++HANDOFF_AT_ATTR = "ai_handoff_at"
++
++# The backend /chat/turn agent's own handoff reasons (HandoffReason).
++CHAT_TURN_REASONS = frozenset(
++    {"negative_sentiment", "keyword", "help_request", "unknown_retry_limit", "sales_lead"}
++)
++# The agent service's own fail-open handoffs on the chat-agent path.
++AI_UNAVAILABLE = "ai_unavailable"
++AI_EMPTY_REPLY = "ai_empty_reply"
++OTHER = "other"
++
++# gemini._HANDOFF_NO_ACTION_REASON / _HANDOFF_UNAVAILABLE_REASON, repeated
++# rather than imported so this module does not pull the google-genai SDK in;
++# test_ai_handoff_reason pins them together.
++_NO_ACTION_REASON = "model returned no action"
++_UNAVAILABLE_REASON = "model unavailable"
++
++
++def reason_for_chat_turn(reason: object) -> str:
++    """The backend agent's reason, kept when it is one of its known codes."""
++    code = str(reason or "").strip().lower()
++    return code if code in CHAT_TURN_REASONS else OTHER
++
++
++def reason_for_decision(action: str, reason: object) -> str:
++    """The legacy router's handoff, bucketed by the action the model chose."""
++    if action == "escalate_to_ticket":
++        return "needs_specialist"
++    if action == "handoff_to_human":
++        text = str(reason or "").strip()
++        if text == _UNAVAILABLE_REASON:
++            return AI_UNAVAILABLE
++        if text == _NO_ACTION_REASON:
++            return "model_no_action"
++        return "uncertain"
++    return "unrecognised_action"
++
++
++def _now_iso() -> str:
++    return datetime.now(timezone.utc).isoformat()
++
++
++async def stamp_handoff_reason(
++    conversation_id: int, code: str | None, chatwoot: Any | None = None
++) -> None:
++    """Write the reason once. Never raises."""
++    if not get_settings().ai_handoff_reason_stamp_enabled or not code:
++        return
++    try:
++        client = chatwoot if chatwoot is not None else get_chatwoot_client()
++        conversation = await client.get_conversation(conversation_id)
++        existing = (conversation or {}).get("custom_attributes") or {}
++        if existing.get(HANDOFF_REASON_ATTR):
++            return  # first write wins; an operator's value is never replaced
++        await client.set_custom_attributes(
++            conversation_id, {HANDOFF_REASON_ATTR: code, HANDOFF_AT_ATTR: _now_iso()}
++        )
++    except Exception:
++        logger.exception(
++            "ai_handoff_reason: failed to stamp %r on conversation %s", code, conversation_id
++        )
+diff --git a/agent/app/services/orchestrator.py b/agent/app/services/orchestrator.py
+index aea7a2ef..bd3ed1e3 100644
+--- a/agent/app/services/orchestrator.py
++++ b/agent/app/services/orchestrator.py
+@@ -34,7 +34,8 @@ from app.clients.deps import get_chatwoot_client, get_proton_config_client
+ from app.config import get_settings
+ from app.db.models import AiAction
+ from app.db.session import async_session_maker
+-from app.services import lifecycle, lifecycle_store, whatsapp_format
++from app.services import ai_handoff_reason, lifecycle, lifecycle_store, whatsapp_format
++from app.services.ai_draft_outcome import AI_HANDOFF_ACK_MARKER, SUGGESTED_REPLY_PREFIX
+ from app.services.customer_context import format_customer_context
+ from app.services import demo_persona
+ from app.services import investor_profile
+@@ -963,7 +964,10 @@ async def _process_via_chat_agent(
+     if result is None:
+         # Backend unconfigured/unreachable/error → hand off rather than go silent.
+         await _log_chat_action(conversation_id, "chat_turn:unavailable", "backend unavailable")
+-        await _handoff_to_human_via_chatwoot(conversation_id, chatwoot, handoff_message)
++        await _handoff_to_human_via_chatwoot(
++            conversation_id, chatwoot, handoff_message,
++            reason_code=ai_handoff_reason.AI_UNAVAILABLE,
++        )
+         return
+ 
+     if result.get("forwarded_to_agent"):
+@@ -982,14 +986,20 @@ async def _process_via_chat_agent(
+         if ai_ack:
+             chunks = await _format_reply_for_channel(ai_ack, chatwoot, inbox_id)
+             handoff_message = "\n\n".join(chunks) or handoff_message
+-        await _handoff_to_human_via_chatwoot(conversation_id, chatwoot, handoff_message)
++        await _handoff_to_human_via_chatwoot(
++            conversation_id, chatwoot, handoff_message,
++            reason_code=ai_handoff_reason.reason_for_chat_turn(reason),
++        )
+         return
+ 
+     reply = (result.get("reply") or "").strip()
+     if not reply:
+         # No reply and no handoff (e.g. empty generation) → fail-open handoff.
+         await _log_chat_action(conversation_id, "chat_turn:empty", "")
+-        await _handoff_to_human_via_chatwoot(conversation_id, chatwoot, handoff_message)
++        await _handoff_to_human_via_chatwoot(
++            conversation_id, chatwoot, handoff_message,
++            reason_code=ai_handoff_reason.AI_EMPTY_REPLY,
++        )
+         return
+ 
+     await _log_chat_action(conversation_id, "chat_turn:reply", reply)
+@@ -1008,14 +1018,14 @@ async def _process_via_chat_agent(
+     else:
+         await chatwoot.create_message(
+             conversation_id,
+-            f"🤖 Suggested reply:\n\n{reply}",
++            f"{SUGGESTED_REPLY_PREFIX}{reply}",
+             private=True,
+         )
+         await chatwoot.toggle_status(conversation_id, "open")
+ 
+ 
+ async def _handoff_to_human_via_chatwoot(
+-    conversation_id, chatwoot, handoff_message: str
++    conversation_id, chatwoot, handoff_message: str, reason_code: str | None = None
+ ) -> None:
+     """Acknowledge the customer (best-effort) then reopen the conversation for
+     a human. Used for `handoff_to_human` and, on Chatwoot-only tenants, for
+@@ -1023,11 +1033,25 @@ async def _handoff_to_human_via_chatwoot(
+     post never prevents the reopen: a handoff must ALWAYS leave the
+     conversation visible to a human, never silently stuck in bot-pending. The
+     text is the assistant's persona `handoff_message`, falling back to the
+-    tenant `handoff_default_message` (empty → nothing posted, reopen only)."""
+-    text = handoff_message or get_settings().handoff_default_message
++    tenant `handoff_default_message` (empty → nothing posted, reopen only).
++
++    `reason_code` (Task 33) is the AI's normalised handoff reason; it is
++    stamped on the conversation AFTER the reopen and assignment, so the stamp
++    can never delay or block the handoff (no-op while
++    AI_HANDOFF_REASON_STAMP_ENABLED is off, or without a code)."""
++    settings = get_settings()
++    text = handoff_message or settings.handoff_default_message
+     if text:
++        # Task 33 fix 1: tagged while draft acceptance runs, so the ack (posted
++        # with the integration user's token) is never taken for the human's
++        # reply to an AI draft. Off: the post is exactly as before.
++        tag = (
++            {"content_attributes": {AI_HANDOFF_ACK_MARKER: True}}
++            if settings.ai_draft_outcome_enabled
++            else {}
++        )
+         try:
+-            await chatwoot.create_message(conversation_id, text, private=False)
++            await chatwoot.create_message(conversation_id, text, private=False, **tag)
+         except httpx.HTTPError:
+             logger.exception(
+                 "orchestrator: failed to post handoff acknowledgment for "
+@@ -1038,6 +1062,8 @@ async def _handoff_to_human_via_chatwoot(
+     proton = get_proton_config_client()
+     if proton is not None:
+         await proton.assign_agent(conversation_id)
++    if reason_code is not None:
++        await ai_handoff_reason.stamp_handoff_reason(conversation_id, reason_code, chatwoot)
+ 
+ 
+ async def _execute_decision(
+@@ -1098,7 +1124,7 @@ async def _execute_decision(
+         else:
+             await chatwoot.create_message(
+                 conversation_id,
+-                f"🤖 Suggested reply:\n\n{text}",
++                f"{SUGGESTED_REPLY_PREFIX}{text}",
+                 private=True,
+             )
+             await chatwoot.toggle_status(conversation_id, "open")
+@@ -1107,7 +1133,10 @@ async def _execute_decision(
+         # Chatwoot handoff — acknowledge the customer and reopen for a human
+         # agent.
+         await _handoff_to_human_via_chatwoot(
+-            conversation_id, chatwoot, handoff_message
++            conversation_id, chatwoot, handoff_message,
++            reason_code=ai_handoff_reason.reason_for_decision(
++                decision.action, decision.args.get("reason")
++            ),
+         )
+     else:
+         # handoff_to_human, or any unrecognized action -- always hand off
+@@ -1119,4 +1148,9 @@ async def _execute_decision(
+                 decision.action,
+                 conversation_id,
+             )
+-        await _handoff_to_human_via_chatwoot(conversation_id, chatwoot, handoff_message)
++        await _handoff_to_human_via_chatwoot(
++            conversation_id, chatwoot, handoff_message,
++            reason_code=ai_handoff_reason.reason_for_decision(
++                decision.action, decision.args.get("reason")
++            ),
++        )

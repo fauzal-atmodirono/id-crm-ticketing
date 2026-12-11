@@ -37,6 +37,13 @@ logger = logging.getLogger(__name__)
 # dealer. Both silently corrupt the dealer turnaround-time reporting, so the
 # marker stays outside that namespace. The attribute is named to match.
 _REPLIED_ATTR = "escalation_replied_at"
+# Task 28: which notified target answered, `{"dealer:kl": "<iso>", "dept:cs":
+# "<iso>"}` (the key format of `escalation_notified_targets`). Recorded on every
+# real reply, not only the first, so the response ranking can credit each
+# dealer/department for its OWN answer. The case-level stamp above stays the
+# first reply from anyone, because the ladder and the acknowledgement read it.
+_REPLIED_TARGETS_ATTR = "escalation_replied_targets"
+_TARGETS_ATTR = "escalation_notified_targets"
 _REPLIED_LABEL = "escalation_replied"
 _ORPHAN_LABEL = "escalation_reply"
 
@@ -294,6 +301,10 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
                     "escalation_replies: conversation %s already linked a reply, skipping",
                     case_id,
                 )
+                # No second note, but a different target's answer is still its
+                # own on-time reply: record it (never raises).
+                if not is_auto_reply(payload):
+                    await _record_reply_target(case_id, existing, sender_email)
                 return
 
             proton = get_proton_config_client()
@@ -438,6 +449,8 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
                     f"Reply from {sender_name} <{sender_email}>:\n\n{text}",
                     private=True,
                 )
+            await _record_reply_target(case_id, existing, sender_email)
+
             # Everything below is first-reply semantics: a later reply (linked
             # only under TEAM_REPLY_ENABLED) is just a note.
             if first_reply:
@@ -481,6 +494,58 @@ async def maybe_link_escalation_reply(payload: dict) -> None:
     except Exception:
         logger.exception(
             "escalation_replies: failed to link reply to conversation %s", case_id
+        )
+
+
+async def _record_reply_target(case_id: int, existing: dict, sender_email: str) -> None:
+    """Stamp the notified target this verified sender answers for. Never raises.
+
+    A reply is credited only when the sender is a contact of exactly ONE of the
+    case's notified targets: CRM staff belong to none, and a sender who belongs
+    to several notified targets (one mailbox on a PIC and a dealer) is
+    ambiguous, so crediting either would be a guess. First write wins per key.
+    A case with no targets record gets no stamp: the backend then attributes
+    the case-level stamp only when a single target was notified.
+    """
+    try:
+        raw = existing.get(_TARGETS_ATTR)
+        notified = (
+            {str(k).strip().lower() for k in raw if isinstance(k, str)}
+            if isinstance(raw, dict)
+            else set()
+        )
+        if not notified:
+            return
+        proton = get_proton_config_client()
+        if proton is None:
+            return
+        by_email = await proton.get_escalation_contact_targets()
+        if not by_email:
+            return
+        matches = [t for t in by_email.get(sender_email, []) if t in notified]
+        if not matches:
+            return
+        if len(matches) > 1:
+            logger.info(
+                "escalation_replies: sender %s belongs to %d notified targets on conversation "
+                "%s; reply not attributed to any",
+                sender_email,
+                len(matches),
+                case_id,
+            )
+            return
+        current = existing.get(_REPLIED_TARGETS_ATTR)
+        current = dict(current) if isinstance(current, dict) else {}
+        if current.get(matches[0]):
+            return
+        current[matches[0]] = datetime.now(timezone.utc).isoformat()
+        await get_chatwoot_client().set_custom_attributes(
+            case_id, {_REPLIED_TARGETS_ATTR: current}
+        )
+    except Exception:
+        logger.exception(
+            "escalation_replies: failed to record the replying target on conversation %s",
+            case_id,
         )
 
 

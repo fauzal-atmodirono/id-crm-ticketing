@@ -509,6 +509,36 @@ class ProtonConfigClient:
             logger.debug("proton_config: get_escalation_contacts failed", exc_info=True)
             return None
 
+    async def get_escalation_contact_targets(self) -> dict[str, list[str]] | None:
+        """Lower-cased email -> the escalation targets that address belongs to
+        (`dealer:<slug>` / `dept:<slug>`, the key format of the
+        `escalation_notified_targets` record). CRM staff map to []. An older
+        backend without the `targets` field maps every address to [], which the
+        caller reads as "cannot attribute". None on any failure; never raises.
+        """
+        try:
+            response = await self._client.get("/escalation/contacts")
+            response.raise_for_status()
+            data = response.json()
+            contacts = (data or {}).get("contacts") if isinstance(data, dict) else None
+            if not isinstance(contacts, list):
+                return None
+            out: dict[str, list[str]] = {}
+            for entry in contacts:
+                if not isinstance(entry, dict):
+                    continue
+                email = str(entry.get("email") or "").strip().lower()
+                if not email:
+                    continue
+                raw = entry.get("targets")
+                if not isinstance(raw, list):
+                    raw = [entry.get("target")] if entry.get("target") else []
+                out[email] = [str(t).strip().lower() for t in raw if t]
+            return out
+        except Exception:
+            logger.debug("proton_config: get_escalation_contact_targets failed", exc_info=True)
+            return None
+
     async def forward_reply(
         self,
         conversation_id: int,

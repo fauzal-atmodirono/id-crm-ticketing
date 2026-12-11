@@ -1324,6 +1324,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
                     authz_validator,
                     settings,
                     dealer_store=dealer_store,
+                    audit=audit_log,
                 )
             )
 

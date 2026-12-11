@@ -564,6 +564,10 @@ def _escalated_to(dealer: str | None, targets: list[dict[str, Any]]) -> str:
     A bare `dept_` label is NOT an escalation (routing stamps it too); only a
     notified department target -- the escalation record, or labels plus the
     case-level notified-at stamp -- counts.
+
+    Intended widening (Task 29): a dealer TARGET with no `dealer_` label now
+    also counts as `dealer` (before, only the label did), so a case notified
+    to a dealer through the record alone is not reported as `hq`.
     """
     if dealer or any(t["target_type"] == "dealer" for t in targets):
         return "dealer"
@@ -675,9 +679,10 @@ def map_chatwoot_conversation_to_row(
         ),
         case_detail=_case_field(custom_attrs, "case_detail"),
         case_state=_case_field(custom_attrs, "case_state"),
-        # Derived from the label, not read from an attribute: the dealer label
-        # is what actually routed the escalation, so it cannot disagree with
-        # itself. "hq" is unreachable by construction until Q5 is answered.
+        # Derived from the escalation record, never read from the attribute:
+        # what was actually notified cannot disagree with itself, and a
+        # hand-set `escalated_to` (the fields PATCH accepts `hq`) is ignored.
+        # `hq` = a department target and no dealer (see _escalated_to).
         escalated_to=_escalated_to(dealer, esc_targets),
         vehicle_plate=_case_field(custom_attrs, "vehicle_plate"),
         vehicle_chassis=_case_field(custom_attrs, "vehicle_chassis"),

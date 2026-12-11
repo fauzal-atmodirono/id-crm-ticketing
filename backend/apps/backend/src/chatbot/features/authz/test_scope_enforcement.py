@@ -835,6 +835,57 @@ async def test_concern_pivot_refuses_a_department_scoped_caller(tmp_path) -> Non
     assert res.status_code == 403
 
 
+async def test_case_state_trend_is_filtered_by_dealer_scope(tmp_path) -> None:
+    repo = await _repo_with_scoped_user(tmp_path, Scope.build(dealer_slugs=["kl"]))
+    cell = {
+        "month": "2026-12", "case_state": "temp_closed", "escalated_to": "hq",
+        "division": "Sales", "cases": 3,
+    }
+
+    class _Rolled(_ScopeHonouringClient):
+        """The all-time rollup selects only its group columns, so the rows
+        BigQuery returns carry no `dealer`; filter on it, then drop it."""
+
+        def query(self, sql, job_config=None):
+            job = super().query(sql, job_config)
+            rows = [{k: v for k, v in r.items() if k != "dealer"} for r in job.result()]
+
+            class _J:
+                def result(self_inner):
+                    return rows
+
+            return _J()
+
+    fake = _Rolled(
+        {
+            "v_case_state_trend": [
+                {**cell, "dealer": "kl"},
+                {**cell, "dealer": "penang", "cases": 9},
+            ]
+        }
+    )
+    settings = scoped_settings(metrics_api_key=METRICS_KEY, metrics_provider="bigquery")
+    client = _report_client(repo, BigQueryMetricsQuery(settings, client=fake), settings)
+    headers = {"x-api-key": METRICS_KEY}
+    scoped = client.get("/metrics/case-state-trend", headers={**headers, **session("scoped")})
+    assert scoped.status_code == 200, scoped.text
+    assert [r["cases"] for r in scoped.json()["rows"]] == [3]
+    admin = client.get("/metrics/case-state-trend", headers={**headers, **session("admin")})
+    assert sorted(r["cases"] for r in admin.json()["rows"]) == [3, 9]
+
+
+async def test_case_state_trend_refuses_a_department_scoped_caller(tmp_path) -> None:
+    repo = await _repo_with_scoped_user(tmp_path, Scope.build(departments=["sales"]))
+    settings = scoped_settings(metrics_api_key=METRICS_KEY, metrics_provider="bigquery")
+    client = _report_client(
+        repo, BigQueryMetricsQuery(settings, client=_ScopeHonouringClient({})), settings
+    )
+    res = client.get(
+        "/metrics/case-state-trend", headers={"x-api-key": METRICS_KEY, **session("scoped")}
+    )
+    assert res.status_code == 403
+
+
 async def test_escalation_response_is_filtered_by_dealer_scope(tmp_path) -> None:
     repo = await _repo_with_scoped_user(tmp_path, Scope.build(dealer_slugs=["kl"]))
     row = {

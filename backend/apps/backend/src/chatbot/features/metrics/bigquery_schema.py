@@ -172,7 +172,7 @@ def _sla_bucket_case_sql(sla_targets_json: str) -> str:
 # So human involvement is inferred from the three signals the warehouse
 # actually carries per case: a human assignee (`agent_id`, Chatwoot's
 # `meta.assignee.id`), the `escalate` label the AI handoff writes, and
-# `escalated_to` for a dealer escalation. One SQL fragment
+# `escalated_to` for a dealer or HQ escalation. One SQL fragment
 # (`_HUMAN_TOUCH_SQL`), used by all four reports, so they cannot drift into
 # four slightly different definitions of the same word.
 #
@@ -200,14 +200,14 @@ _AGENT_RESOLVED_SQL = f"({_RESOLVED_SQL} AND {_HUMAN_TOUCH_SQL})"
 AI_DEFLECTION_DEFINITION = (
     "Deflected means the case reached resolved status with NO human "
     "involvement at all -- no human assignee, no escalate label, no dealer "
-    "escalation. A conversation the bot answered before a human took over is "
+    "or HQ (internal department) escalation. A conversation the bot answered before a human took over is "
     "NOT deflected. Human involvement is inferred from assignment, not from "
     "message authorship."
 )
 
 AI_RESOLUTION_BASIS = (
     "AI-resolved means resolved with no human assignee, no escalate label and "
-    "no dealer escalation. Deliberately NOT derived from resolved_by, which "
+    "no dealer or HQ (internal department) escalation. Deliberately NOT derived from resolved_by, which "
     "is computed from Chatwoot status alone and means resolved-vs-open rather "
     "than AI-vs-human. A human who replied without ever being assigned counts "
     "here as AI-resolved; Chatwoot first_reply_created_at is also set by "
@@ -816,7 +816,9 @@ def view_ddls(
             f"FROM {fq} "
             f"GROUP BY ROLLUP(month, division, concern_level_1, concern_level_2)"
         ),
-        # Task 29: day grain (any week/month window sums from it) and carries
+        # Task 29: widened ADDITIVELY -- `month` stays (Proton's Power BI Trend
+        # page reads this view directly) beside the new day grain (any
+        # week/month window sums from it); it also carries
         # `division` -- the series are per (state, escalated_to, division), so a
         # consumer must SUM across divisions, never overwrite one with another.
         # `escalated_to` is dealer | hq | none; `temp_closed` is its own state.
@@ -830,7 +832,8 @@ def view_ddls(
         # them a state would invent a trend.
         "v_case_state_trend": (
             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_case_state_trend` AS "
-            f"SELECT {d_created} AS day, "
+            f"SELECT FORMAT_DATE('%Y-%m', {d_created}) AS month, "
+            f"{d_created} AS day, "
             f"CASE WHEN case_state IS NULL OR TRIM(case_state) = '' THEN 'unknown' "
             f"WHEN UPPER(case_state) = 'WIP' THEN 'wip' "
             f"WHEN UPPER(case_state) = 'TEMP_CLOSED' THEN 'temp_closed' "
@@ -840,7 +843,7 @@ def view_ddls(
             f"COALESCE(division, 'Unknown') AS division, channel, dealer, "
             f"COUNT(*) AS cases "
             f"FROM {fq} WHERE created_at IS NOT NULL "
-            f"GROUP BY day, case_state, escalated_to, division, channel, dealer"
+            f"GROUP BY month, day, case_state, escalated_to, division, channel, dealer"
         ),
         # ── P8 task 8: the four AI performance reports (§4.56 ①-④ plus the
         # satisfaction split). See `_HUMAN_TOUCH_SQL` above for why none of

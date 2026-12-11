@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from chatbot.features.authz.data_scope import (
@@ -24,13 +24,14 @@ from chatbot.features.authz.data_scope import (
     build_scope_dependency,
     conversation_dimensions,
 )
-from chatbot.features.authz.deps import require_permission
+from chatbot.features.authz.deps import require_permission, resolve_session_user_id
 from chatbot.features.chat.case_fields import (
     CASE_FIELDS,
     InvalidCaseField,
     validate,
     validate_dealer_slug,
 )
+from chatbot.features.chat.audit_events import EVENT_STATUS_CHANGE, record_event
 from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
 
 if TYPE_CHECKING:
@@ -60,6 +61,7 @@ def build_case_fields_router(
     validator: TokenValidator,
     settings: Settings,
     dealer_store: DealerStore | None = None,
+    audit: Any | None = None,
 ) -> APIRouter:
     router = APIRouter(tags=["case-fields"])
     may_view = require_permission(
@@ -129,6 +131,9 @@ def build_case_fields_router(
         body: CaseFieldsBody,
         scope: Scope = Depends(data_scope),
         pii: PiiPolicy = Depends(pii_policy),
+        x_chatwoot_access_token: str | None = Header(default=None),
+        x_chatwoot_client: str | None = Header(default=None),
+        x_chatwoot_uid: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _guard()
         current = None
@@ -156,22 +161,16 @@ def build_case_fields_router(
                 # shown to the operator who has to fix it.
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        # Task 29: a temp close must say why. The reason may arrive in the same
-        # write or already be on the case; a blank/cleared one does not count.
-        if updates.get("case_state") == "TEMP_CLOSED":
-            reason = updates["temp_close_reason"] if "temp_close_reason" in updates else None
-            if "temp_close_reason" not in updates:
-                if current is None:
-                    try:
-                        current = await chatwoot_read(conv_id)
-                    except Exception:
-                        _log.warning("case_fields_read_failed", conv_id=conv_id)
-                reason = ((current or {}).get("custom_attributes") or {}).get("temp_close_reason")
-            if not (reason or "").strip():
-                raise HTTPException(
-                    status_code=400,
-                    detail="A temp close needs a reason: set temp_close_reason.",
-                )
+        # Task 29: a temp close must say why, IN THE SAME WRITE. A reason left
+        # on the case by an earlier temp close does not count (it would label a
+        # new temp close with an old story), and neither does a blank one.
+        if updates.get("case_state") == "TEMP_CLOSED" and not (
+            updates.get("temp_close_reason") or ""
+        ).strip():
+            raise HTTPException(
+                status_code=400,
+                detail="A temp close needs a reason: send temp_close_reason in the same write.",
+            )
 
         # Wave 2 Task 28: a dealer-scoped caller may not re-attribute a case
         # to a dealer outside their scope (nor clear it, which would also
@@ -188,6 +187,23 @@ def build_case_fields_router(
             )
         if updates:
             await chatwoot_merge_attributes(conv_id, updates)
+        if updates.get("case_state") == "TEMP_CLOSED":
+            # Who parked the case, on the same trail the status webhook writes.
+            # The reason text is free text, so it is deliberately not copied
+            # here; it lives on the case's temp_close_reason attribute.
+            actor_id = await resolve_session_user_id(
+                settings, validator, x_chatwoot_access_token, x_chatwoot_client, x_chatwoot_uid
+            )
+            await record_event(
+                audit,
+                event_type=EVENT_STATUS_CHANGE,
+                target=f"case:{conv_id}",
+                ticket_id=conv_id,
+                to_state="TEMP_CLOSED",
+                from_state=str(((current or {}).get("custom_attributes") or {}).get("case_state") or ""),
+                actor_user_id=actor_id,
+                remarks="temp closed (reason on the case)",
+            )
         return {"conversation_id": conv_id, "updated": sorted(updates), "status": "ok"}
 
     return router

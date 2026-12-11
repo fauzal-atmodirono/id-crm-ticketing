@@ -108,6 +108,30 @@ def test_the_view_carries_temp_closed_hq_and_division():
         assert col in sql
 
 
+def test_case_state_trend_view_still_exposes_month():
+    """Proton's Power BI Trend page reads this view directly; the day-grain
+    widening is additive, `month` stays."""
+    sql = view_ddls("p", "d")[_VIEW]
+    assert "AS month" in sql
+    assert "GROUP BY month" in sql or "month," in sql
+
+
+async def test_the_all_time_read_rolls_up_by_month_and_keeps_every_division():
+    client = _Client(
+        [
+            _r("wip", "none", "Sales", 3, month="2026-11"),
+            _r("wip", "none", "After Sales", 5, month="2026-11"),
+        ]
+    )
+    metrics = await _adapter(client).fetch_case_state_trend(None)
+    assert {(r.month, r.division): r.cases for r in metrics.rows} == {
+        ("2026-11", "Sales"): 3,
+        ("2026-11", "After Sales"): 5,
+    }
+    assert "SUM(cases)" in client.queries[0] and "FORMAT_DATE" in client.queries[0]
+    assert metrics.scopes["rows"].status == "unfiltered"
+
+
 async def test_channel_and_dealer_filters_apply():
     client = _Client()
     await _adapter(client).fetch_case_state_trend(
@@ -173,3 +197,13 @@ def test_endpoint_needs_the_key_and_serialises_the_pinned_shape():
             "bucket": "2026-W49",
         }
     ]
+
+
+def test_the_client_facing_ai_definitions_say_they_exclude_hq_escalations():
+    from chatbot.features.metrics.bigquery_schema import (
+        AI_DEFLECTION_DEFINITION,
+        AI_RESOLUTION_BASIS,
+    )
+
+    for text in (AI_DEFLECTION_DEFINITION, AI_RESOLUTION_BASIS):
+        assert "HQ" in text and "dealer" in text

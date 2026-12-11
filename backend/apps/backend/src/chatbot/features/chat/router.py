@@ -950,6 +950,18 @@ class ChatRouter:
         if self._audit_log is None:
             return
         to_state = _chatwoot_state(payload.conversation.status)
+        # Task 29: parking a case (snooze) after the agent recorded a
+        # TEMP_CLOSED must not turn it back into WIP -- neither the attribute
+        # nor the audit trail, so the two never contradict each other. Open /
+        # pending / resolved still supersede it.
+        ticketing = getattr(self.orchestrator, "_ticketing_port", None)
+        if (
+            to_state is CaseState.WIP
+            and (payload.conversation.status or "").lower() == "snoozed"
+            and hasattr(ticketing, "_request")
+            and await self._case_state_attr(ticketing, conv_id) == CaseState.TEMP_CLOSED.value
+        ):
+            return
         entries = await self._audit_log.list_for_ticket(conv_id)
         from_state = entries[-1].to_state if entries else ""
         sender = payload.sender
@@ -1001,16 +1013,6 @@ class ChatRouter:
         try:
             ticketing = self.orchestrator._ticketing_port
             if hasattr(ticketing, "_merge_custom_attributes"):
-                # Task 29: parking a case (snooze) after the agent recorded a
-                # TEMP_CLOSED must not turn it back into WIP. Open / pending /
-                # resolved still supersede it.
-                if (
-                    to_state is CaseState.WIP
-                    and (payload.conversation.status or "").lower() == "snoozed"
-                    and await self._case_state_attr(ticketing, conv_id)
-                    == CaseState.TEMP_CLOSED.value
-                ):
-                    return
                 await ticketing._merge_custom_attributes(
                     conv_id, {CHATWOOT_CASE_STATE_ATTR: to_state.value}
                 )

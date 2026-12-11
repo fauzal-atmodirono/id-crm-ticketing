@@ -35,7 +35,7 @@ async def test_temp_close_writes_TEMP_CLOSED(tmp_path, respx_mock):
 
 
 @pytest.mark.asyncio
-async def test_temp_close_without_a_reason_is_refused(tmp_path, respx_mock):
+async def test_temp_close_without_a_reason_in_the_same_write_is_400(tmp_path, respx_mock):
     client, cw = await _client(tmp_path, respx_mock, "tc_noreason")
     res = client.patch(
         "/cases/42/fields", json={"fields": {"case_state": "TEMP_CLOSED"}}, headers=HEADERS
@@ -46,13 +46,50 @@ async def test_temp_close_without_a_reason_is_refused(tmp_path, respx_mock):
 
 
 @pytest.mark.asyncio
-async def test_temp_close_accepts_a_reason_already_on_the_case(tmp_path, respx_mock):
+async def test_a_stale_reason_on_the_case_does_not_satisfy_a_new_temp_close(tmp_path, respx_mock):
     cw = _Chatwoot({"temp_close_reason": "Awaiting parts"})
-    client, _ = await _client(tmp_path, respx_mock, "tc_existing", chatwoot=cw)
+    client, _ = await _client(tmp_path, respx_mock, "tc_stale", chatwoot=cw)
     res = client.patch(
         "/cases/42/fields", json={"fields": {"case_state": "TEMP_CLOSED"}}, headers=HEADERS
     )
+    assert res.status_code == 400
+    assert cw.writes == []
+
+
+@pytest.mark.asyncio
+async def test_clearing_the_reason_in_a_temp_close_write_is_400(tmp_path, respx_mock):
+    client, cw = await _client(tmp_path, respx_mock, "tc_clear")
+    res = client.patch(
+        "/cases/42/fields",
+        json={"fields": {"case_state": "TEMP_CLOSED", "temp_close_reason": "  "}},
+        headers=HEADERS,
+    )
+    assert res.status_code == 400
+    assert cw.writes == []
+
+
+@pytest.mark.asyncio
+async def test_temp_close_is_audited(tmp_path, respx_mock):
+    audit = InMemoryAuditLog()
+    client, _ = await _client(tmp_path, respx_mock, "tc_audit", audit=audit)
+    res = client.patch(
+        "/cases/42/fields",
+        json={"fields": {"case_state": "TEMP_CLOSED", "temp_close_reason": "Secret detail 0123456789"}},
+        headers=HEADERS,
+    )
     assert res.status_code == 200, res.text
+    entries = await audit.list_for_ticket("42")
+    assert [(e.event_type, e.to_state) for e in entries] == [("status_change", "TEMP_CLOSED")]
+    assert entries[0].actor_user_id == 10
+    assert "Secret detail" not in (entries[0].remark or "")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_temp_close_is_not_audited(tmp_path, respx_mock):
+    audit = InMemoryAuditLog()
+    client, _ = await _client(tmp_path, respx_mock, "tc_audit_refused", audit=audit)
+    client.patch("/cases/42/fields", json={"fields": {"case_state": "TEMP_CLOSED"}}, headers=HEADERS)
+    assert await audit.list_for_ticket("42") == []
 
 
 def _router(ticketing: _FakeTicketing) -> ChatRouter:
@@ -94,3 +131,11 @@ async def test_resolving_a_temp_closed_case_still_makes_it_solved() -> None:
     ticketing._custom_attrs["77"] = {"case_state": "TEMP_CLOSED", "temp_close_reason": "parts"}
     await _router(ticketing)._log_status_transition("77", _status(77, "resolved"))
     assert ticketing._custom_attrs["77"]["case_state"] == "SOLVED"
+
+
+async def test_a_guarded_snooze_writes_no_WIP_audit_entry() -> None:
+    ticketing = _FakeTicketing()
+    ticketing._custom_attrs["77"] = {"case_state": "TEMP_CLOSED", "temp_close_reason": "parts"}
+    router = _router(ticketing)
+    await router._log_status_transition("77", _status(77, "snoozed"))
+    assert await router._audit_log.list_for_ticket("77") == []

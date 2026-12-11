@@ -131,6 +131,13 @@ def test_a_dealer_escalation_keeps_its_escalated_to():
     assert row.escalated_to == "dealer"
 
 
+def test_a_hand_set_escalated_to_attribute_is_ignored_at_sync():
+    """The PATCH accepts `hq`, but the warehouse derives the value from the
+    escalation record, so an attribute typed by hand cannot move a headline."""
+    assert _row(labels=["dept_sales"], escalated_to="hq").escalated_to == "none"
+    assert _row(labels=["dept_sales"], escalated_to="dealer").escalated_to == "none"
+
+
 def test_a_routing_label_alone_is_not_an_hq_escalation():
     """A dept_ label is also stamped by routing; only a notified target counts."""
     assert _row(labels=["dept_fakedept"]).escalated_to == "none"

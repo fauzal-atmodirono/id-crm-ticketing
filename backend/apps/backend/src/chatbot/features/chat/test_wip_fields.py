@@ -85,7 +85,7 @@ async def test_a_failed_chatwoot_call_does_not_stop_boot():
 
 
 @respx.mock
-async def test_only_the_three_named_attributes_are_ever_written():
+async def test_only_the_named_attributes_are_ever_written():
     # One of ours exists, an unrelated one exists, another model shares a key.
     respx.get(DEFS).mock(
         return_value=httpx.Response(

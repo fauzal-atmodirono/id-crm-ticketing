@@ -1,12 +1,12 @@
-"""Task 26b -- ensure the three WIP conversation-attribute definitions exist.
+"""Task 26b -- ensure the WIP conversation-attribute definitions exist.
 
 Weekly/Monthly WIP complaint lists read `delay_reason`, `wip_action_taken` and
 `wip_next_action` from the Chatwoot conversation custom attributes. Chatwoot
 renders an editable sidebar field for an attribute only when a DEFINITION
-exists, so without these three an agent has nowhere to type them.
+exists, so without these an agent has nowhere to type them.
 
 WHAT THIS DOES. At boot, one GET of the account's conversation-attribute
-definitions, then one POST for each of the three keys that is missing. Nothing
+definitions, then one POST for each key in WIP_ATTRIBUTES that is missing. Nothing
 else.
 
 WHAT THIS NEVER DOES. It never PATCHes, PUTs or DELETEs, and never touches any
@@ -17,7 +17,7 @@ already exists is left exactly as an operator made it.
 
 IDEMPOTENCY. List-then-create by `attribute_key`, restricted to the
 conversation_attribute model (a contact attribute sharing a key does not count
-as present). A second boot finds all three and writes nothing.
+as present). A second boot finds them all and writes nothing.
 
 TYPES. `delay_reason` is free text, not a list: `case_fields.py` accepts any
 text for it (no closed value list exists) and `chatwoot-config/

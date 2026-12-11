@@ -63,7 +63,7 @@ async def _repo(tmp_path, name: str) -> AuthzRepository:
 
 
 async def _client(tmp_path, respx_mock, name, *, user_id=10, role="administrator",
-                  enabled=True, chatwoot=None):
+                  enabled=True, chatwoot=None, audit=None):
     settings = get_settings().model_copy(
         update={"rbac_enabled": True, "case_fields_enabled": enabled}
     )
@@ -79,7 +79,7 @@ async def _client(tmp_path, respx_mock, name, *, user_id=10, role="administrator
     app.include_router(
         build_case_fields_router(
             cw.read, cw.merge, repo, TokenValidator(settings), settings,
-            dealer_store=_DealerStore(),
+            dealer_store=_DealerStore(), audit=audit,
         )
     )
     return TestClient(app), cw

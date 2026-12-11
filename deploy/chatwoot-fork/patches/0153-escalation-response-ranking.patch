@@ -1,0 +1,783 @@
+diff --git a/app/javascript/dashboard/api/protonMetrics.js b/app/javascript/dashboard/api/protonMetrics.js
+index 8724266..8fe86ce 100644
+--- a/app/javascript/dashboard/api/protonMetrics.js
++++ b/app/javascript/dashboard/api/protonMetrics.js
+@@ -171,6 +171,21 @@ export function getConcernPivot(query, caseType) {
+   );
+ }
+ 
++// GET /metrics/escalation-response?case_type=Inquiry|Complaint -> { rows: [{
++// target_type: 'dealer'|'department', target, notified, replied_on_time,
++// on_time_rate, resolved, resolution_rate, avg_resolution_hours, rank }],
++// scopes: { rows } } -- dealer / department response ranking (Task 28, RFP
++// 4.59). Rates are 0..1 fractions or null; rows come ranked per target_type.
++// `caseType` is optional (null = all). An older backend answers 404.
++export function getEscalationResponse(query, caseType = null) {
++  const qs = reportQueryString('escalation-response', query);
++  const type = caseType ? `case_type=${encodeURIComponent(caseType)}` : '';
++  const joined = [qs.replace(/^\?/, ''), type].filter(Boolean).join('&');
++  return metricsRequest(
++    `/metrics/escalation-response${joined ? `?${joined}` : ''}`
++  );
++}
++
+ // GET /metrics/ai-performance -> { blocks: { resolution, ai_vs_human, csat,
+ // escalation_reasons, accuracy, deflection, root_cause, kb_improvement },
+ // scopes } -- the eight RFP 4.56 AI performance reports. Rows keep their own
+diff --git a/app/javascript/dashboard/composables/useDealerList.js b/app/javascript/dashboard/composables/useDealerList.js
+new file mode 100644
+index 0000000..6b48d76
+--- /dev/null
++++ b/app/javascript/dashboard/composables/useDealerList.js
+@@ -0,0 +1,28 @@
++// useDealerList.js — OUR file (Task 28 fix round 1). One shared, briefly
++// cached read of the Escalation Routing dealer list, so the report filter bar
++// and the escalation-response table on the same page make a single request
++// instead of one each. The promise (not the result) is cached so two callers
++// mounting together share the in-flight request; the short TTL keeps a
++// routing edit from lingering for long.
++import { listDealers } from 'dashboard/api/protonAdmin';
++
++const TTL_MS = 30000;
++let cached = null;
++let cachedAt = 0;
++
++export function getDealerList() {
++  if (cached && Date.now() - cachedAt < TTL_MS) return cached;
++  cachedAt = Date.now();
++  const request = listDealers().catch(() => {
++    // A failure is not cached: the next caller asks again.
++    if (cached === request) cached = null;
++    return [];
++  });
++  cached = request;
++  return request;
++}
++
++export function resetDealerList() {
++  cached = null;
++  cachedAt = 0;
++}
+diff --git a/app/javascript/dashboard/helper/reportQuery.js b/app/javascript/dashboard/helper/reportQuery.js
+index 8df6f1f..152753b 100644
+--- a/app/javascript/dashboard/helper/reportQuery.js
++++ b/app/javascript/dashboard/helper/reportQuery.js
+@@ -52,6 +52,9 @@ export const ENDPOINT_FILTERS = {
+   // Concern x vehicle-model pivot (patch 0150): case_type is added by the
+   // caller, not a bar filter; channel and dealer (Task 24b), no department.
+   'concern-pivot': ['channel', 'dealer'],
++  // Dealer / department response ranking (Task 28): case_type is added by the
++  // caller; channel and dealer, no department or agent.
++  'escalation-response': ['channel', 'dealer'],
+   // Not a backend endpoint: the RSA incident list is windowed and filtered in
+   // the browser (the aggregate endpoint takes neither), by incident_date and
+   // purchased_from.
+diff --git a/app/javascript/dashboard/helper/specs/reportQuery.spec.js b/app/javascript/dashboard/helper/specs/reportQuery.spec.js
+index 444dcde..275246d 100644
+--- a/app/javascript/dashboard/helper/specs/reportQuery.spec.js
++++ b/app/javascript/dashboard/helper/specs/reportQuery.spec.js
+@@ -249,6 +249,7 @@ describe('channel and agent filters (Task 24b)', () => {
+     ['sla-buckets', ['channel', 'agent_id']],
+     ['case-aging', ['dealer', 'channel', 'agent_id']],
+     ['concern-pivot', ['channel', 'dealer']],
++    ['escalation-response', ['channel', 'dealer']],
+   ])(
+     'a filter an endpoint does not accept is never sent: %s',
+     (endpoint, keys) => {
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+index 92d8b73..1ebd961 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
+@@ -6,6 +6,7 @@ import { getDepartments, getCallCentre } from 'dashboard/api/protonMetrics';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
+ import ReportFilterNote from './components/proton/ReportFilterNote.vue';
++import EscalationResponseTable from './components/proton/EscalationResponseTable.vue';
+ import { SCOPE_STATUS } from './components/proton/reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+@@ -127,7 +128,9 @@ const sortedCategoryByVehicleModel = computed(() =>
+ 
+ <template>
+   <div class="flex flex-col gap-6 px-6 py-5">
+-    <ReportFilterBar :endpoints="['departments', 'callcenter']" />
++    <ReportFilterBar
++      :endpoints="['departments', 'callcenter', 'escalation-response']"
++    />
+     <!-- Loading state -->
+     <woot-loading-state
+       v-if="loading"
+@@ -151,6 +154,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Department / PIC Performance
+           <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ReportFilterNote endpoint="departments" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -235,6 +239,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Top Departments by Cases
+           <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ReportFilterNote endpoint="departments" />
+         </h3>
+ 
+         <!-- Empty state -->
+@@ -253,6 +258,9 @@ const sortedCategoryByVehicleModel = computed(() =>
+         </div>
+       </div>
+ 
++      <!-- Dealer / department response ranking (Task 28) -->
++      <EscalationResponseTable :query="reportQuery" />
++
+       <!-- Reopen / CRR table -->
+       <div
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+@@ -260,6 +268,7 @@ const sortedCategoryByVehicleModel = computed(() =>
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+           Reopen / Case Reopen Rate (CRR)
+           <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <ReportFilterNote endpoint="departments" />
+         </h3>
+ 
+         <!-- Empty state -->
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+index 4710c67..985c84e 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
+@@ -26,6 +26,7 @@ import ReportHeader from './components/ReportHeader.vue';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
+ import ReportFilterNote from './components/proton/ReportFilterNote.vue';
+ import ConcernModelPivot from './components/proton/ConcernModelPivot.vue';
++import EscalationResponseTable from './components/proton/EscalationResponseTable.vue';
+ import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
+ import BarChart from 'shared/components/charts/BarChart.vue';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+@@ -402,6 +403,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+       'dealer-escalation',
+       'case-aging',
+       'control-items',
++      'escalation-response',
+     ]"
+   />
+ 
+@@ -697,7 +699,7 @@ const scorecard = computed(() => control.value?.items ?? []);
+           Division × case type, this month
+         </h4>
+         <ProtonScopeBadge :status="volumeScope" />
+-      <ReportFilterNote endpoint="volume-by-type" />
++        <ReportFilterNote endpoint="volume-by-type" />
+       </div>
+       <div class="overflow-x-auto">
+         <table class="w-full text-sm text-left">
+@@ -742,6 +744,12 @@ const scorecard = computed(() => control.value?.items ?? []);
+     </div>
+   </div>
+ 
++  <!-- C1-9 / C1-10 Dealer and department response ranking (Task 28) ───── -->
++  <EscalationResponseTable
++    data-test="c1-escalation-response"
++    :query="reportQuery"
++  />
++
+   <!-- C1-6 Inquiry concern x model (patch 0150, Task 27) ──────────────── -->
+   <ConcernModelPivot
+     data-test="c1-concern-inquiry"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
+new file mode 100644
+index 0000000..c1cc112
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/EscalationResponseTable.vue
+@@ -0,0 +1,244 @@
++<!-- EscalationResponseTable.vue — OUR file (Task 28, RFP 4.59 / C1-9, C1-10).
++     Ranks the dealers and the internal departments a case was escalated to by
++     how often they replied within 2 working hours, with resolution rate and
++     average resolution time alongside. Rows arrive already ranked (rank is
++     1-based within each target type); this component only sorts defensively
++     and renders. One request behind useLatestRequest so a slow reply for the
++     previous period never overwrites the current one.
++
++     Honest non-table outcomes: an older backend (404) shows a "not available
++     yet" placeholder; a scope that ran no query (unavailable) shows the scope
++     message; an ok scope with no rows says the period is empty. A null rate is
++     "—" (nothing was notified), never 0%. -->
++<script setup>
++import { ref, computed, watch, onMounted } from 'vue';
++import { useAlert } from 'dashboard/composables';
++import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
++import { getEscalationResponse } from 'dashboard/api/protonMetrics';
++import { getDealerList } from 'dashboard/composables/useDealerList';
++import { fmtNum, fmtPct } from 'dashboard/helper/reportFormat';
++import ProtonScopeBadge from './ProtonScopeBadge.vue';
++import ReportFilterNote from './ReportFilterNote.vue';
++import {
++  SCOPE_STATUS,
++  scopeEmptyMessage,
++  scopeHasRenderableRows,
++} from './reportScope';
++
++const props = defineProps({
++  // { period, filters } from useReportFilters().reportQuery.
++  query: { type: Object, required: true },
++});
++
++const CASE_TYPES = [
++  { key: 'all', value: null, label: 'All' },
++  { key: 'Inquiry', value: 'Inquiry', label: 'Inquiry' },
++  { key: 'Complaint', value: 'Complaint', label: 'Complaint' },
++];
++const TABS = [
++  { key: 'dealer', label: 'Dealers' },
++  { key: 'department', label: 'Departments' },
++];
++
++const nextLoad = useLatestRequest();
++const loading = ref(true);
++const errored = ref(null);
++const notAvailable = ref(false);
++const result = ref(null);
++const caseType = ref(null);
++const tab = ref('dealer');
++// slug (lower-cased group name) -> display name, from Escalation Routing.
++const dealerNames = ref({});
++
++async function load() {
++  const isLatest = nextLoad();
++  loading.value = true;
++  errored.value = null;
++  notAvailable.value = false;
++  try {
++    const response = await getEscalationResponse(props.query, caseType.value);
++    if (isLatest()) result.value = response;
++  } catch (e) {
++    if (!isLatest()) return;
++    result.value = null;
++    if (e?.status === 404) {
++      notAvailable.value = true;
++    } else {
++      errored.value = e?.message || 'Failed to load escalation response';
++      useAlert(`Failed to load escalation response: ${errored.value}`);
++    }
++  } finally {
++    if (isLatest()) loading.value = false;
++  }
++}
++
++async function loadDealerNames() {
++  // Routing lists need the admin API; a failure just leaves slugs as-is.
++  const dealers = await getDealerList();
++  const map = {};
++  (dealers || []).forEach(d => {
++    if (d?.dealer) map[String(d.dealer).trim().toLowerCase()] = d.dealer;
++  });
++  dealerNames.value = map;
++}
++
++const scope = computed(
++  () => result.value?.scopes?.rows?.status ?? SCOPE_STATUS.OK
++);
++
++const rowsFor = type =>
++  scopeHasRenderableRows(scope.value)
++    ? (result.value?.rows ?? [])
++        .filter(r => r.target_type === type)
++        .slice()
++        .sort((a, b) => a.rank - b.rank)
++    : [];
++const byType = computed(() => ({
++  dealer: rowsFor('dealer'),
++  department: rowsFor('department'),
++}));
++const visible = computed(() => byType.value[tab.value]);
++
++const nameOf = row =>
++  row.target_type === 'dealer'
++    ? (dealerNames.value[String(row.target).trim().toLowerCase()] ?? row.target)
++    : row.target;
++
++const withShare = (count, rate) => `${fmtNum(count, 0)} (${fmtPct(rate)})`;
++const NULL_TIP = 'No rate — nothing notified in this period';
++
++function pickCaseType(value) {
++  if (caseType.value === value) return;
++  caseType.value = value;
++  load();
++}
++
++watch(
++  () => props.query,
++  () => load()
++);
++onMounted(() => {
++  load();
++  loadDealerNames();
++});
++</script>
++
++<template>
++  <div
++    class="mb-6 shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++  >
++    <div class="flex flex-wrap items-center gap-2 mb-4">
++      <h3 class="text-sm font-semibold text-n-slate-12">
++        Escalation Response Ranking
++      </h3>
++      <ProtonScopeBadge v-if="result && !errored" :status="scope" />
++      <ReportFilterNote endpoint="escalation-response" />
++      <div class="flex gap-1 ml-auto">
++        <button
++          v-for="ct in CASE_TYPES"
++          :key="ct.key"
++          type="button"
++          :data-test="`case-type-${ct.key}`"
++          class="px-2 py-1 text-xs rounded-md"
++          :class="
++            caseType === ct.value
++              ? 'bg-n-brand text-white'
++              : 'text-n-slate-11 bg-n-alpha-1'
++          "
++          @click="pickCaseType(ct.value)"
++        >
++          {{ ct.label }}
++        </button>
++      </div>
++    </div>
++    <p class="mb-3 text-xs text-n-slate-10">
++      Ranked by the share of notified cases replied to within 2 working hours.
++    </p>
++    <div class="flex gap-4 mb-3 border-b border-n-container">
++      <button
++        v-for="t in TABS"
++        :key="t.key"
++        type="button"
++        :data-test="`tab-${t.key}`"
++        class="pb-2 text-sm"
++        :class="
++          tab === t.key
++            ? 'font-semibold text-n-slate-12 border-b-2 border-n-brand'
++            : 'text-n-slate-11'
++        "
++        @click="tab = t.key"
++      >
++        {{ t.label }}
++      </button>
++    </div>
++    <woot-loading-state v-if="loading" class="text-xs" message="Loading…" />
++    <p v-else-if="notAvailable" class="text-sm text-n-slate-10">
++      Not available yet — this report needs a newer backend
++    </p>
++    <div v-else-if="errored" class="text-sm text-n-slate-10">{{ errored }}</div>
++    <p v-else-if="!visible.length" class="text-sm text-n-slate-10">
++      {{ scopeEmptyMessage(scope) }}
++    </p>
++    <div v-else class="overflow-x-auto" :data-test="`${tab}-rows`">
++      <table class="w-full text-sm text-left">
++        <thead>
++          <tr class="border-b border-n-container">
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">Rank</th>
++            <th class="pb-2 pr-4 text-xs font-medium text-n-slate-11">
++              {{ tab === 'dealer' ? 'Dealer' : 'Department' }}
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Notified
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Replied within 2 working hrs
++            </th>
++            <th
++              class="pb-2 pr-4 text-xs font-medium text-n-slate-11 text-right"
++            >
++              Resolved
++            </th>
++            <th class="pb-2 text-xs font-medium text-n-slate-11 text-right">
++              Avg resolution (hrs)
++            </th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr
++            v-for="row in visible"
++            :key="`${row.target_type}:${row.target}`"
++            class="border-b border-n-container text-n-slate-12"
++          >
++            <td class="py-2 pr-4 tabular-nums">{{ row.rank }}</td>
++            <td class="py-2 pr-4">{{ nameOf(row) }}</td>
++            <td class="py-2 pr-4 text-right tabular-nums">
++              {{ fmtNum(row.notified, 0) }}
++            </td>
++            <td
++              class="py-2 pr-4 text-right tabular-nums"
++              :title="row.on_time_rate == null ? NULL_TIP : undefined"
++            >
++              {{ withShare(row.replied_on_time, row.on_time_rate) }}
++            </td>
++            <td
++              class="py-2 pr-4 text-right tabular-nums"
++              :title="row.resolution_rate == null ? NULL_TIP : undefined"
++            >
++              {{ withShare(row.resolved, row.resolution_rate) }}
++            </td>
++            <td
++              class="py-2 text-right tabular-nums"
++              :title="row.avg_resolution_hours == null ? NULL_TIP : undefined"
++            >
++              {{ fmtNum(row.avg_resolution_hours, 1) }}
++            </td>
++          </tr>
++        </tbody>
++      </table>
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue
+index cb57436..a1070bf 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue
+@@ -20,7 +20,8 @@ import { computed, onMounted, ref } from 'vue';
+ import { useStore } from 'vuex';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
+ import Select from 'dashboard/components-next/select/Select.vue';
+-import { listPics, listDealers } from 'dashboard/api/protonAdmin';
++import { listPics } from 'dashboard/api/protonAdmin';
++import { getDealerList } from 'dashboard/composables/useDealerList';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import {
+   PERIOD_PRESETS,
+@@ -60,7 +61,7 @@ onMounted(async () => {
+     departments.value = await listPics().catch(() => []);
+   }
+   if (isOn('dealer')) {
+-    dealers.value = await listDealers().catch(() => []);
++    dealers.value = await getDealerList();
+   }
+ });
+ 
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js
+new file mode 100644
+index 0000000..2bf9760
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/specs/EscalationResponseTable.spec.js
+@@ -0,0 +1,198 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import EscalationResponseTable from '../EscalationResponseTable.vue';
++import ReportFilterBar from '../ReportFilterBar.vue';
++import { resetDealerList } from 'dashboard/composables/useDealerList';
++import { getEscalationResponse } from 'dashboard/api/protonMetrics';
++import { listDealers } from 'dashboard/api/protonAdmin';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++import { reportQueryString } from 'dashboard/helper/reportQuery';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/api/protonMetrics', async importOriginal => ({
++  ...(await importOriginal()),
++  getEscalationResponse: vi.fn(),
++}));
++vi.mock('vuex', async importOriginal => ({
++  ...(await importOriginal()),
++  useStore: () => ({ getters: {} }),
++}));
++vi.mock('dashboard/api/protonAdmin', () => ({
++  listDealers: vi.fn(),
++  listPics: vi.fn(() => Promise.resolve([])),
++}));
++
++const row = (target_type, target, rank, extra = {}) => ({
++  target_type,
++  target,
++  notified: 10,
++  replied_on_time: 5,
++  on_time_rate: 0.5,
++  resolved: 8,
++  resolution_rate: 0.8,
++  avg_resolution_hours: 12.34,
++  rank,
++  ...extra,
++});
++const ok = rows => ({ rows, scopes: { rows: { status: 'ok' } } });
++
++async function mountTable() {
++  const wrapper = mount(EscalationResponseTable, {
++    props: { query: useReportFilters().reportQuery.value },
++    global: { stubs: { 'woot-loading-state': true, ProtonScopeBadge: true } },
++  });
++  await flushPromises();
++  return wrapper;
++}
++const cells = tr => tr.findAll('th,td').map(c => c.text());
++
++describe('EscalationResponseTable', () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    resetReportFilters();
++    resetDealerList();
++    listDealers.mockResolvedValue([]);
++  });
++
++  it('rows render in rank order per target type', async () => {
++    getEscalationResponse.mockResolvedValue(
++      ok([
++        row('dealer', 'b', 2),
++        row('dealer', 'a', 1),
++        row('department', 'Service', 1),
++      ])
++    );
++    const wrapper = await mountTable();
++    const dealers = wrapper
++      .findAll('[data-test="dealer-rows"] tbody tr')
++      .map(cells);
++    expect(dealers.map(c => [c[0], c[1]])).toEqual([
++      ['1', 'a'],
++      ['2', 'b'],
++    ]);
++    expect(dealers[0]).toEqual([
++      '1',
++      'a',
++      '10',
++      '5 (50.0%)',
++      '8 (80.0%)',
++      '12.3',
++    ]);
++    await wrapper.find('[data-test="tab-department"]').trigger('click');
++    const depts = wrapper
++      .findAll('[data-test="department-rows"] tbody tr')
++      .map(cells);
++    expect(depts.map(c => c[1])).toEqual(['Service']);
++  });
++
++  it('null rate renders a dash, not zero', async () => {
++    getEscalationResponse.mockResolvedValue(
++      ok([
++        row('dealer', 'a', 1, {
++          notified: 0,
++          replied_on_time: 0,
++          on_time_rate: null,
++          resolution_rate: null,
++          avg_resolution_hours: null,
++        }),
++      ])
++    );
++    const wrapper = await mountTable();
++    const c = cells(wrapper.find('[data-test="dealer-rows"] tbody tr'));
++    expect(c[3]).toBe('0 (—)');
++    expect(c[4]).toBe('8 (—)');
++    expect(c[5]).toBe('—');
++    expect(wrapper.html()).toContain('nothing notified in this period');
++  });
++
++  it('case type switch sends case_type', async () => {
++    getEscalationResponse.mockResolvedValue(ok([]));
++    const wrapper = await mountTable();
++    expect(getEscalationResponse.mock.calls[0][1]).toBeNull();
++    await wrapper.find('[data-test="case-type-Complaint"]').trigger('click');
++    await flushPromises();
++    expect(getEscalationResponse.mock.calls.at(-1)[1]).toBe('Complaint');
++    await wrapper.find('[data-test="case-type-Inquiry"]').trigger('click');
++    await flushPromises();
++    expect(getEscalationResponse.mock.calls.at(-1)[1]).toBe('Inquiry');
++    await wrapper.find('[data-test="case-type-all"]').trigger('click');
++    await flushPromises();
++    expect(getEscalationResponse.mock.calls.at(-1)[1]).toBeNull();
++  });
++
++  it('404 shows the not-available placeholder', async () => {
++    getEscalationResponse.mockRejectedValue(
++      Object.assign(new Error('nf'), { status: 404 })
++    );
++    const wrapper = await mountTable();
++    expect(wrapper.text()).toContain('Not available yet');
++    expect(wrapper.find('table').exists()).toBe(false);
++  });
++
++  it('unavailable scope shows the unavailable state', async () => {
++    getEscalationResponse.mockResolvedValue({
++      rows: [row('dealer', 'a', 1)],
++      scopes: { rows: { status: 'unavailable' } },
++    });
++    const wrapper = await mountTable();
++    expect(wrapper.text()).toContain('Temporarily unavailable');
++    expect(wrapper.find('table').exists()).toBe(false);
++  });
++
++  it('escalation-response sends channel and dealer only', () => {
++    const qs = reportQueryString('escalation-response', {
++      period: { from: '2026-11-01', to: '2026-11-30', granularity: 'month' },
++      filters: {
++        channel: 'WA',
++        dealer: 'kl',
++        department: 'Service',
++        agent_id: '7',
++      },
++    });
++    expect(qs).toContain('channel=WA');
++    expect(qs).toContain('dealer=kl');
++    expect(qs).not.toContain('department');
++    expect(qs).not.toContain('agent_id');
++  });
++
++  it('filter note names an ignored agent filter', async () => {
++    getEscalationResponse.mockResolvedValue(ok([]));
++    useReportFilters().state.filters.agent_id = '7';
++    const wrapper = await mountTable();
++    expect(wrapper.find('[data-test="filter-note"]').text()).toBe(
++      'Agent filters do not apply to this section'
++    );
++  });
++
++  it('dealer slug renders as the dealer name', async () => {
++    listDealers.mockResolvedValue([{ dealer: 'Acme Motors KL' }]);
++    getEscalationResponse.mockResolvedValue(
++      ok([row('dealer', 'acme motors kl', 1), row('dealer', 'unknown', 2)])
++    );
++    const wrapper = await mountTable();
++    const names = wrapper
++      .findAll('[data-test="dealer-rows"] tbody tr')
++      .map(tr => cells(tr)[1]);
++    expect(names).toEqual(['Acme Motors KL', 'unknown']);
++  });
++
++  it('dealer list is requested once per page', async () => {
++    getEscalationResponse.mockResolvedValue(ok([]));
++    const Page = {
++      components: { ReportFilterBar, EscalationResponseTable },
++      props: ['query'],
++      template:
++        '<div><ReportFilterBar :endpoints="[\'escalation-response\']" /><EscalationResponseTable :query="query" /></div>',
++    };
++    mount(Page, {
++      props: { query: useReportFilters().reportQuery.value },
++      global: {
++        stubs: { 'woot-loading-state': true, ProtonScopeBadge: true },
++      },
++    });
++    await flushPromises();
++    expect(listDealers).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
+new file mode 100644
+index 0000000..c4c9f16
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonDepartments.spec.js
+@@ -0,0 +1,76 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonDepartments from '../ProtonDepartments.vue';
++import {
++  getDepartments,
++  getCallCentre,
++  getEscalationResponse,
++} from 'dashboard/api/protonMetrics';
++import {
++  useReportFilters,
++  resetReportFilters,
++} from 'dashboard/composables/useReportFilters';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/api/protonAdmin', () => ({
++  listDealers: () => Promise.resolve([]),
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getDepartments: vi.fn(),
++  getCallCentre: vi.fn(),
++  getEscalationResponse: vi.fn(),
++}));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: { name: 'BarChart', props: ['collection'], template: '<i />' },
++}));
++
++const HEADINGS = [
++  'Department / PIC Performance',
++  'Top Departments by Cases',
++  'Reopen / Case Reopen Rate (CRR)',
++];
++
++describe('ProtonDepartments filter notes', () => {
++  beforeEach(() => {
++    resetReportFilters();
++    getDepartments.mockResolvedValue({
++      dept_pic: [],
++      reopen: [],
++      category_by_vehicle_model: [],
++    });
++    getCallCentre.mockResolvedValue({ complaint_types: [] });
++    getEscalationResponse.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
++  });
++
++  it('departments blocks note an ignored dealer filter', async () => {
++    const wrapper = mount(ProtonDepartments, {
++      global: {
++        stubs: {
++          ReportFilterBar: true,
++          ProtonScopeBadge: true,
++          'woot-loading-state': true,
++        },
++      },
++    });
++    await flushPromises();
++    const headingOf = text =>
++      wrapper.findAll('h3').find(h => h.text().includes(text));
++    HEADINGS.forEach(text => {
++      expect(headingOf(text).find('[data-test="filter-note"]').exists()).toBe(
++        false
++      );
++    });
++    useReportFilters().state.filters.dealer = 'Acme';
++    await flushPromises();
++    HEADINGS.forEach(text => {
++      expect(headingOf(text).find('[data-test="filter-note"]').text()).toBe(
++        'Dealer filters do not apply to this section'
++      );
++    });
++  });
++});
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+index 150d32b..f1700c7 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonMonthlyReport.spec.js
+@@ -9,6 +9,7 @@ import {
+   getCaseAging,
+   getControlItems,
+   getConcernPivot,
++  getEscalationResponse,
+ } from 'dashboard/api/protonMetrics';
+ import { fetchAllCases } from 'dashboard/api/protonCases';
+ import { listRsaIncidents } from 'dashboard/api/protonRsa';
+@@ -35,6 +36,7 @@ vi.mock('dashboard/api/protonMetrics', () => ({
+   getCaseAging: vi.fn(),
+   getControlItems: vi.fn(),
+   getConcernPivot: vi.fn(),
++  getEscalationResponse: vi.fn(),
+   protonBackendHeaders: () => ({}),
+ }));
+ vi.mock('dashboard/api/protonRsa', () => ({ listRsaIncidents: vi.fn() }));
+@@ -196,6 +198,7 @@ const ALL_MOCKS = [
+   fetchAllCases,
+   listRsaIncidents,
+   getConcernPivot,
++  getEscalationResponse,
+ ];
+ 
+ const STUBS = {
+@@ -229,6 +232,10 @@ describe('ProtonMonthlyReport (Appendix C1)', () => {
+     vi.setSystemTime(new Date(2026, 11, 11, 12));
+     ALL_MOCKS.forEach(mock => mock.mockReset());
+     respond();
++    getEscalationResponse.mockResolvedValue({
++      rows: [],
++      scopes: { rows: { status: 'ok' } },
++    });
+   });
+ 
+   afterEach(() => {

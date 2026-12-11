@@ -145,10 +145,10 @@ index cdca9e23..4169b816 100644
 +        for h in evaluated
 +    ]
 diff --git a/backend/apps/backend/src/chatbot/features/metrics/anomaly_router.py b/backend/apps/backend/src/chatbot/features/metrics/anomaly_router.py
-index ce28d23f..8731e627 100644
+index ce28d23f..2e4f2af8 100644
 --- a/backend/apps/backend/src/chatbot/features/metrics/anomaly_router.py
 +++ b/backend/apps/backend/src/chatbot/features/metrics/anomaly_router.py
-@@ -11,30 +11,83 @@ An hour suppressed by the minimum-volume floor has to appear labelled
+@@ -11,30 +11,86 @@ An hour suppressed by the minimum-volume floor has to appear labelled
  `insufficient_volume` rather than be filtered out, because "we looked and it was
  fine" and "there was not enough traffic to look" are different statements and a
  page that shows only detections makes them identical.
@@ -161,6 +161,9 @@ index ce28d23f..8731e627 100644
 +prints the ENV tunables on its rows, but those columns never reach this
 +response: every `hours[]` row carries the floor actually applied, which is the
 +echoed one. Flag off: the store is never read and neither response gains a key.
++The daily anomaly EMAIL (`scheduler.run_report_job`) resolves the daily grain
++the same way, so with the flag on the page and the email apply the same pair;
++with it off both use env.
 +
 +Task 35 B (hourly only, behind the same `anomaly_hourly_enabled` gate, no flag
 +of its own): the response also says `reporting_timezone`, `reference_hour` (ISO,
@@ -234,7 +237,7 @@ index ce28d23f..8731e627 100644
      # Wave 2 Task 28: no view behind this router carries a scope dimension
      # on every block, so a data-scoped caller is refused (data_scope.py rule
      # 6). Flag off: a no-op that never reads the session.
-@@ -54,11 +107,29 @@ def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) ->
+@@ -54,11 +110,29 @@ def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) ->
              payload, batch_freshness(settings), enabled=settings.dashboard_freshness_enabled
          )
  
@@ -267,7 +270,7 @@ index ce28d23f..8731e627 100644
  
      @router.get("/metrics/anomalies/hourly")
      async def anomalies_hourly() -> dict[str, Any]:
-@@ -72,21 +143,44 @@ def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) ->
+@@ -72,21 +146,44 @@ def build_metrics_anomaly_router(port: MetricsQueryPort, settings: Settings) ->
          """
          if not settings.anomaly_hourly_enabled:
              raise HTTPException(status_code=404, detail="Hourly anomaly detection is not enabled")
@@ -323,10 +326,10 @@ index ce28d23f..8731e627 100644
  
 diff --git a/backend/apps/backend/src/chatbot/features/metrics/anomaly_thresholds_router.py b/backend/apps/backend/src/chatbot/features/metrics/anomaly_thresholds_router.py
 new file mode 100644
-index 00000000..7e43f755
+index 00000000..0efcf904
 --- /dev/null
 +++ b/backend/apps/backend/src/chatbot/features/metrics/anomaly_thresholds_router.py
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,177 @@
 +"""GET/PUT /admin/anomaly-thresholds -- the anomaly detector's tunables, in the CRM.
 +
 +Task 35 A (RFP 4.79): "thresholds editable in the admin page instead of env".
@@ -352,14 +355,26 @@ index 00000000..7e43f755
 +omitted grain is left alone. All supplied grains are validated before anything
 +is written. A failed Firestore write is a 503, never a 200 the page would read
 +as "saved".
++
++**The PUT body is parsed by hand, not by a pydantic model** (fix round 1).
++FastAPI's default 422 handler echoes the offending input back, and JSON cannot
++encode NaN/Infinity (Python's parser accepts both, and `1e400` parses to inf),
++so any such value ANYWHERE in the body -- a floor, an unknown key, a whole
++grain -- became a 500. Here the raw body is decoded with NaN/Infinity refused,
++the shape and unknown keys are checked by hand, and every type and bound goes
++through `validate_thresholds`; every refusal is `HTTPException(422, <str>)`,
++which never echoes input.
++
++The same thresholds also drive the daily anomaly EMAIL
++(`scheduler.run_report_job`), so the page and the email cannot disagree.
 +"""
 +
 +from __future__ import annotations
 +
++import json
 +from typing import TYPE_CHECKING, Any
 +
-+from fastapi import APIRouter, Depends, HTTPException
-+from pydantic import BaseModel, ConfigDict
++from fastapi import APIRouter, Depends, HTTPException, Request
 +
 +from chatbot.features.alerts.rules_router import MANAGE_PERMISSION
 +from chatbot.features.authz.deps import require_permission
@@ -382,24 +397,55 @@ index 00000000..7e43f755
 +THRESHOLDS_PERMISSION = MANAGE_PERMISSION
 +
 +
-+class GrainThresholdsBody(BaseModel):
-+    """`strict`: "3" is not a number and 5.0 is not a whole number. The bounds
-+    are NOT expressed as Field constraints on purpose: FastAPI's default 422
-+    handler echoes the offending input and cannot JSON-encode NaN/Infinity,
-+    so a non-finite k would become a 500. `validate_thresholds` checks them in
-+    the handler instead, and is the same function the store reads with."""
-+
-+    model_config = ConfigDict(extra="forbid", strict=True)
-+
-+    zscore_k: float
-+    min_baseline: int
++_GRAIN_KEYS = ("zscore_k", "min_baseline")
 +
 +
-+class AnomalyThresholdsBody(BaseModel):
-+    model_config = ConfigDict(extra="forbid")
++def _refuse_constant(name: str) -> Any:
++    raise ValueError(f"{name} is not accepted")
 +
-+    daily: GrainThresholdsBody | None = None
-+    hourly: GrainThresholdsBody | None = None
++
++def _unprocessable(detail: str) -> HTTPException:
++    return HTTPException(status_code=422, detail=detail)
++
++
++def parse_thresholds_body(raw: bytes) -> dict[str, Thresholds | None]:
++    """The PUT body -> {grain: Thresholds, or None to clear}, else a 422 whose
++    detail is a plain string. No value from the body ever reaches FastAPI's
++    echoing validation handler."""
++    try:
++        data = json.loads(raw or b"{}", parse_constant=_refuse_constant)
++    except (ValueError, UnicodeDecodeError) as e:
++        raise _unprocessable("The body must be a JSON object without NaN or Infinity.") from e
++    if not isinstance(data, dict):
++        raise _unprocessable("The body must be a JSON object with daily and/or hourly.")
++    unknown = sorted(str(k) for k in data if k not in GRAINS)
++    if unknown:
++        raise _unprocessable(
++            f"Unknown key(s): {', '.join(unknown)}. Only {', '.join(GRAINS)} are accepted."
++        )
++    planned: dict[str, Thresholds | None] = {}
++    for grain in GRAINS:
++        if grain not in data:
++            continue  # omitted: unchanged
++        value = data[grain]
++        if value is None:
++            planned[grain] = None  # null: back to env
++            continue
++        if not isinstance(value, dict):
++            raise _unprocessable(
++                f"{grain}: must be an object with zscore_k and min_baseline, or null."
++            )
++        extra = sorted(str(k) for k in value if k not in _GRAIN_KEYS)
++        if extra:
++            raise _unprocessable(f"{grain}: unknown key(s): {', '.join(extra)}.")
++        missing = [k for k in _GRAIN_KEYS if k not in value]
++        if missing:
++            raise _unprocessable(f"{grain}: missing {', '.join(missing)}.")
++        try:
++            planned[grain] = validate_thresholds(value["zscore_k"], value["min_baseline"])
++        except InvalidThresholds as e:
++            raise _unprocessable(f"{grain}: {e}") from e
++    return planned
 +
 +
 +def build_anomaly_thresholds_router(
@@ -445,18 +491,8 @@ index 00000000..7e43f755
 +        return await _state()
 +
 +    @router.put("")
-+    async def put_thresholds(body: AnomalyThresholdsBody) -> dict[str, Any]:
-+        supplied = body.model_fields_set & set(GRAINS)
-+        planned: dict[str, Thresholds | None] = {}
-+        for grain in sorted(supplied):
-+            value = getattr(body, grain)
-+            if value is None:
-+                planned[grain] = None
-+                continue
-+            try:
-+                planned[grain] = validate_thresholds(value.zscore_k, value.min_baseline)
-+            except InvalidThresholds as e:
-+                raise HTTPException(status_code=422, detail=f"{grain}: {e}") from e
++    async def put_thresholds(request: Request) -> dict[str, Any]:
++        planned = parse_thresholds_body(await request.body())
 +        for grain, value in planned.items():
 +            ok = (
 +                await thresholds.clear(grain)
@@ -662,7 +698,7 @@ index 00000000..d86660c0
 +def build_anomaly_thresholds_store(settings: Settings) -> AnomalyThresholdsStore:
 +    return AnomalyThresholdsStore(settings)
 diff --git a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
-index fd4c90a7..029cdb0f 100644
+index fd4c90a7..6570d1c5 100644
 --- a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
 +++ b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
 @@ -241,9 +241,10 @@ def build_metrics_insights_router(
@@ -679,7 +715,28 @@ index fd4c90a7..029cdb0f 100644
  
      @router.get("/metrics/callcenter", dependencies=unscoped_only)
      async def callcenter(
-@@ -430,9 +431,8 @@ def build_metrics_insights_router(
+@@ -376,10 +377,16 @@ def build_metrics_insights_router(
+         filters: MetricFiltersQuery,
+         x_api_key: str | None = Header(default=None),
+     ) -> dict[str, Any]:
+-        """Task 32 (RFP 4.65, C1-S8): per channel, the share of answered cases
+-        whose first response met the channel's target (SLA engine's
+-        SLA_ACK_MINUTES_BY_CHANNEL_JSON). A channel with no target has null
+-        `target_minutes`, `met` and `attainment` -- never 0.
++        """Task 32 (RFP 4.65, C1-S8): per channel, `met / (responded +
++        overdue)` -- of the cases whose first response is due, the share
++        answered within the channel's target (SLA engine's
++        SLA_ACK_MINUTES_BY_CHANNEL_JSON). An unanswered case older than the
++        target (open, or closed without a reply) is `overdue`, a miss; one
++        still open inside it is `in_flight`; one closed with no reply inside
++        it is `closed_unanswered`, never judged and outside the denominator.
++        A channel with no target has null `target_minutes`, `met`,
++        `overdue`, `in_flight`, `closed_unanswered` and `attainment` --
++        never 0.
+ 
+         `scoped` (the view carries `dealer`); filterable by `channel` and
+         `dealer`, any other filter is a 400. A failed read is `unavailable`.
+@@ -430,9 +437,8 @@ def build_metrics_insights_router(
      ) -> dict[str, Any]:
          _require_key(x_api_key)
          period = parse_period_or_400(period_query)
@@ -691,7 +748,7 @@ index fd4c90a7..029cdb0f 100644
  
      @router.get("/metrics/case-aging", dependencies=scoped)
      async def case_aging(
-@@ -473,11 +473,16 @@ def build_metrics_insights_router(
+@@ -473,11 +479,16 @@ def build_metrics_insights_router(
          The `note` is part of the payload, not a caption someone might forget:
          a case with three labels is counted three times, so these figures
          overlap and must not be summed into a total.
@@ -710,7 +767,7 @@ index fd4c90a7..029cdb0f 100644
      @router.get("/metrics/ai-performance", dependencies=unscoped_only)
      async def ai_performance(
 diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
-index 5b0736d7..d5977463 100644
+index 5b0736d7..f1f0cd4c 100644
 --- a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
 +++ b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
 @@ -227,6 +227,17 @@ def _in_period(day: Any, period: PeriodRange) -> bool:
@@ -731,7 +788,47 @@ index 5b0736d7..d5977463 100644
  
  # Task 32 views (flag-gated in bigquery_schema.view_ddls).
  COMPLAINT_RANKING_VIEW = "v_complaint_ranking"
-@@ -662,14 +673,17 @@ class BigQueryMetricsQuery:
+@@ -284,18 +295,34 @@ def _peak_hour_rows(buckets: list[ComplaintPeakHourBucket]) -> list[ComplaintPea
+ 
+ 
+ def _attainment_row(b: ResponseAttainmentBucket) -> ResponseAttainmentRow:
+-    """`met / responded` where the channel has a target and something was
+-    answered; otherwise None, never 0."""
++    """`met / (responded + overdue)` where the channel has a target and
++    something is due; otherwise None, never 0. An overdue case (no reply,
++    older than the target) is a miss; an in-flight one (open, inside it) is
++    not judged yet; a closed-unanswered one (closed with no reply inside it)
++    is never judged. The three splits come from the view, which tells open
++    from closed -- `unanswered - overdue` would count a closed case as in
++    flight. Without a target every target-derived count is None whatever the
++    row carries, so a stray 0 can never print as 0%."""
+     cases, responded = int(b.cases or 0), int(b.responded or 0)
+-    met = None if b.target_minutes is None or b.met is None else int(b.met)
++    targeted = b.target_minutes is not None
++
++    def _target_count(value: int | None) -> int | None:
++        return int(value) if targeted and value is not None else None
++
++    met = _target_count(b.met)
++    overdue = _target_count(b.overdue)
++    due = responded + overdue if overdue is not None else 0
+     return ResponseAttainmentRow(
+         channel=b.channel,
+-        target_minutes=None if b.target_minutes is None else float(b.target_minutes),
++        target_minutes=float(b.target_minutes) if b.target_minutes is not None else None,
+         cases=cases,
+         responded=responded,
+         unanswered=cases - responded,
++        overdue=overdue,
++        in_flight=_target_count(b.in_flight),
++        closed_unanswered=_target_count(b.closed_unanswered),
+         met=met,
+-        attainment=met / responded if met is not None and responded else None,
++        attainment=met / due if met is not None and due else None,
+     )
+ 
+ 
+@@ -662,14 +689,17 @@ class BigQueryMetricsQuery:
              exclude=kept,
          )
          if period is None:
@@ -751,7 +848,7 @@ index 5b0736d7..d5977463 100644
          groups = ", ".join(group_columns)
          # Column names are this module's own literals, never request input.
          rollup = (
-@@ -677,8 +691,7 @@ class BigQueryMetricsQuery:
+@@ -677,8 +707,7 @@ class BigQueryMetricsQuery:
              f"SUM({value_column}) AS {value_column} "
              f"FROM ({{inner}}) GROUP BY month, {groups}"
          )
@@ -761,7 +858,7 @@ index 5b0736d7..d5977463 100644
  
      def _dated_block(self, view, row_type, period, group_columns, value_column, filters=None):
          """One block of a now-dated view, filtered when a period is given.
-@@ -694,10 +707,10 @@ class BigQueryMetricsQuery:
+@@ -694,10 +723,10 @@ class BigQueryMetricsQuery:
          if view in DATED_AGGREGATE_VIEWS:
              return self._dated_aggregate_block(view, row_type, period, filters)
          if period is None:
@@ -775,7 +872,7 @@ index 5b0736d7..d5977463 100644
          rows, ok = self._day_grain_block_for_period(
              view, row_type, period, group_columns, value_column, filters
          )
-@@ -729,27 +742,29 @@ class BigQueryMetricsQuery:
+@@ -729,27 +758,29 @@ class BigQueryMetricsQuery:
          # v_category_by_vehicle_model has no day column (it is a taxonomy
          # breakdown, not a time series), so it stays unfiltered and SAYS so
          # rather than being quietly served inside a period-labelled response.
@@ -818,7 +915,7 @@ index 5b0736d7..d5977463 100644
              }
          )
          return metrics
-@@ -1311,13 +1326,13 @@ class BigQueryMetricsQuery:
+@@ -1311,13 +1342,13 @@ class BigQueryMetricsQuery:
          response -- the failure this module's docstring exists to prevent.
          """
          if period is None:
@@ -834,6 +931,83 @@ index 5b0736d7..d5977463 100644
          else:
              volume_rows, ok = self._day_grain_block_for_period(
                  "v_volume_after_hours",
+@@ -1520,7 +1551,9 @@ class BigQueryMetricsQuery:
+             period,
+             filters,
+             "SELECT channel, MAX(target_minutes) AS target_minutes, "
+-            "SUM(cases) AS cases, SUM(responded) AS responded, SUM(met) AS met "
++            "SUM(cases) AS cases, SUM(responded) AS responded, SUM(met) AS met, "
++            "SUM(overdue) AS overdue, SUM(in_flight) AS in_flight, "
++            "SUM(closed_unanswered) AS closed_unanswered "
+             "FROM ({inner}) GROUP BY channel",
+         )
+         metrics = ResponseAttainmentMetrics(
+@@ -1539,12 +1572,15 @@ class BigQueryMetricsQuery:
+     async def fetch_response_attainment(
+         self, period: PeriodRange | None = None, filters: Any | None = None
+     ) -> ResponseAttainmentMetrics:
+-        """Task 32 (RFP 4.65, C1-S8): per channel, the share of answered cases
+-        whose first response met the channel's target. The targets are the SLA
+-        engine's SLA_ACK_MINUTES_BY_CHANNEL_JSON, baked into the view when it
+-        is created; a channel with none has `target_minutes`, `met` and
+-        `attainment` all None. `SUM(met)` over a target-less channel stays
+-        NULL in BigQuery, so "no target" survives the rollup."""
++        """Task 32 (RFP 4.65, C1-S8): per channel, of the cases whose first
++        response is due (answered, or unanswered past the target), the share
++        answered within the channel's target. The targets are the SLA engine's
++        SLA_ACK_MINUTES_BY_CHANNEL_JSON, baked into the view when it is
++        created; a channel with none has `target_minutes`, `met`, `overdue`,
++        `in_flight`, `closed_unanswered` and `attainment` all None. The
++        target-gated sums over a target-less channel stay NULL in BigQuery, so
++        "no target" survives the rollup. See RESPONSE_ATTAINMENT_BASIS for the
++        wall-clock age."""
+         return await asyncio.to_thread(self._fetch_response_attainment_sync, period, filters)
+ 
+     def _fetch_ai_escalation_reasons_sync(
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/scheduler.py b/backend/apps/backend/src/chatbot/features/metrics/scheduler.py
+index 356f12fe..8d93eed2 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/scheduler.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/scheduler.py
+@@ -11,6 +11,10 @@ import structlog
+ from apscheduler.schedulers.background import BackgroundScheduler
+ 
+ from chatbot.features.metrics.anomaly import flag_anomalies
++from chatbot.features.metrics.anomaly_thresholds_store import (
++    GRAIN_DAILY,
++    build_anomaly_thresholds_store,
++)
+ from chatbot.features.metrics.export import render_pdf, render_xlsx
+ from chatbot.features.metrics.freshness import record_sync_completed
+ from chatbot.features.metrics.monthly_report import (
+@@ -93,6 +97,18 @@ def run_sync_job(
+         return {}
+ 
+ 
++def _daily_email_thresholds(settings: Settings) -> tuple[float, int]:
++    """The daily anomaly email's (k, floor) -- the SAME values the dashboard's
++    `/metrics/anomalies` uses (Task 35 fix round 1), so the page and the email
++    cannot disagree. Flag off: env, and the store is never built or read. Flag
++    on: the admin-edited daily thresholds, falling back to env exactly as the
++    store does (unset, invalid, or a Firestore outage all resolve to env)."""
++    if not settings.anomaly_thresholds_admin_enabled:
++        return settings.anomaly_zscore_k, settings.anomaly_min_baseline
++    resolved = asyncio.run(build_anomaly_thresholds_store(settings).resolve(GRAIN_DAILY))
++    return resolved.zscore_k, resolved.min_baseline
++
++
+ def run_report_job(
+     settings: Settings,
+     query_port: MetricsQueryPort,
+@@ -113,7 +129,8 @@ def run_report_job(
+                 ],
+             )
+         rows = asyncio.run(query_port.fetch_anomalies())
+-        flagged = flag_anomalies(rows, settings.anomaly_zscore_k, settings.anomaly_min_baseline)
++        zscore_k, min_baseline = _daily_email_thresholds(settings)
++        flagged = flag_anomalies(rows, zscore_k, min_baseline)
+         if flagged and recipients:
+             lines = "\n".join(
+                 f"- {a.channel}: {a.current_volume} (baseline {a.baseline_mean:.0f}, z={a.z_score:.1f})"
 diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
 index ef0e017e..ca6e21ad 100644
 --- a/backend/apps/backend/src/chatbot/main.py
@@ -857,10 +1031,22 @@ index ef0e017e..ca6e21ad 100644
      async def _seed_taxonomy_store() -> None:
          """Seed the taxonomy store from the three CASE_*_JSON settings.
 diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
-index a8e8c2d9..feb62465 100644
+index a8e8c2d9..2052bc2c 100644
 --- a/backend/apps/backend/src/chatbot/platform/config.py
 +++ b/backend/apps/backend/src/chatbot/platform/config.py
-@@ -1597,6 +1597,15 @@ class Settings(BaseSettings):
+@@ -432,8 +432,9 @@ class Settings(BaseSettings):
+     # ai-performance `root_cause` block reads it instead of v_ai_root_cause.
+     # Off = no view, ai-performance byte-identical.
+     complaint_root_cause_enabled: bool = False
+-    # Task 32 (RFP 4.65, C1-S8): creates v_response_attainment (share of
+-    # answered cases whose first response met the channel's target from
++    # Task 32 (RFP 4.65, C1-S8): creates v_response_attainment (of the cases
++    # whose first response is due -- answered, or unanswered past the
++    # target -- the share answered within the channel's target from
+     # sla_ack_minutes_by_channel_json; a channel with no target has no
+     # attainment) and mounts GET /metrics/response-attainment.
+     # Off = no view, 404.
+@@ -1597,6 +1598,15 @@ class Settings(BaseSettings):
      # anomaly_min_baseline (20) because an hour legitimately carries far less
      # volume than a day.
      anomaly_hourly_min_baseline: int = 5

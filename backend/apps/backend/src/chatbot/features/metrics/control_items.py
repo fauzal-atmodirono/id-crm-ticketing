@@ -1,17 +1,21 @@
-"""The fifteen scorecard rows of the Monthly Report (Appendix C1, "S" rows).
+"""The fourteen scorecard rows of the Monthly Report (Appendix C1, slide 48).
 
-This is the scorecard the client reads first, so what it does with a metric it
-cannot measure matters more than what it does with one it can.
+Order and labels are the client deck's ("MONTHLY REPORTING FOR Proton e.MAS",
+slide 48), because the report is read row by row against the printed original.
 
-**Eight rows have a source. Seven do not.** The seven report `no_data` with a
-client-facing reason that names the task that will supply them, never `0`, and
-never `missed`. Rendering `0` for, say, "WhatsApp response" would claim we
-respond instantly -- excellent performance, and false. `no_data` says "not
-measured", which is what is true.
+**Eight rows have a source. Six do not.** A row with no source carries a
+client-facing reason and reports `no_data` (an actual of None, and a status of
+`no_data` when it has a target or `no_target` when it has none) -- never `0`,
+and never `missed`. Rendering `0` for "Response time (WhatsApp)" would claim we
+respond instantly -- excellent performance, and false. Not measured is what is
+true.
 
-Order and labels are C1's (the report is read row by row against the printed
-original). Each row is reported for the month AND year-to-date, with the same
-target (`scorecard.py`).
+A reason names a task only when that task's listed scope really supplies the
+row; otherwise it says the row is not built yet.
+
+Each row is reported for the month AND year-to-date, with the same target
+(`scorecard.py`). Targets are per tenant (`CONTROL_ITEM_TARGETS_JSON`), so a
+spec only names the target KEY.
 """
 
 from __future__ import annotations
@@ -29,6 +33,8 @@ class ControlItemSpec:
     target_key: str | None
     # Client-facing. Required whenever source_view is None.
     blocking_reason: str | None = None
+    # Forced display unit for rows that are percentages ("%").
+    unit: str | None = None
 
     @property
     def measurable(self) -> bool:
@@ -40,63 +46,62 @@ def _gap(number: int, label: str, reason: str) -> ControlItemSpec:
 
 
 # `daily_stats` is the call-queue visit store (Task 30); the "v_" names are
-# BigQuery views. Rows 4-6, 11 and 13 are all `daily_stats`. A target key on a
-# row with no source is deliberately absent: there is nothing to compare yet.
+# BigQuery views. A target key on a row with no source is deliberately absent:
+# there is nothing to compare yet.
 CONTROL_ITEMS: list[ControlItemSpec] = [
     ControlItemSpec(1, "Total incoming contact", "v_volume_by_type_division", "volume", None),
-    _gap(
-        2, "Cases per channel",
-        "A single per-channel case figure needs the HQ and temp-closed case states "
-        "to be modelled first; this is not a zero result. It is supplied by Task 29.",
+    ControlItemSpec(
+        2, "Total incoming cases from each channel", "v_volume_by_type_division", "volume", None
     ),
     _gap(
-        3, "QA calls against the 85% target",
-        "Call quality scoring is not captured yet, so there is nothing to score; "
-        "this is not a zero result. It is supplied by Task 31.",
+        3, "QA performance (Calls)",
+        "QA scoring form — not built yet; call quality is not scored anywhere, "
+        "so this is not a zero result.",
     ),
     ControlItemSpec(
-        4, "Calls answered within 20 seconds (working hours)", "daily_stats",
-        "wh_answered_within_target", None,
+        4, "Response time (call) - (Exclude misdial data)", "daily_stats",
+        "careline_avg_queue_seconds", "call_response",
     ),
     ControlItemSpec(
-        5, "Average queue time (working hours)", "daily_stats", "wh_avg_queue_seconds", "aqt_wh",
+        5, "AHT call (Exclude misdial data)", "daily_stats", "careline_aht_seconds", "aht",
     ),
-    ControlItemSpec(6, "Average handling time (AHT)", "daily_stats", "aht_seconds", "aht"),
     _gap(
-        7, "WhatsApp response within 4 minutes",
-        "Human first-reply time on WhatsApp is not separated from the bot's reply "
-        "yet, so there is no attainment to compute. It is supplied by Task 32.",
+        6, "Response time (WhatsApp)",
+        "The human first reply on WhatsApp is not separated from the bot's reply yet, "
+        "so it is not measured; Task 32 (per-channel response attainment) will supply it.",
     ),
     ControlItemSpec(
-        8, "Complaint resolution (cases in resolution buckets)",
-        "v_resolution_sla_buckets", "cases", None,
+        7, "Complaint Resolution Time / (No. of Cases)", "v_resolution_sla_buckets", "cases", None,
     ),
     _gap(
-        9, "Percentage resolved within target",
-        "The percentage is not computed from the resolution buckets yet; "
-        "this is not a zero result. It is supplied by Task 32.",
-    ),
-    ControlItemSpec(10, "Work in progress (open cases)", "v_case_aging", "cases", None),
-    ControlItemSpec(
-        11, "Call abandon rate (working hours)", "daily_stats", "wh_abandoned", "abandon_rate_wh",
-    ),
-    _gap(
-        12, "RSA arrival within 60 minutes",
-        "RSA arrival timestamps are captured but nothing computes the arrival "
-        "time yet; this is not a zero result. It is supplied by Task 32.",
+        8, "Case Resolution",
+        "The percentage of cases resolved within target is not computed yet, "
+        "so it is not measured; Task 32 (percentages from data we hold) will supply it.",
     ),
     ControlItemSpec(
-        13, "RSA average handling time", "daily_stats", "rsa.aht_seconds", "rsa_aht",
+        9, "Number of WIP cases (Cut off date: end of period)", "v_case_aging", "cases", None,
+    ),
+    ControlItemSpec(
+        10, "Abandon call during working hour", "daily_stats", "careline_abandoned",
+        "abandon_rate_wh", unit="%",
     ),
     _gap(
-        14, "Social media response within 2 working hours",
-        "Per-channel response attainment is not built yet, so social media "
-        "response time is not measured. It is supplied by Task 32.",
+        11, "RSA arrival time <60 min",
+        "RSA arrival timestamps are captured but nothing computes the arrival time "
+        "yet; this is not built yet and is not a zero result.",
+    ),
+    ControlItemSpec(
+        12, "RSA AHT call <10mins", "daily_stats", "rsa.within_10min", "rsa_aht_pct", unit="%",
     ),
     _gap(
-        15, "Email response within 2 working days",
+        13, "Social Media response time <2WH",
+        "Per-channel response attainment is not built yet, so social media response "
+        "time is not measured; Task 32 will supply it.",
+    ),
+    _gap(
+        14, "Email response time <2WD",
         "Per-channel response attainment is not built yet, so email response "
-        "time is not measured. It is supplied by Task 32.",
+        "time is not measured; Task 32 will supply it.",
     ),
 ]
 

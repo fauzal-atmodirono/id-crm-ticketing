@@ -6,7 +6,6 @@ No test here sends mail: the email port is always `MockEmailReport`.
 from __future__ import annotations
 
 import io
-import re
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
@@ -19,14 +18,18 @@ from chatbot.features.metrics.control_items import CONTROL_ITEMS, UNMEASURABLE_I
 from chatbot.features.metrics.control_items_actuals import build_actuals_provider
 from chatbot.features.metrics.control_items_router import build_control_items_router
 from chatbot.features.metrics.email_port import MockEmailReport
+from chatbot.features.metrics.export_router import build_metrics_export_router
 from chatbot.features.metrics.monthly_report import (
     fetch_monthly_report,
     last_full_month,
     render_monthly_xlsx,
 )
 from chatbot.features.metrics.period import PeriodRange
-from chatbot.features.metrics.query_port import MockMetricsQuery
-from chatbot.features.metrics.scheduler import run_monthly_report_job
+from chatbot.features.metrics.query_port import EmptyMetricsQuery, MockMetricsQuery
+from chatbot.features.metrics.scheduler import (
+    run_monthly_report_job,
+    start_monthly_report_scheduler,
+)
 from chatbot.features.metrics.scorecard import build_scorecard, ytd_period
 from chatbot.features.metrics.targets_store import Target
 from chatbot.platform.config import Settings
@@ -34,21 +37,22 @@ from chatbot.platform.config import Settings
 HEADERS = {"x-api-key": "secret"}
 C1_LABELS = [
     "Total incoming contact",
-    "Cases per channel",
-    "QA calls against the 85% target",
-    "Calls answered within 20 seconds (working hours)",
-    "Average queue time (working hours)",
-    "Average handling time (AHT)",
-    "WhatsApp response within 4 minutes",
-    "Complaint resolution (cases in resolution buckets)",
-    "Percentage resolved within target",
-    "Work in progress (open cases)",
-    "Call abandon rate (working hours)",
-    "RSA arrival within 60 minutes",
-    "RSA average handling time",
-    "Social media response within 2 working hours",
-    "Email response within 2 working days",
+    "Total incoming cases from each channel",
+    "QA performance (Calls)",
+    "Response time (call) - (Exclude misdial data)",
+    "AHT call (Exclude misdial data)",
+    "Response time (WhatsApp)",
+    "Complaint Resolution Time / (No. of Cases)",
+    "Case Resolution",
+    "Number of WIP cases (Cut off date: end of period)",
+    "Abandon call during working hour",
+    "RSA arrival time <60 min",
+    "RSA AHT call <10mins",
+    "Social Media response time <2WH",
+    "Email response time <2WD",
 ]
+UNMEASURED = (3, 6, 8, 11, 13, 14)
+OK = SimpleNamespace(status="ok")
 
 
 class _Settings:
@@ -71,9 +75,10 @@ def _app(provider: Any, targets: dict[str, Target] | None = None) -> TestClient:
 
 def _day(day: str, **kw: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
-        "day": day, "wh_offered": 0, "wh_answered": 0, "wh_answered_within_target": 0,
-        "wh_abandoned": 0, "wh_avg_queue_seconds": 0.0, "aht_seconds": 0.0, "aht_calls": 0,
-        "rsa": {"aht_seconds": 0.0, "aht_calls": 0},
+        "day": day, "careline_offered": 0, "careline_answered": 0,
+        "careline_answered_within_20s": 0, "careline_abandoned": 0,
+        "careline_avg_queue_seconds": 0.0, "careline_aht_seconds": 0.0, "careline_aht_calls": 0,
+        "rsa": {"aht_calls": 0, "within_10min": 0},
     }
     base.update(kw)
     return base
@@ -89,27 +94,46 @@ class _Queue:
         return [r for r in self.rows if start.isoformat() <= r["day"] <= end.isoformat()]
 
 
+def _with_scopes(obj: Any, **scopes: Any) -> Any:
+    obj.scopes = scopes
+    return obj
+
+
 class _Port:
-    """Just the three BigQuery reads the provider makes."""
+    """Just the three BigQuery reads the provider makes, every block scoped ok."""
 
     async def fetch_volume_by_type_division(self, period: Any = None) -> Any:
-        return SimpleNamespace(volume=[SimpleNamespace(volume=10), SimpleNamespace(volume=5)])
+        rows = [
+            SimpleNamespace(channel="WhatsApp", volume=10),
+            SimpleNamespace(channel="Call", volume=3),
+            SimpleNamespace(channel="WhatsApp", volume=2),
+        ]
+        return _with_scopes(SimpleNamespace(volume=rows), volume=OK)
 
     async def fetch_sla_buckets(self, period: Any = None, filters: Any = None) -> Any:
-        return SimpleNamespace(
-            buckets=[
-                SimpleNamespace(case_type="complaint", bucket_label="<2h", cases=4),
-                SimpleNamespace(case_type="inquiry", bucket_label="<2h", cases=9),
-            ]
-        )
+        buckets = [
+            SimpleNamespace(case_type="complaint", bucket_label="<24wh", cases=4),
+            SimpleNamespace(case_type="complaint", bucket_label=">72wh", cases=1),
+            SimpleNamespace(case_type="inquiry", bucket_label="<8wh", cases=9),
+        ]
+        return _with_scopes(SimpleNamespace(buckets=buckets), buckets=OK)
 
     async def fetch_case_aging(self, period: Any = None, filters: Any = None) -> Any:
-        return SimpleNamespace(
-            cases=[SimpleNamespace(status="open"), SimpleNamespace(status="resolved")]
-        )
+        cases = [SimpleNamespace(status="open"), SimpleNamespace(status="resolved")]
+        return _with_scopes(SimpleNamespace(cases=cases), cases=OK)
 
 
-def test_control_items_return_c1s_15_rows_with_month_and_ytd_actuals():
+class _FailingPort:
+    async def fetch_volume_by_type_division(self, period: Any = None) -> Any:
+        raise RuntimeError("bigquery down")
+
+    fetch_sla_buckets = fetch_case_aging = fetch_volume_by_type_division  # type: ignore[assignment]
+
+
+PERIOD = PeriodRange(date(2026, 11, 1), date(2026, 11, 30), "month")
+
+
+def test_control_items_return_c1s_14_rows_with_month_and_ytd_actuals():
     async def provider(period, scope):  # noqa: ARG001
         # month and ytd get different totals so the two columns are distinguishable
         return {1: 15.0} if period.start.month == 11 else {1: 150.0}
@@ -121,23 +145,26 @@ def test_control_items_return_c1s_15_rows_with_month_and_ytd_actuals():
         headers=HEADERS,
     )
     items = res.json()["items"]
-    assert [r["number"] for r in items] == list(range(1, 16))
+    assert [r["number"] for r in items] == list(range(1, 15))
     assert [r["label"] for r in items] == C1_LABELS
     first = items[0]
     assert first["actual"] == 15.0
     assert first["ytd"]["actual"] == 150.0
     assert set(first["ytd"]) == {"status", "actual", "target", "variance", "unit"}
-    aht = items[5]
+    aht = items[4]
     assert aht["target"] == 300 and aht["ytd"]["target"] == 300  # same target both columns
     assert aht["status"] == "no_data"  # provider gave nothing: not zero, not missed
 
 
-def test_unmeasured_rows_carry_the_task_that_will_supply_them():
-    assert len(UNMEASURABLE_ITEMS) == 7
-    for item in UNMEASURABLE_ITEMS:
-        match = re.search(r"Task (\d+)", item.blocking_reason or "")
-        assert match, f"row {item.number} names no task"
-        assert int(match.group(1)) in {27, 28, 29, 31, 32, 33, 34}
+def test_unmeasured_rows_carry_a_true_reason():
+    assert [i.number for i in UNMEASURABLE_ITEMS] == list(UNMEASURED)
+    by_number = {i.number: i.blocking_reason for i in UNMEASURABLE_ITEMS}
+    assert by_number[3].startswith("QA scoring form — not built yet")
+    assert "Task 31" not in by_number[3]  # Task 31 is the NPS survey, not QA scoring
+    for number in (6, 8, 13, 14):
+        assert "Task 32" in by_number[number]
+    for number in (3, 11):
+        assert "Task" not in by_number[number]  # no task supplies these: say so
     rows = _app(None).get("/metrics/control-items", headers=HEADERS).json()["items"]
     for r in rows:
         if not r["measurable"]:
@@ -145,36 +172,87 @@ def test_unmeasured_rows_carry_the_task_that_will_supply_them():
             assert r["ytd"]["actual"] is None
 
 
-async def test_call_centre_rows_come_from_daily_stats():
+def test_percentage_rows_carry_a_percent_unit():
+    rows = _app(None).get("/metrics/control-items", headers=HEADERS).json()["items"]
+    by = {r["number"]: r for r in rows}
+    assert by[10]["unit"] == "%" and by[10]["ytd"]["unit"] == "%"
+    assert by[12]["unit"] == "%"
+
+
+async def test_call_centre_rows_come_from_daily_stats_careline_keys():
     queue = _Queue([
-        _day("2026-11-03", wh_offered=10, wh_answered=8, wh_answered_within_target=6,
-             wh_abandoned=1, wh_avg_queue_seconds=10.0, aht_seconds=200.0, aht_calls=8,
-             rsa={"aht_seconds": 500.0, "aht_calls": 2}),
-        _day("2026-11-04", wh_offered=10, wh_answered=2, wh_answered_within_target=1,
-             wh_abandoned=4, wh_avg_queue_seconds=40.0, aht_seconds=300.0, aht_calls=2,
-             rsa={"aht_seconds": 0.0, "aht_calls": 0}),
+        _day("2026-11-03", careline_offered=10, careline_answered=8, careline_abandoned=1,
+             careline_avg_queue_seconds=10.0, careline_aht_seconds=200.0,
+             careline_aht_calls=8, rsa={"aht_calls": 2, "within_10min": 2}),
+        _day("2026-11-04", careline_offered=10, careline_answered=2, careline_abandoned=4,
+             careline_avg_queue_seconds=40.0, careline_aht_seconds=300.0,
+             careline_aht_calls=2, rsa={"aht_calls": 2, "within_10min": 1}),
     ])
     provider = build_actuals_provider(_Port(), lambda: queue)
-    actuals = await provider(PeriodRange(date(2026, 11, 1), date(2026, 11, 30), "month"), "")
-    assert actuals[4] == 35.0  # 7 of 20 offered in working hours
-    assert actuals[5] == (8 * 10.0 + 2 * 40.0) / 10  # weighted by wh_answered
-    assert actuals[11] == 25.0  # 5 of 20
-    assert actuals[13] == 500.0
-    assert actuals[1] == 15 and actuals[8] == 4 and actuals[10] == 1
+    actuals = await provider(PERIOD, "")
+    assert actuals[4] == (8 * 10.0 + 2 * 40.0) / 10  # weighted by careline_answered
+    assert actuals[5] == (8 * 200.0 + 2 * 300.0) / 10  # weighted by careline_aht_calls
+    assert actuals[10] == 25.0  # 5 abandoned of 20 offered
+    assert actuals[12] == 75.0  # 3 of 4 RSA calls under 10 min (summed counts)
+    assert actuals[1] == 15 and actuals[9] == 1 and actuals[7] == 5
+
+
+async def test_channel_and_bucket_breakdowns_ride_along():
+    provider = build_actuals_provider(_Port(), lambda: None)
+    actuals = await provider(PERIOD, "")
+    assert actuals[2] == 15.0
+    assert actuals["breakdown:2"] == {"WhatsApp": 12.0, "Call": 3.0}
+    assert actuals["breakdown:7"] == {"<24wh": 4.0, ">72wh": 1.0}
+    rows = await build_scorecard(PERIOD, "", _Targets(), provider)
+    assert rows[1]["breakdown"] == {"WhatsApp": 12.0, "Call": 3.0}
+    assert rows[1]["ytd"]["breakdown"] == {"WhatsApp": 12.0, "Call": 3.0}
 
 
 async def test_aht_over_a_month_is_weighted_by_aht_calls_and_a_day_with_no_talk_time_is_ignored():
     queue = _Queue([
-        _day("2026-11-03", aht_seconds=100.0, aht_calls=9),
-        _day("2026-11-04", aht_seconds=400.0, aht_calls=1),
-        _day("2026-11-05", aht_seconds=0.0, aht_calls=0),  # answered, no talk time recorded
+        _day("2026-11-03", careline_aht_seconds=100.0, careline_aht_calls=9),
+        _day("2026-11-04", careline_aht_seconds=400.0, careline_aht_calls=1),
+        _day("2026-11-05", careline_aht_seconds=0.0, careline_aht_calls=0),
     ])
     provider = build_actuals_provider(_Port(), lambda: queue)
-    actuals = await provider(PeriodRange(date(2026, 11, 1), date(2026, 11, 30), "month"), "")
-    assert actuals[6] == 130.0  # (9*100 + 1*400) / 10, not the 166.7 of a plain day mean
+    actuals = await provider(PERIOD, "")
+    assert actuals[5] == 130.0  # (9*100 + 1*400) / 10, not the 166.7 of a plain day mean
     empty = build_actuals_provider(_Port(), lambda: _Queue([_day("2026-11-05")]))
-    again = await empty(PeriodRange(date(2026, 11, 1), date(2026, 11, 30), "month"), "")
-    assert again[6] is None and again[13] is None  # no_data, never 0
+    again = await empty(PERIOD, "")
+    assert again[5] is None and again[12] is None  # no_data, never 0
+
+
+async def test_the_abandon_row_is_none_when_no_calls_were_offered():
+    queue = _Queue([_day("2026-11-05", careline_offered=0, careline_abandoned=0)])
+    actuals = await build_actuals_provider(_Port(), lambda: queue)(PERIOD, "")
+    assert actuals[10] is None  # not 0%: nothing was offered
+    rows = await build_scorecard(
+        PERIOD, "", _Targets({"abandon_rate_wh": Target("abandon_rate_wh", "lte", 5, "percent")}),
+        build_actuals_provider(_Port(), lambda: queue),
+    )
+    assert rows[9]["status"] == "no_data" and rows[9]["actual"] is None
+
+
+async def test_a_failed_or_missing_read_is_no_data_never_zero():
+    for port in (_FailingPort(), MockMetricsQuery(degraded=True), EmptyMetricsQuery()):
+        actuals = await build_actuals_provider(port, lambda: None)(PERIOD, "")
+        for number in (1, 2, 7, 9):
+            assert actuals.get(number) is None, (type(port).__name__, number)
+        rows = await build_scorecard(
+            PERIOD, "", _Targets(), build_actuals_provider(port, lambda: None)
+        )
+        for number in (1, 2, 7, 9):
+            assert rows[number - 1]["actual"] is None
+            assert rows[number - 1]["ytd"]["actual"] is None
+
+
+async def test_an_ok_empty_block_is_a_true_zero():
+    class _Quiet(_Port):
+        async def fetch_case_aging(self, period: Any = None, filters: Any = None) -> Any:
+            return _with_scopes(SimpleNamespace(cases=[]), cases=OK)
+
+    actuals = await build_actuals_provider(_Quiet(), lambda: None)(PERIOD, "")
+    assert actuals[9] == 0.0  # the query ran and found no open cases
 
 
 async def test_ytd_covers_1_jan_to_the_period_end():
@@ -184,9 +262,8 @@ async def test_ytd_covers_1_jan_to_the_period_end():
         seen.append(period)
         return {}
 
-    period = PeriodRange(date(2026, 11, 1), date(2026, 11, 30), "month")
-    assert ytd_period(period) == PeriodRange(date(2026, 1, 1), date(2026, 11, 30), "month")
-    await build_scorecard(period, "", _Targets(), provider)
+    assert ytd_period(PERIOD) == PeriodRange(date(2026, 1, 1), date(2026, 11, 30), "month")
+    await build_scorecard(PERIOD, "", _Targets(), provider)
     assert [(p.start, p.end) for p in seen] == [
         (date(2026, 11, 1), date(2026, 11, 30)),
         (date(2026, 1, 1), date(2026, 11, 30)),
@@ -194,9 +271,52 @@ async def test_ytd_covers_1_jan_to_the_period_end():
 
 
 async def test_call_queue_missing_leaves_call_rows_no_data():
-    provider = build_actuals_provider(_Port(), lambda: None)
-    actuals = await provider(PeriodRange(date(2026, 11, 1), date(2026, 11, 30), "month"), "")
-    assert all(actuals.get(n) is None for n in (4, 5, 6, 11, 13))
+    actuals = await build_actuals_provider(_Port(), lambda: None)(PERIOD, "")
+    assert all(actuals.get(n) is None for n in (4, 5, 10, 12))
+
+
+def test_the_monthly_export_is_key_gated_and_rejects_a_bad_month():
+    app = FastAPI()
+    app.include_router(build_metrics_export_router(MockMetricsQuery(), _Settings(), _scorecard))
+    client = TestClient(app)
+    assert client.get("/metrics/monthly-report/export?month=2026-11").status_code == 401
+    bad = client.get("/metrics/monthly-report/export?month=2026-13", headers=HEADERS)
+    assert bad.status_code == 400
+    assert client.get("/metrics/monthly-report/export?month=nope", headers=HEADERS).status_code == 400
+    ok = client.get("/metrics/monthly-report/export?month=2026-11", headers=HEADERS)
+    assert ok.status_code == 200 and ok.content[:2] == b"PK"
+
+
+def test_enabled_with_recipients_but_no_smtp_host_logs_one_warning_with_a_count_only():
+    from structlog.testing import capture_logs
+
+    class _Sched:
+        def add_job(self, *a: Any, **k: Any) -> None: ...
+        def start(self) -> None: ...
+
+    with capture_logs() as logs:
+        start_monthly_report_scheduler(
+            _settings(
+                monthly_report_email_enabled=True,
+                monthly_report_recipients="a@x.com,b@x.com",
+                smtp_host="",
+            ),
+            MockMetricsQuery(), MockEmailReport(), _scorecard, scheduler=_Sched(),
+        )
+    warnings = [e for e in logs if e["event"] == "monthly_report_smtp_host_missing"]
+    assert len(warnings) == 1
+    assert warnings[0]["recipients"] == 2
+    assert "a@x.com" not in str(warnings[0])
+
+
+def test_the_monthly_scheduler_does_not_start_when_the_flag_is_off():
+    assert (
+        start_monthly_report_scheduler(
+            _settings(monthly_report_email_enabled=False),
+            MockMetricsQuery(), MockEmailReport(), _scorecard,
+        )
+        is None
+    )
 
 
 def _settings(**kw: Any) -> Settings:
@@ -254,7 +374,7 @@ async def test_monthly_bundle_xlsx_has_the_scorecard_sheet():
     values = [[c.value for c in r] for r in sheet.iter_rows()]
     header_at = next(i for i, r in enumerate(values) if r and r[0] == "number")
     body = values[header_at + 1:]
-    assert len(body) == 15 and body[0][1] == "Total incoming contact"
+    assert len(body) == 14 and body[0][1] == "Total incoming contact"
     assert "summary" in wb.sheetnames
     assert wb["summary"]["A1"].value == "Monthly Report"
-    assert len(CONTROL_ITEMS) == 15
+    assert len(CONTROL_ITEMS) == 14

@@ -848,11 +848,15 @@ class BigQueryMetricsQuery:
         # than re-bucketed, since there is nothing to re-aggregate.
         # `channel`/`agent_id` ride on the view only for the filter bar (Task 24b);
         # the payload keeps its pre-24b shape.
-        rows = self._block(
+        rows, ok = self._query_block(
             "v_case_aging", CaseAgingRow, filters, exclude=tuple(EXTRA_FILTER_DIMENSIONS)
         )
         scope = _UNFILTERED_SCOPE
-        if period is not None:
+        if not ok:
+            # A failed read is `unavailable`, not an empty block under an "ok"
+            # badge: the scorecard's WIP count must be no_data, never 0.
+            scope = BlockScope(status="unavailable", period=period, supported_granularity=None)
+        elif period is not None:
             rows = [r for r in rows if _in_period(getattr(r, "day", None), period)]
             scope = BlockScope(status="ok", period=period, supported_granularity=None)
         metrics = CaseAgingMetrics(cases=rows)

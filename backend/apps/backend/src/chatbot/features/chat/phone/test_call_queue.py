@@ -721,3 +721,40 @@ async def test_init_skips_alter_when_the_columns_exist(store: CallQueueStore) ->
 
     await store.init()
     assert not [s for s in statements if "ALTER TABLE" in s]
+
+
+async def test_careline_keys_are_working_hours_excluding_rsa_and_misdials(
+    store: CallQueueStore,
+) -> None:
+    """C1 slides 5/6/48: careline = working hours, no RSA, no misdial."""
+    await store.enter("C1", urgent=False, now=T0, in_working_hours=True)  # answered 10 s
+    await store.enter("C2", urgent=False, now=T0, in_working_hours=True)  # answered 30 s
+    await store.enter("C3", urgent=False, now=T0, in_working_hours=True)  # abandoned
+    await store.enter("M1", urgent=False, now=T0, in_working_hours=True)  # misdial
+    await store.enter("N1", urgent=False, now=T0, in_working_hours=False)  # out of hours
+    await store.enter("R1", urgent=True, now=T0, in_working_hours=True, is_rsa=True)
+    await store.enter("R2", urgent=True, now=T0, in_working_hours=True, is_rsa=True)
+    await store.close("C1", "answered", T0 + timedelta(seconds=10))
+    await store.close("C2", "answered", T0 + timedelta(seconds=30))
+    await store.close("C3", "abandoned", T0 + timedelta(seconds=40))
+    await store.close("M1", "answered", T0 + timedelta(seconds=2))
+    await store.close("N1", "answered", T0 + timedelta(seconds=50))
+    await store.close("R1", "answered", T0 + timedelta(seconds=99))
+    await store.close("R2", "answered", T0 + timedelta(seconds=99))
+    await store.record_talk("C1", talk_seconds=100, answered_at=T0, hangup_at=T0)
+    await store.record_talk("C2", talk_seconds=200, answered_at=T0, hangup_at=T0)
+    await store.record_talk("M1", talk_seconds=3, answered_at=T0, hangup_at=T0)
+    await store.record_talk("N1", talk_seconds=900, answered_at=T0, hangup_at=T0)
+    await store.record_talk("R1", talk_seconds=500, answered_at=T0, hangup_at=T0)
+    await store.record_talk("R2", talk_seconds=700, answered_at=T0, hangup_at=T0)
+    assert await store.mark_misdial("M1") is True
+    [row] = await store.daily_stats(date(2026, 11, 10), date(2026, 11, 10), now=T0)
+    assert row["careline_offered"] == 3
+    assert row["careline_answered"] == 2
+    assert row["careline_answered_within_20s"] == 1
+    assert row["careline_abandoned"] == 1
+    assert row["careline_avg_queue_seconds"] == 20.0
+    assert row["careline_aht_seconds"] == 150.0
+    assert row["careline_aht_calls"] == 2
+    assert row["rsa"]["within_10min"] == 1  # 500 s yes, 700 s no
+    assert row["rsa"]["aht_calls"] == 2

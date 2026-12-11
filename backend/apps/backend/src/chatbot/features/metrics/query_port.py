@@ -55,6 +55,11 @@ class _ScopedMetrics:
     to today". Rebinding `_scopes` via `object.__setattr__` keeps that promise
     while still working on a frozen dataclass.
 
+    Routes that must tell a failed read from an empty one add the scopes
+    explicitly, as an extra top-level `scopes` key next to the unchanged
+    blocks (`insights_router._with_scopes`, used by dealer-escalation and
+    callcenter); the rest still serialise a bare `asdict(...)`.
+
     Extracted in P4 task 2 rather than copied a fifth time: four more metric
     shapes needed exactly this, and the reasoning above is the part worth
     having in one place.

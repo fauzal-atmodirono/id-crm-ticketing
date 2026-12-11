@@ -1,6 +1,6 @@
-"""GET /metrics/control-items — the fifteen-row C1 scorecard, month + YTD.
+"""GET /metrics/control-items — the fourteen-row C1 scorecard, month + YTD.
 
-Always fifteen rows. A row with no source reports `no_data` and its reason;
+Always fourteen rows. A row with no source reports `no_data` and its reason;
 it is never omitted and never rendered as zero. Omitting it would be its own
 kind of dishonesty -- the client counts the rows against the printed page.
 """

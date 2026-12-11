@@ -25,7 +25,7 @@ def ytd_period(period: PeriodRange) -> PeriodRange:
     return PeriodRange(date(period.end.year, 1, 1), period.end, "month")
 
 
-async def _actuals(provider: Any, period: PeriodRange | None, scope: str) -> dict[int, float | None]:
+async def _actuals(provider: Any, period: PeriodRange | None, scope: str) -> dict[Any, Any]:
     if provider is None:
         return {}
     try:
@@ -50,12 +50,21 @@ async def build_scorecard(
         )
         actual = month.get(item.number) if item.measurable else None
         ytd_actual = ytd.get(item.number) if item.measurable else None
-        rows.append({
+        month_att = asdict(evaluate(actual, target))
+        ytd_att = asdict(evaluate(ytd_actual, target))
+        if item.unit:  # percentage rows always say so, with or without a target
+            month_att["unit"] = ytd_att["unit"] = item.unit
+        row = {
             "number": item.number,
             "label": item.label,
             "measurable": item.measurable,
             "blocking_reason": item.blocking_reason,
-            **asdict(evaluate(actual, target)),
-            "ytd": asdict(evaluate(ytd_actual, target)),
-        })
+            **month_att,
+            "ytd": ytd_att,
+        }
+        # Per-channel / per-bucket detail (C1 rows 2 and 7), when the source gave it.
+        if (detail := month.get(f"breakdown:{item.number}")) is not None:
+            row["breakdown"] = detail
+            row["ytd"]["breakdown"] = ytd.get(f"breakdown:{item.number}")
+        rows.append(row)
     return rows

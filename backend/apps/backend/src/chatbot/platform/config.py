@@ -424,6 +424,10 @@ class Settings(BaseSettings):
     monthly_report_email_enabled: bool = False
     # Comma-separated.
     monthly_report_recipients: str = ""
+    # Per-tenant scorecard targets, create-only seed at startup (an operator edit
+    # in the store always wins). JSON: {"<target_key>": {"comparator": "lte|gte",
+    # "value": N, "unit": "seconds|percent|..."}}. Empty = seed nothing.
+    control_item_targets_json: str = ""
 
     # Bot-metrics anomaly detection thresholds
     # Z-score multiplier for channel-volume anomaly detection

@@ -16,14 +16,14 @@ from chatbot.features.metrics.control_items import (
 )
 
 
-def test_there_are_exactly_fifteen_rows():
-    assert len(CONTROL_ITEMS) == 15
-    assert [i.number for i in CONTROL_ITEMS] == list(range(1, 16))
+def test_there_are_exactly_fourteen_rows():
+    assert len(CONTROL_ITEMS) == 14
+    assert [i.number for i in CONTROL_ITEMS] == list(range(1, 15))
 
 
-def test_eight_rows_are_measurable_and_seven_are_not():
-    assert len(MEASURABLE_ITEMS) == 8
-    assert len(UNMEASURABLE_ITEMS) == 7
+def test_eight_rows_are_measurable_and_six_are_not():
+    assert [i.number for i in MEASURABLE_ITEMS] == [1, 2, 4, 5, 7, 9, 10, 12]
+    assert [i.number for i in UNMEASURABLE_ITEMS] == [3, 6, 8, 11, 13, 14]
 
 
 def test_every_unmeasurable_row_carries_a_blocking_reason():
@@ -41,21 +41,23 @@ def test_each_blocking_reason_is_a_client_facing_sentence_not_a_code_reference()
 
 
 def test_an_unmeasured_row_reports_no_data_and_not_zero():
-    """The specific false claim this package must not make. The abandon row of
-    the old fourteen is now measured (working hours, from daily_stats), so the
-    guard moves to a row that still has no source: WhatsApp response."""
+    """The specific false claim this package must not make. The abandon row is
+    now measured (working hours, from daily_stats), so the no-data guard sits on
+    a row that still has no source: WhatsApp response."""
     whatsapp = next(i for i in CONTROL_ITEMS if "WhatsApp" in i.label)
 
     assert whatsapp.source_view is None
     assert evaluate(None, None).status in ("no_data", "no_target")
     assert evaluate(None, object()).status == "no_target"
-    assert "not" in whatsapp.blocking_reason
+    assert "is not separated from the bot's reply yet" in whatsapp.blocking_reason
+    assert "so it is not measured" in whatsapp.blocking_reason
 
 
 def test_the_abandon_row_is_measured_from_daily_stats_in_working_hours():
     abandon = next(i for i in CONTROL_ITEMS if "abandon" in i.label.lower())
     assert abandon.source_view == "daily_stats"
     assert abandon.target_key == "abandon_rate_wh"
+    assert abandon.metric_field == "careline_abandoned"
 
 
 def test_every_measurable_row_names_a_source_and_field():
@@ -66,9 +68,9 @@ def test_every_measurable_row_names_a_source_and_field():
         assert item.metric_field
 
 
-def test_row_8_reads_the_existing_resolution_bucket_view():
+def test_row_7_reads_the_existing_resolution_bucket_view():
     """The compatibility guard for the resolution row that already worked."""
-    item = next(i for i in CONTROL_ITEMS if i.number == 8)
+    item = next(i for i in CONTROL_ITEMS if i.number == 7)
     assert item.source_view == "v_resolution_sla_buckets"
 
 

@@ -447,6 +447,21 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
         query_port, lambda: _call_queue_store_for(app, settings)
     )
 
+    @app.on_event("startup")
+    async def _seed_control_item_targets() -> None:
+        # Create-only and fail-open: an empty env does nothing, and a Firestore
+        # hiccup must never stop the backend booting.
+        try:
+            created = await targets_store.seed_control_item_targets()
+            if created:
+                import structlog as _sl
+
+                _sl.get_logger(__name__).info("control_item_targets_seeded", created=created)
+        except Exception as exc:
+            import structlog as _sl
+
+            _sl.get_logger(__name__).warning("control_item_targets_seed_failed", error=str(exc))
+
     async def monthly_scorecard(period):
         return await build_scorecard(period, "", targets_store, actuals_provider)
 

@@ -57,6 +57,8 @@ QueueOutcome = Literal["answered", "abandoned", "voicemail", "timeout"]
 
 # Twilio redelivers a callback within seconds; a real retry round is >= the
 # hold length (default 20 s), so 5 s cleanly separates the two.
+# C1 slide 48 row 12: an RSA call counts as on target under 10 minutes handling.
+_RSA_AHT_LIMIT_SECONDS = 600
 _ATTEMPT_DEBOUNCE_SECONDS = 5
 # Grace past the max wait before an open visit is treated as abandoned.
 _STALE_GRACE_SECONDS = 120
@@ -492,10 +494,29 @@ class CallQueueStore:
             # answered calls with no recorded talk time.
             row["aht_calls"] = self._aht_calls(real)
             row.update(self._kpis(wh, "wh_"))
+            # C1 "careline" (slides 5/6/48): working hours, no RSA, no misdial.
+            care = [(v, o) for v, o in wh if not v.is_rsa]
+            care_waits = [v.answered_after_seconds or 0.0 for v, o in care if o == "answered"]
+            row["careline_offered"] = len(care)
+            row["careline_answered"] = len(care_waits)
+            row["careline_answered_within_20s"] = sum(1 for w in care_waits if w <= self._target)
+            row["careline_abandoned"] = sum(1 for _v, o in care if o == "abandoned")
+            row["careline_avg_queue_seconds"] = (
+                round(sum(care_waits) / len(care_waits), 1) if care_waits else 0.0
+            )
+            row["careline_aht_seconds"] = self._aht(care)
+            row["careline_aht_calls"] = self._aht_calls(care)
             row["rsa"] = {
                 **self._kpis(rsa, ""),
                 "aht_seconds": self._aht(rsa),
                 "aht_calls": self._aht_calls(rsa),
+                "within_10min": sum(
+                    1
+                    for v, o in rsa
+                    if o == "answered"
+                    and v.talk_seconds is not None
+                    and v.talk_seconds < _RSA_AHT_LIMIT_SECONDS
+                ),
                 **self._kpis(rsa_wh, "wh_"),
             }
             out.append(row)

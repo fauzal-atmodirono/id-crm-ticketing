@@ -73,23 +73,6 @@ class Target:
         return self
 
 
-# Proton's RFP thresholds for the Monthly Report scorecard rows that have a
-# stated target (Appendix C1: AQT < 20 s, AHT < 5 min, abandon in working
-# hours < 5 %, RSA AHT < 10 min). `resolve()` falls back to these ONLY when the
-# store has no document for the key, so an operator edit always wins and no
-# Firestore write is needed at boot. Rows the RFP gives no target for have
-# no entry here and report the actual only.
-RFP_DEFAULT_TARGETS: dict[str, Target] = {
-    t.key: t
-    for t in (
-        Target("aqt_wh", "lte", 20, "seconds"),
-        Target("aht", "lte", 300, "seconds"),
-        Target("abandon_rate_wh", "lte", 5, "percent"),
-        Target("rsa_aht", "lte", 600, "seconds"),
-    )
-}
-
-
 def _doc_id(key: str, scope: str) -> str:
     return f"{key}::{scope}" if scope else key
 
@@ -127,8 +110,7 @@ class TargetsStore:
             scoped = await self.get(key, scope)
             if scoped is not None:
                 return scoped
-        stored = await self.get(key, "")
-        return stored if stored is not None else RFP_DEFAULT_TARGETS.get(key)
+        return await self.get(key, "")
 
     async def set(self, target: Target) -> None:
         target.validate()
@@ -199,6 +181,47 @@ class TargetsStore:
                 created += 1
             except (InvalidTarget, TypeError, ValueError):
                 _log.warning("targets_seed_skipped_entry", case_type=case_type)
+        return created
+
+    async def seed_control_item_targets(self) -> int:
+        """Seed Monthly Report scorecard targets from CONTROL_ITEM_TARGETS_JSON.
+
+        Shape: {"<target_key>": {"comparator": "lte", "value": 20, "unit": "seconds"}}.
+        Create-only, like `seed_from_settings`: a stored document (operator edit or
+        an earlier seed) always wins, so a restart never reverts an edit. Empty env
+        seeds nothing -- thresholds are per tenant, never baked into the code.
+        Returns how many targets were CREATED; never raises.
+        """
+        raw = (self._settings.control_item_targets_json or "").strip()
+        if not raw:
+            return 0
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            _log.warning("control_item_targets_seed_unparseable")
+            return 0
+        if not isinstance(data, dict):
+            return 0
+        created = 0
+        for key, spec in data.items():
+            if not isinstance(spec, dict):
+                continue
+            try:
+                if await self.get(str(key), "") is not None:
+                    continue  # stored document beats the seed
+                target = Target(
+                    key=str(key),
+                    comparator=str(spec["comparator"]),
+                    value=float(spec["value"]),
+                    unit=str(spec["unit"]),
+                    attainment_pct=(
+                        float(spec["attainment_pct"]) if spec.get("attainment_pct") is not None else None
+                    ),
+                ).validate()
+                await self.set(target)
+                created += 1
+            except (InvalidTarget, KeyError, TypeError, ValueError):
+                _log.warning("control_item_targets_seed_skipped_entry", key=str(key))
         return created
 
 

@@ -305,6 +305,10 @@ def start_monthly_report_scheduler(
     """Start the monthly cron (1st, 08:00 Asia/Kuala_Lumpur) when enabled; else None."""
     if not settings.monthly_report_email_enabled:
         return None
+    recipients = settings.monthly_report_recipient_list()
+    if recipients and not settings.smtp_host:
+        # Enabled and addressed but no mail server: it would run and send nothing.
+        _log.warning("monthly_report_smtp_host_missing", recipients=len(recipients))
     try:
         sched = scheduler or BackgroundScheduler(timezone=_MONTHLY_TZ)
         sched.add_job(

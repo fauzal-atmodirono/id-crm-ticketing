@@ -200,18 +200,27 @@ _REASON_MAX_CHARS = 200
 # --- TwiML ------------------------------------------------------------------
 
 
+# Task 30: cap on every call-queue store write made from a webhook (the same
+# 2 s the router uses for `_QUEUE_CLOSE_TIMEOUT_SECONDS`).
+_TALK_TIMEOUT_SECONDS = 2.0
+
+
 def room_name(caller_sid: str) -> str:
     return f"proton-{caller_sid}"
 
 
-def conference_twiml(room: str, status_callback: str) -> str:
+def conference_twiml(room: str, status_callback: str, *, join_events: bool = False) -> str:
     """Join `room`. Every participant starts the room (no wait music) and none
-    ends it on exit -- see the module docstring for who ends the call."""
+    ends it on exit -- see the module docstring for who ends the call.
+    `join_events` (Task 30, call queue store on only) also subscribes to
+    participant joins, for talk time; off, the TwiML is byte-identical to
+    before."""
     return (
         f"{_XML}<Response><Dial><Conference"
         ' startConferenceOnEnter="true" endConferenceOnExit="false" beep="false"'
         f" statusCallback={quoteattr(status_callback)}"
-        ' statusCallbackEvent="join leave" statusCallbackMethod="POST">'
+        f' statusCallbackEvent="{"join leave" if join_events else "leave"}"'
+        ' statusCallbackMethod="POST">'
         f"{escape(room)}</Conference></Dial></Response>"
     )
 
@@ -532,6 +541,9 @@ class HoldTransferController:
         self._settings = settings
         # Task 30: the shared call queue store (talk time of held calls).
         self._call_queue = call_queue
+        # Task 30: talk-time writes owed after a webhook's response, by caller
+        # sid; the route drains them into a background task (`take_talk_job`).
+        self._talk_pending: dict[str, list[tuple[list[str], float | None]]] = {}
         self._teams = teams
         self._crm = crm
         self._cc = call_control
@@ -556,7 +568,9 @@ class HoldTransferController:
 
     def _room_twiml(self, s: CallSession) -> str:
         return conference_twiml(
-            s.room, self._url("/webhooks/phone/conference-status", s.caller_sid)
+            s.room,
+            self._url("/webhooks/phone/conference-status", s.caller_sid),
+            join_events=self._call_queue is not None,
         )
 
     def _remaining_hold(self, s: CallSession) -> float:
@@ -610,26 +624,64 @@ class HoldTransferController:
 
     async def on_conference_join(self, caller_sid: str, leg_sid: str, timestamp: str = "") -> None:
         """Task 30: an agent leg entered the room -- start its talk clock.
-        Fail-open; the caller's own join is not talk time."""
+        Fail-open and bounded (this runs inside a Twilio webhook); the
+        caller's own join is not talk time."""
         if self._call_queue is None or not leg_sid or leg_sid == caller_sid:
             return
         try:
             at = _event_epoch(timestamp)
-            await self._call_queue.note_conference_join(
-                caller_sid, leg_sid, datetime.fromtimestamp(at if at is not None else self._clock(), UTC)
+            await asyncio.wait_for(
+                self._call_queue.note_conference_join(
+                    caller_sid,
+                    leg_sid,
+                    datetime.fromtimestamp(at if at is not None else self._clock(), UTC),
+                ),
+                timeout=_TALK_TIMEOUT_SECONDS,
             )
         except Exception as e:
             _log.warning("hold_transfer_talk_join_failed", caller_sid=caller_sid, error=str(e))
 
-    async def _close_talk(self, caller_sid: str, legs: Any, epoch: float | None = None) -> None:
-        """Task 30: fold each leg's time in the room into the visit's talk
-        time. Fail-open; a store error never changes the call."""
+    def _queue_talk(self, caller_sid: str, legs: Any, epoch: float | None = None) -> None:
+        """Task 30: note that these legs' time in the room is owed to the
+        visit. Synchronous and store-free: nothing slow runs in front of the
+        webhook's response. `epoch` is the leave event's time (default now)."""
+        if self._call_queue is None or not legs:
+            return
+        at = epoch if epoch is not None else self._clock()
+        self._talk_pending.setdefault(caller_sid, []).append((list(legs), at))
+
+    def take_talk_job(self, caller_sid: str) -> Callable[[], Awaitable[None]] | None:
+        """The owed talk writes for `caller_sid` as one background job, or
+        None. The webhook route hands it to `background_tasks`."""
+        entries = self._talk_pending.pop(caller_sid, None)
+        if not entries:
+            return None
+
+        async def job() -> None:
+            await self._flush_talk(caller_sid, entries)
+
+        return job
+
+    async def _flush_talk(
+        self, caller_sid: str, entries: list[tuple[list[str], float | None]]
+    ) -> None:
+        """Fold each leg's time in the room into the visit's talk time. Legs
+        run concurrently under one cap; fail-open, never raises."""
         if self._call_queue is None:
             return
         try:
-            at = datetime.fromtimestamp(epoch if epoch is not None else self._clock(), UTC)
-            for leg in legs:
-                await self._call_queue.add_conference_talk(caller_sid, leg, at)
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        self._call_queue.add_conference_talk(
+                            caller_sid, leg, datetime.fromtimestamp(at or 0.0, UTC)
+                        )
+                        for legs, at in entries
+                        for leg in legs
+                    )
+                ),
+                timeout=_TALK_TIMEOUT_SECONDS,
+            )
         except Exception as e:
             _log.warning("hold_transfer_talk_close_failed", caller_sid=caller_sid, error=str(e))
 
@@ -638,7 +690,7 @@ class HoldTransferController:
         drop the session. Returns the agents released (for ACW)."""
         # Task 30: the call is over for every leg still in the room (their own
         # leave events find no session after the delete below).
-        await self._close_talk(s.caller_sid, list(s.legs))
+        self._queue_talk(s.caller_sid, list(s.legs))
         # One concurrent round: this runs inline on Twilio webhooks (hold/next,
         # caller-status, conference leave), so the wait must not grow with the
         # number of agent legs or ringing team legs.
@@ -1536,7 +1588,7 @@ class HoldTransferController:
         if leaver_sid not in s.legs:
             return []
         agent = s.legs.pop(leaver_sid)
-        await self._close_talk(s.caller_sid, [leaver_sid], _event_epoch(event_timestamp))
+        self._queue_talk(s.caller_sid, [leaver_sid], _event_epoch(event_timestamp))
         if s.legs or s.transfer:
             # Others still on, or the caller waits for a ringing target.
             if s.legs and s.owner_agent_id == agent:
@@ -1572,7 +1624,7 @@ class HoldTransferController:
 # --- Twilio webhooks --------------------------------------------------------
 
 
-def build_hold_transfer_webhooks_router(
+def build_hold_transfer_webhooks_router(  # noqa: PLR0915 -- route factory, one nested handler per route
     settings: Settings, controller: HoldTransferController
 ) -> APIRouter:
     """Twilio-signed callbacks. Mounted only when PHONE_HOLD_TRANSFER_ENABLED
@@ -1605,6 +1657,10 @@ def build_hold_transfer_webhooks_router(
         # does not reliably post the caller leg's status callback after a
         # hold/transfer (proton, 10 Dec), so the conference leave and hold/next
         # paths write it too; take_call_ended keeps it to one note per call.
+        # Task 30: the talk-time writes this webhook owes, after its response.
+        talk_job = controller.take_talk_job(caller_sid) if caller_sid else None
+        if talk_job is not None:
+            background_tasks.add_task(talk_job)
         if caller_sid and controller.take_call_ended(caller_sid):
             background_tasks.add_task(controller.notify_call_ended, caller_sid)
 

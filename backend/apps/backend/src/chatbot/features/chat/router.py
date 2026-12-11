@@ -2640,7 +2640,9 @@ class ChatRouter:
                     "answered",
                     self._queue_pick_up_time(call_sid, params.get("DialCallDuration")),
                 )
-                await self._record_queue_talk(call_sid, params)
+                background_tasks.add_task(
+                    self._record_queue_talk, call_sid, params, datetime.now(UTC)
+                )
             return held
 
         if status == "completed":
@@ -2689,8 +2691,12 @@ class ChatRouter:
                     self._queue_pick_up_time(call_sid, params.get("DialCallDuration")),
                 )
                 # Task 30: talk time / who answered, a separate conditional
-                # update AFTER the close (close keeps first-closer-wins).
-                await self._record_queue_talk(call_sid, params)
+                # update AFTER the close (close keeps first-closer-wins). A
+                # background task: its Twilio agent lookup must never sit in
+                # front of the TwiML.
+                background_tasks.add_task(
+                    self._record_queue_talk, call_sid, params, datetime.now(UTC)
+                )
             return Response(content=_DIAL_HANGUP_TWIML, media_type="application/xml")
 
         _log.info("phone_dial_status_unanswered", call_sid=call_sid, status=status)
@@ -2864,23 +2870,32 @@ class ChatRouter:
         except Exception as e:
             _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
 
-    async def _record_queue_talk(self, call_sid: str, params: dict[str, str]) -> None:
+    async def _record_queue_talk(
+        self, call_sid: str, params: dict[str, str], at: datetime | None = None
+    ) -> None:
         """Task 30: `DialCallDuration` -> talk_seconds, pick-up time ->
-        answered_at, now -> hangup_at, and the answering agent (softphone
-        flag on, a `client:` leg). Bounded and fail-open: never raises, never
-        delays the TwiML beyond the close cap (+ the agent lookup's own cap)."""
+        answered_at, `at` (the callback's arrival) -> hangup_at, and the
+        answering agent (softphone flag on, a `client:` leg). Run as a
+        BACKGROUND task after the TwiML (the agent lookup is a Twilio round
+        trip). A failed or slow lookup only costs the agent id: the talk time
+        is still written. Bounded and fail-open: never raises."""
         if self._call_queue is None:
             return
         try:
             raw = str(params.get("DialCallDuration") or "").strip()
             talk = int(raw) if raw.isdigit() else None
-            now = datetime.now(UTC)
+            now = at or datetime.now(UTC)
             agent_id = None
             if self.orchestrator._settings.phone_agent_softphone_enabled:
-                agent_id = await asyncio.wait_for(
-                    self._answering_agent_id(params.get("DialCallSid") or None),
-                    timeout=_QUEUE_CLOSE_TIMEOUT_SECONDS,
-                )
+                try:
+                    agent_id = await asyncio.wait_for(
+                        self._answering_agent_id(params.get("DialCallSid") or None),
+                        timeout=_QUEUE_CLOSE_TIMEOUT_SECONDS,
+                    )
+                except Exception as e:
+                    _log.warning(
+                        "phone_queue_agent_lookup_failed", call_sid=call_sid, error=str(e)
+                    )
             await asyncio.wait_for(
                 self._call_queue.record_talk(
                     call_sid,

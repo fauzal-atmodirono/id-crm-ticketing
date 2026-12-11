@@ -209,7 +209,25 @@ class CallQueueStore:
                         text(f"ALTER TABLE call_queue_visits ADD COLUMN {name} {lite}")
                     )
             return
-        for name, pg, _lite in _TASK30_COLUMNS:
+        # Postgres: look first, so a normal boot (columns present) takes no
+        # ACCESS EXCLUSIVE lock; ALTER only what is missing, and never wait
+        # long for the lock on a busy table.
+        have_pg = {
+            r[0]
+            for r in (
+                await conn.execute(
+                    text(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_name = 'call_queue_visits' AND table_schema = current_schema()"
+                    )
+                )
+            ).all()
+        }
+        missing = [(n, pg) for n, pg, _l in _TASK30_COLUMNS if n not in have_pg]
+        if not missing:
+            return
+        await conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+        for name, pg in missing:
             await conn.execute(
                 text(f"ALTER TABLE call_queue_visits ADD COLUMN IF NOT EXISTS {name} {pg}")
             )
@@ -353,7 +371,9 @@ class CallQueueStore:
         Fail-open."""
         try:
             async with self._sessions() as session:
-                row = await session.get(CallQueueVisit, call_sid)
+                # FOR UPDATE: two legs joining/leaving at once must not lose
+                # one another's write (a no-op on sqlite).
+                row = await session.get(CallQueueVisit, call_sid, with_for_update=True)
                 if row is None:
                     return False
                 joins = json.loads(row.conf_joins or "{}")
@@ -373,7 +393,7 @@ class CallQueueStore:
         agent legs. False when there is no join to close. Fail-open."""
         try:
             async with self._sessions() as session:
-                row = await session.get(CallQueueVisit, call_sid)
+                row = await session.get(CallQueueVisit, call_sid, with_for_update=True)
                 if row is None:
                     return False
                 joins = json.loads(row.conf_joins or "{}")

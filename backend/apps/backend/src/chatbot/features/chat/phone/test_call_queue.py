@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -553,3 +554,167 @@ async def test_caller_hangup_while_held_counts_the_agent_still_in_the_room(
     )
     v = await store.get(_HELD_CALLER)
     assert v is not None and v.talk_seconds == 45
+
+
+# --- Task 30 fix round 1: nothing slow in front of a live caller's TwiML --------
+
+
+def _post_dial_completed_with_leg(client: TestClient, settings: Settings) -> Any:
+    params = {
+        "CallSid": "CA9",
+        "DialCallStatus": "completed",
+        "DialCallDuration": "85",
+        "DialCallSid": "CA" + "d" * 32,
+    }
+    sig = _sign(settings.twilio_auth_token, "http://testserver/webhooks/phone/dial-status", params)
+    return client.post(
+        "/webhooks/phone/dial-status", data=params, headers={"X-Twilio-Signature": sig}
+    )
+
+
+async def test_dial_status_returns_twiml_without_waiting_for_the_agent_lookup(
+    store: CallQueueStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio  # noqa: PLC0415
+    import time  # noqa: PLC0415
+
+    events: list[str] = []
+
+    async def slow_lookup(self, dial_call_sid):  # noqa: ANN001, ARG001
+        events.append("lookup_started")
+        await asyncio.sleep(1.0)
+        events.append("lookup_done")
+        return 42
+
+    monkeypatch.setattr(router_module.ChatRouter, "_answering_agent_id", slow_lookup)
+    settings = _settings(phone_agent_softphone_enabled=True)
+    client, settings = _handoff_client(_DialLog(), settings, call_queue=store)
+    await store.enter("CA9", urgent=False, now=datetime.now(UTC) - timedelta(seconds=100))
+
+    # Snapshot the lookup state at the moment the TwiML response is built.
+    seen: dict[str, Any] = {}
+    real_resp = router_module.ChatRouter._dial_status_response
+
+    async def snapshot(self, *a, **k):  # noqa: ANN001
+        out = await real_resp(self, *a, **k)
+        seen["events_at_twiml"] = list(events)
+        return out
+
+    monkeypatch.setattr(router_module.ChatRouter, "_dial_status_response", snapshot)
+    started = time.monotonic()
+    res = _post_dial_completed_with_leg(client, settings)
+    assert res.status_code == 200 and "<Response" in res.text
+    assert seen["events_at_twiml"] == []  # the lookup never ran in front of the TwiML
+    # TestClient runs background tasks before returning, so the talk is there.
+    assert time.monotonic() - started >= 1.0
+    v = await store.get("CA9")
+    assert v is not None and v.outcome == "answered"
+    assert v.talk_seconds == 85 and v.agent_id == 42
+    assert events == ["lookup_started", "lookup_done"]
+
+
+async def test_dial_status_agent_lookup_is_not_inline(
+    store: CallQueueStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The TwiML path never calls the lookup: it is only dispatched as a
+    background task (checked by what `_dial_status_response` queues)."""
+    from fastapi import BackgroundTasks  # noqa: PLC0415
+
+    client, settings = _handoff_client(
+        _DialLog(), _settings(phone_agent_softphone_enabled=True), call_queue=store
+    )
+    queued: list[Any] = []
+    real_add = BackgroundTasks.add_task
+
+    def spy(self, func, *a, **k):  # noqa: ANN001
+        queued.append(getattr(func, "__name__", str(func)))
+        return real_add(self, func, *a, **k)
+
+    monkeypatch.setattr(BackgroundTasks, "add_task", spy)
+    await store.enter("CA9", urgent=False)
+
+    async def none_lookup(self, dial_call_sid):  # noqa: ANN001, ARG001
+        return None
+
+    monkeypatch.setattr(router_module.ChatRouter, "_answering_agent_id", none_lookup)
+    assert _post_dial_completed_with_leg(client, settings).status_code == 200
+    assert "_record_queue_talk" in queued
+
+
+async def test_failed_agent_lookup_still_records_talk_time(
+    store: CallQueueStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken_lookup(self, dial_call_sid):  # noqa: ANN001, ARG001
+        raise TimeoutError
+
+    monkeypatch.setattr(router_module.ChatRouter, "_answering_agent_id", broken_lookup)
+    client, settings = _handoff_client(
+        _DialLog(), _settings(phone_agent_softphone_enabled=True), call_queue=store
+    )
+    await store.enter("CA9", urgent=False, now=datetime.now(UTC) - timedelta(seconds=100))
+    assert _post_dial_completed_with_leg(client, settings).status_code == 200
+    v = await store.get("CA9")
+    assert v is not None and v.talk_seconds == 85 and v.agent_id is None
+
+
+async def test_hung_store_does_not_delay_hold_expired_twiml(
+    store: CallQueueStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio  # noqa: PLC0415
+    import time  # noqa: PLC0415
+
+    import chatbot.features.chat.phone.hold_transfer as ht  # noqa: PLC0415
+    from chatbot.features.chat.phone.test_hold_transfer import _World  # noqa: PLC0415
+
+    async def hang(*_a, **_k):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(store, "add_conference_talk", hang)
+    monkeypatch.setattr(store, "note_conference_join", hang)
+    monkeypatch.setattr(ht, "_TALK_TIMEOUT_SECONDS", 0.2)
+    w = _World()
+    w.controller._call_queue = store
+    await store.enter(_HELD_CALLER, urgent=False, now=datetime.fromtimestamp(_EPOCH0 - 50, UTC))
+    w.agent("hold", {"call_sid": _AGENT_A})
+    w.dial_status("completed")
+    w.controller._clock = lambda: _EPOCH0 + w.settings.phone_hold_max_seconds + 5
+    started = time.monotonic()
+    twiml, _released, _job = await w.controller.on_hold_next(_HELD_CALLER)
+    assert time.monotonic() - started < 0.15  # the talk write is not in front of it
+    assert "<Say" in twiml or "<Hangup" in twiml or "Response" in twiml
+    # The write is handed to a background job, itself bounded by the cap.
+    talk_job = w.controller.take_talk_job(_HELD_CALLER)
+    assert talk_job is not None
+    started = time.monotonic()
+    await talk_job()
+    assert time.monotonic() - started < 1.0
+    # A hung join is bounded the same way.
+    started = time.monotonic()
+    await w.controller.on_conference_join(_HELD_CALLER, _AGENT_A, _ts(0))
+    assert time.monotonic() - started < 1.0
+
+
+def test_conference_twiml_has_no_join_event_when_the_queue_store_is_off() -> None:
+    from chatbot.features.chat.phone.test_hold_transfer import _World  # noqa: PLC0415
+
+    from chatbot.features.chat.phone.hold_transfer import CallSession  # noqa: PLC0415
+
+    w = _World()
+    s = CallSession(caller_sid=_HELD_CALLER, room="proton-x", owner_agent_id=17)
+    twiml = w.controller._room_twiml(s)
+    assert 'statusCallbackEvent="leave"' in twiml and "join" not in twiml
+    w.controller._call_queue = object()
+    assert 'statusCallbackEvent="join leave"' in w.controller._room_twiml(s)
+
+
+async def test_init_skips_alter_when_the_columns_exist(store: CallQueueStore) -> None:
+    """M3: a normal boot (columns present) issues no ALTER at all."""
+    statements: list[str] = []
+    from sqlalchemy import event  # noqa: PLC0415
+
+    @event.listens_for(store.engine.sync_engine, "before_cursor_execute")
+    def _capture(conn, cursor, statement, params, context, executemany):  # noqa: ANN001, ARG001
+        statements.append(statement)
+
+    await store.init()
+    assert not [s for s in statements if "ALTER TABLE" in s]

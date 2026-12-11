@@ -1,0 +1,819 @@
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+index 4caef05..6225570 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+@@ -5,7 +5,6 @@ import SummaryReports from './components/SummaryReports.vue';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
+ import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ProtonAgentsSection from './components/proton/ProtonAgentsSection.vue';
+-import ProtonCallCentrePlaceholder from './components/proton/ProtonCallCentrePlaceholder.vue';
+ import ProtonCallQueueSection from './components/proton/ProtonCallQueueSection.vue';
+ 
+ const summarReportsRef = ref(null);
+@@ -43,5 +42,4 @@ const onDownloadClick = () => {
+   />
+   <ProtonAgentsSection />
+   <ProtonCallQueueSection />
+-  <ProtonCallCentrePlaceholder />
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+index 3fe170b..af412f0 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
+@@ -4,7 +4,17 @@ import BarChart from 'shared/components/charts/BarChart.vue';
+ import LineChart from 'shared/components/charts/LineChart.vue';
+ import ReportFilterBar from './components/proton/ReportFilterBar.vue';
+ import ProtonWipAgingSection from './components/proton/ProtonWipAgingSection.vue';
+-import { getLifecycle, getLifecycleCases } from 'dashboard/api/protonMetrics';
++import {
++  getLifecycle,
++  getLifecycleCases,
++  getCallCentre,
++} from 'dashboard/api/protonMetrics';
++import {
++  dayBandsFromCases,
++  dayBandsFromBackend,
++  reportDayKey,
++  percentWithinTarget,
++} from './components/proton/reportBands';
+ import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
+ import ProtonScopeBadge from './components/proton/ProtonScopeBadge.vue';
+ import { SCOPE_STATUS } from './components/proton/reportScope';
+@@ -17,12 +27,16 @@ const { t } = useCustomFeatures();
+ 
+ const allCases = ref([]);
+ const stateTrend = ref([]);
++const backendDayBands = ref(null);
++const slaRows = ref([]);
+ const error = ref(null);
+ const loading = ref(true);
+ 
+ const { reportQuery, appliedPeriod: period } = useReportFilters();
+ const IN_PERIOD = SCOPE_STATUS.OK;
++const UNFILTERED = SCOPE_STATUS.UNFILTERED;
+ const nextTrend = useLatestRequest();
++const nextSla = useLatestRequest();
+ 
+ // Patch 0143. The state trend is period-scoped by the backend and refetched
+ // on every bar change. The per-case rows are not: with a period the backend
+@@ -41,17 +55,36 @@ async function loadTrend() {
+   }
+ }
+ 
++// Patch 0151: "% resolved within target" is the SLA-achievement share the
++// reports already fetch (/metrics/callcenter `sla`: met / with_sla).
++async function loadSla() {
++  const isLatest = nextSla();
++  try {
++    const result = await getCallCentre(reportQuery.value);
++    if (!isLatest()) return;
++    slaRows.value = result.sla ?? [];
++  } catch (e) {
++    if (!isLatest()) return;
++    slaRows.value = [];
++  }
++}
++
+ onMounted(async () => {
+   try {
+     const result = await getLifecycleCases();
+     allCases.value = result.cases ?? [];
++    // Optional `day_bands` from the same response (backend half of Task 32).
++    backendDayBands.value = result.day_bands ?? null;
+   } catch (e) {
+     error.value = e.message || 'Failed to load lifecycle data';
+   }
+-  await loadTrend();
++  await Promise.all([loadTrend(), loadSla()]);
+   loading.value = false;
+ });
+-watch(reportQuery, loadTrend);
++watch(reportQuery, () => {
++  loadTrend();
++  loadSla();
++});
+ 
+ const cases = computed(() => {
+   const p = period.value;
+@@ -121,6 +154,50 @@ const resolutionHistogramCollection = computed(() => {
+   };
+ });
+ 
++// ── Section 1b: Resolution in day bands (RFP 4.69-3) ──────────────────────────
++// The backend's `day_bands` (DATE(ts, REPORTING_TIMEZONE)) is authoritative
++// and wins when the response carries it. Otherwise the bands are counted from
++// the per-case rows in Kuala Lumpur calendar days, windowed by the same KL day
++// key; if neither exists the section says so rather than approximating from
++// the minute/hour buckets. /metrics/lifecycle takes no channel / department /
++// agent filter, so the bands carry a not-filtered note when one is active.
++
++const bandCases = computed(() => {
++  const p = period.value;
++  if (!p) return allCases.value;
++  return allCases.value.filter(c => {
++    const day = reportDayKey(c.created_at) ?? '';
++    return day >= p.from && day <= p.to;
++  });
++});
++
++const dayBands = computed(
++  () =>
++    dayBandsFromBackend(backendDayBands.value) ??
++    dayBandsFromCases(bandCases.value)
++);
++
++const bandsFiltered = computed(() => {
++  const { channel, department, agent_id: agent } = reportQuery.value.filters;
++  return Boolean(channel || department || agent);
++});
++
++const dayBandsCollection = computed(() => {
++  if (!dayBands.value) return null;
++  return {
++    labels: dayBands.value.map(b => b.label),
++    datasets: [
++      {
++        label: 'Cases',
++        backgroundColor: '#6366f1',
++        data: dayBands.value.map(b => b.count),
++      },
++    ],
++  };
++});
++
++const withinTarget = computed(() => percentWithinTarget(slaRows.value));
++
+ const barChartOptions = {
+   plugins: { legend: { display: false } },
+   scales: { y: { beginAtZero: true } },
+@@ -228,6 +305,62 @@ const recentCases = computed(() => {
+         </div>
+       </div>
+ 
++      <!-- Section 1b: Resolution in day bands + % resolved within target -->
++      <div
++        data-test="day-bands"
++        class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
++      >
++        <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
++          Resolution by Days <ProtonScopeBadge class="ml-2 align-middle" :status="IN_PERIOD" />
++          <span
++            v-if="bandsFiltered"
++            data-test="bands-unfiltered"
++            class="ml-2 text-xs font-normal text-n-slate-10"
++          >
++            <ProtonScopeBadge class="mr-1 align-middle" :status="UNFILTERED" />
++            Channel, division and agent filters do not apply to these bands
++          </span>
++        </h3>
++
++        <div class="flex flex-col md:flex-row gap-6">
++          <div class="flex-1 min-w-0">
++            <div v-if="dayBandsCollection" class="h-64">
++              <BarChart
++                :collection="dayBandsCollection"
++                :chart-options="barChartOptions"
++              />
++            </div>
++            <div
++              v-else-if="!bandCases.length"
++              class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++            >
++              No resolution data available
++            </div>
++            <div
++              v-else
++              class="flex items-center justify-center h-24 text-sm text-n-slate-10"
++            >
++              Day bands are not available yet
++            </div>
++          </div>
++
++          <div
++            data-test="within-target"
++            class="md:w-56 shrink-0 flex flex-col justify-center"
++          >
++            <span class="text-xs text-n-slate-11">
++              % of cases with a target resolved within target
++            </span>
++            <span class="text-2xl font-semibold text-n-slate-12 tabular-nums">
++              {{ withinTarget.value }}
++            </span>
++            <span v-if="withinTarget.reason" class="text-xs text-n-slate-10">
++              {{ withinTarget.reason }}
++            </span>
++          </div>
++        </div>
++      </div>
++
+       <!-- Section 2: State trend -->
+       <div
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+index 1358836..7e4947b 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
+@@ -68,6 +68,7 @@ import {
+   isInquiry,
+   caseTypesSeen,
+ } from './components/proton/weeklyC2';
++import { useAgentLabel } from './components/proton/useAgentLabel';
+ import {
+   SCOPE_STATUS,
+   scopeEmptyMessage,
+@@ -76,6 +77,8 @@ import {
+ } from './components/proton/reportScope';
+ 
+ const { t } = useCustomFeatures();
++// Patch 0151: agent ids render as names ("Agent #id" when unknown).
++const agentName = useAgentLabel();
+ 
+ const TOP_N = 10;
+ 
+@@ -1508,7 +1511,7 @@ onMounted(() => {
+               class="border-b border-n-container last:border-0"
+             >
+               <td class="py-2 pr-4 text-n-slate-12 whitespace-nowrap">
+-                {{ row.agent_id ?? '—' }}
++                {{ agentName(row.agent_id) }}
+               </td>
+               <td class="py-2 pr-4 text-n-slate-12 whitespace-nowrap">
+                 {{ row.channel ?? '—' }}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
+index 2cd6c32..98f8e5a 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonAgentsSection.vue
+@@ -5,6 +5,10 @@ import ProtonScopeBadge from './ProtonScopeBadge.vue';
+ import { SCOPE_STATUS } from './reportScope';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import { getCallCentre } from 'dashboard/api/protonMetrics';
++import { useAgentLabel } from './useAgentLabel';
++
++// Patch 0151: show the agent's name, not the raw id.
++const agentName = useAgentLabel();
+ 
+ // ── State ──────────────────────────────────────────────────────────────────────
+ 
+@@ -124,7 +128,7 @@ function fmtMin(val) {
+             class="border-b border-n-container last:border-0"
+           >
+             <td class="py-2 pr-4 text-n-slate-12 whitespace-nowrap">
+-              {{ row.agent_id ?? '—' }}
++              {{ agentName(row.agent_id) }}
+             </td>
+             <td class="py-2 pr-4 text-n-slate-11 whitespace-nowrap">
+               {{ row.pic ?? '—' }}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
+index e4da801..605e8d5 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
+@@ -149,6 +149,11 @@ const volumeCollection = computed(() => {
+ });
+ 
+ // ── Resolution split (DoughnutChart) ──────────────────────────────────────────
++// Patch 0151: the closed_by_bot / transfer_to_agent columns really count
++// resolved vs unresolved cases (audit, Task 32), so the chart says that. The
++// data is unchanged; only the labels are. Do not revert: resolved_by='bot' in
++// bigquery_schema.py:138-146 / mapping.py:127 means "not open/pending/snoozed",
++// i.e. resolved by anyone, so "bot vs agent" was the wrong reading.
+ 
+ const resolutionCollection = computed(() => {
+   if (!resolution.value.length) return null;
+@@ -159,7 +164,7 @@ const resolutionCollection = computed(() => {
+   );
+   if (!bot && !agent) return null;
+   return {
+-    labels: ['Bot Resolved', 'Transferred to Agent'],
++    labels: ['Resolved', 'Unresolved'],
+     datasets: [
+       {
+         data: [bot, agent],
+@@ -405,14 +410,14 @@ const hasAnyData = computed(
+ 
+     <!-- Content -->
+     <template v-else>
+-      <!-- KPI Card: Bot Resolved % -->
++      <!-- KPI Card: Resolved % -->
+       <div
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <div class="flex flex-wrap gap-4">
+           <ReportMetricCard
+-            label="Bot Resolved %"
+-            info-text="Percentage of conversations closed by the bot across all channels"
++            label="Resolved %"
++            info-text="Share of conversations resolved, out of all conversations, across all channels"
+             :value="botResolvedPct"
+             class="flex-1"
+           />
+@@ -445,7 +450,7 @@ const hasAnyData = computed(
+         class="shadow outline-1 outline outline-n-container rounded-xl bg-n-solid-2 px-6 py-5"
+       >
+         <h3 class="text-sm font-semibold text-n-slate-12 mb-4">
+-          Bot vs Agent Resolution Split <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
++          Resolved vs Unresolved <ProtonScopeBadge class="ml-2 align-middle" :status="ALL_TIME" />
+         </h3>
+         <div v-if="resolutionCollection" class="h-64">
+           <DoughnutChart :collection="resolutionCollection" />
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
+index 6477193..98b9965 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
+@@ -8,6 +8,10 @@ import BarChart from 'shared/components/charts/BarChart.vue';
+ import DoughnutChart from 'shared/components/charts/DoughnutChart.vue';
+ import ReportMetricCard from '../ReportMetricCard.vue';
+ import { getDashboard, getCallCentre } from 'dashboard/api/protonMetrics';
++import { useAgentLabel } from './useAgentLabel';
++
++// Patch 0151: chart labels show the agent's name, not the raw id.
++const agentName = useAgentLabel();
+ 
+ // ── State ──────────────────────────────────────────────────────────────────────
+ 
+@@ -147,7 +151,7 @@ const npsAgentChartCollection = computed(() => {
+ 
+   const agents = Object.keys(agentMap);
+   return {
+-    labels: agents,
++    labels: agents.map(id => (id === 'Unknown' ? id : agentName(id))),
+     datasets: [
+       {
+         label: 'Agent NPS',
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js
+new file mode 100644
+index 0000000..c6c6bb7
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/reportBands.js
+@@ -0,0 +1,120 @@
++// reportBands.js — OUR file (patch 0151). Pure helpers for the Proton report
++// pages: resolution day bands (RFP 4.69-3), % resolved within target, and the
++// agent display name. No Vue, no fetching, so they are unit-testable.
++
++export const DAY_BANDS = [
++  { key: 'same_day', label: 'Same day' },
++  { key: '1_2_days', label: '1–2 days' },
++  { key: '3_5_days', label: '3–5 days' },
++  { key: '5_plus_days', label: 'More than 5 days' },
++];
++
++const MS_PER_DAY = 24 * 60 * 60 * 1000;
++
++// The client's reporting day is Kuala Lumpur, matching the backend's
++// DATE(ts, REPORTING_TIMEZONE). Never a hard-coded +8 h offset.
++export const REPORT_TIMEZONE = 'Asia/Kuala_Lumpur';
++
++const dayFormatter = new Intl.DateTimeFormat('en-CA', {
++  timeZone: REPORT_TIMEZONE,
++  year: 'numeric',
++  month: '2-digit',
++  day: '2-digit',
++});
++
++const toMs = value => {
++  if (value == null || value === '') return null;
++  const ms = typeof value === 'number' ? value : Date.parse(String(value));
++  return Number.isNaN(ms) ? null : ms;
++};
++
++// "YYYY-MM-DD" of a timestamp on the reporting (KL) calendar, or null.
++export function reportDayKey(value) {
++  const ms = toMs(value);
++  return ms == null ? null : dayFormatter.format(new Date(ms));
++}
++
++// Calendar day number on the KL calendar, or null if unreadable.
++const calendarDay = value => {
++  const key = reportDayKey(value);
++  if (key == null) return null;
++  const [y, m, d] = key.split('-').map(Number);
++  return Math.round(Date.UTC(y, m - 1, d) / MS_PER_DAY);
++};
++
++// Whole calendar days between created and resolved for one lifecycle case, or
++// null when the row cannot say (not resolved, or no usable timestamps).
++// resolved_at is used when present; otherwise created_at + resolution_minutes.
++export function resolutionDays(row) {
++  const created = calendarDay(row?.created_at);
++  if (created == null) return null;
++  let resolved = calendarDay(row?.resolved_at);
++  if (resolved == null) {
++    const minutes = row?.resolution_minutes;
++    if (minutes == null || minutes === '' || Number.isNaN(Number(minutes))) {
++      return null;
++    }
++    const start = Date.parse(String(row.created_at));
++    resolved = calendarDay(start + Number(minutes) * 60 * 1000);
++  }
++  return Math.max(0, resolved - created);
++}
++
++const bandIndex = days => {
++  if (days === 0) return 0;
++  if (days <= 2) return 1;
++  if (days <= 5) return 2;
++  return 3;
++};
++
++// Counts per band from lifecycle case rows. Returns null when no row can be
++// placed in a band (the caller then falls back to the backend's `day_bands`
++// or a "not available yet" placeholder) -- never an approximation.
++export function dayBandsFromCases(cases) {
++  const counts = [0, 0, 0, 0];
++  let placed = 0;
++  (cases ?? []).forEach(row => {
++    const days = resolutionDays(row);
++    if (days == null) return;
++    counts[bandIndex(days)] += 1;
++    placed += 1;
++  });
++  if (!placed) return null;
++  return DAY_BANDS.map((band, i) => ({ ...band, count: counts[i] }));
++}
++
++// Backend-supplied `day_bands: [{ band, count }]` -> the same shape as above,
++// or null when absent / unreadable.
++export function dayBandsFromBackend(dayBands) {
++  if (!Array.isArray(dayBands) || !dayBands.length) return null;
++  const byKey = new Map(dayBands.map(b => [b.band, Number(b.count)]));
++  if (!DAY_BANDS.some(band => byKey.has(band.key))) return null;
++  return DAY_BANDS.map(band => ({
++    ...band,
++    count: Number.isFinite(byKey.get(band.key)) ? byKey.get(band.key) : 0,
++  }));
++}
++
++// % of cases with a target resolved within target (v_sla_achievement counts
++// every case with a deadline, open ones included), from the call-centre `sla`
++// rows ({ met, with_sla }). Returns { value, reason }: value is "NN.N%" or
++// "—", with a short reason when it is a dash. Never "0%" for no data.
++export function percentWithinTarget(slaRows) {
++  const rows = Array.isArray(slaRows) ? slaRows : [];
++  const withSla = rows.reduce((s, r) => s + (Number(r.with_sla) || 0), 0);
++  if (!withSla) {
++    return {
++      value: '—',
++      reason: 'No cases with a target in this period',
++    };
++  }
++  const met = rows.reduce((s, r) => s + (Number(r.met) || 0), 0);
++  return { value: `${((met / withSla) * 100).toFixed(1)}%`, reason: '' };
++}
++
++// Display name for an agent id, from the account agents list.
++export function agentLabel(id, agents) {
++  if (id == null || id === '') return '—';
++  const found = (agents ?? []).find(a => String(a.id) === String(id));
++  return found?.name || `Agent #${id}`;
++}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/useAgentLabel.js b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/useAgentLabel.js
+new file mode 100644
+index 0000000..42d7064
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/useAgentLabel.js
+@@ -0,0 +1,25 @@
++// useAgentLabel.js — OUR file (patch 0151). Resolves agent ids in report
++// tables to names through the account agents list (Vuex agents/getAgents, the
++// same source ReportFilterBar uses). No report page loads that list itself, so
++// when it is empty (direct navigation) it is fetched once.
++import { useStore } from 'vuex';
++import { agentLabel } from './reportBands';
++
++// Module-level guard: one fetch however many rows or sections ask.
++let requested = false;
++
++export function resetAgentFetchGuard() {
++  requested = false;
++}
++
++export function useAgentLabel() {
++  const store = useStore();
++  const list = () => store?.getters?.['agents/getAgents'] || [];
++  if (store?.dispatch && !list().length && !requested) {
++    requested = true;
++    Promise.resolve(store.dispatch('agents/get')).catch(() => {
++      requested = false;
++    });
++  }
++  return id => agentLabel(id, list());
++}
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonReportBands.spec.js b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonReportBands.spec.js
+new file mode 100644
+index 0000000..ef5895b
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/specs/ProtonReportBands.spec.js
+@@ -0,0 +1,315 @@
++import { mount, flushPromises } from '@vue/test-utils';
++import ProtonCaseLifecycle from '../ProtonCaseLifecycle.vue';
++import ProtonAgentsSection from '../components/proton/ProtonAgentsSection.vue';
++import ProtonBotSection from '../components/proton/ProtonBotSection.vue';
++import AgentReportsIndex from '../AgentReportsIndex.vue';
++import { useReportFilters } from 'dashboard/composables/useReportFilters';
++import { resetAgentFetchGuard } from '../components/proton/useAgentLabel';
++import {
++  getLifecycle,
++  getLifecycleCases,
++  getCallCentre,
++  getDashboard,
++} from 'dashboard/api/protonMetrics';
++
++vi.mock('dashboard/composables', () => ({ useAlert: vi.fn() }));
++vi.mock('dashboard/composables/useCustomFeatures', () => ({
++  useCustomFeatures: () => ({ t: key => key }),
++}));
++vi.mock('dashboard/api/protonMetrics', () => ({
++  getLifecycle: vi.fn(),
++  getLifecycleCases: vi.fn(),
++  getCallCentre: vi.fn(),
++  getDashboard: vi.fn(),
++  getCaseAging: vi.fn().mockResolvedValue({ cases: [] }),
++  protonBackendHeaders: () => ({}),
++}));
++vi.mock('shared/components/charts/BarChart.vue', () => ({
++  default: {
++    name: 'BarChart',
++    props: ['collection', 'chartOptions'],
++    template:
++      '<pre data-test="bar-chart">{{ JSON.stringify(collection) }}</pre>',
++  },
++}));
++vi.mock('shared/components/charts/DoughnutChart.vue', () => ({
++  default: {
++    name: 'DoughnutChart',
++    props: ['collection'],
++    template:
++      '<pre data-test="doughnut">{{ JSON.stringify(collection) }}</pre>',
++  },
++}));
++
++const stubs = {
++  ReportFilterBar: true,
++  ReportHeader: true,
++  SummaryReports: true,
++  V4Button: true,
++  ProtonWipAgingSection: true,
++  ProtonCallQueueSection: true,
++  ProtonScopeBadge: true,
++  'woot-loading-state': true,
++};
++const agentsStore = {
++  getters: {
++    'agents/getAgents': [{ id: 7, name: 'Siti Rahma' }],
++  },
++};
++const mountWith = (component, extra = {}) =>
++  mount(component, {
++    global: { stubs, provide: { store: agentsStore }, ...extra },
++  });
++
++const lifecycleCase = (id, created, resolved) => ({
++  conversation_id: id,
++  channel: 'WhatsApp',
++  department: 'Sales',
++  dealer: 'D',
++  status: 'resolved',
++  created_at: created,
++  resolved_at: resolved,
++  resolution_minutes: 10,
++});
++
++beforeEach(() => {
++  const { state } = useReportFilters();
++  state.preset = 'custom';
++  state.customFrom = '2026-12-01';
++  state.customTo = '2026-12-31';
++  state.filters.channel = '';
++  resetAgentFetchGuard();
++  [getLifecycle, getLifecycleCases, getCallCentre, getDashboard].forEach(m =>
++    m.mockReset()
++  );
++  getLifecycle.mockResolvedValue({ state_trend: [] });
++  getCallCentre.mockResolvedValue({ sla: [] });
++  getDashboard.mockResolvedValue({});
++});
++
++describe('resolution distribution in day bands (4.69-3)', () => {
++  it('day bands group durations into same day, 1–2, 3–5 and more than 5 days', async () => {
++    getLifecycleCases.mockResolvedValue({
++      cases: [
++        // 09:00 -> 18:00 KL, one KL calendar day
++        lifecycleCase('a', '2026-12-01T01:00:00Z', '2026-12-01T10:00:00Z'),
++        // 23:30 -> 00:30 KL (15:30Z -> 16:30Z) crosses the KL midnight
++        lifecycleCase('b', '2026-12-01T15:30:00Z', '2026-12-01T16:30:00Z'),
++        lifecycleCase('c', '2026-12-01T10:00:00Z', '2026-12-03T10:00:00Z'),
++        lifecycleCase('d', '2026-12-01T10:00:00Z', '2026-12-04T10:00:00Z'),
++        lifecycleCase('e', '2026-12-01T10:00:00Z', '2026-12-06T10:00:00Z'),
++        lifecycleCase('f', '2026-12-01T10:00:00Z', '2026-12-07T10:00:00Z'),
++        lifecycleCase('g', '2026-12-01T10:00:00Z', '2026-12-20T10:00:00Z'),
++      ],
++    });
++    const wrapper = mountWith(ProtonCaseLifecycle);
++    await flushPromises();
++    const chart = wrapper.find(
++      '[data-test="day-bands"] [data-test="bar-chart"]'
++    );
++    const collection = JSON.parse(chart.text());
++    expect(collection.labels).toEqual([
++      'Same day',
++      '1–2 days',
++      '3–5 days',
++      'More than 5 days',
++    ]);
++    expect(collection.datasets[0].data).toEqual([1, 2, 2, 2]);
++  });
++
++  it('day bands show a placeholder when the data cannot produce them', async () => {
++    getLifecycleCases.mockResolvedValue({
++      cases: [
++        {
++          conversation_id: 'x',
++          status: 'open',
++          created_at: '2026-12-02T10:00:00Z',
++        },
++      ],
++    });
++    const wrapper = mountWith(ProtonCaseLifecycle);
++    await flushPromises();
++    const block = wrapper.find('[data-test="day-bands"]');
++    expect(block.find('[data-test="bar-chart"]').exists()).toBe(false);
++    expect(block.text()).toContain('not available yet');
++  });
++
++  it('day bands read day_bands from the endpoint when rows cannot produce them', async () => {
++    getLifecycleCases.mockResolvedValue({
++      cases: [
++        {
++          conversation_id: 'x',
++          status: 'open',
++          created_at: '2026-12-02T10:00:00Z',
++        },
++      ],
++      day_bands: [
++        { band: 'same_day', count: 4 },
++        { band: '1_2_days', count: 3 },
++        { band: '3_5_days', count: 2 },
++        { band: '5_plus_days', count: 1 },
++      ],
++    });
++    const wrapper = mountWith(ProtonCaseLifecycle);
++    await flushPromises();
++    const chart = wrapper.find(
++      '[data-test="day-bands"] [data-test="bar-chart"]'
++    );
++    expect(JSON.parse(chart.text()).datasets[0].data).toEqual([4, 3, 2, 1]);
++  });
++
++  it('percent within target shows a dash when nothing resolved', async () => {
++    getLifecycleCases.mockResolvedValue({ cases: [] });
++    getCallCentre.mockResolvedValue({ sla: [{ met: 0, with_sla: 0 }] });
++    const wrapper = mountWith(ProtonCaseLifecycle);
++    await flushPromises();
++    const pct = wrapper.find('[data-test="within-target"]');
++    expect(pct.text()).toContain('—');
++    expect(pct.text()).not.toContain('0%');
++    expect(pct.text()).toContain('No cases with a target');
++  });
++
++  it('percent within target shows the SLA-achievement share', async () => {
++    getLifecycleCases.mockResolvedValue({ cases: [] });
++    getCallCentre.mockResolvedValue({
++      sla: [
++        { met: 3, with_sla: 4 },
++        { met: 1, with_sla: 4 },
++      ],
++    });
++    const wrapper = mountWith(ProtonCaseLifecycle);
++    await flushPromises();
++    expect(wrapper.find('[data-test="within-target"]').text()).toContain(
++      '50.0%'
++    );
++  });
++});
++
++describe('day bands in Kuala Lumpur days', () => {
++  it('a case from 23:30 to 00:30 KL is 1–2 days, not same day', async () => {
++    getLifecycleCases.mockResolvedValue({
++      cases: [
++        lifecycleCase('k', '2026-12-01T15:30:00Z', '2026-12-01T16:30:00Z'),
++      ],
++    });
++    const wrapper = mountWith(ProtonCaseLifecycle);
++    await flushPromises();
++    const chart = wrapper.find(
++      '[data-test="day-bands"] [data-test="bar-chart"]'
++    );
++    expect(JSON.parse(chart.text()).datasets[0].data).toEqual([0, 1, 0, 0]);
++  });
++
++  it('a case created at 03:00 KL lands on that KL day', async () => {
++    // 03:00 KL on 1 Dec is 19:00Z on 30 Nov: a UTC slice would drop it from
++    // a 1-31 Dec window.
++    getLifecycleCases.mockResolvedValue({
++      cases: [
++        lifecycleCase('m', '2026-11-30T19:00:00Z', '2026-12-01T05:00:00Z'),
++      ],
++    });
++    const wrapper = mountWith(ProtonCaseLifecycle);
++    await flushPromises();
++    const chart = wrapper.find(
++      '[data-test="day-bands"] [data-test="bar-chart"]'
++    );
++    expect(JSON.parse(chart.text()).datasets[0].data).toEqual([1, 0, 0, 0]);
++  });
++
++  it('backend day_bands win over computed bands', async () => {
++    getLifecycleCases.mockResolvedValue({
++      cases: [
++        lifecycleCase('a', '2026-12-01T01:00:00Z', '2026-12-01T10:00:00Z'),
++      ],
++      day_bands: [
++        { band: 'same_day', count: 0 },
++        { band: '1_2_days', count: 5 },
++        { band: '3_5_days', count: 0 },
++        { band: '5_plus_days', count: 0 },
++      ],
++    });
++    const wrapper = mountWith(ProtonCaseLifecycle);
++    await flushPromises();
++    const chart = wrapper.find(
++      '[data-test="day-bands"] [data-test="bar-chart"]'
++    );
++    expect(JSON.parse(chart.text()).datasets[0].data).toEqual([0, 5, 0, 0]);
++  });
++
++  it('bands show a not-filtered note when a channel filter is active', async () => {
++    getLifecycleCases.mockResolvedValue({ cases: [] });
++    const { state } = useReportFilters();
++    state.filters.channel = 'WhatsApp';
++    const wrapper = mountWith(ProtonCaseLifecycle);
++    await flushPromises();
++    expect(wrapper.find('[data-test="bands-unfiltered"]').exists()).toBe(true);
++    state.filters.channel = '';
++    await flushPromises();
++    expect(wrapper.find('[data-test="bands-unfiltered"]').exists()).toBe(false);
++  });
++});
++
++describe('agent names instead of ids', () => {
++  it('agent id renders as the agent name', async () => {
++    getCallCentre.mockResolvedValue({
++      tasks_per_agent: [{ agent_id: 7, cases: 3 }],
++    });
++    const wrapper = mountWith(ProtonAgentsSection);
++    await flushPromises();
++    expect(wrapper.text()).toContain('Siti Rahma');
++  });
++
++  it('unknown agent id renders as Agent #id', async () => {
++    getCallCentre.mockResolvedValue({
++      tasks_per_agent: [{ agent_id: 99, cases: 3 }],
++    });
++    const wrapper = mountWith(ProtonAgentsSection);
++    await flushPromises();
++    expect(wrapper.text()).toContain('Agent #99');
++  });
++
++  it('agent list is fetched once when empty', async () => {
++    getCallCentre.mockResolvedValue({
++      tasks_per_agent: [
++        { agent_id: 1, cases: 3 },
++        { agent_id: 2, cases: 2 },
++      ],
++    });
++    const dispatch = vi.fn().mockResolvedValue();
++    const emptyStore = { getters: { 'agents/getAgents': [] }, dispatch };
++    mount(ProtonAgentsSection, {
++      global: { stubs, provide: { store: emptyStore } },
++    });
++    mount(ProtonAgentsSection, {
++      global: { stubs, provide: { store: emptyStore } },
++    });
++    await flushPromises();
++    expect(dispatch).toHaveBeenCalledTimes(1);
++    expect(dispatch).toHaveBeenCalledWith('agents/get');
++  });
++});
++
++describe('Resolved vs unresolved relabel', () => {
++  it('bot vs agent section is labelled resolved vs unresolved', async () => {
++    getDashboard.mockResolvedValue({
++      resolution: [{ closed_by_bot: 6, transfer_to_agent: 2, total: 8 }],
++    });
++    getCallCentre.mockResolvedValue({});
++    const wrapper = mountWith(ProtonBotSection);
++    await flushPromises();
++    expect(wrapper.text()).toContain('Resolved vs Unresolved');
++    expect(wrapper.text()).not.toContain('Bot vs Agent');
++    const doughnut = JSON.parse(wrapper.find('[data-test="doughnut"]').text());
++    expect(doughnut.labels).toEqual(['Resolved', 'Unresolved']);
++    expect(doughnut.datasets[0].data).toEqual([6, 2]);
++  });
++});
++
++describe('Agents page', () => {
++  it('agents page no longer shows the call-centre placeholder', async () => {
++    const wrapper = mountWith(AgentReportsIndex);
++    await flushPromises();
++    expect(wrapper.text()).not.toContain('Call-Centre Metrics');
++    expect(wrapper.text()).not.toContain('not yet built');
++  });
++});

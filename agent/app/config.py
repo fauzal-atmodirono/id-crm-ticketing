@@ -247,6 +247,20 @@ class Settings(BaseSettings):
     # number, never name).
     duplicate_detection_keys: str = "contact,phone,email,plate,chassis"
 
+    # Master and child cases (app/services/master_child.py; the links and
+    # the rules live in the backend's features/chat/master_child*.py). When a
+    # master case is resolved, each of its open children (custom attribute
+    # `master_case_id` = the master) is resolved too, with a private note
+    # "Closed with master case #N"; a child gets no resolution survey and its
+    # `escalate` label emails nobody (the master is escalated instead). One
+    # env line serves the backend and the agent. Default off.
+    master_child_cases_enabled: bool = False
+    # The proposal's option (b): when the master closes, each child's
+    # customer also gets ONE short public message, "Your request has been
+    # resolved under case #N." (never on a phone call). Inert without
+    # master_child_cases_enabled. Default off: notes only.
+    master_child_notify_customer_enabled: bool = False
+
     # SOP completion (B: categorization taxonomy; C1: email auto-ack).
     # Comma-separated category slugs the bot may assign on resolution (must
     # match the tenant's deployed taxonomy). Empty → auto-categorize no-ops.

@@ -19,6 +19,7 @@ from app.services import (
     duplicate_detection,
     escalation_replies,
     lifecycle,
+    master_child,
     media_notes,
     orchestrator,
     sync,
@@ -111,6 +112,9 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
         background_tasks.add_task(media_notes.maybe_post_media_notes, payload)
     elif event in _STATUS_ONLY_EVENTS:
         background_tasks.add_task(sync.record_conversation_status, payload)
+        # Master and child cases: resolving a master resolves its children.
+        if settings_flags.master_child_cases_enabled and payload.get("status") == "resolved":
+            background_tasks.add_task(master_child.maybe_close_children, payload)
         if settings_flags.lifecycle_enabled and payload.get("status") == "resolved":
             background_tasks.add_task(lifecycle.on_human_resolved, payload)
     else:

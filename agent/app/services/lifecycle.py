@@ -622,6 +622,13 @@ async def on_human_resolved(payload: dict) -> None:
         # Nobody to ask: the caller rated the call (or not) on the call itself.
         await _close_quietly(conversation_id)
         return
+    # A child case closes with its master (master_child.py): the customer was
+    # served on the master, so a survey here would rate a case nobody worked.
+    from app.services.master_child import is_child  # lazy: it imports this module
+
+    if is_child(payload):
+        await _close_quietly(conversation_id)
+        return
 
     try:
         state = await lifecycle_store.get_state(conversation_id)

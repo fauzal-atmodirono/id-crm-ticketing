@@ -327,6 +327,9 @@ test.describe('MOM acceptance (as an agent)', () => {
       }
       const [c] = await makeCases(api, data, 'own and unassigned', 1);
       try {
+        if ((await assigneeOf(api, c.id)) !== null) {
+          Api.must(await api.cw(`conversations/${c.id}/assignments`, { method: 'POST', body: { assignee_id: null } }), 'unassign [TEST] case');
+        }
         const owner = await assigneeOf(api, c.id);
         if (owner !== null) ev.handOff(`the [TEST] case was auto-assigned to user ${owner}, so it is not an unassigned case`);
 
@@ -606,15 +609,16 @@ test.describe('MOM acceptance (as an agent)', () => {
       await page.getByText('Assign label', { exact: false }).first().hover();
       const search = page.getByPlaceholder('Search labels');
       await expect(search, 'search box in the label menu').toBeVisible({ timeout: 15_000 });
-      await expect(page.getByText('Departments', { exact: true }).first(), 'Departments group').toBeVisible();
-      await expect(page.getByText('Dealers', { exact: true }).first(), 'Dealers group').toBeVisible();
+      const labelMenu = search.locator('xpath=../..');
+      await expect(labelMenu.getByText('Departments', { exact: true }).first(), 'Departments group').toBeVisible();
+      await expect(labelMenu.getByText('Dealers', { exact: true }).first(), 'Dealers group').toBeVisible();
       ev.add('label menu: search box, Departments and Dealers group headers');
       const word = dealerTitle.replace(/^dealer_/, '').split('_')[0];
       await search.fill(word);
-      await expect(page.getByText(dealerTitle, { exact: true }).first(), `typing "${word}" finds ${dealerTitle}`).toBeVisible();
-      await expect(page.getByText(deptTitle, { exact: true }), `${deptTitle} is filtered out`).toHaveCount(0);
+      await expect(labelMenu.getByText(dealerTitle, { exact: true }).first(), `typing "${word}" finds ${dealerTitle}`).toBeVisible();
+      await expect(labelMenu.getByText(deptTitle, { exact: true }), `${deptTitle} is filtered out`).toHaveCount(0);
       await search.fill(`zz${digits(8)}`);
-      await expect(page.getByText('No label matches'), 'no-match line').toBeVisible();
+      await expect(labelMenu.getByText('No label matches'), 'no-match line').toBeVisible();
       ev.add(`typing "${word}" narrows to ${dealerTitle}; gibberish shows "No label matches" (no label was assigned)`);
       await ev.shot(page);
       await page.keyboard.press('Escape');

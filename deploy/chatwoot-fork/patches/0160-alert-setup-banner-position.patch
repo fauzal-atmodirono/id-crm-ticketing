@@ -1,0 +1,26 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] inbound alerts: move #proton-alert-setup banner to bottom-left so it never covers composer Send buttons
+
+Found in live Playwright E2E (RM-X05): #proton-alert-setup was pinned to
+bottom:12px;right:12px, directly overlapping the "Send to dealer & team"
+button in the composer and intercepting pointer events until dismissed.
+
+Move it to bottom:12px;left:12px (matching #proton-alert-status from patch
+0057) with a responsive max-width and flex-wrap so it stays clear of the
+composer, conversation header, and right contact sidebar.
+---
+diff --git a/app/javascript/dashboard/helper/protonAlerts.js b/app/javascript/dashboard/helper/protonAlerts.js
+index 515b880..9050db1 100644
+--- a/app/javascript/dashboard/helper/protonAlerts.js
++++ b/app/javascript/dashboard/helper/protonAlerts.js
+@@ -599,7 +599,9 @@ export function showAlertSetup() {
+   banner.id = SETUP_BANNER_ID;
+   banner.setAttribute('role', 'status');
+   banner.style.cssText = [
+-    'position:fixed;bottom:12px;right:12px;z-index:9999;display:flex;',
++    // Patch 0160: bottom-left (matching #proton-alert-status) so the setup
++    // banner never sits on top of the composer's Send / Reply-to-dealer button.
++    'position:fixed;bottom:12px;left:12px;max-width:min(420px,calc(100vw - 24px));flex-wrap:wrap;z-index:9999;display:flex;',
+     'align-items:center;gap:8px;padding:8px 12px;border-radius:4px;font-size:12px;',
+     'background:#e8f0fe;border:1px solid #1a73e8;color:#174ea6;',
+   ].join('');

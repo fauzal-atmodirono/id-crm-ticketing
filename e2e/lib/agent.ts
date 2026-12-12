@@ -91,7 +91,11 @@ export async function attachShot(page: Page, name: string): Promise<void> {
 
 async function waitSignedIn(page: Page): Promise<void> {
   const signedIn = (timeout: number) =>
-    page.waitForFunction(() => !!(window as any).__PROTON_CONFIG__ && !location.pathname.includes('/login'), null, { timeout });
+    page.waitForFunction(
+      () => !!(window as any).__PROTON_CONFIG__ && !location.pathname.includes('/login') && !!document.querySelector('aside'),
+      null,
+      { timeout },
+    );
   try {
     await signedIn(30_000);
     return;

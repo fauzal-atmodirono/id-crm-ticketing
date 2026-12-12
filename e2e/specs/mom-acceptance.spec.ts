@@ -599,7 +599,7 @@ test.describe('MOM acceptance (as an agent)', () => {
       if (!dealerLabel || !deptLabel) ev.handOff('the account has no dept_ and dealer_ labels, so the Departments and Dealers groups cannot be shown');
       const dealerTitle: string = dealerLabel as string;
       const deptTitle: string = deptLabel as string;
-      await openApp(page, 'conversations');
+      await openApp(page, 'dashboard');
       const card = page.getByText(c.contactName, { exact: false }).first();
       await expect(card, 'the [TEST] case is in the conversation list (assigned to me)').toBeVisible({ timeout: 45_000 });
       await card.click({ button: 'right' });
@@ -740,9 +740,12 @@ test.describe('MOM acceptance (as an agent)', () => {
     const [c] = await makeCases(api, data, 'typing suggestions', 1, { message: `${TEST_PREFIX} zqxv ${digits(6)} wjkl ${digits(6)}` });
     try {
       await openConversation(page, c.id);
-      const features: string[] = await page.evaluate(() => (window as any).__PROTON_CONFIG__?.features ?? []);
+      const staticFeatures: string[] = await page.evaluate(() => (window as any).__PROTON_CONFIG__?.features ?? []);
+      const cf = await api.be('/admin/custom-features');
+      const switchboardFeatures: string[] = Array.isArray(cf.data?.features) ? cf.data.features : [];
+      const features = new Set([...staticFeatures, ...switchboardFeatures]);
       for (const f of ['faq_suggestion_popup', 'faq_typing_suggestions']) {
-        if (!features.includes(f)) ev.handOff(`the custom feature "${f}" is off on this tenant (Settings > custom features)`);
+        if (!features.has(f)) ev.handOff(`the custom feature "${f}" is off on this tenant (Settings > custom features)`);
       }
       const apply = page.getByRole('button', { name: 'Apply', exact: true });
       await page.waitForTimeout(4000); // let the customer-message strip, if any, come and go
@@ -813,7 +816,7 @@ test.describe('MOM acceptance (as an agent)', () => {
       await dialog.getByPlaceholder('e.g. 300').fill(String(master));
       await dialog.getByRole('button', { name: 'Link', exact: true }).click();
       await expect(dialog, 'dialog closes after linking').toBeHidden({ timeout: 30_000 });
-      await expect(page.getByText(`Handled under master case #${master}`), 'banner on the child').toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText(`Handled under master case #${master}`, { exact: true }), 'banner on the child').toBeVisible({ timeout: 30_000 });
       await expect(page.getByRole('button', { name: 'Unlink' }), 'Unlink offered on the child').toBeVisible();
       ev.add(`child #${child}: linked to master #${master} through the dialog; banner "Handled under master case #${master}" with Unlink`);
       await ev.shot(page);

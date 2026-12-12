@@ -89,11 +89,14 @@ function allTest(addresses: unknown[]): boolean {
 
 /** The dealer and department to escalate to; Blocked unless both mail only the test mailbox. */
 async function pickTargets(api: Api, ev: Evidence, state: any): Promise<{ dept: Target; dealer: Target }> {
-  const dealer = ((state.dealers ?? []) as Target[]).find(d => d.key === DEALER);
+  const candidates = process.env.E2E_ESCALATE_DEALER ? [DEALER] : [DEALER, 'testing_dealer'];
+  const offeredDealers = (state.dealers ?? []) as Target[];
+  const dealer = candidates.map(k => offeredDealers.find(d => d.key === k)).find((d): d is Target => !!d);
   if (!dealer) ev.blocked(`the test dealer "${DEALER}" is not offered by the dialog (no dealer_${DEALER} with an email in Escalation Routing)`);
-  const rec = (await listDealers(api)).find(d => String(d.dealer).toLowerCase() === DEALER);
+  const dealerKey = dealer.key;
+  const rec = (await listDealers(api)).find(d => String(d.dealer).toLowerCase() === dealerKey);
   if (!allTest([...(rec?.emails ?? []), ...(rec?.cc_emails ?? [])])) {
-    ev.blocked(`dealer "${DEALER}" routes to an address outside the test mailbox (${TEST_MAILBOX}); refusing to email it`);
+    ev.blocked(`dealer "${dealerKey}" routes to an address outside the test mailbox (${TEST_MAILBOX}); refusing to email it`);
   }
   const pics = await listPics(api);
   const picMail = (key: string): unknown[] => {
@@ -110,7 +113,7 @@ async function pickTargets(api: Api, ev: Evidence, state: any): Promise<{ dept: 
     );
   }
   if (!allTest(picMail(dept.key))) ev.blocked(`department "${dept.key}" routes to an address outside the test mailbox; refusing to email it`);
-  ev.add(`targets: department ${dept.key} and dealer ${DEALER}, every routed address on the test mailbox`);
+  ev.add(`targets: department ${dept.key} and dealer ${dealerKey}, every routed address on the test mailbox`);
   return { dept, dealer };
 }
 

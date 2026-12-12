@@ -199,7 +199,8 @@ test.describe('Reply modes', () => {
       const shown = (await list.locator('button span:nth-child(2)').allInnerTexts()).map(t => t.trim().toLowerCase()).filter(Boolean);
       for (const email of shown) expect(allowed, `picker offers ${email} only if the API allowed it`).toContain(email);
       if (c.customerEmail) expect(shown, 'picker never offers the customer address').not.toContain(c.customerEmail);
-      await expect(page.getByText(c.customerEmail || OUTSIDER, { exact: false }), 'customer address nowhere in the picker').toHaveCount(0);
+      // Scope to the picker list: patch 0113 keeps the Contact panel open by default, which shows the customer email.
+      await expect(list.getByText(c.customerEmail || OUTSIDER, { exact: false }), 'customer address nowhere in the picker').toHaveCount(0);
       // Searching for the customer's address finds nothing.
       if (c.customerEmail) {
         await search.fill(c.customerEmail);

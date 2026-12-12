@@ -20,7 +20,7 @@
 #     only artifact our patches change.
 # -------------------------------------------------------------------
 
-ARG UPSTREAM_VERSION=v4.15.1
+ARG UPSTREAM_VERSION=v4.20.3
 # The id-crm-ticketing repo's own git commit that produced this image (short
 # SHA, passed by the caller — see README's "Build & push" sections). Chatwoot
 # reads a static `.git_sha` file baked into the upstream base image to render

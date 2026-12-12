@@ -1,0 +1,3596 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] Proton frontend hooks into upstream Chatwoot v4.20.3
+
+Rebases all Proton UI hooks (patches 0001-0161) onto Chatwoot v4.20.3 while preserving
+all upstream v4.20.3 improvements and security fixes.
+---
+diff --git a/app/javascript/dashboard/App.vue b/app/javascript/dashboard/App.vue
+index 26a6adbb..6f25266d 100644
+--- a/app/javascript/dashboard/App.vue
++++ b/app/javascript/dashboard/App.vue
+@@ -23,6 +23,7 @@ import {
+ } from './helper/pushHelper';
+ import ReconnectService from 'dashboard/helper/ReconnectService';
+ import { useUISettings } from 'dashboard/composables/useUISettings';
++import { recordAgentLogin } from 'dashboard/helper/protonAgentSession';
+ 
+ export default {
+   name: 'App',
+@@ -122,6 +123,9 @@ export default {
+       this.setLocale(this.uiSettings?.locale || locale);
+       this.latestChatwootVersion = latestChatwootVersion;
+       vueActionCable.init(this.store, pubsubToken);
++      // Proton Workforce history: the agent's sign-in, once per fresh session
++      // (a reload or an account switch posts nothing). Fire-and-forget.
++      recordAgentLogin();
+       this.reconnectService = new ReconnectService(this.store, this.router);
+       window.reconnectService = this.reconnectService;
+ 
+diff --git a/app/javascript/dashboard/api/auth.js b/app/javascript/dashboard/api/auth.js
+index 4467d070..ac7434bf 100644
+--- a/app/javascript/dashboard/api/auth.js
++++ b/app/javascript/dashboard/api/auth.js
+@@ -14,9 +14,18 @@ export default {
+   },
+   logout() {
+     const urlData = endPoints('logout');
++    // Proton: record the agent's sign-out for the Workforce history BEFORE the
++    // session is destroyed (the backend identifies the agent from it). Never
++    // rejects and is time-bounded, so signing out always proceeds. A dynamic
++    // import: the helper reaches this module through protonAdmin.js, and a
++    // static import here would make that a load-order cycle. No `this`: the
++    // profile menu passes `Auth.logout` around unbound.
++    const recorded = import('dashboard/helper/protonAgentSession')
++      .then(m => m.recordAgentLogout())
++      .catch(() => false);
+     const fetchPromise = new Promise((resolve, reject) => {
+-      axios
+-        .delete(urlData.url)
++      recorded
++        .then(() => axios.delete(urlData.url))
+         .then(response => {
+           deleteIndexedDBOnLogout();
+           clearCookiesOnLogout();
+diff --git a/app/javascript/dashboard/components-next/Contacts/ContactsCard/ContactsCard.vue b/app/javascript/dashboard/components-next/Contacts/ContactsCard/ContactsCard.vue
+index e1cb0dae..0661355e 100644
+--- a/app/javascript/dashboard/components-next/Contacts/ContactsCard/ContactsCard.vue
++++ b/app/javascript/dashboard/components-next/Contacts/ContactsCard/ContactsCard.vue
+@@ -10,6 +10,10 @@ import Flag from 'dashboard/components-next/flag/Flag.vue';
+ import ContactDeleteSection from 'dashboard/components-next/Contacts/ContactsCard/ContactDeleteSection.vue';
+ import Checkbox from 'dashboard/components-next/checkbox/Checkbox.vue';
+ import countries from 'shared/constants/countries';
++// Proton patch 0085 (FIX-49): mask e-mail/phone in the contact list for a
++// user without pii.view; the inline edit form (which shows the full values)
++// is not offered to them.
++import { useProtonPiiMask } from 'dashboard/composables/useProtonPiiMask';
+ 
+ const props = defineProps({
+   id: { type: Number, required: true },
+@@ -35,6 +39,7 @@ const emit = defineEmits([
+ ]);
+ 
+ const { t } = useI18n();
++const { piiMasked, maskPii } = useProtonPiiMask();
+ 
+ const contactsFormRef = ref(null);
+ 
+@@ -170,14 +175,18 @@ const handleAvatarHover = isHovered => {
+           <div
+             class="flex flex-wrap items-center justify-start gap-x-3 gap-y-1"
+           >
+-            <div v-if="email" class="truncate max-w-72" :title="email">
++            <div
++              v-if="email"
++              class="truncate max-w-72"
++              :title="maskPii(email, 'email')"
++            >
+               <span class="text-sm text-n-slate-11">
+-                {{ email }}
++                {{ maskPii(email, 'email') }}
+               </span>
+             </div>
+             <div v-if="email" class="w-px h-3 truncate bg-n-slate-6" />
+             <span v-if="phoneNumber" class="text-sm truncate text-n-slate-11">
+-              {{ phoneNumber }}
++              {{ maskPii(phoneNumber, 'phone') }}
+             </span>
+             <div v-if="phoneNumber" class="w-px h-3 truncate bg-n-slate-6" />
+             <span
+@@ -199,6 +208,7 @@ const handleAvatarHover = isHovered => {
+       </div>
+ 
+       <Button
++        v-if="!piiMasked"
+         icon="i-lucide-chevron-down"
+         variant="ghost"
+         color="slate"
+diff --git a/app/javascript/dashboard/components-next/Conversation/ConversationCard/CardMessagePreview.vue b/app/javascript/dashboard/components-next/Conversation/ConversationCard/CardMessagePreview.vue
+index ab7ca061..677cebcb 100644
+--- a/app/javascript/dashboard/components-next/Conversation/ConversationCard/CardMessagePreview.vue
++++ b/app/javascript/dashboard/components-next/Conversation/ConversationCard/CardMessagePreview.vue
+@@ -1,6 +1,11 @@
+ <script setup>
+ import { computed } from 'vue';
+ import { useSnakeCase } from 'dashboard/composables/useTransformKeys';
++// 0096: a call-archive note previews as a label, never its gs:// lines.
++import {
++  isProtonCallArchiveNote,
++  PROTON_CALL_NOTE_PREVIEW,
++} from 'dashboard/components/proton/useProtonCallRecording.js';
+ 
+ import Avatar from 'dashboard/components-next/avatar/Avatar.vue';
+ import MessagePreview from './MessagePreview.vue';
+@@ -12,9 +17,15 @@ const props = defineProps({
+   },
+ });
+ 
+-const lastNonActivityMessage = computed(() =>
+-  useSnakeCase(props.conversation.lastNonActivityMessage ?? {}, { deep: true })
+-);
++const lastNonActivityMessage = computed(() => {
++  const msg = useSnakeCase(props.conversation.lastNonActivityMessage ?? {}, {
++    deep: true,
++  });
++  if (isProtonCallArchiveNote(msg?.content)) {
++    return { ...msg, content: PROTON_CALL_NOTE_PREVIEW };
++  }
++  return msg;
++});
+ 
+ const assignee = computed(() => {
+   const { meta: { assignee: agent = {} } = {} } = props.conversation;
+diff --git a/app/javascript/dashboard/components-next/Conversation/ConversationCard/CardMessagePreviewWithMeta.vue b/app/javascript/dashboard/components-next/Conversation/ConversationCard/CardMessagePreviewWithMeta.vue
+index 96ef16b8..22bd9463 100644
+--- a/app/javascript/dashboard/components-next/Conversation/ConversationCard/CardMessagePreviewWithMeta.vue
++++ b/app/javascript/dashboard/components-next/Conversation/ConversationCard/CardMessagePreviewWithMeta.vue
+@@ -1,6 +1,11 @@
+ <script setup>
+ import { computed, ref } from 'vue';
+ import { useSnakeCase } from 'dashboard/composables/useTransformKeys';
++// 0096: a call-archive note previews as a label, never its gs:// lines.
++import {
++  isProtonCallArchiveNote,
++  PROTON_CALL_NOTE_PREVIEW,
++} from 'dashboard/components/proton/useProtonCallRecording.js';
+ 
+ import Avatar from 'dashboard/components-next/avatar/Avatar.vue';
+ import MessagePreview from 'dashboard/components-next/Conversation/ConversationCard/MessagePreview.vue';
+@@ -28,9 +33,15 @@ const props = defineProps({
+ 
+ const slaCardLabelRef = ref(null);
+ 
+-const lastNonActivityMessage = computed(() =>
+-  useSnakeCase(props.conversation.lastNonActivityMessage ?? {}, { deep: true })
+-);
++const lastNonActivityMessage = computed(() => {
++  const msg = useSnakeCase(props.conversation.lastNonActivityMessage ?? {}, {
++    deep: true,
++  });
++  if (isProtonCallArchiveNote(msg?.content)) {
++    return { ...msg, content: PROTON_CALL_NOTE_PREVIEW };
++  }
++  return msg;
++});
+ 
+ const assignee = computed(() => {
+   const { meta: { assignee: agent = {} } = {} } = props.conversation;
+diff --git a/app/javascript/dashboard/components-next/Conversation/ConversationCard/MessagePreview.vue b/app/javascript/dashboard/components-next/Conversation/ConversationCard/MessagePreview.vue
+index 5cce3cde..126ab7ad 100644
+--- a/app/javascript/dashboard/components-next/Conversation/ConversationCard/MessagePreview.vue
++++ b/app/javascript/dashboard/components-next/Conversation/ConversationCard/MessagePreview.vue
+@@ -3,6 +3,11 @@ import { computed } from 'vue';
+ import { MESSAGE_TYPE } from 'widget/helpers/constants';
+ import { useMessageFormatter } from 'shared/composables/useMessageFormatter';
+ import Icon from 'dashboard/components-next/icon/Icon.vue';
++// 0096: a call-archive note previews as a label, never its gs:// lines.
++import {
++  isProtonCallArchiveNote,
++  PROTON_CALL_NOTE_PREVIEW,
++} from 'dashboard/components/proton/useProtonCallRecording.js';
+ 
+ const props = defineProps({
+   message: {
+@@ -50,6 +55,9 @@ const isMessagePrivate = computed(() => {
+ });
+ 
+ const parsedLastMessage = computed(() => {
++  if (isProtonCallArchiveNote(props.message.content)) {
++    return PROTON_CALL_NOTE_PREVIEW;
++  }
+   const { content_attributes: contentAttributes } = props.message;
+   const { email: { subject } = {} } = contentAttributes || {};
+   return getPlainText(subject || props.message.content);
+diff --git a/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue b/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue
+index d23a975a..944b0143 100644
+--- a/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue
++++ b/app/javascript/dashboard/components-next/Conversation/SidepanelSwitch.vue
+@@ -25,8 +25,10 @@ const showCopilotTab = computed(() =>
+ 
+ const { uiSettings } = useUISettings();
+ const { showDot, trackDotShown, openCopilot } = useCopilotDot();
++// Proton (0113): unset = open, matching the panel itself, so the button shows
++// pressed and the first click closes it.
+ const isContactSidebarOpen = computed(
+-  () => uiSettings.value.is_contact_sidebar_open
++  () => uiSettings.value.is_contact_sidebar_open ?? true
+ );
+ const isCopilotPanelOpen = computed(
+   () => uiSettings.value.is_copilot_panel_open
+diff --git a/app/javascript/dashboard/components-next/message/Message.vue b/app/javascript/dashboard/components-next/message/Message.vue
+index 28f2cd6d..f9c7c961 100644
+--- a/app/javascript/dashboard/components-next/message/Message.vue
++++ b/app/javascript/dashboard/components-next/message/Message.vue
+@@ -44,6 +44,12 @@ import FormBubble from './bubbles/Form.vue';
+ import VoiceCallBubble from './bubbles/VoiceCall.vue';
+ import WhatsappFlowResponseBubble from './bubbles/WhatsappFlowResponse.vue';
+ import WhatsappReferral from './bubbles/Text/WhatsappReferral.vue';
++// 0095 call note player: a backend call-archive note renders as a player.
++import ProtonCallNoteBubble from 'dashboard/components/proton/ProtonCallNoteBubble.vue';
++import { isProtonCallArchiveNote } from 'dashboard/components/proton/useProtonCallRecording.js';
++// 0121: a dealer reply / team message / escalation record note renders purple.
++import ProtonMarkedNoteBubble from 'dashboard/components/proton/ProtonMarkedNoteBubble.vue';
++import { parseProtonNote } from 'dashboard/helper/protonNoteMarker';
+ 
+ import MessageError from './MessageError.vue';
+ import ForwardEmailPanel from './forward/ForwardEmailPanel.vue';
+@@ -321,6 +327,21 @@ const shouldShowAvatar = computed(() => {
+ });
+ 
+ const componentToRender = computed(() => {
++  // 0095: the backend's "[Call archived to Cloud Storage]" private note shows
++  // a player for that call instead of its raw gs:// lines (stored text unchanged).
++  if (props.private && isProtonCallArchiveNote(props.content)) {
++    return ProtonCallNoteBubble;
++  }
++
++  // 0121: only a private note matching the strict marker grammar renders
++  // differently; every other note is untouched.
++  if (
++    props.private &&
++    parseProtonNote(props.content, props.contentAttributes)
++  ) {
++    return ProtonMarkedNoteBubble;
++  }
++
+   if (props.isEmailInbox && !props.private) {
+     const emailInboxTypes = [MESSAGE_TYPES.INCOMING, MESSAGE_TYPES.OUTGOING];
+     if (emailInboxTypes.includes(props.messageType)) return EmailBubble;
+@@ -453,6 +474,9 @@ const contextMenuEnabledOptions = computed(() => {
+       isOnChatwootCloud.value &&
+       isCaptainMessage.value &&
+       !isMessageDeleted.value,
++    // 0095: a call-archive note is never sent to translation (it would ship
++    // the raw gs:// lines to the translator; there is nothing to translate).
++    ...(isProtonCallArchiveNote(props.content) ? { translate: false } : {}),
+   };
+ });
+ 
+diff --git a/app/javascript/dashboard/components-next/message/bubbles/Email/Index.vue b/app/javascript/dashboard/components-next/message/bubbles/Email/Index.vue
+index f2200e66..d7c79fb0 100644
+--- a/app/javascript/dashboard/components-next/message/bubbles/Email/Index.vue
++++ b/app/javascript/dashboard/components-next/message/bubbles/Email/Index.vue
+@@ -15,6 +15,8 @@ import TranslationToggle from 'dashboard/components-next/message/TranslationTogg
+ import { useMessageContext } from '../../provider.js';
+ import { MESSAGE_TYPES } from 'next/message/constants.js';
+ import { useTranslations } from 'dashboard/composables/useTranslations';
++import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
++import { stripQuotedTrail } from 'dashboard/helper/protonQuotedTrail';
+ 
+ const {
+   content,
+@@ -81,15 +83,39 @@ const isForwarded = computed(
+   () => !!contentAttributes.value?.forwardedMessageId
+ );
+ 
+-const unquotedHTML = computed(() =>
+-  isForwarded.value
+-    ? fullHTML.value
+-    : EmailQuoteExtractor.extractQuotes(fullHTML.value)
+-);
++// 0122 (EMAIL_THREAD_CLEANUP_ENABLED): a plain-text email (no HTML part) has
++// no quote container for EmailQuoteExtractor to find, so its trail ("On ...
++// wrote:", "-----Original Message-----", ">" lines) is cut here and the
++// existing "Show quoted text" toggle reveals the full text. HTML emails,
++// forwarded emails, and translated views keep upstream's behaviour unchanged.
++const { hasFeature } = useProtonConfig();
++const trailCleanup = computed(() => {
++  if (!hasFeature('email_thread_cleanup') || isForwarded.value) return null;
++  const email = contentAttributes?.value?.email;
++  if (email?.htmlContent?.full) return null;
++  if (showsTranslation.value) return null;
++  const raw = email?.textContent?.full ?? content.value;
++  if (typeof raw !== 'string') return null;
++  const stripped = stripQuotedTrail(raw);
++  return {
++    html: sanitizeTextForRender(stripped),
++    hasQuote: stripped !== raw.trim(),
++  };
++});
+ 
+-const hasQuotedMessage = computed(
+-  () => !isForwarded.value && EmailQuoteExtractor.hasQuotes(fullHTML.value)
+-);
++const unquotedHTML = computed(() => {
++  if (isForwarded.value) return fullHTML.value;
++  return trailCleanup.value
++    ? trailCleanup.value.html
++    : EmailQuoteExtractor.extractQuotes(fullHTML.value);
++});
++
++const hasQuotedMessage = computed(() => {
++  if (isForwarded.value) return false;
++  return trailCleanup.value
++    ? trailCleanup.value.hasQuote
++    : EmailQuoteExtractor.hasQuotes(fullHTML.value);
++});
+ 
+ // Ensure unique keys for <Letter> when toggling between original and translated views.
+ // This forces Vue to re-render the component and update content correctly.
+diff --git a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+index 6a2b712f..88b3abb1 100644
+--- a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
++++ b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+@@ -13,6 +13,10 @@ import { useSidebarKeyboardShortcuts } from './useSidebarKeyboardShortcuts';
+ import { vOnClickOutside } from '@vueuse/components';
+ import { FEATURE_FLAGS } from 'dashboard/featureFlags';
+ import { useWindowSize, useEventListener } from '@vueuse/core';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
++import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { protonReportMenuItems } from './protonReportItems';
++import { useProtonInboundAlerts } from 'dashboard/composables/useProtonInboundAlerts';
+ 
+ import Button from 'dashboard/components-next/button/Button.vue';
+ import SidebarGroup from './SidebarGroup.vue';
+@@ -25,6 +29,7 @@ import EmojiIcon from 'next/emoji-icon-picker/EmojiIcon.vue';
+ import SidebarAccountSwitcher from './SidebarAccountSwitcher.vue';
+ import Logo from 'next/icon/Logo.vue';
+ import ComposeConversation from 'dashboard/components-next/NewConversation/ComposeConversation.vue';
++import ProtonSoftphonePanel from 'dashboard/components-next/softphone/ProtonSoftphonePanel.vue';
+ import {
+   SIDEBAR_SORT_SECTIONS,
+   getSidebarSortOptions,
+@@ -86,6 +91,17 @@ const hasCommandBarV2 = computed(
+   () => uiSettings.value.command_bar_v2 === true
+ );
+ 
++// Task 8 (0074): every call below now reads the platform switchboard
++// (useCustomFeatures) instead of the old ERB-stamped useProtonConfig list.
++const { hasFeature: protonHasFeature, t: tTerm } = useCustomFeatures();
++const { hasPermission: protonHasPermission } = useProtonPermissions();
++const { isSuperadmin } = useCustomFeatures();
++// Patch 0131: the gate the old "SLA Policies" item had, now used to show
++// Escalation Routing (whose "SLA targets" tab holds that page).
++const canEditSla = () =>
++  protonHasFeature('sla_policies') && protonHasPermission('sla.manage');
++useProtonInboundAlerts();
++
+ const hasAdvancedAssignment = computed(() => {
+   return isFeatureEnabledonAccount.value(
+     accountId.value,
+@@ -516,96 +532,6 @@ const menuItems = computed(() => {
+         },
+       ],
+     },
+-    {
+-      name: 'Captain',
+-      icon: 'i-woot-captain',
+-      label: t('SIDEBAR.CAPTAIN'),
+-      activeOn: ['captain_assistants_create_index'],
+-      children: [
+-        {
+-          name: 'Overview',
+-          label: t('SIDEBAR.CAPTAIN_OVERVIEW'),
+-          activeOn: ['captain_assistants_overview_index'],
+-          to: accountScopedRoute('captain_assistants_index', {
+-            navigationPath: 'captain_assistants_overview_index',
+-          }),
+-        },
+-        {
+-          name: 'FAQs',
+-          label: t('SIDEBAR.CAPTAIN_RESPONSES'),
+-          activeOn: [
+-            'captain_assistants_responses_index',
+-            'captain_assistants_faq_suggestions',
+-          ],
+-          to: accountScopedRoute('captain_assistants_index', {
+-            navigationPath: 'captain_assistants_responses_index',
+-          }),
+-        },
+-        {
+-          name: 'Documents',
+-          label: t('SIDEBAR.CAPTAIN_DOCUMENTS'),
+-          activeOn: ['captain_assistants_documents_index'],
+-          to: accountScopedRoute('captain_assistants_index', {
+-            navigationPath: 'captain_assistants_documents_index',
+-          }),
+-        },
+-        {
+-          name: 'Scenarios',
+-          label: t('SIDEBAR.CAPTAIN_SCENARIOS'),
+-          activeOn: ['captain_assistants_scenarios_index'],
+-          to: accountScopedRoute('captain_assistants_index', {
+-            navigationPath: 'captain_assistants_scenarios_index',
+-          }),
+-        },
+-        {
+-          name: 'Playground',
+-          label: t('SIDEBAR.CAPTAIN_PLAYGROUND'),
+-          activeOn: ['captain_assistants_playground_index'],
+-          to: accountScopedRoute('captain_assistants_index', {
+-            navigationPath: 'captain_assistants_playground_index',
+-          }),
+-        },
+-        {
+-          name: 'Inboxes',
+-          label: t('SIDEBAR.CAPTAIN_INBOXES'),
+-          activeOn: ['captain_assistants_inboxes_index'],
+-          to: accountScopedRoute('captain_assistants_index', {
+-            navigationPath: 'captain_assistants_inboxes_index',
+-          }),
+-        },
+-        {
+-          name: 'Tools',
+-          label: hasCaptainMcpServers.value
+-            ? t('SIDEBAR.CAPTAIN_TOOLS_AND_MCP')
+-            : t('SIDEBAR.CAPTAIN_TOOLS'),
+-          activeOn: [
+-            'captain_tools_index',
+-            'captain_tools_installed',
+-            'captain_tools_custom',
+-            'captain_tools_explore',
+-            'captain_mcp_servers_index',
+-          ],
+-          to: accountScopedRoute('captain_assistants_index', {
+-            navigationPath: 'captain_tools_index',
+-          }),
+-        },
+-        {
+-          name: 'Settings',
+-          label: t('SIDEBAR.CAPTAIN_SETTINGS'),
+-          activeOn: [
+-            'captain_assistants_settings_index',
+-            'captain_assistants_settings_system_index',
+-            'captain_assistants_settings_audience_index',
+-            'captain_assistants_settings_schedule_index',
+-            'captain_assistants_guidelines_index',
+-            'captain_assistants_guardrails_index',
+-          ],
+-          to: accountScopedRoute('captain_assistants_index', {
+-            navigationPath: 'captain_assistants_settings_index',
+-          }),
+-        },
+-      ],
+-    },
+     ...(isCallsAvailable.value
+       ? [
+           {
+@@ -617,6 +543,270 @@ const menuItems = computed(() => {
+           },
+         ]
+       : []),
++    // Captain (upstream's own AI console) is removed outright, not merely
++    // hidden behind !protonAiAssistEnabled as it was before. That fallback
++    // meant a tenant WITHOUT our AI features saw upstream's Captain instead —
++    // so a tenant that had bought nothing still got an AI console, on a
++    // credit-billed upstream feature we do not support, sitting directly
++    // above our own Knowledge console. The Knowledge block below now
++    // occupies this position.
++    // No dedicated nav-level permission check here (see task 8 notes): the
++    // Knowledge console's own pages enforce `knowledge.edit` server-side.
++    // protonHasFeature now reads useCustomFeatures(), same as every other
++    // gate in this file.
++    ...(protonHasFeature('knowledge')
++      ? [
++          {
++            name: 'Knowledge',
++            icon: 'i-lucide-book-open',
++            label: 'Knowledge',
++            children: [
++              {
++                name: 'Assistants',
++                label: 'Assistants',
++                to: accountScopedRoute('proton_knowledge', {
++                  section: 'assistants',
++                }),
++              },
++              {
++                name: 'FAQs',
++                label: 'FAQs',
++                to: accountScopedRoute('proton_knowledge', { section: 'faqs' }),
++              },
++              {
++                name: 'Documents',
++                label: 'Documents',
++                to: accountScopedRoute('proton_knowledge', {
++                  section: 'documents',
++                }),
++              },
++              {
++                name: 'Uploads',
++                label: 'Uploads',
++                to: accountScopedRoute('proton_knowledge', {
++                  section: 'uploads',
++                }),
++              },
++              {
++                name: 'Playground',
++                label: 'Playground',
++                to: accountScopedRoute('proton_knowledge', {
++                  section: 'playground',
++                }),
++              },
++              {
++                name: 'Scenarios',
++                label: 'Scenarios',
++                to: accountScopedRoute('proton_knowledge', {
++                  section: 'scenarios',
++                }),
++              },
++              {
++                name: 'Inboxes',
++                label: 'Inboxes',
++                to: accountScopedRoute('proton_knowledge', {
++                  section: 'inboxes',
++                }),
++              },
++              {
++                name: 'Tools',
++                label: 'Tools',
++                to: accountScopedRoute('proton_knowledge', {
++                  section: 'tools',
++                }),
++              },
++              {
++                name: 'Settings',
++                label: 'Settings',
++                to: accountScopedRoute('proton_knowledge', {
++                  section: 'settings',
++                }),
++              },
++            ],
++          },
++        ]
++      : []),
++    // Task 8 (0074): every permission-only nav gate below gains a feature
++    // check beside it -- never in place of it. The two answer different
++    // questions: hasFeature is the vendor's "is this in the product at
++    // all", hasPermission is the tenant admin's "who may use it".
++    // Patch 0131: SLA Policies has no item of its own any more -- it is the
++    // "SLA targets" tab of Escalation Routing, below.
++    ...(protonHasFeature('audit_log') && protonHasPermission('audit.view')
++      ? [
++          {
++            name: 'AuditLog',
++            icon: 'i-lucide-scroll-text',
++            label: 'Audit Log',
++            to: accountScopedRoute('proton_audit_log'),
++          },
++        ]
++      : []),
++    ...(protonHasFeature('roles_permissions') &&
++    protonHasPermission('roles.manage')
++      ? [
++          {
++            name: 'RolesPermissions',
++            icon: 'i-lucide-shield-check',
++            label: 'Roles & Permissions',
++            to: accountScopedRoute('proton_roles_permissions'),
++          },
++        ]
++      : []),
++    // Patch 0131: shown to whoever could open either of its parts. A role
++    // with sla.manage but not escalation.manage lands straight on its tab.
++    ...((protonHasFeature('escalation_routing') &&
++      protonHasPermission('escalation.manage')) ||
++    canEditSla()
++      ? [
++          {
++            name: 'EscalationRouting',
++            icon: 'i-lucide-route',
++            label: 'Escalation Routing',
++            to: accountScopedRoute(
++              'proton_escalation_routing',
++              {},
++              protonHasPermission('escalation.manage') ? {} : { tab: 'sla' }
++            ),
++          },
++        ]
++      : []),
++    ...(protonHasFeature('integrations') &&
++    protonHasPermission('integration.manage')
++      ? [
++          {
++            name: 'Integrations',
++            icon: 'i-lucide-plug',
++            label: 'Integrations',
++            to: accountScopedRoute('proton_integrations'),
++          },
++        ]
++      : []),
++    ...(protonHasFeature('workforce') && protonHasPermission('workforce.view')
++      ? [
++          {
++            name: 'WorkforceDashboard',
++            icon: 'i-lucide-users',
++            label: 'Workforce',
++            to: accountScopedRoute('proton_workforce'),
++          },
++        ]
++      : []),
++    // FIX-43: AI activity monitor (GET /admin/ai-activity), gated like every
++    // other admin page: platform feature AND tenant permission.
++    ...(protonHasFeature('ai_activity') &&
++    protonHasPermission('ai_activity.view')
++      ? [
++          {
++            name: 'AiActivityMonitor',
++            icon: 'i-lucide-bot',
++            label: 'AI activity',
++            to: accountScopedRoute('proton_ai_activity'),
++          },
++        ]
++      : []),
++    ...(protonHasFeature('agent_status') &&
++    protonHasPermission('presence.set_own_status')
++      ? [
++          {
++            name: 'ProtonMyStatus',
++            icon: 'i-lucide-circle-user',
++            label: 'My status',
++            to: accountScopedRoute('proton_my_status'),
++          },
++        ]
++      : []),
++    // RSA incident log — the backend /rsa/incidents* endpoints authorize by the
++    // shared x-api-key (like /kb + /metrics), NOT the RBAC require_permission
++    // used by SLA/Audit/Roles, so there is no dedicated `rsa.manage` permission
++    // in the authz seed. Gate on `sla.manage` — the same operational-admin
++    // cohort that manages SLA policies owns roadside-assistance data entry.
++    ...(protonHasFeature('rsa_incidents') && protonHasPermission('sla.manage')
++      ? [
++          {
++            name: 'RsaIncidents',
++            icon: 'i-lucide-truck',
++            label: `${tTerm('field_incident')} Log`,
++            to: accountScopedRoute('proton_rsa_incidents'),
++          },
++        ]
++      : []),
++    ...(protonHasFeature('customer360') &&
++    protonHasPermission('customer360.view')
++      ? [
++          {
++            name: 'Customer360',
++            icon: 'i-lucide-search',
++            label: 'Customer 360',
++            to: accountScopedRoute('proton_customer360'),
++          },
++        ]
++      : []),
++    // Cases list — reads Chatwoot conversation data directly (see
++    // dashboard/api/protonCases.js), so Chatwoot's own conversation
++    // visibility scopes what each user sees. FIX-84: gated on `cases.view`,
++    // the key the backend's custom-feature registry names for this surface
++    // and which features/authz/seed.py grants to the default `agent` role
++    // (it used to borrow the admin-only `customer360.view`, which hid the
++    // page from every agent).
++    ...(protonHasFeature('cases') && protonHasPermission('cases.view')
++      ? [
++          {
++            name: 'ProtonCases',
++            icon: 'i-lucide-list-checks',
++            label: 'Cases',
++            to: accountScopedRoute('proton_cases'),
++          },
++        ]
++      : []),
++    // Alert preferences — every agent, not just administrators. The nav gate
++    // is `alerts.set_own_preferences`, which features/authz/seed.py grants to
++    // the default `agent` role, because choosing how loudly your own alerts
++    // fire is the agent's own call; the ACCOUNT-default half of the page is
++    // gated separately on `alerts.manage` inside the page itself.
++    ...(protonHasFeature('alert_preferences') &&
++    protonHasPermission('alerts.set_own_preferences')
++      ? [
++          {
++            name: 'ProtonAlertPreferences',
++            icon: 'i-lucide-bell-ring',
++            label: 'Alert preferences',
++            to: accountScopedRoute('proton_alert_preferences'),
++          },
++        ]
++      : []),
++    // Case taxonomy — administrator-only, matching the backend's
++    // `taxonomy.manage`, which features/authz/seed.py withholds from `agent`:
++    // retiring a category changes what every report can group by, so it is not
++    // an agent-level action. The nav gate and the route's own
++    // `meta.permissions` agree, and neither is the boundary — the router's
++    // require_permission dependency is.
++    ...(protonHasFeature('taxonomy') && protonHasPermission('taxonomy.manage')
++      ? [
++          {
++            name: 'ProtonTaxonomy',
++            icon: 'i-lucide-folder-tree',
++            label: 'Case taxonomy',
++            to: accountScopedRoute('proton_taxonomy'),
++          },
++        ]
++      : []),
++    // The platform feature switchboard — superadmin-only, and gated on the
++    // composable's isSuperadmin ref (not a permission) because this isn't an
++    // RBAC surface: it's the platform owner's own control, invisible to every
++    // tenant admin no matter what their Chatwoot role grants. isSuperadmin
++    // starts false and flips true once the composable's fetch resolves, so
++    // the entry appears a moment after load rather than never.
++    ...(isSuperadmin.value
++      ? [
++          {
++            name: 'Custom features',
++            label: 'Custom features',
++            icon: 'i-lucide-settings',
++            to: accountScopedRoute('custom_features'),
++          },
++        ]
++      : []),
+     {
+       name: 'Contacts',
+       label: t('SIDEBAR.CONTACTS'),
+@@ -706,6 +896,25 @@ const menuItems = computed(() => {
+       label: t('SIDEBAR.REPORTS'),
+       icon: 'i-lucide-chart-spline',
+       children: [
++        // Task 8 (0074): these four proton-specific report entries used to
++        // render unconditionally to anyone who could already see the
++        // Reports section. Each now gains its own feature key.
++        ...(protonHasFeature('reports_weekly')
++          ? [
++              {
++                name: 'Reports Weekly',
++                label: 'Weekly Report',
++                to: accountScopedRoute('proton_weekly_report'),
++              },
++              // Patch 0149: the Monthly Report (RFP Appendix C1) sits beside
++              // the Weekly one and shares its feature gate and permissions.
++              {
++                name: 'Reports Monthly',
++                label: 'Monthly Report',
++                to: accountScopedRoute('proton_monthly_report'),
++              },
++            ]
++          : []),
+         {
+           name: 'Report Overview',
+           label: t('SIDEBAR.REPORTS_OVERVIEW'),
+@@ -732,7 +941,7 @@ const menuItems = computed(() => {
+           label: t('SIDEBAR.REPORTS_BOT'),
+           to: accountScopedRoute('bot_reports'),
+         },
+-        ...(isMonitorsAvailable.value
++    ...(isMonitorsAvailable.value
+           ? [
+               {
+                 name: 'Monitors',
+@@ -742,6 +951,7 @@ const menuItems = computed(() => {
+               },
+             ]
+           : []),
++        ...protonReportMenuItems(protonHasFeature, accountScopedRoute),
+       ],
+     },
+     {
+@@ -945,36 +1155,12 @@ const menuItems = computed(() => {
+           icon: 'i-lucide-database',
+           to: accountScopedRoute('settings_data_imports'),
+         },
+-        {
+-          name: 'Settings Audit Logs',
+-          label: t('SIDEBAR.AUDIT_LOGS'),
+-          icon: 'i-lucide-briefcase',
+-          to: accountScopedRoute('auditlogs_list'),
+-        },
+-        {
+-          name: 'Settings Custom Roles',
+-          label: t('SIDEBAR.CUSTOM_ROLES'),
+-          icon: 'i-lucide-shield-plus',
+-          to: accountScopedRoute('custom_roles_list'),
+-        },
+-        {
+-          name: 'Settings Sla',
+-          label: t('SIDEBAR.SLA'),
+-          icon: 'i-lucide-clock-alert',
+-          to: accountScopedRoute('sla_list'),
+-        },
+         {
+           name: 'Conversation Workflow',
+           label: t('SIDEBAR.CONVERSATION_WORKFLOW'),
+           icon: 'i-lucide-workflow',
+           to: accountScopedRoute('conversation_workflow_index'),
+         },
+-        {
+-          name: 'Settings Security',
+-          label: t('SIDEBAR.SECURITY'),
+-          icon: 'i-lucide-shield',
+-          to: accountScopedRoute('security_settings_index'),
+-        },
+         {
+           name: 'Settings Billing',
+           label: t('SIDEBAR.BILLING'),
+@@ -1164,5 +1350,14 @@ const menuItems = computed(() => {
+         :class="{ 'bg-n-brand': isResizing }"
+       />
+     </div>
++
++    <!-- Transferred-call softphone. Rendered from the sidebar because the
++         sidebar is on every dashboard page; the panel teleports itself to
++         <body>, so it is not clipped by this aside. Gated twice: the
++         `agent_softphone` feature (now via useCustomFeatures, task 8/0074)
++         AND the `voice.answer` permission. -->
++    <ProtonSoftphonePanel
++      v-if="protonHasFeature('agent_softphone') && protonHasPermission('voice.answer')"
++    />
+   </aside>
+ </template>
+diff --git a/app/javascript/dashboard/components-next/sidebar/SidebarProfileMenuStatus.vue b/app/javascript/dashboard/components-next/sidebar/SidebarProfileMenuStatus.vue
+index 1881f3c7..5bd6966b 100644
+--- a/app/javascript/dashboard/components-next/sidebar/SidebarProfileMenuStatus.vue
++++ b/app/javascript/dashboard/components-next/sidebar/SidebarProfileMenuStatus.vue
+@@ -1,5 +1,5 @@
+ <script setup>
+-import { computed, h } from 'vue';
++import { computed, h, onMounted, ref } from 'vue';
+ import { useMapGetter, useStore } from 'dashboard/composables/store';
+ import wootConstants from 'dashboard/constants/globals';
+ import { useAlert } from 'dashboard/composables';
+@@ -17,6 +17,10 @@ import Icon from 'next/icon/Icon.vue';
+ import Button from 'next/button/Button.vue';
+ import ToggleSwitch from 'dashboard/components-next/switch/Switch.vue';
+ import Checkbox from 'dashboard/components-next/checkbox/Checkbox.vue';
++import {
++  getPresenceStatuses,
++  setMyPresenceStatus,
++} from 'dashboard/api/protonAdmin';
+ 
+ defineProps({
+   hasVoiceInbox: { type: Boolean, default: false },
+@@ -45,18 +49,79 @@ const statusList = computed(() => {
+ 
+ const statusColors = ['bg-n-teal-9', 'bg-n-amber-9', 'bg-n-slate-9'];
+ 
+-const availabilityStatuses = computed(() => {
++// ── Proton custom statuses ────────────────────────────────────────────────
++// This menu and the "My status" page were two places to answer the same
++// question, and they disagreed: this one offered Chatwoot's fixed three while
++// My status offered the operator-defined catalogue. An agent who set "Offsite
++// Visit" on one page saw "Busy" here and reasonably concluded something was
++// broken.
++//
++// They can be one surface because the backend already makes them one:
++// status_router.py's set_status PATCHes Chatwoot's native availability FIRST
++// and only appends the presence event on success, so choosing a custom status
++// moves the native one underneath it. Nothing here needs to write both.
++//
++// Fail-open and default-preserving, the same posture as every other Proton
++// surface: catalogue empty, feature off, request failed -> `customStatuses`
++// stays empty and this menu renders exactly the three items it always did.
++const customStatuses = ref([]);
++
++// Offline stays native even when custom statuses exist. The backend refuses it
++// (SYSTEM_MANAGED_KEYS -- "Offline is Chatwoot's own availability control"),
++// so routing it through the Proton endpoint would 400. Dropping it instead
++// would leave an agent no way to go offline from this menu at all.
++const OFFLINE_INDEX = 2;
++
++onMounted(async () => {
++  try {
++    const catalogue = await getPresenceStatuses();
++    const entries = Array.isArray(catalogue?.statuses) ? catalogue.statuses : [];
++    customStatuses.value = entries.filter(entry => !entry.system_managed);
++  } catch (_error) {
++    customStatuses.value = [];
++  }
++});
++
++const nativeStatuses = computed(() => {
+   return statusList.value.map((statusLabel, index) => ({
+     label: statusLabel,
+     value: AVAILABILITY_STATUS_KEYS[index],
+     color: statusColors[index],
+     icon: h('span', { class: [statusColors[index], 'size-[12px] rounded'] }),
+     active: currentUserAvailability.value === AVAILABILITY_STATUS_KEYS[index],
++    custom: false,
++  }));
++});
++
++const availabilityStatuses = computed(() => {
++  if (!customStatuses.value.length) return nativeStatuses.value;
++  // A custom status carries its own colour, so the swatch is styled inline
++  // rather than through the three-entry Tailwind list the native items use.
++  const custom = customStatuses.value.map(entry => ({
++    label: entry.label || entry.key,
++    value: entry.key,
++    color: '',
++    icon: h('span', {
++      class: 'size-[12px] rounded',
++      style: { backgroundColor: entry.color || '#6b7280' },
++    }),
++    active: false,
++    custom: true,
++    native: entry.native || 'busy',
+   }));
++  return [...custom, nativeStatuses.value[OFFLINE_INDEX]];
+ });
+ 
++// Falls back to the native entry so the trigger always has a label and a dot:
++// with custom statuses present none of them is marked active (the catalogue
++// does not report which one is set), and an undefined activeStatus would blank
++// the button entirely.
+ const activeStatus = computed(() => {
+-  return availabilityStatuses.value.find(status => status.active);
++  return (
++    availabilityStatuses.value.find(status => status.active) ||
++    nativeStatuses.value.find(status => status.active) ||
++    nativeStatuses.value[OFFLINE_INDEX]
++  );
+ });
+ 
+ const autoOfflineToggle = computed({
+@@ -78,6 +143,27 @@ const blockedWhileImpersonating = () => {
+   return isImpersonating.value;
+ };
+ 
++async function selectStatus(status) {
++  if (blockedWhileImpersonating()) return;
++  if (!status.custom) {
++    changeAvailabilityStatus(status.value);
++    return;
++  }
++  try {
++    await setMyPresenceStatus(status.value);
++    store.dispatch('updateAvailability', {
++      availability: status.native,
++      account_id: currentAccountId.value,
++    });
++    useAlert(status.label);
++  } catch (error) {
++    useAlert(
++      error.message ||
++        t('PROFILE_SETTINGS.FORM.AVAILABILITY.SET_AVAILABILITY_ERROR')
++    );
++  }
++}
++
+ const updateWorkPreferences = preferences => {
+   if (blockedWhileImpersonating()) return;
+   store.dispatch('updateWorkPreferences', {
+@@ -152,14 +238,22 @@ function changeAvailabilityStatus(availability) {
+               </div>
+             </Button>
+           </template>
+-          <DropdownBody class="min-w-32 z-20">
++          <!--
++            Patch 0100: 0065 turned this list into the operator's whole status
++            catalogue, and DropdownBody's <ul> has no height limit -- with a
++            long catalogue the lower entries (Offline among them) ran off the
++            screen with no way to scroll to them. Cap the list and scroll it.
++          -->
++          <DropdownBody
++            class="min-w-32 z-20 [&>ul]:max-h-[min(20rem,50vh)] [&>ul]:overflow-y-auto"
++          >
+             <DropdownItem
+               v-for="status in availabilityStatuses"
+               :key="status.value"
+               :label="status.label"
+               :icon="status.icon"
+               class="cursor-pointer"
+-              @click="changeAvailabilityStatus(status.value)"
++              @click="selectStatus(status)"
+             />
+           </DropdownBody>
+         </DropdownContainer>
+diff --git a/app/javascript/dashboard/components/ChatList.vue b/app/javascript/dashboard/components/ChatList.vue
+index 929e8bb9..a8e9f820 100644
+--- a/app/javascript/dashboard/components/ChatList.vue
++++ b/app/javascript/dashboard/components/ChatList.vue
+@@ -39,6 +39,7 @@ import { useConversationRequiredAttributes } from 'dashboard/composables/useConv
+ import { emitter } from 'shared/helpers/mitt';
+ 
+ import wootConstants from 'dashboard/constants/globals';
++import { myConversationsFilter } from 'dashboard/helper/myConversationsFilter';
+ import advancedFilterOptions from './widgets/conversation/advancedFilterItems';
+ import filterQueryGenerator from '../helper/filterQueryGenerator.js';
+ import { parseRouteFilters } from 'dashboard/helper/validations';
+@@ -79,12 +80,19 @@ const { buildConversationPath, buildConversationListPath } =
+ 
+ const resolveAttributesModalRef = ref(null);
+ 
++// Everyone opens on Mine: their own assigned conversations (patch 0134,
++// undoes 0037's All default). Unassigned and All are one click away.
+ const activeAssigneeTab = ref(wootConstants.ASSIGNEE_TYPE.ME);
+-const activeStatus = ref(wootConstants.STATUS_TYPE.OPEN);
++const activeStatus = ref(wootConstants.STATUS_TYPE.ALL);
+ const sortOptions = useMapGetter('getConversationSortOptions');
+ const accountUIFlags = useMapGetter('accounts/getUIFlags');
+ const activeSortBy = ref(wootConstants.SORT_BY_TYPE.LAST_ACTIVITY_AT_DESC);
+ const showAdvancedFilters = ref(false);
++// Patch 0135: the plain list opens filtered to "Assignee name = me". Once the
++// user clicks Clear filters, stop re-applying it until the page reloads.
++const skipMyDefaultFilter = ref(false);
++// 0137b: only the first load after mount can be a deep link.
++let isInitialLoad = true;
+ // chatsOnView is to store the chats that are currently visible on the screen,
+ // which mirrors the conversationList.
+ const chatsOnView = ref([]);
+@@ -385,7 +393,7 @@ const uniqueInboxes = computed(() => {
+ function setFiltersFromUISettings() {
+   const { conversations_filter_by: filterBy = {} } = uiSettings.value;
+   const { status, order_by: orderBy } = filterBy;
+-  activeStatus.value = status || wootConstants.STATUS_TYPE.OPEN;
++  activeStatus.value = status || wootConstants.STATUS_TYPE.ALL;
+   activeSortBy.value = sortOptions.value.includes(orderBy)
+     ? orderBy
+     : wootConstants.SORT_BY_TYPE.LAST_ACTIVITY_AT_DESC;
+@@ -600,6 +608,23 @@ function resetAndFetchData() {
+   store.dispatch('conversationPage/reset');
+   store.dispatch('emptyAllConversations');
+   store.dispatch('clearConversationFilters');
++  const myFilter = skipMyDefaultFilter.value
++    ? null
++    : myConversationsFilter(currentUser.value, {
++        conversationInbox: props.conversationInbox,
++        label: props.label,
++        teamId: props.teamId,
++        foldersId: props.foldersId,
++        conversationType: props.conversationType,
++        conversationId: route.params.conversation_id,
++        isInitialLoad,
++      });
++  isInitialLoad = false;
++  if (myFilter) {
++    store.dispatch('setConversationFilters', myFilter);
++    onApplyFilter(myFilter);
++    return;
++  }
+   if (hasActiveFolders.value) {
+     const payload = activeFolder.value.query;
+     fetchSavedFilteredConversations(payload);
+@@ -612,6 +637,7 @@ function resetAndFetchData() {
+ 
+ // Leaving a contact's history lands on its latest conversation; the expanded list has no open thread.
+ function resetFilters() {
++  skipMyDefaultFilter.value = true;
+   const latestConversation =
+     appliedContactFilter.value &&
+     !props.isOnExpandedLayout &&
+diff --git a/app/javascript/dashboard/components/buttons/ResolveAction.vue b/app/javascript/dashboard/components/buttons/ResolveAction.vue
+index bb30f6c1..9a2ebc3c 100644
+--- a/app/javascript/dashboard/components/buttons/ResolveAction.vue
++++ b/app/javascript/dashboard/components/buttons/ResolveAction.vue
+@@ -183,7 +183,7 @@ useEmitter(CMD_RESOLVE_CONVERSATION, onCmdResolveConversation);
+     >
+       <Button
+         v-if="isOpen"
+-        :label="t('CONVERSATION.HEADER.RESOLVE_ACTION')"
++        :label="t('CONVERSATION.HEADER.RESOLVE_CASE_ACTION')"
+         size="sm"
+         color="slate"
+         no-animation
+diff --git a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
+index bf45cdc1..6b3c7827 100644
+--- a/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
++++ b/app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue
+@@ -1,20 +1,85 @@
+ <script>
+-import { ref } from 'vue';
++import { ref, computed, watch, onBeforeUnmount } from 'vue';
+ import { useKeyboardEvents } from 'dashboard/composables/useKeyboardEvents';
+ import { useCaptain } from 'dashboard/composables/useCaptain';
+-import { useTrack } from 'dashboard/composables';
++import { useTrack, useAlert } from 'dashboard/composables';
+ import { vOnClickOutside } from '@vueuse/components';
+ import { REPLY_EDITOR_MODES, CHAR_LENGTH_WARNING } from './constants';
+ import { CAPTAIN_EVENTS } from 'dashboard/helper/AnalyticsHelper/events';
++import Auth from 'dashboard/api/auth';
+ import NextButton from 'dashboard/components-next/button/Button.vue';
+ import EditorModeToggle from './EditorModeToggle.vue';
+ import CopilotMenuBar from './CopilotMenuBar.vue';
++import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
++import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { callAssist } from 'dashboard/api/protonAssist';
++import { useUISettings } from 'dashboard/composables/useUISettings';
++import { useStore } from 'dashboard/composables/store';
++import ProtonReplyModeToggle from 'dashboard/components-next/teamReply/ProtonReplyModeToggle.vue';
++import { useProtonTeamReply } from 'dashboard/composables/useProtonTeamReply';
++
++// Actions intercepted by Proton backend when ai_assist feature is enabled.
++// A value is either the endpoint name alone (string -- the original three,
++// which send the conversation transcript) or `{ endpoint, mode }` (the six
++// Improve/Change tone/Fix grammar actions added by patch 0078, which all hit
++// POST /assist/rewrite and send the agent's current draft instead -- `mode`
++// tells the backend which of its rewrite system prompts to use).
++//
++// `improve_selection` is folded into `improve`: the CopilotMenuBar only ever
++// emits it with `hasSelection` hard-disabled (see that component), and this
++// composer has no selection-range plumbing to thread through anyway, so
++// "improve the selection" is treated as "improve the whole draft" until that
++// plumbing exists. Not a bug -- there is no selection to improve yet.
++const PROTON_ACTIONS = {
++  reply_suggestion: 'suggest',
++  summarize: 'summarize',
++  ask_copilot: 'ask',
++  improve: { endpoint: 'rewrite', mode: 'improve' },
++  improve_selection: { endpoint: 'rewrite', mode: 'improve' },
++  fix_spelling_grammar: { endpoint: 'rewrite', mode: 'fix_grammar' },
++  professional: { endpoint: 'rewrite', mode: 'tone_professional' },
++  casual: { endpoint: 'rewrite', mode: 'tone_casual' },
++  straightforward: { endpoint: 'rewrite', mode: 'tone_straightforward' },
++  confident: { endpoint: 'rewrite', mode: 'tone_confident' },
++  friendly: { endpoint: 'rewrite', mode: 'tone_friendly' },
++};
++
++// Where each action's result is inserted: the 'reply' box or a private 'note'.
++// The six rewrite actions (patch 0078) have no entry here on purpose, but
++// NOT because they always target 'reply' -- an earlier version of this
++// comment claimed that and was wrong. CopilotMenuBar gates `improve` on
++// REPLY mode, but `fix_spelling_grammar` and all five `change_tone`
++// sub-items are gated on `hasContent` ALONE, so they are just as reachable
++// from a private Note as from a Reply. Sending a note rewrite to the
++// fallback 'reply' target would move private note text into the
++// customer-facing reply box and clobber whatever the agent had already
++// typed there. Instead, `handleCopilotAction` below computes the rewrite
++// target from `props.mode` (the composer's actual current mode) and never
++// consults this map for those six keys at all.
++const PROTON_ACTION_MODE = {
++  reply_suggestion: 'reply',
++  summarize: 'note',
++  ask_copilot: 'reply',
++};
++// Task 7 (P7): confidence threshold above which a live-FAQ suggestion is
++// promoted from the side panel into the composer's dismissible strip.
++// Only live_faq entries carry a `score` (kb_suggest_router.py's Vertex
++// items never do), so an undefined score always fails this check --
++// Vertex-only results are never shown as a popup, by construction.
++const FAQ_SUGGESTION_CONFIDENCE_THRESHOLD = 0.65;
++// M3 (MOM 10 Dec #38): live FAQ suggestions while the agent types a reply.
++const FAQ_TYPING_DEBOUNCE_MS = 600;
++const FAQ_TYPING_MIN_CHARS = 12;
++// 0142: ordinary agent wording scores 0.57-0.61 against the right FAQ, so the
++// typing path uses a lower bar than the customer-message strip (0.65).
++const FAQ_TYPING_SCORE_THRESHOLD = 0.58;
+ 
+ export default {
+   name: 'ReplyTopPanel',
+   components: {
+     NextButton,
+     EditorModeToggle,
++    ProtonReplyModeToggle,
+     CopilotMenuBar,
+   },
+   directives: {
+@@ -57,8 +122,14 @@ export default {
+       type: Boolean,
+       default: false,
+     },
++    // 0118: the draft WITHOUT the auto-appended message signature (ReplyBox
++    // strips it, as it does for hasContent). Falls back to editorContent.
++    suggestionDraft: {
++      type: String,
++      default: undefined,
++    },
+   },
+-  emits: ['setReplyMode', 'toggleEditorSize', 'executeCopilotAction'],
++  emits: ['setReplyMode', 'toggleEditorSize', 'executeCopilotAction', 'protonAssistResult'],
+   setup(props, { emit }) {
+     const setReplyMode = mode => {
+       emit('setReplyMode', mode);
+@@ -78,18 +149,496 @@ export default {
+       setReplyMode(newMode);
+     };
+ 
++    // 0120: "Reply to dealer & team". The shared state says whether the
++    // backend offers the mode for this conversation (see the composable).
++    const protonTeamReply = useProtonTeamReply();
++    watch(
++      () => props.conversationId,
++      id => protonTeamReply.load(id),
++      { immediate: true }
++    );
++    const onProtonMode = key => {
++      if (key === 'team') {
++        protonTeamReply.activate();
++        return;
++      }
++      protonTeamReply.deactivate();
++      setReplyMode(
++        key === 'note' ? REPLY_EDITOR_MODES.NOTE : REPLY_EDITOR_MODES.REPLY
++      );
++    };
++
+     const { captainTasksEnabled } = useCaptain();
++    const { backendUrl } = useProtonConfig();
++    // Task 8 (0074): hasFeature now reads the platform switchboard
++    // (useCustomFeatures) instead of the old ERB-stamped useProtonConfig
++    // list. backendUrl stays on useProtonConfig -- that part is unrelated
++    // to feature gating.
++    const { hasFeature } = useCustomFeatures();
++    const { updateUISettings } = useUISettings();
++    const store = useStore();
++    const protonEnabled = computed(() => hasFeature('ai_assist'));
++    // Its own switchboard key, deliberately decoupled from `ai_assist`: the
++    // Translate button used to piggyback on `protonEnabled`, which meant a
++    // tenant with ai_assist on always got translate too, with no way to sell
++    // (or withhold) the two separately.
++    const protonTranslateEnabled = computed(() => hasFeature('translate'));
++    const showAiButton = computed(
++      () => captainTasksEnabled.value || protonEnabled.value
++    );
++    const faqSuggestion = ref(null);
++    const dismissedFaqMessageId = ref(null);
++    // Also reads useCustomFeatures() now (task 8 / patch 0074).
++    const faqSuggestionPopupEnabled = computed(() =>
++      hasFeature('faq_suggestion_popup')
++    );
++    const faqSuggestionVisible = computed(
++      () =>
++        faqSuggestionPopupEnabled.value &&
++        !!faqSuggestion.value &&
++        faqSuggestion.value.messageId !== dismissedFaqMessageId.value
++    );
++
++    // --- 0118 typing suggestions: state (declared before the conversation
++    // watcher below, which resets it on an immediate first run) ---
++    // Gated on its own switchboard feature on top of the 0056 popup flag, so
++    // with `faq_typing_suggestions` off this panel behaves as after 0056/0090.
++    const faqTypingSuggestionsEnabled = computed(
++      () =>
++        faqSuggestionPopupEnabled.value &&
++        hasFeature('faq_typing_suggestions')
++    );
++    let typingSuggestTimer = null;
++    let typingSuggestSeq = 0;
++    let lastQueriedDraft = null;
++    // FAQ ids the agent dismissed, per conversation: typing suggestions skip
++    // them, so a dismissed answer does not pop back as the draft grows.
++    const dismissedFaqIdsByChat = new Map();
++    const currentChatId = () => store.getters.getSelectedChat?.id;
++    const rememberDismissedFaq = faqId => {
++      const chatId = currentChatId();
++      if (faqId === undefined || faqId === null || chatId === undefined) return;
++      if (!dismissedFaqIdsByChat.has(chatId)) {
++        dismissedFaqIdsByChat.set(chatId, new Set());
++      }
++      dismissedFaqIdsByChat.get(chatId).add(String(faqId));
++    };
++    const isFaqDismissed = faqId =>
++      !!dismissedFaqIdsByChat.get(currentChatId())?.has(String(faqId));
++    // Conversation switch or unmount: drop the pending timer, orphan any
++    // in-flight request (its seq no longer matches) and forget per-draft
++    // state.
++    const resetTypingSuggestions = () => {
++      if (typingSuggestTimer) {
++        clearTimeout(typingSuggestTimer);
++        typingSuggestTimer = null;
++      }
++      typingSuggestSeq += 1;
++      lastQueriedDraft = null;
++      dismissedFaqIdsByChat.clear();
++    };
++    // --- end 0118 typing suggestions: state ---
++
++    // Task 7 (P7): GET /kb/suggest for the latest customer message and
++    // keep only the top hit, and only when its confidence clears the
++    // threshold. This is the same endpoint the agent-assist side panel
++    // already calls; the strip is an additional, dismissible surface for
++    // the same data, gated independently by FAQ_SUGGESTION_POPUP_ENABLED
++    // via the 'faq_suggestion_popup' feature name.
++    const fetchFaqSuggestion = async message => {
++      if (!faqSuggestionPopupEnabled.value || !message?.content) return;
++      try {
++        const url = `${backendUrl}/kb/suggest?q=${encodeURIComponent(
++          message.content
++        )}&limit=1`;
++        const response = await fetch(url);
++        if (!response.ok) return;
++        const data = await response.json();
++        const top = (data.suggestions || [])[0];
++        if (
++          top &&
++          typeof top.score === 'number' &&
++          top.score >= FAQ_SUGGESTION_CONFIDENCE_THRESHOLD
++        ) {
++          faqSuggestion.value = { ...top, messageId: message.id };
++        } else {
++          faqSuggestion.value = null;
++        }
++      } catch (err) {
++        // eslint-disable-next-line no-console
++        console.error('[proton-assist]', 'kb-suggest', 'failed', err);
++        faqSuggestion.value = null;
++      }
++    };
++
++    const applyFaqSuggestion = () => {
++      if (!faqSuggestion.value) return;
++      // `answer` is the full FAQ text; `snippet` is a 280-char DISPLAY
++      // truncation. Pasting the snippet sends the customer a warranty clause
++      // cut off mid-word, so Apply must never use it. Falls back to snippet
++      // only for a backend older than the `answer` field.
++      const text = faqSuggestion.value.answer || faqSuggestion.value.snippet;
++      if (!text) return;
++      emit('protonAssistResult', { text, mode: 'reply' });
++    };
++
++    // FIX-23 (RFP 3.2.1/4.19/4.28): thumbs up/down on the suggested FAQ, with
++    // an optional reason on a thumbs-down. One rating per agent per FAQ per
++    // conversation: the backend keys on (faq, agent, conversation), so a
++    // re-click replaces the earlier vote, and `faqRatings` (keyed the same way)
++    // only drives which thumb is shown as selected. Best-effort -- a failed
++    // POST alerts and leaves the strip usable.
++    const { backendKey } = useProtonConfig();
++    const faqRatings = ref({});
++    const faqReasonOpen = ref(false);
++    const faqReason = ref('');
++    const faqRatingKey = () => {
++      const chatId = store.getters.getSelectedChat?.id;
++      return faqSuggestion.value?.id ? `${chatId}:${faqSuggestion.value.id}` : '';
++    };
++    const faqRating = computed(() => faqRatings.value[faqRatingKey()] || '');
++    const submitFaqRating = async (isUp, reason = '') => {
++      const faq = faqSuggestion.value;
++      const key = faqRatingKey();
++      if (!faq?.id || !key) return;
++      const authData = Auth.hasAuthCookie() ? Auth.getAuthData() : null;
++      try {
++        const response = await fetch(`${backendUrl}/kb/feedback`, {
++          method: 'POST',
++          headers: {
++            'Content-Type': 'application/json',
++            ...(backendKey ? { 'x-api-key': backendKey } : {}),
++            // Session triplet (same pattern as protonAssist.js, patch 0068):
++            // with RBAC on the backend takes the rater from the session and
++            // ignores agent_id; with RBAC off it ignores these headers.
++            ...(authData
++              ? {
++                  'x-chatwoot-access-token': authData['access-token'],
++                  'x-chatwoot-client': authData.client,
++                  'x-chatwoot-uid': authData.uid,
++                }
++              : {}),
++          },
++          body: JSON.stringify({
++            article_id: faq.id,
++            session_id: String(store.getters.getSelectedChat?.id || ''),
++            conversation_id: String(store.getters.getSelectedChat?.id || ''),
++            agent_id: String(store.getters.getCurrentUserID || ''),
++            helpful: isUp,
++            score: isUp ? 5 : 1,
++            reason,
++          }),
++        });
++        if (!response.ok) throw new Error(`HTTP ${response.status}`);
++        faqRatings.value = { ...faqRatings.value, [key]: isUp ? 'up' : 'down' };
++        faqReasonOpen.value = false;
++        faqReason.value = '';
++        useAlert('Thanks for the feedback.');
++      } catch (err) {
++        // eslint-disable-next-line no-console
++        console.error('[proton-assist]', 'faq-rating', 'failed', err);
++        useAlert('Could not save the FAQ rating.');
++      }
++    };
++    // A new suggestion (or a cleared one) must not inherit the previous
++    // one's half-typed reason box.
++    watch(
++      () => faqSuggestion.value?.id,
++      () => {
++        faqReasonOpen.value = false;
++        faqReason.value = '';
++      }
++    );
++    const rateFaqUp = () => submitFaqRating(true);
++    const openFaqDownReason = () => {
++      faqReasonOpen.value = !faqReasonOpen.value;
++    };
++    const submitFaqDown = () => submitFaqRating(false, faqReason.value.trim());
++
++    const dismissFaqSuggestion = () => {
++      if (faqSuggestion.value) {
++        dismissedFaqMessageId.value = faqSuggestion.value.messageId;
++        rememberDismissedFaq(faqSuggestion.value.id);
++      }
++    };
++
++    const refreshFaqSuggestion = () => {
++      const chat = store.getters.getSelectedChat;
++      const lastCustomerMessage = [...(chat?.messages || [])]
++        .reverse()
++        .find(m => m.content && m.message_type === 0);
++      if (lastCustomerMessage) {
++        fetchFaqSuggestion(lastCustomerMessage);
++      } else {
++        // A conversation with no customer message yet must show nothing --
++        // NOT whatever the previously-open conversation was showing.
++        faqSuggestion.value = null;
++      }
++    };
++
++    // Watch the conversation id as well as the message count. Watching only
++    // the count leaked across conversations: switching from A to B with an
++    // equal message count fired no callback at all, so the strip kept showing
++    // A's suggestion and Apply pasted A's answer into B's composer. Clearing
++    // eagerly on an id change also stops a stale suggestion being visible
++    // during B's fetch, and `immediate` means the strip appears on entering a
++    // conversation rather than only after its next inbound message.
++    watch(
++      () => [
++        store.getters.getSelectedChat?.id,
++        store.getters.getSelectedChat?.messages?.length,
++      ],
++      ([newId], oldValue) => {
++        if (!oldValue || newId !== oldValue[0]) {
++          faqSuggestion.value = null;
++          dismissedFaqMessageId.value = null;
++          resetTypingSuggestions();
++        }
++        refreshFaqSuggestion();
++      },
++      { immediate: true }
++    );
++
++    // --- 0118 typing suggestions (MOM 10 Dec #38) ---
++    // Debounce draft typing (600 ms, >= 12 characters of the draft WITHOUT the
++    // signature, never in private-note mode) and query /kb/suggest?q=&limit=3
++    // for suggestions scoring >= 0.58, shown in the existing 0056 strip.
++    // Whitespace-normalised text equal to the last query is not asked again.
++    const fetchDraftFaqSuggestion = async draftText => {
++      if (
++        !faqTypingSuggestionsEnabled.value ||
++        props.mode === REPLY_EDITOR_MODES.NOTE
++      ) {
++        return;
++      }
++      typingSuggestSeq += 1;
++      const seq = typingSuggestSeq;
++      try {
++        const url = `${backendUrl}/kb/suggest?q=${encodeURIComponent(
++          draftText
++        )}&limit=3`;
++        const res = await fetch(url);
++        if (seq !== typingSuggestSeq) return;
++        if (!res.ok) {
++          lastQueriedDraft = null;
++          return;
++        }
++        const data = await res.json();
++        if (seq !== typingSuggestSeq) return;
++        const top = (data.suggestions || []).find(
++          item =>
++            typeof item?.score === 'number' &&
++            item.score >= FAQ_TYPING_SCORE_THRESHOLD &&
++            !isFaqDismissed(item.id)
++        );
++        if (top) {
++          faqSuggestion.value = { ...top, messageId: `draft:${seq}` };
++        }
++      } catch (_err) {
++        // fail-open: never disturb typing; a retry is allowed
++        if (seq === typingSuggestSeq) lastQueriedDraft = null;
++      }
++    };
++
++    watch(
++      () => [props.suggestionDraft ?? props.editorContent, props.mode],
++      ([content, mode]) => {
++        if (typingSuggestTimer) {
++          clearTimeout(typingSuggestTimer);
++          typingSuggestTimer = null;
++        }
++        if (
++          !faqTypingSuggestionsEnabled.value ||
++          mode === REPLY_EDITOR_MODES.NOTE
++        ) {
++          return;
++        }
++        const draft = String(content || '')
++          .replace(/\s+/g, ' ')
++          .trim();
++        if (draft.length < FAQ_TYPING_MIN_CHARS) {
++          // 0142: a cleared/short draft must not leave its chip behind. Only
++          // a chip that came from typing is dropped (messageId `draft:N`);
++          // the customer-message strip is unrelated to the draft.
++          typingSuggestSeq += 1; // orphan any in-flight request
++          lastQueriedDraft = null;
++          const shownFor = String(faqSuggestion.value?.messageId || '');
++          if (shownFor.startsWith('draft:')) faqSuggestion.value = null;
++          return;
++        }
++        if (draft === lastQueriedDraft) return;
++        typingSuggestTimer = setTimeout(() => {
++          typingSuggestTimer = null;
++          lastQueriedDraft = draft;
++          fetchDraftFaqSuggestion(draft);
++        }, FAQ_TYPING_DEBOUNCE_MS);
++      }
++    );
++
++    onBeforeUnmount(resetTypingSuggestions);
++    // --- end 0118 typing suggestions ---
++
+     const showCopilotMenu = ref(false);
+     const copilotToggleRef = ref(null);
+ 
+-    const handleCopilotAction = (actionKey, data) => {
+-      emit('executeCopilotAction', actionKey, data || props.editorContent);
++    const handleCopilotAction = async (actionKey, data) => {
+       showCopilotMenu.value = false;
++
++      // Proton: Ask Copilot opens the multi-turn chat panel instead of
++      // the one-shot /assist/ask, when the copilot feature is enabled.
++      if (actionKey === 'ask_copilot' && hasFeature('copilot')) {
++        updateUISettings({ is_proton_copilot_open: true });
++        return;
++      }
++
++      if (protonEnabled.value && PROTON_ACTIONS[actionKey]) {
++        const actionConfig = PROTON_ACTIONS[actionKey];
++        // Rewrite actions (patch 0078) carry their config as an object; the
++        // original three are still a bare endpoint-name string.
++        const isRewrite = typeof actionConfig === 'object';
++        const protonAction = isRewrite ? actionConfig.endpoint : actionConfig;
++        const chat = store.getters.getSelectedChat;
++        // Structured, NOT pre-rendered: the backend owns transcript wording
++        // and attachment markers from one registry. Keeping a label table
++        // here too would be a second registry to drift. Note the second
++        // filter keeps caption-less messages -- a voice note or photo sent
++        // with no text used to be dropped here, so the AI was never told it
++        // existed and asked the customer to explain "this one".
++        const messages = (chat?.messages || [])
++          .filter(m => [0, 1].includes(m.message_type))
++          .filter(m => m.content || (m.attachments || []).length)
++          .map(m => ({
++            role: m.message_type === 0 ? 'customer' : 'agent',
++            content: m.content || '',
++            attachments: (m.attachments || []).map(a => ({
++              file_type: a.file_type || 'file',
++            })),
++          }));
++        const payload = {
++          conversation_id: String(props.conversationId),
++          messages,
++        };
++        if (actionKey === 'ask_copilot' && data) payload.question = data;
++        // Captured synchronously, BEFORE the await below -- `props.mode`
++        // is a live, reactive binding to the composer's Reply/Note toggle,
++        // and nothing disables that toggle while a rewrite call is in
++        // flight (Alt+P/Alt+L flip it directly regardless). A rewrite call
++        // is an LLM round-trip of hundreds of milliseconds to seconds, so
++        // reading `props.mode` again AFTER the await would route the result
++        // to whichever box the agent happens to be looking at when the
++        // response lands, not the one the draft actually came from -- the
++        // same note-into-reply leak this capture exists to prevent, just
++        // gated by a timing window instead of unconditional. Do not
++        // "simplify" this back into an inline read of `props.mode` post-await.
++        const requestMode = props.mode;
++        if (isRewrite) {
++          // /assist/rewrite operates on the agent's current draft, not the
++          // transcript above -- `messages` still rides along only to satisfy
++          // the shared request shape's validation.
++          payload.content = props.editorContent || '';
++          payload.mode = actionConfig.mode;
++        }
++        try {
++          const result = await callAssist(protonAction, payload);
++          const text = result.draft || result.summary || result.answer || '';
++          // Rewrite actions (patch 0078) are reachable from a private Note
++          // as well as a Reply (see PROTON_ACTION_MODE above) -- the result
++          // must go back to whichever one the draft actually came from, not
++          // a fixed target, or a note rewrite would land in the customer-
++          // facing reply box and destroy any reply already being drafted.
++          // Uses `requestMode`, captured above the await, not `props.mode`.
++          const insertMode = isRewrite
++            ? requestMode === REPLY_EDITOR_MODES.NOTE
++              ? 'note'
++              : 'reply'
++            : PROTON_ACTION_MODE[actionKey] || 'reply';
++          if (text)
++            emit('protonAssistResult', {
++              text,
++              mode: insertMode,
++              sources: result.sources || [],
++            });
++        } catch (err) {
++          // eslint-disable-next-line no-console
++          console.error('[proton-assist]', actionKey, 'failed', err);
++        }
++        return;
++      }
++
++      emit('executeCopilotAction', actionKey, data || props.editorContent);
++    };
++
++    // Task 3 (P7): translate the latest customer message into English.
++    // POST /assist/translate posts the result directly into the
++    // conversation as a private note (translate_router.py) -- there is no
++    // reply/note text for this panel to insert, so this stays a separate
++    // method rather than folding into PROTON_ACTIONS/handleCopilotAction
++    // above, which both assume exactly that: text to insert somewhere.
++    const translating = ref(false);
++    const handleTranslateLastCustomerMessage = async () => {
++      if (!protonTranslateEnabled.value || translating.value) return;
++      const chat = store.getters.getSelectedChat;
++      const lastCustomerMessage = [...(chat?.messages || [])]
++        .reverse()
++        .find(m => m.content && m.message_type === 0);
++      // FIX-21: with text in the composer, translate that draft into the
++      // picked language; otherwise translate the customer's last message
++      // (English unless the agent picked another language).
++      const draftText = (props.editorContent || '').trim();
++      const target = translateTarget.value;
++      if (!draftText && !lastCustomerMessage) {
++        useAlert('No customer message to translate yet.');
++        return;
++      }
++      translating.value = true;
++      try {
++        const result = await callAssist('translate', {
++          conversation_id: String(props.conversationId),
++          text: draftText || lastCustomerMessage.content,
++          target_language: target,
++        });
++        if (result.disabled) {
++          useAlert('Translation is not enabled on this account.');
++        } else {
++          useAlert(
++            `Translated (${result.detected_source_language} → ${target}) and posted as a private note.`
++          );
++        }
++      } catch (err) {
++        // eslint-disable-next-line no-console
++        console.error('[proton-assist]', 'translate', 'failed', err);
++        // Outbound Tamil is refused (403) until its evaluation is signed off.
++        // Patch 0090: say so only when Tamil was the target.
++        const tamilRefused =
++          target === 'ta' && String(err?.message).includes(' 403 ');
++        useAlert(
++          tamilRefused
++            ? 'Translating into Tamil is not enabled yet.'
++            : 'Translation failed. Please try again.'
++        );
++      } finally {
++        translating.value = false;
++      }
++    };
++
++    // FIX-21: language picker. codes match the backend's allow-list.
++    const TRANSLATE_LANGUAGES = [
++      { code: 'en', label: 'English' },
++      { code: 'ms', label: 'Bahasa Malaysia' },
++      { code: 'zh', label: '中文' },
++      { code: 'ta', label: 'தமிழ்' },
++    ];
++    const translateTarget = ref('en');
++    const showTranslateMenu = ref(false);
++    const pickTranslateLanguage = code => {
++      translateTarget.value = code;
++      showTranslateMenu.value = false;
++      handleTranslateLastCustomerMessage();
+     };
+ 
+     const toggleCopilotMenu = () => {
+       const isOpening = !showCopilotMenu.value;
+-      if (isOpening) {
++      if (isOpening && captainTasksEnabled.value) {
+         useTrack(CAPTAIN_EVENTS.EDITOR_AI_MENU_OPENED, {
+           conversationId: props.conversationId,
+           entryPoint: 'top_panel',
+@@ -115,12 +664,32 @@ export default {
+     useKeyboardEvents(keyboardEvents);
+ 
+     return {
++      protonTeamReply,
++      onProtonMode,
+       handleModeToggle,
+       handleReplyClick,
+       handleNoteClick,
+       REPLY_EDITOR_MODES,
+       captainTasksEnabled,
++      protonEnabled,
++      protonTranslateEnabled,
++      showAiButton,
++      faqSuggestion,
++      faqSuggestionVisible,
++      applyFaqSuggestion,
++      dismissFaqSuggestion,
++      faqRating,
++      faqReasonOpen,
++      faqReason,
++      rateFaqUp,
++      openFaqDownReason,
++      submitFaqDown,
++      translating,
++      handleTranslateLastCustomerMessage,
+       handleCopilotAction,
++      TRANSLATE_LANGUAGES,
++      showTranslateMenu,
++      pickTranslateLanguage,
+       showCopilotMenu,
+       copilotToggleRef,
+       toggleCopilotMenu,
+@@ -154,7 +723,16 @@ export default {
+   <div
+     class="flex justify-between gap-2 h-[3.25rem] items-center ltr:pl-3 ltr:pr-2 rtl:pr-3 rtl:pl-2"
+   >
++    <ProtonReplyModeToggle
++      v-if="protonTeamReply.state.available"
++      :mode="mode"
++      :team-active="protonTeamReply.state.active"
++      :disabled="disabled"
++      :is-reply-restricted="isReplyRestricted"
++      @set-mode="onProtonMode"
++    />
+     <EditorModeToggle
++      v-else
+       :mode="mode"
+       :disabled="disabled"
+       :is-reply-restricted="isReplyRestricted"
+@@ -167,7 +745,69 @@ export default {
+         </span>
+       </div>
+     </div>
+-    <div v-if="captainTasksEnabled" class="flex items-center gap-2">
++    <div v-if="protonTranslateEnabled" class="flex items-center gap-2">
++      <button
++        class="flex items-center gap-1 px-2 py-1 text-xs border rounded-lg border-n-weak text-n-slate-11"
++        :disabled="translating"
++        title="Translate the draft (or the customer's last message) - pick a language"
++        @click="showTranslateMenu = !showTranslateMenu"
++      >
++        <span class="i-lucide-languages" />
++        {{ translating ? 'Translating…' : 'Translate' }}
++      </button>
++    </div>
++    <div
++      v-if="faqSuggestionVisible"
++      class="flex items-center gap-2 px-2 py-1 rounded-lg bg-n-alpha-2 border border-n-weak"
++    >
++      <span class="i-lucide-lightbulb text-n-slate-11" />
++      <span
++        class="faq-chip-title text-xs text-n-slate-11 line-clamp-2 max-w-xs"
++        :title="faqSuggestion.title"
++      >
++        {{ faqSuggestion.title }}
++      </span>
++      <NextButton size="xs" variant="ghost" @click="applyFaqSuggestion">
++        Apply
++      </NextButton>
++      <NextButton size="xs" variant="ghost" @click="dismissFaqSuggestion">
++        Dismiss
++      </NextButton>
++      <template v-if="faqSuggestion.id">
++        <button
++          type="button"
++          class="faq-rate-up flex items-center hover:text-n-teal-10"
++          :class="faqRating === 'up' ? 'text-n-teal-10' : 'text-n-slate-11'"
++          title="Helpful"
++          @click="rateFaqUp"
++        >
++          <span class="i-lucide-thumbs-up" />
++        </button>
++        <button
++          type="button"
++          class="faq-rate-down flex items-center hover:text-n-ruby-9"
++          :class="faqRating === 'down' ? 'text-n-ruby-9' : 'text-n-slate-11'"
++          title="Not helpful"
++          @click="openFaqDownReason"
++        >
++          <span class="i-lucide-thumbs-down" />
++        </button>
++        <template v-if="faqReasonOpen">
++          <input
++            v-model="faqReason"
++            type="text"
++            maxlength="500"
++            placeholder="Why? (optional)"
++            class="faq-rate-reason px-2 py-0.5 text-xs border rounded border-n-weak bg-n-alpha-black1 text-n-slate-12"
++            @keydown.enter.prevent="submitFaqDown"
++          />
++          <NextButton size="xs" variant="ghost" @click="submitFaqDown">
++            Send
++          </NextButton>
++        </template>
++      </template>
++    </div>
++    <div v-if="showAiButton" class="flex items-center gap-2">
+       <div class="relative">
+         <NextButton
+           ref="copilotToggleRef"
+@@ -202,5 +842,19 @@ export default {
+         @click="$emit('toggleEditorSize')"
+       />
+     </div>
++    <div
++      v-if="protonEnabled && showTranslateMenu"
++      class="flex items-center gap-1 text-xs text-n-slate-11"
++    >
++      <span>Translate to:</span>
++      <button
++        v-for="lang in TRANSLATE_LANGUAGES"
++        :key="lang.code"
++        class="px-2 py-1 border rounded-lg border-n-weak"
++        @click="pickTranslateLanguage(lang.code)"
++      >
++        {{ lang.label }}
++      </button>
++    </div>
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationBox.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationBox.vue
+index 362e70a0..9b9cfa73 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationBox.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationBox.vue
+@@ -4,6 +4,8 @@ import ConversationHeader from './ConversationHeader.vue';
+ import DashboardAppFrame from '../DashboardApp/Frame.vue';
+ import EmptyState from './EmptyState/EmptyState.vue';
+ import MessagesView from './MessagesView.vue';
++// 0138: "Handled under master case #N" / possible-duplicate suggestion.
++import ProtonCaseLinkBanner from 'dashboard/components-next/caseLinks/ProtonCaseLinkBanner.vue';
+ 
+ export default {
+   components: {
+@@ -11,6 +13,7 @@ export default {
+     DashboardAppFrame,
+     EmptyState,
+     MessagesView,
++    ProtonCaseLinkBanner,
+   },
+   props: {
+     inboxId: {
+@@ -107,6 +110,10 @@ export default {
+         'border-b border-b-n-weak !pt-2': !dashboardApps.length,
+       }"
+     />
++    <ProtonCaseLinkBanner
++      v-if="currentChat.id"
++      :conversation-id="currentChat.id"
++    />
+     <woot-tabs
+       v-if="dashboardApps.length && currentChat.id"
+       :index="activeIndex"
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+index c9864d9b..ed7e06db 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+@@ -1,6 +1,7 @@
+ <script setup>
+ import { computed, ref } from 'vue';
+ import { useRoute } from 'vue-router';
++import { backToCasesLink } from 'dashboard/helper/caseNavigation';
+ import { useStore } from 'vuex';
+ import { useElementSize } from '@vueuse/core';
+ import BackButton from '../BackButton.vue';
+@@ -9,6 +10,9 @@ import MoreActions from './MoreActions.vue';
+ import Avatar from 'next/avatar/Avatar.vue';
+ import SLACardLabel from './components/SLACardLabel.vue';
+ import ConversationCallButton from './ConversationCallButton.vue';
++import ProtonEscalateButton from 'dashboard/components-next/escalation/ProtonEscalateButton.vue';
++// 0138: master and child cases; hidden unless the case may be linked.
++import ProtonLinkMasterButton from 'dashboard/components-next/caseLinks/ProtonLinkMasterButton.vue';
+ import wootConstants from 'dashboard/constants/globals';
+ import { conversationListPageURL } from 'dashboard/helper/URLHelper';
+ import { snoozedReopenTime } from 'dashboard/helper/snoozeHelpers';
+@@ -16,6 +20,8 @@ import { useInbox } from 'dashboard/composables/useInbox';
+ import { useAlert } from 'dashboard/composables';
+ import { useI18n } from 'vue-i18n';
+ import { copyTextToClipboard } from 'shared/helpers/clipboard';
++import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
+ 
+ const props = defineProps({
+   chat: {
+@@ -98,10 +104,44 @@ const hasMultipleInboxes = computed(
+   () => store.getters['inboxes/getInboxes'].length > 1
+ );
+ 
++// 0147: the readable case reference (e.g. PRT-2612-00042) the backend writes
++// to custom_attributes.case_ref. Shown beside "Case #id", never instead of it
++// ([CASE-n] is still the email reply-matching token); absent -> nothing.
++const caseRef = computed(() => {
++  const value = props.chat?.custom_attributes?.case_ref;
++  return typeof value === 'string' && value.trim() ? value.trim() : '';
++});
++
+ const hasSlaPolicyId = computed(
+   () => props.chat?.applied_sla?.id && !currentContact.value?.blocked
+ );
+ 
++// Proton (0115, MOM #1/#3): every conversation is a case. Say so in the
++// header, with its status, and link back to the Cases list. Snoozed already
++// has its own line below, so it gets no second badge.
++const PROTON_CASE_STATUS = {
++  open: { text: 'Open', tone: 'text-n-teal-11' },
++  pending: { text: 'Pending', tone: 'text-n-amber-11' },
++  resolved: { text: 'Resolved', tone: 'text-n-slate-11' },
++};
++const protonCaseStatus = computed(
++  () => PROTON_CASE_STATUS[currentChat.value?.status] || null
++);
++const protonCasesRoute = computed(() => ({
++  name: 'proton_cases',
++  params: { accountId: accountId.value },
++}));
++// The link is shown on the same check the sidebar uses for Cases, so nobody
++// is offered a page their role or the tenant's features hide.
++const { hasFeature: protonHasFeature } = useCustomFeatures();
++const { hasPermission: protonHasPermission } = useProtonPermissions();
++const showProtonCasesLink = computed(
++  () => protonHasFeature('cases') && protonHasPermission('cases.view')
++);
++
++// 0137: set only when the case was opened from the Cases page.
++const backToCases = computed(() => backToCasesLink(route));
++
+ const copyConversationId = async () => {
+   try {
+     await copyTextToClipboard(String(props.chat.id));
+@@ -156,8 +196,43 @@ const copyConversationId = async () => {
+             class="truncate shrink-0 text-label-small text-n-slate-11 hover:text-n-slate-12 !p-0 cucursor-pointer"
+             @click="copyConversationId"
+           >
+-            {{ `#${chat.id}` }}
++            {{ `Case #${chat.id}` }}
+           </button>
++          <span
++            v-if="caseRef"
++            data-test="case-ref"
++            class="truncate text-label-small text-n-slate-11"
++          >
++            {{ caseRef }}
++          </span>
++          <template v-if="protonCaseStatus">
++            <span>•</span>
++            <span
++              v-tooltip="'Resolve closes the case'"
++              class="font-medium"
++              :class="protonCaseStatus.tone"
++            >
++              {{ protonCaseStatus.text }}
++            </span>
++          </template>
++          <template v-if="backToCases">
++            <span>•</span>
++            <router-link
++              :to="backToCases"
++              class="font-medium text-n-blue-11 hover:underline"
++            >
++              ← Cases
++            </router-link>
++          </template>
++          <template v-if="showProtonCasesLink">
++            <span>•</span>
++            <router-link
++              :to="protonCasesRoute"
++              class="text-n-slate-11 hover:text-n-slate-12 hover:underline"
++            >
++              All cases
++            </router-link>
++          </template>
+           <span v-if="hasMultipleInboxes">•</span>
+           <InboxName v-if="hasMultipleInboxes" :inbox="inbox" class="!mx-0" />
+           <span v-if="mailSubject">•</span>
+@@ -189,6 +264,8 @@ const copyConversationId = async () => {
+         class="hidden md:flex"
+       />
+       <ConversationCallButton :inbox="inbox" :chat="currentChat" />
++      <ProtonLinkMasterButton :conversation-id="currentChat.id" />
++      <ProtonEscalateButton :conversation-id="currentChat.id" />
+       <MoreActions :conversation-id="currentChat.id" />
+     </div>
+   </div>
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationSidebar.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationSidebar.vue
+index 89b01cb8..9f854524 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationSidebar.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationSidebar.vue
+@@ -19,7 +19,10 @@ const { width: windowWidth } = useWindowSize();
+ const activeTab = computed(() => {
+   const { is_contact_sidebar_open: isContactSidebarOpen } = uiSettings.value;
+ 
+-  if (isContactSidebarOpen) {
++  // Proton (0113): no saved preference yet = open, as ConversationView's
++  // shouldShowSidebar already decides (0004). Without this the sidebar was
++  // mounted but hidden (md:hidden, v-show false) for every new agent.
++  if (isContactSidebarOpen || isContactSidebarOpen === undefined) {
+     return 0;
+   }
+   return null;
+@@ -30,7 +33,8 @@ const isSmallScreen = computed(
+ );
+ 
+ const closeContactPanel = () => {
+-  if (isSmallScreen.value && uiSettings.value?.is_contact_sidebar_open) {
++  // Proton (0113): what is shown, so an unset (= open) panel also closes.
++  if (isSmallScreen.value && activeTab.value === 0) {
+     updateUISettings({
+       is_contact_sidebar_open: false,
+       is_copilot_panel_open: false,
+diff --git a/app/javascript/dashboard/components/widgets/conversation/MessagePreview.vue b/app/javascript/dashboard/components/widgets/conversation/MessagePreview.vue
+index 2421f948..c6d7ae77 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/MessagePreview.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/MessagePreview.vue
+@@ -2,6 +2,11 @@
+ import { MESSAGE_TYPE } from 'widget/helpers/constants';
+ import { useMessageFormatter } from 'shared/composables/useMessageFormatter';
+ import { ATTACHMENT_ICONS } from 'shared/constants/messages';
++// 0096: a call-archive note previews as a label, never its gs:// lines.
++import {
++  isProtonCallArchiveNote,
++  PROTON_CALL_NOTE_PREVIEW,
++} from 'dashboard/components/proton/useProtonCallRecording.js';
+ 
+ export default {
+   name: 'MessagePreview',
+@@ -39,6 +44,9 @@ export default {
+       return isPrivate;
+     },
+     parsedLastMessage() {
++      if (isProtonCallArchiveNote(this.message.content)) {
++        return PROTON_CALL_NOTE_PREVIEW;
++      }
+       const { content_attributes: contentAttributes } = this.message;
+       const { email: { subject } = {} } = contentAttributes || {};
+       return this.getPlainText(subject || this.message.content);
+diff --git a/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue b/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue
+index f3a2f05f..32cc137e 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/MoreActions.vue
+@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n';
+ import { emitter } from 'shared/helpers/mitt';
+ import EmailTranscriptModal from './EmailTranscriptModal.vue';
+ import ResolveAction from '../../buttons/ResolveAction.vue';
++import ProtonTempCloseButton from 'dashboard/components-next/escalation/ProtonTempCloseButton.vue';
+ import ButtonV4 from 'dashboard/components-next/button/Button.vue';
+ import DropdownMenu from 'dashboard/components-next/dropdown-menu/DropdownMenu.vue';
+ 
+@@ -127,6 +128,10 @@ onUnmounted(() => {
+ 
+ <template>
+   <div class="relative flex items-center gap-2 actions--container">
++    <ProtonTempCloseButton
++      :conversation-id="currentChat.id"
++      :status="currentChat.status"
++    />
+     <ResolveAction
+       :conversation-id="currentChat.id"
+       :status="currentChat.status"
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue b/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
+index 8895a13e..080e21a2 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue
+@@ -61,6 +61,9 @@ import { LOCAL_STORAGE_KEYS } from 'dashboard/constants/localStorage';
+ import { FEATURE_FLAGS } from 'dashboard/featureFlags';
+ import { LocalStorage } from 'shared/helpers/localStorage';
+ import { emitter } from 'shared/helpers/mitt';
++import ProtonTeamReplyPanel from 'dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue';
++import { useProtonTeamReply } from 'dashboard/composables/useProtonTeamReply';
++import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
+ const EmojiIconPicker = defineAsyncComponent(
+   () =>
+     import('dashboard/components-next/emoji-icon-picker/EmojiIconPicker.vue')
+@@ -85,6 +88,7 @@ export default {
+     CopilotEditorSection,
+     CopilotReplyBottomPanel,
+     ConversationResolveAttributesModal,
++    ProtonTeamReplyPanel,
+   },
+   mixins: [inboxMixin, fileUploadMixin],
+   emits: ['toggleEditorSize'],
+@@ -99,6 +103,9 @@ export default {
+     const copilot = useCopilotReply();
+     const macroExecution = useMacroExecution();
+     const shortcutKey = useKbd(['$mod', '+', 'enter']);
++    const protonTeamReply = useProtonTeamReply();
++    // 0122: the email_thread_cleanup feature follows EMAIL_THREAD_CLEANUP_ENABLED.
++    const { hasFeature } = useProtonConfig();
+ 
+     // Options API state and methods live on the instance proxy
+     const { proxy } = getCurrentInstance();
+@@ -154,6 +161,8 @@ export default {
+     });
+ 
+     return {
++      protonTeamReply,
++      hasFeature,
+       uiSettings,
+       isEditorHotKeyEnabled,
+       fetchSignatureFlagFromUISettings,
+@@ -166,6 +175,7 @@ export default {
+   data() {
+     return {
+       message: '',
++      protonSources: [],
+       inReplyTo: {},
+       isFocused: false,
+       showEmojiPicker: false,
+@@ -298,6 +308,20 @@ export default {
+       );
+       return !!stripped.trim();
+     },
++    // 0118: the draft without the auto-appended signature, for the composer's
++    // typing suggestions (so a signature never counts toward the length gate
++    // or ends up in the query).
++    suggestionDraft() {
++      const body = this.message || '';
++      const shouldStripSignature =
++        !this.isPrivate && this.sendWithSignature && !!this.messageSignature;
++      if (!shouldStripSignature) return body;
++      return removeSignature(
++        body,
++        this.messageSignature,
++        getEffectiveChannelType(this.channelType, this.inbox?.medium || '')
++      );
++    },
+     isAIOwnedPendingConversation() {
+       return (
+         this.currentChat?.status === wootConstants.STATUS_TYPE.PENDING &&
+@@ -523,6 +547,8 @@ export default {
+       );
+     },
+     shouldIncludeQuotedEmail() {
++      // 0122: email thread cleanup forces quoted reply off for everyone.
++      if (this.hasFeature('email_thread_cleanup')) return false;
+       return (
+         this.isAnEmailChannel &&
+         !this.isOnPrivateNote &&
+@@ -668,6 +694,25 @@ export default {
+       this.requestContactInfoTemplatesOnly = true;
+       this.showWhatsAppTemplatesModal = true;
+     },
++    // Proton: route the AI-assist result into the reply box or a private
++    // note depending on the action ('note' for Summarize, 'reply' otherwise).
++    onProtonAssistResult({ text, mode, sources }) {
++      this.protonSources = sources || [];
++      const target =
++        mode === 'note'
++          ? REPLY_EDITOR_MODES.NOTE
++          : REPLY_EDITOR_MODES.REPLY;
++      if (this.replyType !== target) {
++        this.replyType = target;
++        // The replyType watcher reloads the draft for the new mode; set our
++        // text on the next tick so it is not overwritten.
++        this.$nextTick(() => {
++          this.message = text;
++        });
++      } else {
++        this.message = text;
++      }
++    },
+     getDraftKey(
+       conversationId = this.conversationIdByRoute,
+       replyType = this.effectiveReplyMode
+@@ -978,6 +1023,7 @@ export default {
+           });
+     },
+     async onSendReply() {
++      if (this.protonTeamReply.state.active) return;
+       const undefinedVariables = getUndefinedVariablesInMessage({
+         message: this.message,
+         variables: this.messageVariables,
+@@ -1039,6 +1085,7 @@ export default {
+       this.hideContentTemplatesModal();
+     },
+     setReplyMode(mode = REPLY_EDITOR_MODES.REPLY) {
++      this.protonTeamReply.deactivate();
+       // Clear attachments when switching between private note and reply modes
+       // This is to prevent from breaking the upload rules
+       if (this.attachedFiles.length > 0) this.attachedFiles = [];
+@@ -1407,12 +1454,36 @@ export default {
+       :is-message-length-reaching-threshold="isMessageLengthReachingThreshold"
+       :characters-remaining="charactersRemaining"
+       :editor-content="message"
++      :suggestion-draft="suggestionDraft"
+       :has-content="hasMeaningfulEditorContent"
+       @set-reply-mode="setReplyMode"
+       @toggle-editor-size="toggleEditorSize"
+       @toggle-copilot="copilot.toggleEditor"
+       @execute-copilot-action="executeCopilotAction"
++      @proton-assist-result="onProtonAssistResult"
++    />
++    <ProtonTeamReplyPanel
++      v-if="protonTeamReply.state.active"
++      :conversation-id="conversationIdByRoute"
+     />
++    <template v-if="!protonTeamReply.state.active">
++    <div
++      v-if="protonSources && protonSources.length"
++      class="px-4 pt-1 text-xs text-n-slate-11"
++    >
++      Sources:
++      <template v-for="(s, i) in protonSources" :key="i"
++        ><a
++          v-if="s.url"
++          :href="s.url"
++          target="_blank"
++          rel="noopener"
++          class="text-n-brand hover:underline"
++          >{{ s.title }}</a
++        ><span v-else>{{ s.title }}</span
++        ><span v-if="i < protonSources.length - 1">, </span></template
++      >
++    </div>
+     <ArticleSearchPopover
+       v-if="showArticleSearchPopover && connectedPortalSlug"
+       :selected-portal-slug="connectedPortalSlug"
+@@ -1590,6 +1661,7 @@ export default {
+         @request-contact-info-template="openContactInfoTemplateModal"
+       />
+     </Transition>
++    </template>
+ 
+     <WhatsappTemplates
+       :inbox-id="inbox.id"
+diff --git a/app/javascript/dashboard/components/widgets/conversation/contextMenu/Index.vue b/app/javascript/dashboard/components/widgets/conversation/contextMenu/Index.vue
+index d16bc648..4739b612 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/contextMenu/Index.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/contextMenu/Index.vue
+@@ -16,6 +16,7 @@ import NextInput from 'dashboard/components-next/input/Input.vue';
+ import Icon from 'dashboard/components-next/icon/Icon.vue';
+ import { openCommandBar } from 'dashboard/modules/command-bar/openCommandBar';
+ import { SNOOZE_CONVERSATION_PAGE } from 'dashboard/modules/command-bar/commands';
++import { groupLabels } from 'dashboard/helper/protonLabelGroups';
+ 
+ const MENU = {
+   MARK_AS_READ: 'mark-as-read',
+@@ -96,6 +97,8 @@ export default {
+       MENU,
+       labelSearchQuery: '',
+       STATUS_TYPE: wootConstants.STATUS_TYPE,
++      // Proton (0114): search box in the "Assign label" submenu.
++      labelQuery: '',
+       readOption: {
+         label: this.$t('CONVERSATION.CARD_CONTEXT_MENU.MARK_AS_READ'),
+         icon: 'mail',
+@@ -193,6 +196,11 @@ export default {
+       currentUser: 'getCurrentUser',
+       currentAccountId: 'getCurrentAccountId',
+     }),
++    // Proton (0114, MOM #23): Departments / Dealers / Other, filtered by the
++    // submenu's search box. See dashboard/helper/protonLabelGroups.js.
++    labelGroups() {
++      return groupLabels(this.labels, this.labelQuery);
++    },
+     filteredAgentOnAvailability() {
+       const agents = this.$store.getters[
+         'inboxAssignableAgents/getAssignableAgents'
+@@ -352,12 +360,13 @@ export default {
+       >
+         <div class="pb-1 w-[12.5rem]">
+           <NextInput
+-            v-model="labelSearchQuery"
++            v-model="labelQuery"
+             type="search"
+             size="sm"
+             class="w-full"
+             custom-input-class="!ps-8 !text-xs"
+-            :placeholder="$t('CONVERSATION.CARD_CONTEXT_MENU.SEARCH_LABELS')"
++            placeholder="Search labels"
++            aria-label="Search labels"
+             @click.stop
+             @keydown.stop
+           >
+@@ -370,8 +379,15 @@ export default {
+           </NextInput>
+         </div>
+         <div class="overflow-x-hidden overflow-y-auto max-h-[12.5rem]">
+-          <MenuItem
+-            v-for="label in filteredLabels"
++          <template v-for="group in labelGroups" :key="group.key">
++            <p
++              v-if="labelGroups.length > 1"
++              class="px-2 pt-2 pb-1 m-0 text-xxs font-medium uppercase text-n-slate-11"
++            >
++              {{ group.title }}
++            </p>
++            <MenuItem
++              v-for="label in group.labels"
+             :key="label.id"
+             :option="generateMenuLabelConfig(label, 'label')"
+             :variant="
+@@ -386,11 +402,12 @@ export default {
+                 : $emit('assignLabel', label)
+             "
+           />
++          </template>
+           <p
+-            v-if="!filteredLabels.length"
+-            class="px-2 py-2 m-0 text-xs text-center text-n-slate-11"
++            v-if="!labelGroups.length"
++            class="px-2 py-2 m-0 text-xs text-n-slate-11"
+           >
+-            {{ $t('CONVERSATION.CARD_CONTEXT_MENU.NO_LABELS_FOUND') }}
++            No label matches “{{ labelQuery }}”.
+           </p>
+         </div>
+       </MenuItemWithSubmenu>
+diff --git a/app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue b/app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue
+index 32fc7189..64f46ac6 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue
+@@ -62,7 +62,8 @@ const submenuPosition = computed(() => [
+ .menu-with-submenu {
+   min-width: calc(6.25rem * 2);
+ 
+-  &:hover {
++  &:hover,
++  &:focus-within {
+     .submenu {
+       @apply block;
+     }
+diff --git a/app/javascript/dashboard/i18n/locale/en/conversation.json b/app/javascript/dashboard/i18n/locale/en/conversation.json
+index 2639baa4..9e5407ea 100644
+--- a/app/javascript/dashboard/i18n/locale/en/conversation.json
++++ b/app/javascript/dashboard/i18n/locale/en/conversation.json
+@@ -159,6 +159,7 @@
+     },
+     "HEADER": {
+       "RESOLVE_ACTION": "Resolve",
++      "RESOLVE_CASE_ACTION": "Resolve case",
+       "REOPEN_ACTION": "Reopen",
+       "OPEN_ACTION": "Open",
+       "MORE_ACTIONS": "More actions",
+diff --git a/app/javascript/dashboard/i18n/locale/en/settings.json b/app/javascript/dashboard/i18n/locale/en/settings.json
+index 7e2d38df..1e09e862 100644
+--- a/app/javascript/dashboard/i18n/locale/en/settings.json
++++ b/app/javascript/dashboard/i18n/locale/en/settings.json
+@@ -618,6 +618,12 @@
+       "COUNT": "Showing {count} export | Showing {count} exports"
+     }
+   },
++  "PROTON_NAV": {
++    "REPORTS": "Reports",
++    "FAQ_ADMIN": "FAQ Admin",
++    "AGENTS": "Agents",
++    "CASES": "Cases"
++  },
+   "CAPTAIN_SETTINGS": {
+     "TITLE": "Captain Settings",
+     "DESCRIPTION": "Configure your AI models and features for Captain. Captain follows a credit based billing, you will be charged credits for every action Captain takes based on the model selected.",
+diff --git a/app/javascript/dashboard/i18n/locale/id/settings.json b/app/javascript/dashboard/i18n/locale/id/settings.json
+index 2c75d273..1e70d8f5 100644
+--- a/app/javascript/dashboard/i18n/locale/id/settings.json
++++ b/app/javascript/dashboard/i18n/locale/id/settings.json
+@@ -617,6 +617,12 @@
+       "COUNT": "Showing {count} export | Showing {count} exports"
+     }
+   },
++  "PROTON_NAV": {
++    "REPORTS": "Laporan",
++    "FAQ_ADMIN": "Admin FAQ",
++    "AGENTS": "Agen",
++    "CASES": "Kasus"
++  },
+   "CAPTAIN_SETTINGS": {
+     "TITLE": "Captain Settings",
+     "DESCRIPTION": "Configure your AI models and features for Captain. Captain follows a credit based billing, you will be charged credits for every action Captain takes based on the model selected.",
+diff --git a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
+index 6d50e9de..379bfe30 100644
+--- a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
++++ b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
+@@ -25,6 +25,15 @@ import SidebarActionsHeader from 'dashboard/components-next/SidebarActionsHeader
+ import LinearIssuesList from 'dashboard/components/widgets/conversation/linear/IssuesList.vue';
+ import LinearSetupCTA from 'dashboard/components/widgets/conversation/linear/LinearSetupCTA.vue';
+ import StripeCustomer from 'dashboard/components/widgets/conversation/StripeCustomer.vue';
++// 0094 call recording: in-CRM player for archived call recordings.
++import ProtonCallRecordingPanel from 'dashboard/components/proton/ProtonCallRecordingPanel.vue';
++// 0099 DMS card: the contact's partner-system (DMS/TSP) assets and service
++// history, or "not connected" while the integration is off.
++import ProtonDmsCard from 'dashboard/components/proton/ProtonDmsCard.vue';
++// 0117 (MOM #7, #8): AI customer summary + latest 5 cases card.
++import ProtonCustomerSummaryCard from 'dashboard/components/proton/ProtonCustomerSummaryCard.vue';
++// 0138: a master case's child cases.
++import ProtonChildCasesCard from 'dashboard/components/proton/ProtonChildCasesCard.vue';
+ 
+ const props = defineProps({
+   conversationId: {
+@@ -38,6 +47,7 @@ const props = defineProps({
+ });
+ 
+ const {
++  uiSettings,
+   updateUISettings,
+   isContactSidebarItemOpen,
+   conversationSidebarItemsOrder,
+@@ -45,6 +55,17 @@ const {
+   isOnExpandedLayout,
+ } = useUISettings();
+ 
++// Proton (0113, MOM 10 Dec #9): "Previous conversations" starts open, so an
++// agent sees the customer's earlier cases without a click. Only an agent who
++// has never chosen gets it, saved once, so upstream's own toggle (which
++// flips the stored value) keeps working and a later close is remembered.
++// Additive on purpose: 0094's ContactPanel lines must stay intact.
++onMounted(() => {
++  if (uiSettings.value.is_previous_conv_open === undefined) {
++    updateUISettings({ is_previous_conv_open: true });
++  }
++});
++
+ const dragging = ref(false);
+ const conversationSidebarItems = ref([]);
+ 
+@@ -151,6 +172,14 @@ onMounted(() => {
+       @close="closeContactPanel"
+     />
+     <ContactInfo :contact="contact" :channel-type="channelType" />
++    <!-- 0117: hides silently when CONTACT_SUMMARY_ENABLED is off -->
++    <ProtonCustomerSummaryCard :conversation-id="conversationId" />
++    <!-- 0094: renders nothing unless this call has a playable recording -->
++    <ProtonCallRecordingPanel :conversation-id="conversationId" />
++    <!-- 0099: shown only with the customer360 feature + customer360.view -->
++    <ProtonDmsCard :contact="contact" :conversation-id="conversationId" />
++    <!-- 0138: shown only on a master case with child cases -->
++    <ProtonChildCasesCard :conversation-id="conversationId" />
+     <div class="px-2 pb-8 list-group">
+       <Draggable
+         :list="conversationSidebarItems"
+diff --git a/app/javascript/dashboard/routes/dashboard/conversation/ConversationView.vue b/app/javascript/dashboard/routes/dashboard/conversation/ConversationView.vue
+index fefddb17..49c2cbe4 100644
+--- a/app/javascript/dashboard/routes/dashboard/conversation/ConversationView.vue
++++ b/app/javascript/dashboard/routes/dashboard/conversation/ConversationView.vue
+@@ -15,6 +15,9 @@ import CmdBarConversationSnooze from 'dashboard/routes/dashboard/commands/CmdBar
+ import { emitter } from 'shared/helpers/mitt';
+ import SidepanelSwitch from 'dashboard/components-next/Conversation/SidepanelSwitch.vue';
+ import ConversationSidebar from 'dashboard/components/widgets/conversation/ConversationSidebar.vue';
++import ProtonCopilotPanel from 'dashboard/components/copilot/ProtonCopilotPanel.vue';
++import { computed } from 'vue';
++import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
+ 
+ export default {
+   components: {
+@@ -23,6 +26,7 @@ export default {
+     CmdBarConversationSnooze,
+     SidepanelSwitch,
+     ConversationSidebar,
++    ProtonCopilotPanel,
+   },
+   beforeRouteLeave(to, from, next) {
+     // Clear selected state if navigating away from a conversation to a route without a conversationId to prevent stale data issues
+@@ -66,12 +70,19 @@ export default {
+       CONTACT_CONVERSATION_NAVIGATION,
+       useContactConversationNavigation()
+     );
++    const { hasFeature: protonHasFeature } = useCustomFeatures();
++    // A computed, not a snapshot: useCustomFeatures() loads the tenant's
++    // switchboard asynchronously, so a value read once here would be stuck
++    // at `false` (the pre-load default) even after the fetch resolves and
++    // the account genuinely has `copilot` switched on.
++    const protonCopilotEnabled = computed(() => protonHasFeature('copilot'));
+ 
+     return {
+       uiSettings,
+       updateUISettings,
+       isOnExpandedLayout,
+       accountId,
++      protonCopilotEnabled,
+     };
+   },
+   data() {
+@@ -96,7 +107,17 @@ export default {
+       }
+ 
+       const { is_contact_sidebar_open: isContactSidebarOpen } = this.uiSettings;
+-      return isContactSidebarOpen;
++      // Proton: default the contact panel to OPEN when the user has no saved
++      // preference yet; an explicit open/close still persists and wins.
++      return isContactSidebarOpen === undefined ? true : isContactSidebarOpen;
++    },
++
++    showProtonCopilot() {
++      return (
++        this.protonCopilotEnabled &&
++        !!this.currentChat.id &&
++        !!this.uiSettings.is_proton_copilot_open
++      );
+     },
+   },
+   watch: {
+@@ -216,6 +237,10 @@ export default {
+       <SidepanelSwitch v-if="currentChat.id" />
+     </ConversationBox>
+     <ConversationSidebar v-if="shouldShowSidebar" :current-chat="currentChat" />
++    <ProtonCopilotPanel
++      v-if="showProtonCopilot"
++      :conversation-id="currentChat.id"
++    />
+     <CmdBarConversationSnooze />
+   </section>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/conversation/contact/ContactInfo.vue b/app/javascript/dashboard/routes/dashboard/conversation/contact/ContactInfo.vue
+index 1a916255..87b4506e 100644
+--- a/app/javascript/dashboard/routes/dashboard/conversation/contact/ContactInfo.vue
++++ b/app/javascript/dashboard/routes/dashboard/conversation/contact/ContactInfo.vue
+@@ -20,6 +20,11 @@ import NextButton from 'dashboard/components-next/button/Button.vue';
+ import VoiceCallButton from 'dashboard/components-next/Contacts/VoiceCallButton.vue';
+ import InlineInput from 'dashboard/components-next/inline-input/InlineInput.vue';
+ import Flag from 'dashboard/components-next/flag/Flag.vue';
++// Proton patch 0085 (FIX-49): mask phone/e-mail/identifier for a user without
++// pii.view when the backend's PII_MASKING_ENABLED is on. Masked rows are not
++// copyable or editable (a masked value saved back would overwrite the real
++// one), and the full edit modal is hidden; calling still works.
++import { useProtonPiiMask } from 'dashboard/composables/useProtonPiiMask';
+ 
+ export default {
+   components: {
+@@ -49,9 +54,12 @@ export default {
+   emits: ['panelClose'],
+   setup() {
+     const { isAdmin } = useAdmin();
++    const { piiMasked, maskPii } = useProtonPiiMask();
+     return {
+       isAdmin,
+       exactTimestamp: useExactTimestamp(),
++      piiMasked,
++      maskPii,
+     };
+   },
+   data() {
+@@ -271,23 +279,29 @@ export default {
+         </p>
+         <div class="flex flex-col items-start w-full gap-2">
+           <ContactInfoRow
+-            :href="contact.email ? `mailto:${contact.email}` : ''"
+-            :value="contact.email"
++            :href="
++              contact.email && !piiMasked ? `mailto:${contact.email}` : ''
++            "
++            :value="maskPii(contact.email, 'email')"
+             icon="mail"
+             emoji="✉️"
+             :title="$t('CONTACT_PANEL.EMAIL_ADDRESS')"
+-            show-copy
+-            editable
++            :show-copy="!piiMasked"
++            :editable="!piiMasked"
+             @update="value => onFieldUpdate('email', value)"
+           />
+           <ContactInfoRow
+-            :href="contact.phone_number ? `tel:${contact.phone_number}` : ''"
+-            :value="contact.phone_number"
++            :href="
++              contact.phone_number && !piiMasked
++                ? `tel:${contact.phone_number}`
++                : ''
++            "
++            :value="maskPii(contact.phone_number, 'phone')"
+             icon="call"
+             emoji="📞"
+             :title="$t('CONTACT_PANEL.PHONE_NUMBER')"
+-            show-copy
+-            editable
++            :show-copy="!piiMasked"
++            :editable="!piiMasked"
+             @update="value => onFieldUpdate('phone_number', value)"
+           />
+           <ContactInfoRow
+@@ -300,7 +314,7 @@ export default {
+           />
+           <ContactInfoRow
+             v-if="contact.identifier"
+-            :value="contact.identifier"
++            :value="maskPii(contact.identifier, 'identifier')"
+             icon="contact-identify"
+             emoji="🪪"
+             :title="$t('CONTACT_PANEL.IDENTIFIER')"
+@@ -362,6 +376,7 @@ export default {
+           :tooltip-label="$t('CONTACT_PANEL.CALL')"
+         />
+         <NextButton
++          v-if="!piiMasked"
+           v-tooltip.top-end="$t('EDIT_CONTACT.BUTTON_LABEL')"
+           icon="i-ph-pencil-simple"
+           slate
+diff --git a/app/javascript/dashboard/routes/dashboard/conversation/customAttributes/CustomAttributes.vue b/app/javascript/dashboard/routes/dashboard/conversation/customAttributes/CustomAttributes.vue
+index 9c5d597c..11e88244 100644
+--- a/app/javascript/dashboard/routes/dashboard/conversation/customAttributes/CustomAttributes.vue
++++ b/app/javascript/dashboard/routes/dashboard/conversation/customAttributes/CustomAttributes.vue
+@@ -11,6 +11,25 @@ import { useAdmin } from 'dashboard/composables/useAdmin';
+ import { copyTextToClipboard } from 'shared/helpers/clipboard';
+ import CustomAttribute from 'dashboard/components/CustomAttribute.vue';
+ import NextButton from 'dashboard/components-next/button/Button.vue';
++// Proton patch 0085 (FIX-49): an attribute whose KEY names personal data
++// (ic_number, passport_no, vehicle_chassis, bank_account_no, ...) is shown
++// masked and read-only to a user without pii.view.
++import {
++  useProtonPiiMask,
++  piiKindForKey,
++} from 'dashboard/composables/useProtonPiiMask';
++import {
++  CASE_CASCADE_ATTRS,
++  listOptionsFor,
++} from 'dashboard/helper/protonCaseCascade';
++
++const { piiMasked, maskPii } = useProtonPiiMask();
++const piiLocked = element =>
++  piiMasked.value && piiKindForKey(element.attribute_key) !== null;
++const piiValue = element =>
++  piiLocked(element)
++    ? maskPii(element.value, piiKindForKey(element.attribute_key))
++    : element.value;
+ 
+ const props = defineProps({
+   attributeType: {
+@@ -86,6 +105,32 @@ const filteredCustomAttributes = computed(() =>
+   })
+ );
+ 
++// Ordered top-down: case_category -> case_subcategory -> case_detail.
++// Each attribute's option list is filtered to values prefixed by its
++// immediate parent's selected value + ": ", and changing any attribute
++// clears every attribute below it in the chain whose value no longer
++// matches (see onUpdate). case_detail is RFP 2026_028 Appendix A's Level
++// 2, with Level 3/4 folded into its value using " — " (em dash) — see
++// agent/app/config.py's CASE_DETAIL_OPTIONS_JSON for the exact convention.
++// Patch 0109: the filter lives in helper/protonCaseCascade.js, which also
++// keeps a conversation's own stored value in its options so a category
++// retired in the Case Taxonomy admin still displays where it was used.
++const CASCADE_ATTRS = CASE_CASCADE_ATTRS;
++
++const valuesForAttribute = attribute => {
++  if (attribute.attribute_display_type !== 'list') {
++    return attribute.attribute_values;
++  }
++  return listOptionsFor(
++    {
++      key: attribute.attribute_key,
++      values: attribute.attribute_values,
++      currentValue: piiLocked(attribute) ? '' : attribute.value,
++    },
++    customAttributes.value
++  );
++};
++
+ // Order key name for UI settings
+ const orderKey = computed(
+   () => `conversation_elements_order_${props.attributeFrom}`
+@@ -196,7 +241,23 @@ const onClickToggle = () => {
+ };
+ 
+ const onUpdate = async (key, value) => {
++  // Patch 0085: never save a masked value back over the real one.
++  if (piiMasked.value && /•|\*{6}-\*{2}-/.test(String(value ?? ''))) return;
+   const updatedAttributes = { ...customAttributes.value, [key]: value };
++  const changedLevel = CASCADE_ATTRS.indexOf(key);
++  if (changedLevel !== -1) {
++    for (let i = changedLevel + 1; i < CASCADE_ATTRS.length; i += 1) {
++      const childKey = CASCADE_ATTRS[i];
++      const parentValue = updatedAttributes[CASCADE_ATTRS[i - 1]];
++      const currentChild = updatedAttributes[childKey];
++      if (
++        currentChild &&
++        (!parentValue || !currentChild.startsWith(`${parentValue}: `))
++      ) {
++        updatedAttributes[childKey] = '';
++      }
++    }
++  }
+   try {
+     if (props.attributeType === 'conversation_attribute') {
+       await store.dispatch('updateCustomAttributes', {
+@@ -286,11 +347,11 @@ const evenClass = [
+               :key="element.id"
+               :attribute-key="element.attribute_key"
+               :attribute-type="element.attribute_display_type"
+-              :values="element.attribute_values"
++              :values="valuesForAttribute(element)"
+               :label="element.attribute_display_name"
+               :description="element.attribute_description"
+-              :value="element.value"
+-              show-actions
++              :value="piiValue(element)"
++              :show-actions="!piiLocked(element)"
+               :attribute-regex="element.regex_pattern"
+               :regex-cue="element.regex_cue"
+               :contact-id="contactId"
+diff --git a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+index b75f75f5..d9bc243e 100644
+--- a/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
++++ b/app/javascript/dashboard/routes/dashboard/dashboard.routes.js
+@@ -30,6 +30,135 @@ export default {
+       children: [
+         ...captainRoutes,
+         ...copilotRoutes,
++        {
++          path: 'proton/:appName',
++          name: 'proton-app',
++          component: () => import('../../views/ProtonAppHost.vue'),
++          meta: { requiresAuth: true },
++        },
++        {
++          path: 'proton/knowledge/:section',
++          name: 'proton_knowledge',
++          component: () => import('../../views/ProtonKnowledgeHost.vue'),
++          meta: { permissions: ['administrator', 'agent', 'custom_role'] },
++        },
++        {
++          // Patch 0131: SLA Policies is now the "SLA targets" tab of
++          // Escalation Routing; old links and bookmarks land there.
++          path: 'proton/sla-policies',
++          name: 'proton_sla_policies',
++          redirect: to => ({
++            name: 'proton_escalation_routing',
++            params: to.params,
++            query: { tab: 'sla' },
++          }),
++        },
++        {
++          path: 'proton/audit-log',
++          name: 'proton_audit_log',
++          component: () => import('../../views/ProtonAuditLogPage.vue'),
++          meta: { permissions: ['administrator'] },
++        },
++        {
++          path: 'proton/roles-permissions',
++          name: 'proton_roles_permissions',
++          component: () => import('../../views/ProtonRolesPermissionsPage.vue'),
++          meta: { permissions: ['administrator'] },
++        },
++        {
++          path: 'proton/rsa-incidents',
++          name: 'proton_rsa_incidents',
++          component: () => import('../../views/ProtonRsaPage.vue'),
++          meta: { permissions: ['administrator'] },
++        },
++        {
++          path: 'proton/escalation-routing',
++          name: 'proton_escalation_routing',
++          component: () =>
++            import('../../views/ProtonEscalationRoutingPage.vue'),
++          meta: { permissions: ['administrator'] },
++        },
++        {
++          path: 'proton/customer360',
++          name: 'proton_customer360',
++          component: () => import('../../views/ProtonCustomer360Page.vue'),
++          meta: { permissions: ['administrator'] },
++        },
++        {
++          path: 'proton/integrations',
++          name: 'proton_integrations',
++          component: () => import('../../views/ProtonIntegrationsPage.vue'),
++          meta: { permissions: ['administrator'] },
++        },
++        {
++          path: 'proton/integrations/dms',
++          name: 'proton_integration_dms',
++          component: () => import('../../views/ProtonDmsIntegrationPage.vue'),
++          meta: { permissions: ['administrator'] },
++        },
++        {
++          path: 'proton/workforce',
++          name: 'proton_workforce',
++          component: () => import('../../views/ProtonWorkforceDashboardPage.vue'),
++          meta: { permissions: ['administrator'] },
++        },
++        {
++          path: 'proton/ai-activity',
++          name: 'proton_ai_activity',
++          component: () => import('../../views/ProtonAiActivityPage.vue'),
++          meta: { permissions: ['administrator'] },
++        },
++        {
++          // Coarse pre-filter only, matching proton_knowledge (0025): a
++          // Chatwoot SuperAdmin can hold the account-level role `agent`, so
++          // ['administrator'] alone would bounce the platform owner off
++          // their own switchboard before the page ever rendered. The real
++          // gate is the backend's 403 plus the isSuperadmin branch in
++          // CustomFeaturesPage.vue itself.
++          path: 'admin/custom-features',
++          name: 'custom_features',
++          component: () => import('../../views/CustomFeaturesPage.vue'),
++          meta: { permissions: ['administrator', 'agent'] },
++        },
++        {
++          path: 'proton/my-status',
++          name: 'proton_my_status',
++          component: () => import('../../views/ProtonMyStatusPage.vue'),
++          meta: { permissions: ['administrator', 'agent', 'custom_role'] },
++        },
++        {
++          // FIX-84: Chatwoot's role check is only a coarse pre-filter here;
++          // the gate is the RBAC permission `cases.view` (sidebar entry), and
++          // the data is Chatwoot's own /conversations, which already returns
++          // only what this user may see. So anyone who can open conversations
++          // may open the page: the same list Chatwoot's conversation routes
++          // accept, so a user on an RBAC-mirrored custom role (no `agent`
++          // permission) is not bounced either.
++          path: 'proton/cases',
++          name: 'proton_cases',
++          component: () => import('../../views/ProtonCasesPage.vue'),
++          meta: {
++            permissions: [
++              'administrator',
++              'agent',
++              'conversation_manage',
++              'conversation_unassigned_manage',
++              'conversation_participating_manage',
++            ],
++          },
++        },
++        {
++          path: 'proton/alert-preferences',
++          name: 'proton_alert_preferences',
++          component: () => import('../../views/ProtonAlertPreferencesPage.vue'),
++          meta: { permissions: ['administrator', 'agent', 'custom_role'] },
++        },
++        {
++          path: 'proton/taxonomy',
++          name: 'proton_taxonomy',
++          component: () => import('../../views/ProtonTaxonomyPage.vue'),
++          meta: { permissions: ['administrator'] },
++        },
+         ...inboxRoutes,
+         ...conversation.routes,
+         ...settings.routes,
+diff --git a/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue b/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue
+index bd5bbe0d..137c0faf 100644
+--- a/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue
++++ b/app/javascript/dashboard/routes/dashboard/inbox/InboxView.vue
+@@ -74,7 +74,8 @@ const activeNotificationIndex = computed(() => {
+ const isContactPanelOpen = computed(() => {
+   if (currentChat.value.id) {
+     const { is_contact_sidebar_open: isContactSidebarOpen } = uiSettings.value;
+-    return isContactSidebarOpen;
++    // Proton (0113): unset = open, as in ConversationView (0004).
++    return isContactSidebarOpen ?? true;
+   }
+   return false;
+ });
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue b/app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue
+index 62c42004..12e29695 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue
+@@ -14,12 +14,44 @@ import {
+ } from '../helpers/businessHour';
+ import NextButton from 'dashboard/components-next/button/Button.vue';
+ import ComboBox from 'dashboard/components-next/combobox/ComboBox.vue';
++import { getInboxTiming, setInboxTiming } from 'dashboard/api/protonKnowledge';
+ 
+ const DEFAULT_TIMEZONE = {
+   label: 'Pacific Time (US & Canada) (GMT-07:00)',
+   value: 'America/Los_Angeles',
+ };
+ 
++// Proton: per-inbox conversation-lifecycle idle timers (stored in the Proton
++// backend, saved together with business hours by the single Update button).
++// Empty field = inherit the global default.
++const INACTIVITY_FIELDS = [
++  { key: 'idle_warn_minutes', label: 'Warn after idle (min)', placeholder: '10' },
++  {
++    key: 'idle_close_grace_minutes',
++    label: 'Close grace — in business hours (min)',
++    placeholder: '5',
++  },
++  {
++    key: 'idle_close_out_of_hours_grace_minutes',
++    label: 'Close grace — out of hours (min)',
++    placeholder: '0',
++  },
++  {
++    key: 'confirm_grace_minutes',
++    label: 'Resolution-confirm grace (min)',
++    placeholder: '10',
++  },
++  // Hand-back: an agent-assigned chat with no messages from either side for
++  // this long is resolved, so the customer's next message goes to the AI again.
++  // Applies even when inactivity & auto-close is off. 0 = never; empty = the
++  // tenant default.
++  {
++    key: 'assigned_idle_resolve_minutes',
++    label: 'Return chat to AI after agent idle (min) — 0 = never',
++    placeholder: 'Tenant default',
++  },
++];
++
+ export default {
+   components: {
+     SettingsToggleSection,
+@@ -51,6 +83,22 @@ export default {
+         6: 'Saturday',
+       },
+       timeSlots: [...defaultTimeSlot],
++      inactivityFields: INACTIVITY_FIELDS,
++      inactivityEnabled: true,
++      idleWarningMessage: '',
++      idleCloseMessage: '',
++      resolutionPromptMessage: '',
++      assignAgentMessage: '',
++      surveyAiMessage: '',
++      surveyAgentMessage: '',
++      thanksMessage: '',
++      timing: {
++        idle_warn_minutes: null,
++        idle_close_grace_minutes: null,
++        idle_close_out_of_hours_grace_minutes: null,
++        confirm_grace_minutes: null,
++        assigned_idle_resolve_minutes: null,
++      },
+     };
+   },
+   computed: {
+@@ -106,6 +154,40 @@ export default {
+       this.timeZone =
+         this.timeZones.find(item => timeZone === item.value) ||
+         DEFAULT_TIMEZONE;
++      this.loadTiming();
++    },
++    async loadTiming() {
++      if (!this.inbox || !this.inbox.id) return;
++      try {
++        const t = await getInboxTiming(this.inbox.id);
++        if (t) {
++          this.timing = {
++            idle_warn_minutes: t.idle_warn_minutes ?? null,
++            idle_close_grace_minutes: t.idle_close_grace_minutes ?? null,
++            idle_close_out_of_hours_grace_minutes:
++              t.idle_close_out_of_hours_grace_minutes ?? null,
++            confirm_grace_minutes: t.confirm_grace_minutes ?? null,
++            assigned_idle_resolve_minutes:
++              t.assigned_idle_resolve_minutes ?? null,
++          };
++          this.inactivityEnabled = t.inactivity_enabled ?? true;
++          this.idleWarningMessage = t.idle_warning_message ?? '';
++          this.idleCloseMessage = t.idle_close_message ?? '';
++          this.resolutionPromptMessage = t.resolution_prompt_message ?? '';
++          this.assignAgentMessage = t.assign_agent_message ?? '';
++          this.surveyAiMessage = t.survey_ai_message ?? '';
++          this.surveyAgentMessage = t.survey_agent_message ?? '';
++          this.thanksMessage = t.thanks_message ?? '';
++        }
++      } catch (error) {
++        // fail-open: keep inherit (null) defaults if the fetch fails
++      }
++    },
++    normalizeTiming(value) {
++      if (value === '' || value === null || value === undefined) return null;
++      const n = Number(value);
++      if (Number.isNaN(n)) return null;
++      return Math.max(0, Math.min(1440, Math.round(n)));
+     },
+     onSlotUpdate(slotIndex, slotData) {
+       this.timeSlots = this.timeSlots.map(item =>
+@@ -124,6 +206,31 @@ export default {
+           channel: {},
+         };
+         await this.$store.dispatch('inboxes/updateInbox', payload);
++        // Proton: save the per-inbox inactivity timers to the Proton backend as
++        // part of the same "Update" action (empty field -> null -> inherit).
++        await setInboxTiming(this.inbox.id, {
++          idle_warn_minutes: this.normalizeTiming(this.timing.idle_warn_minutes),
++          idle_close_grace_minutes: this.normalizeTiming(
++            this.timing.idle_close_grace_minutes
++          ),
++          idle_close_out_of_hours_grace_minutes: this.normalizeTiming(
++            this.timing.idle_close_out_of_hours_grace_minutes
++          ),
++          confirm_grace_minutes: this.normalizeTiming(
++            this.timing.confirm_grace_minutes
++          ),
++          assigned_idle_resolve_minutes: this.normalizeTiming(
++            this.timing.assigned_idle_resolve_minutes
++          ),
++          idle_warning_message: this.idleWarningMessage.trim() || null,
++          idle_close_message: this.idleCloseMessage.trim() || null,
++          resolution_prompt_message: this.resolutionPromptMessage.trim() || null,
++          assign_agent_message: this.assignAgentMessage.trim() || null,
++          survey_ai_message: this.surveyAiMessage.trim() || null,
++          survey_agent_message: this.surveyAgentMessage.trim() || null,
++          thanks_message: this.thanksMessage.trim() || null,
++          inactivity_enabled: this.inactivityEnabled,
++        });
+         useAlert(this.$t('INBOX_MGMT.EDIT.API.SUCCESS_MESSAGE'));
+       } catch (error) {
+         useAlert(error.message || this.$t('INBOX_MGMT.EDIT.API.ERROR_MESSAGE'));
+@@ -214,6 +321,86 @@ export default {
+           </table>
+         </div>
+       </div>
++      <div class="mt-6">
++        <div class="flex items-center my-4 py-1">
++          <div class="flex-1 h-px bg-n-weak" />
++          <span class="text-body-main text-n-slate-11 px-2">
++            Inactivity &amp; auto-close
++          </span>
++          <div class="flex-1 h-px bg-n-weak" />
++        </div>
++        <SettingsToggleSection
++          v-model="inactivityEnabled"
++          header="Enable inactivity &amp; auto-close for this inbox"
++          description="Warn the customer after N idle minutes, then auto-close after the grace period. Turn off to disable idle warnings and auto-close for this inbox."
++        />
++        <div class="mt-4">
++          <label class="block mb-1 text-sm font-medium text-n-slate-12">
++            Idle warning message
++          </label>
++          <textarea
++            v-model="idleWarningMessage"
++            rows="2"
++            placeholder="Your chat will close in {{minutes}} minutes if we do not hear from you."
++            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 focus:outline-none"
++          />
++          <p class="mt-1 text-xs text-n-slate-11">
++            Use <code v-pre>{{minutes}}</code> for the close-grace value. Leave empty to use the default.
++          </p>
++        </div>
++        <div class="mt-4">
++          <label class="block mb-1 text-sm font-medium text-n-slate-12">Chat closed message</label>
++          <textarea v-model="idleCloseMessage" rows="2"
++            placeholder="Closed due to inactivity."
++            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 focus:outline-none" />
++        </div>
++        <div class="mt-4">
++          <label class="block mb-1 text-sm font-medium text-n-slate-12">Resolution prompt</label>
++          <textarea v-model="resolutionPromptMessage" rows="2"
++            placeholder="Is your case resolved? Please reply YES or NO."
++            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 focus:outline-none" />
++        </div>
++        <div class="mt-4">
++          <label class="block mb-1 text-sm font-medium text-n-slate-12">Assign-to-agent message</label>
++          <textarea v-model="assignAgentMessage" rows="2"
++            placeholder="Thank you. We will assign an agent to assist you further."
++            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 focus:outline-none" />
++        </div>
++        <div class="mt-4">
++          <label class="block mb-1 text-sm font-medium text-n-slate-12">AI rating survey</label>
++          <textarea v-model="surveyAiMessage" rows="2"
++            placeholder="Thank you. Please rate our AI assistant from 1 to 5."
++            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 focus:outline-none" />
++        </div>
++        <div class="mt-4">
++          <label class="block mb-1 text-sm font-medium text-n-slate-12">Agent rating survey</label>
++          <textarea v-model="surveyAgentMessage" rows="2"
++            placeholder="Thank you. Please rate our support agent from 1 to 5."
++            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 focus:outline-none" />
++        </div>
++        <div class="mt-4">
++          <label class="block mb-1 text-sm font-medium text-n-slate-12">Thank-you message</label>
++          <textarea v-model="thanksMessage" rows="2"
++            placeholder="Thank you for your feedback!"
++            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 focus:outline-none" />
++        </div>
++        <!-- existing v-for number inputs stay below, unchanged -->
++        <div v-for="f in inactivityFields" :key="f.key" class="mb-4">
++          <label class="block mb-1 text-sm font-medium text-n-slate-12">
++            {{ f.label }}
++          </label>
++          <input
++            v-model="timing[f.key]"
++            type="number"
++            min="0"
++            max="1440"
++            step="1"
++            :placeholder="f.placeholder"
++            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 focus:outline-none"
++          />
++        </div>
++      </div>
++
+       <div class="w-full flex justify-end items-center py-4 mt-2">
+         <NextButton
+           type="submit"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/inbox/settingsPage/CollaboratorsPage.vue b/app/javascript/dashboard/routes/dashboard/settings/inbox/settingsPage/CollaboratorsPage.vue
+index 883b2325..581e2ddb 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/inbox/settingsPage/CollaboratorsPage.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/inbox/settingsPage/CollaboratorsPage.vue
+@@ -17,6 +17,9 @@ import Icon from 'dashboard/components-next/icon/Icon.vue';
+ import TagInput from 'dashboard/components-next/taginput/TagInput.vue';
+ import assignmentPoliciesAPI from 'dashboard/api/assignmentPolicies';
+ import { useI18n } from 'vue-i18n';
++import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
++import AgentPrioritiesEditor from 'dashboard/components/proton/AgentPrioritiesEditor.vue';
+ 
+ const props = defineProps({
+   inbox: {
+@@ -38,6 +41,8 @@ const isLicensedSelfHosted = computed(
+     isEnterprise &&
+     enterprisePlanName !== 'community'
+ );
++const { hasFeature: protonHasFeature } = useCustomFeatures();
++const { hasPermission } = useProtonPermissions();
+ 
+ const selectedAgentIds = ref([]);
+ const isAgentListUpdating = ref(false);
+@@ -634,36 +639,15 @@ onMounted(() => {
+                     </li>
+                   </ul>
+ 
+-                  <div class="w-full h-px bg-n-weak my-4" />
++                  <!-- The upstream "Custom assignment policies are available on the
++                       Business plan / Upgrade to Business" block is removed here, the
++                       same way 0008 strips the rest of the hosted-plan cruft. This is a
++                       self-hosted deployment: there is no Business plan to upgrade to,
++                       so the prompt advertises a purchase an operator cannot make and
++                       the link leads nowhere useful. The divider above it went too --
++                       it existed only to separate the prompt from the rules list. -->
+ 
+-                  <!-- Enablement guidance when advanced_assignment is not enabled -->
+-                  <div v-if="!hasAdvancedAssignment">
+-                    <p
+-                      v-if="isLicensedSelfHosted"
+-                      class="text-body-main text-n-slate-11 mb-1"
+-                    >
+-                      {{ $t('INBOX_MGMT.ASSIGNMENT.FEATURE_DISABLED_PROMPT') }}
+-                    </p>
+-                    <p v-else class="text-body-main text-n-slate-11 mb-1">
+-                      {{
+-                        isOnChatwootCloud
+-                          ? $t('INBOX_MGMT.ASSIGNMENT.UPGRADE_PROMPT')
+-                          : $t('INBOX_MGMT.ASSIGNMENT.SELF_HOSTED_PROMPT')
+-                      }}
+-                    </p>
+-                    <NextButton
+-                      v-if="!isLicensedSelfHosted"
+-                      :label="
+-                        isOnChatwootCloud
+-                          ? $t('INBOX_MGMT.ASSIGNMENT.UPGRADE_TO_BUSINESS')
+-                          : $t('INBOX_MGMT.ASSIGNMENT.UPGRADE_TO_PREMIUM')
+-                      "
+-                      icon="i-lucide-arrow-right"
+-                      trailing-icon
+-                      link
+-                      @click="handleUpgrade"
+-                    />
+-                  </div>
++                  <!-- Patch 0062: upstream upsell prompt removed on self-hosted Proton -->
+                 </div>
+               </div>
+             </div>
+@@ -701,6 +685,25 @@ onMounted(() => {
+       </SettingsToggleSection>
+     </SettingsAccordion>
+ 
++    <!-- Full width on purpose, unlike every other section on this page.
++         SettingsFieldSection is a lg:grid-cols-8 layout that spends 2 columns
++         on the label and leaves 6 for the slot -- fine for a toggle or a single
++         input, but it squeezed this table into 75% of the page and forced the
++         five channel chips to wrap. The label moves above the table so the
++         table gets the whole width. The editor renders its own explanatory
++         paragraph, so the section's help-text is not duplicated here. -->
++    <div
++      v-if="protonHasFeature('agent_priorities') && hasPermission('workforce.manage')"
++      class="w-full py-2 mb-2"
++    >
++      <label class="text-heading-3 text-n-slate-12">
++        Agent Channel Priorities
++      </label>
++      <div class="mt-2">
++        <AgentPrioritiesEditor />
++      </div>
++    </div>
++
+     <woot-modal
+       v-if="showDeleteConfirmModal"
+       :show="showDeleteConfirmModal"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/profile/ChangePassword.vue b/app/javascript/dashboard/routes/dashboard/settings/profile/ChangePassword.vue
+index 3e9d9318..c8785dc0 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/profile/ChangePassword.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/profile/ChangePassword.vue
+@@ -45,6 +45,9 @@ export default {
+     },
+   },
+   computed: {
++    currentUser() {
++      return this.$store.getters.getCurrentUser || {};
++    },
+     isButtonDisabled() {
+       return (
+         !this.currentPassword ||
+@@ -82,6 +85,12 @@ export default {
+ <template>
+   <form @submit.prevent="changePassword()">
+     <div class="flex flex-col w-full gap-4">
++      <p
++        v-if="currentUser.password_expired"
++        class="p-3 text-sm rounded-xl bg-n-amber-3 text-n-amber-11"
++      >
++        Your password has expired. Please set a new password to continue.
++      </p>
+       <woot-input
+         v-model="currentPassword"
+         type="password"
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+index b0993e93..50a44ff0 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/AgentReportsIndex.vue
+@@ -3,6 +3,10 @@ import { ref } from 'vue';
+ import ReportHeader from './components/ReportHeader.vue';
+ import SummaryReports from './components/SummaryReports.vue';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
++import ProtonAgentsSection from './components/proton/ProtonAgentsSection.vue';
++import ProtonCallQueueSection from './components/proton/ProtonCallQueueSection.vue';
++import ProtonCsatByAgentSection from './components/proton/ProtonCsatByAgentSection.vue';
+ 
+ const summarReportsRef = ref(null);
+ 
+@@ -32,4 +36,13 @@ const onDownloadClick = () => {
+     summary-key="summaryReports/getAgentSummaryReports"
+     type="agent"
+   />
++
++  <ReportFilterBar
++    caption="Applies to the Proton sections below"
++    :endpoints="['callcenter']"
++  />
++  <ProtonAgentsSection />
++  <!-- Hidden on its own when per-agent CSAT is off (404) or not allowed (403). -->
++  <ProtonCsatByAgentSection />
++  <ProtonCallQueueSection />
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue
+index 2a1cd18c..c6bbdc53 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/BotReports.vue
+@@ -6,6 +6,10 @@ import { GROUP_BY_FILTER } from './constants';
+ import ReportContainer from './ReportContainer.vue';
+ import { REPORTS_EVENTS } from '../../../../helper/AnalyticsHelper/events';
+ import ReportHeader from './components/ReportHeader.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
++import ProtonBotSection from './components/proton/ProtonBotSection.vue';
++import ProtonAiPerformanceSection from './components/proton/ProtonAiPerformanceSection.vue';
++import ProtonAiReportsSection from './components/proton/ProtonAiReportsSection.vue';
+ 
+ export default {
+   name: 'BotReports',
+@@ -14,6 +18,10 @@ export default {
+     ReportHeader,
+     ReportFilters,
+     ReportContainer,
++    ReportFilterBar,
++    ProtonBotSection,
++    ProtonAiPerformanceSection,
++    ProtonAiReportsSection,
+   },
+   data() {
+     return {
+@@ -105,5 +113,23 @@ export default {
+       :to="to"
+       :business-hours="businessHours"
+     />
++
++    <ReportFilterBar
++      caption="Applies to the Proton sections below"
++      :endpoints="[
++        'dashboard',
++        'callcenter',
++        'ai-performance',
++        'ai-escalation-reasons',
++        'ai-draft-accuracy',
++        'ai-kb-gaps',
++      ]"
++    />
++
++    <ProtonBotSection />
++
++    <ProtonAiPerformanceSection />
++
++    <ProtonAiReportsSection />
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/CsatResponses.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/CsatResponses.vue
+index 61c15b00..fb7ed620 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/CsatResponses.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/CsatResponses.vue
+@@ -9,6 +9,8 @@ import { REPORTS_EVENTS } from '../../../../helper/AnalyticsHelper/events';
+ import { FEATURE_FLAGS } from '../../../../featureFlags';
+ import V4Button from 'dashboard/components-next/button/Button.vue';
+ import ReportHeader from './components/ReportHeader.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
++import ProtonCsatSection from './components/proton/ProtonCsatSection.vue';
+ 
+ export default {
+   name: 'CsatResponses',
+@@ -18,6 +20,8 @@ export default {
+     CsatFilters,
+     ReportHeader,
+     V4Button,
++    ReportFilterBar,
++    ProtonCsatSection,
+   },
+   data() {
+     return {
+@@ -131,5 +135,7 @@ export default {
+     />
+     <CsatMetrics :filters="requestPayload" />
+     <CsatTable :page-index="pageIndex" @page-change="onPageNumberChange" />
++    <ReportFilterBar :endpoints="['dashboard', 'callcenter']" />
++    <ProtonCsatSection />
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/SLAReports.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/SLAReports.vue
+index 826b12fe..69a9f25c 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/SLAReports.vue
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/SLAReports.vue
+@@ -7,6 +7,10 @@ import SLATable from './components/SLA/SLATable.vue';
+ import SLAReportFilters from './components/SLA/SLAReportFilters.vue';
+ import { generateFileName } from 'dashboard/helper/downloadHelper';
+ import ReportHeader from './components/ReportHeader.vue';
++import ReportFilterBar from './components/proton/ReportFilterBar.vue';
++import ProtonSlaSection from './components/proton/ProtonSlaSection.vue';
++import ProtonSlaComplianceSection from './components/proton/ProtonSlaComplianceSection.vue';
++import ProtonDealerEscalationSection from './components/proton/ProtonDealerEscalationSection.vue';
+ export default {
+   name: 'SLAReports',
+   components: {
+@@ -15,6 +19,10 @@ export default {
+     SLAMetrics,
+     SLATable,
+     SLAReportFilters,
++    ReportFilterBar,
++    ProtonSlaSection,
++    ProtonSlaComplianceSection,
++    ProtonDealerEscalationSection,
+   },
+   data() {
+     return {
+@@ -104,5 +112,11 @@ export default {
+       :total-count="Number(slaMeta.count)"
+       @page-change="onPageChange"
+     />
++    <ReportFilterBar
++      :endpoints="['callcenter', 'sla-buckets', 'dealer-escalation']"
++    />
++    <ProtonSlaSection />
++    <ProtonSlaComplianceSection />
++    <ProtonDealerEscalationSection />
+   </div>
+ </template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js b/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js
+index c2371692..8e381d5d 100644
+--- a/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/reports.routes.js
+@@ -26,6 +26,12 @@ import LiveReports from './LiveReports.vue';
+ import MonitorShow from './monitors/MonitorShow.vue';
+ import MonitorsIndex from './monitors/MonitorsIndex.vue';
+ import SLAReports from './SLAReports.vue';
++import ProtonAnomaly from './ProtonAnomaly.vue';
++import ProtonDepartments from './ProtonDepartments.vue';
++import ProtonByTag from './ProtonByTag.vue';
++import ProtonCaseLifecycle from './ProtonCaseLifecycle.vue';
++import ProtonWeeklyReport from './ProtonWeeklyReport.vue';
++import ProtonMonthlyReport from './ProtonMonthlyReport.vue';
+ 
+ const meta = {
+   featureFlag: FEATURE_FLAGS.REPORTS,
+@@ -173,6 +179,42 @@ export default {
+           meta,
+           component: BotReports,
+         },
++        {
++          path: 'proton_anomaly',
++          name: 'proton_anomaly_reports',
++          meta: { permissions: ['administrator', 'report_manage'] },
++          component: ProtonAnomaly,
++        },
++        {
++          path: 'proton_departments',
++          name: 'proton_departments_reports',
++          meta: { permissions: ['administrator', 'report_manage'] },
++          component: ProtonDepartments,
++        },
++        {
++          path: 'proton_by_tag',
++          name: 'proton_by_tag_reports',
++          meta: { permissions: ['administrator', 'report_manage'] },
++          component: ProtonByTag,
++        },
++        {
++          path: 'proton_case_lifecycle',
++          name: 'proton_case_lifecycle_reports',
++          meta: { permissions: ['administrator', 'report_manage'] },
++          component: ProtonCaseLifecycle,
++        },
++        {
++          path: 'proton_weekly_report',
++          name: 'proton_weekly_report',
++          meta: { permissions: ['administrator', 'report_manage'] },
++          component: ProtonWeeklyReport,
++        },
++        {
++          path: 'proton_monthly_report',
++          name: 'proton_monthly_report',
++          meta: { permissions: ['administrator', 'report_manage'] },
++          component: ProtonMonthlyReport,
++        },
+       ],
+     },
+   ],
+diff --git a/app/javascript/dashboard/routes/index.js b/app/javascript/dashboard/routes/index.js
+index 6676a914..5901e252 100644
+--- a/app/javascript/dashboard/routes/index.js
++++ b/app/javascript/dashboard/routes/index.js
+@@ -141,9 +141,10 @@ export const validateAuthenticateRoutePermission = async (to, next) => {
+     if (needsShopifyBilling) {
+       return next(frontendURL(`accounts/${routeAccountId}/settings/billing`));
+     }
++    // 0136 (MOM #3): Cases is the agents' main view, so sign-in lands there.
+     const target = needsOnboarding
+       ? onboardingPath(userAccount?.onboarding_step)
+-      : 'dashboard';
++      : 'proton/cases';
+     return next(frontendURL(`accounts/${routeAccountId}/${target}`));
+   }
+ 
+@@ -167,6 +168,13 @@ export const validateAuthenticateRoutePermission = async (to, next) => {
+     return next(frontendURL(`accounts/${routeAccountId}/dashboard`));
+   }
+ 
++  // FIX-44 (patch 0082): an expired password (server flag, PASSWORD_MAX_AGE_DAYS)
++  // keeps the user on Profile settings until they change it; updatePassword
++  // stores the fresh profile, which clears the flag and releases the guard.
++  if (user.password_expired && to.name !== 'profile_settings_index') {
++    return next(frontendURL(`accounts/${routeAccountId}/profile/settings`));
++  }
++
+   const nextRoute = validateLoggedInRoutes(to, store.getters.getCurrentUser);
+   return nextRoute ? next(frontendURL(nextRoute)) : next();
+ };
+diff --git a/app/javascript/dashboard/store/modules/accounts.js b/app/javascript/dashboard/store/modules/accounts.js
+index dfca4b62..8ad739d5 100644
+--- a/app/javascript/dashboard/store/modules/accounts.js
++++ b/app/javascript/dashboard/store/modules/accounts.js
+@@ -166,15 +166,9 @@ export const actions = {
+   },
+ 
+   limits: async ({ commit }) => {
+-    commit(types.default.SET_ACCOUNT_UI_FLAG, { isFetchingLimits: true });
+-    try {
+-      const response = await EnterpriseAccountAPI.getLimits();
+-      commit(types.default.SET_ACCOUNT_LIMITS, response.data);
+-    } catch (error) {
+-      // silent error
+-    } finally {
+-      commit(types.default.SET_ACCOUNT_UI_FLAG, { isFetchingLimits: false });
+-    }
++    // Proton: self-hosted Community has no /enterprise limits endpoint; skip
++    // the call so it never 404s. Limits stay at their empty default.
++    commit(types.default.SET_ACCOUNT_UI_FLAG, { isFetchingLimits: false });
+   },
+ 
+   getCacheKeys: async () => {
+diff --git a/app/javascript/dashboard/store/utils/api.js b/app/javascript/dashboard/store/utils/api.js
+index 470d98df..104fba8d 100644
+--- a/app/javascript/dashboard/store/utils/api.js
++++ b/app/javascript/dashboard/store/utils/api.js
+@@ -1,10 +1,10 @@
+ import fromUnixTime from 'date-fns/fromUnixTime';
+-import differenceInDays from 'date-fns/differenceInDays';
+ import Cookies from 'js-cookie';
+ import { LOCAL_STORAGE_KEYS } from 'dashboard/constants/localStorage';
+ import { SESSION_STORAGE_KEYS } from 'dashboard/constants/sessionStorage';
+ import { LocalStorage } from 'shared/helpers/localStorage';
+ import SessionStorage from 'shared/helpers/sessionStorage';
++import { ACTIVITY_KEY } from 'dashboard/composables/idleMonitor';
+ import { emitter } from 'shared/helpers/mitt';
+ import {
+   ANALYTICS_IDENTITY,
+@@ -31,8 +31,18 @@ export const getHeaderExpiry = response =>
+ export const setAuthCredentials = response => {
+   const expiryDate = getHeaderExpiry(response);
+   Cookies.set('cw_d_session_info', JSON.stringify(response.headers), {
+-    expires: differenceInDays(expiryDate, new Date()),
++    // Pass the Date itself: differenceInDays() is 0 for any lifespan under
++    // 24 h, which made js-cookie write an already-expired cookie.
++    expires: expiryDate,
+   });
++  // Patch 0093: a new sign-in starts a new idle window. Drop whatever stamp
++  // the previous session left so the idle monitor cannot judge this login by
++  // it (idleMonitor.js also ignores stamps of other sessions).
++  try {
++    window.localStorage.removeItem(ACTIVITY_KEY);
++  } catch (e) {
++    /* storage blocked: nothing stored to clear */
++  }
+   setUser(response.data.data, expiryDate);
+ };
+ 
+diff --git a/app/javascript/shared/components/ui/label/LabelDropdown.vue b/app/javascript/shared/components/ui/label/LabelDropdown.vue
+index 018bd7fd..a89d959c 100644
+--- a/app/javascript/shared/components/ui/label/LabelDropdown.vue
++++ b/app/javascript/shared/components/ui/label/LabelDropdown.vue
+@@ -5,6 +5,10 @@ import AddLabelModal from 'dashboard/routes/dashboard/settings/labels/AddLabel.v
+ import { picoSearch } from '@chatwoot/pico-search';
+ import { sanitizeLabel } from 'shared/helpers/sanitizeData';
+ import NextButton from 'dashboard/components-next/button/Button.vue';
++import {
++  groupLabels,
++  matchesLabelQuery,
++} from 'dashboard/helper/protonLabelGroups';
+ 
+ export default {
+   components: {
+@@ -46,7 +50,18 @@ export default {
+     filteredActiveLabels() {
+       if (!this.search) return this.accountLabels;
+ 
+-      return picoSearch(this.accountLabels, this.search, ['title']);
++      // Proton (0114): keep upstream's fuzzy matches first, then add any label
++      // whose words match ("petaling jaya" finds dealer_petaling_jaya).
++      const fuzzy = picoSearch(this.accountLabels, this.search, ['title']);
++      const extra = this.accountLabels.filter(
++        label => !fuzzy.includes(label) && matchesLabelQuery(label, this.search)
++      );
++      return [...fuzzy, ...extra];
++    },
++
++    // Proton (0114, MOM #23): Departments / Dealers / Other.
++    groupedLabels() {
++      return groupLabels(this.filteredActiveLabels);
+     },
+ 
+     noResult() {
+@@ -137,14 +152,23 @@ export default {
+     >
+       <div class="w-full my-1">
+         <woot-dropdown-menu>
+-          <LabelDropdownItem
+-            v-for="label in filteredActiveLabels"
+-            :key="label.title"
+-            :title="label.title"
+-            :color="label.color"
+-            :selected="selectedLabels.includes(label.title)"
+-            @select-label="onAddRemove(label)"
+-          />
++          <template v-for="group in groupedLabels" :key="group.key">
++            <li
++              v-if="groupedLabels.length > 1"
++              role="presentation"
++              class="px-2.5 pt-2 pb-1 text-xxs font-medium uppercase text-n-slate-11 list-none"
++            >
++              {{ group.title }}
++            </li>
++            <LabelDropdownItem
++              v-for="label in group.labels"
++              :key="label.title"
++              :title="label.title"
++              :color="label.color"
++              :selected="selectedLabels.includes(label.title)"
++              @select-label="onAddRemove(label)"
++            />
++          </template>
+         </woot-dropdown-menu>
+         <div
+           v-if="noResult"
+diff --git a/app/javascript/v3/helpers/AuthHelper.js b/app/javascript/v3/helpers/AuthHelper.js
+index 5f40793d..0a39104c 100644
+--- a/app/javascript/v3/helpers/AuthHelper.js
++++ b/app/javascript/v3/helpers/AuthHelper.js
+@@ -148,7 +148,8 @@ export const getLoginRedirectURL = ({
+     if (ssoConversationId) {
+       return frontendURL(`${accountPath}/conversations/${ssoConversationId}`);
+     }
+-    return frontendURL(`${accountPath}/dashboard`);
++    // 0136 (MOM #3): Cases is the agents' main view, so sign-in lands there.
++    return frontendURL(`${accountPath}/proton/cases`);
+   }
+   return DEFAULT_REDIRECT_URL;
+ };
+diff --git a/app/javascript/v3/helpers/specs/AuthHelper.spec.js b/app/javascript/v3/helpers/specs/AuthHelper.spec.js
+index 08bb95b7..b345099a 100644
+--- a/app/javascript/v3/helpers/specs/AuthHelper.spec.js
++++ b/app/javascript/v3/helpers/specs/AuthHelper.spec.js
+@@ -57,7 +57,7 @@ describe('#URL Helpers', () => {
+             accounts: [{ id: 7500, name: 'Test Account 7500' }],
+           },
+         })
+-      ).toBe('/app/accounts/7500/dashboard');
++      ).toBe('/app/accounts/7500/proton/cases');
+     });
+ 
+     it('should return correct conversation URL if account id and conversationId is present', () => {
+@@ -83,7 +83,7 @@ describe('#URL Helpers', () => {
+             accounts: [{ id: '7501', name: 'Test Account 7501' }],
+           },
+         })
+-      ).toBe('/app/accounts/7501/dashboard');
++      ).toBe('/app/accounts/7501/proton/cases');
+       expect(getLoginRedirectURL('7500', null)).toBe('/app/');
+     });
+ 

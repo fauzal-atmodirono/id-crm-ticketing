@@ -43,16 +43,16 @@ For a **same-minor patch release** (e.g. adding patch `0162` on `v4.15.1`), run 
 ```bash
 REGISTRY=asia-southeast1-docker.pkg.dev/lv-playground-genai/proton-images
 VERSION="$(cat deploy/chatwoot-fork/UPSTREAM_VERSION)"
-TAG="${VERSION}-custom-rcNN"
+SUFFIX="-rcNN"
 BUILD_SHA="$(git rev-parse --short HEAD)"
 
 gcloud builds submit deploy/chatwoot-fork/ \
   --config deploy/chatwoot-fork/cloudbuild.yaml \
-  --substitutions "_REGISTRY=${REGISTRY},_IMAGE_TAG=${TAG},_BUILD_SHA=${BUILD_SHA}"
+  --substitutions "_REGISTRY=${REGISTRY},_TAG_SUFFIX=${SUFFIX},_BUILD_SHA=${BUILD_SHA}"
 ```
 
 Record the pushed image reference:
-`IMAGE="${REGISTRY}/proton-chatwoot:${TAG}"`
+`IMAGE="${REGISTRY}/proton-chatwoot:${VERSION}-custom${SUFFIX}"`
 
 ---
 

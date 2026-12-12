@@ -2,7 +2,7 @@ Subject: [PATCH] Unify Cases page controls into one horizontal toolbar and fix f
 
 ---
 diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
-index 988bd17..6c75a02 100644
+index 988bd17..e1c9f34 100644
 --- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
 +++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
 @@ -117,6 +117,48 @@ export default {
@@ -378,23 +378,29 @@ index 988bd17..6c75a02 100644
                >
                  {{ row.status ?? '—' }}
                </span>
-@@ -769,3 +919,30 @@ export default {
+@@ -769,3 +919,42 @@ export default {
      </p>
    </div>
  </template>
 +
 +<style scoped>
 +/* Override Chatwoot's global Foundation form defaults (width: 100%,
-+   margin-bottom: 1rem) so compact toolbar controls stay on one horizontal row. */
++   margin-bottom: 1rem, input padding, right-clipped select caret) so compact
++   toolbar controls stay cleanly aligned on one horizontal row. */
 +.proton-cases-toolbar :deep(select) {
 +  width: auto;
 +  height: 2.25rem;
 +  margin-bottom: 0;
++  padding-left: 0.75rem;
++  padding-right: 2rem;
++  background-position: right 0.65rem center;
 +}
 +
 +.proton-cases-toolbar :deep(input[type='search']) {
 +  height: 2.25rem;
 +  margin-bottom: 0;
++  padding-left: 2.25rem;
++  padding-right: 0.75rem;
 +}
 +
 +.proton-cases-drawer select,
@@ -402,6 +408,12 @@ index 988bd17..6c75a02 100644
 +  width: 100%;
 +  height: 2.25rem;
 +  margin-bottom: 0;
++}
++
++.proton-cases-drawer select {
++  padding-left: 0.75rem;
++  padding-right: 2rem;
++  background-position: right 0.65rem center;
 +}
 +
 +.proton-cases-drawer input[type='checkbox'] {

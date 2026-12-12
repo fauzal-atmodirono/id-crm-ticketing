@@ -69,7 +69,7 @@ RUN for p in /tmp/proton-patches/*.patch; do \
 
 # Install frontend deps and rebuild the Vite bundle with the patched source.
 # NODE_OPTIONS prevents OOM on machines with ≤4 GB free; bump if build stalls.
-ENV NODE_OPTIONS="--max-old-space-size=3072"
+ENV NODE_OPTIONS="--max-old-space-size=6144"
 RUN pnpm install --frozen-lockfile
 # Patch 0069's softphone needs Twilio's Voice JS SDK, which upstream does not
 # depend on. Added AFTER the frozen install so upstream's dependency graph

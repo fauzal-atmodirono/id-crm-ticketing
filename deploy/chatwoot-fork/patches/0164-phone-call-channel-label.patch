@@ -1,0 +1,47 @@
+Subject: [PATCH] Display Phone Call instead of Api for Twilio voice conversations in Cases
+
+---
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index 2d661c3..7b0aacd 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -194,6 +194,31 @@ function channelFromMeta(meta) {
+   return blankToNull(short);
+ }
+ 
++// 0164: Live Twilio Voice calls are logged onto the Proton API inbox
++// (`Channel::Api`) with `phone-<CallSid>` on external_id / session_id (and
++// recording metadata). Recognize them as "Phone Call" even before/without an
++// explicit custom_attributes.channel backfill so new live calls never show "Api".
++function channelFromPhoneMarkers(conversation, customAttributes) {
++  const additional = conversation.additional_attributes || {};
++  const extId =
++    typeof customAttributes.external_id === 'string'
++      ? customAttributes.external_id.trim()
++      : '';
++  const sessionId =
++    typeof additional.session_id === 'string'
++      ? additional.session_id.trim()
++      : '';
++  if (
++    extId.startsWith('phone-') ||
++    sessionId.startsWith('phone-') ||
++    blankToNull(customAttributes.recording_sid) ||
++    blankToNull(customAttributes.call_recording_object)
++  ) {
++    return 'Phone Call';
++  }
++  return null;
++}
++
+ // created_at is unix epoch seconds (see the conversations jbuilder partial).
+ // Missing, zero, or unparsable all degrade to a blank "Aging" cell rather
+ // than a crash or a negative/NaN number.
+@@ -249,6 +274,7 @@ export function mapConversationToCaseRow(conversation) {
+     status: blankToNull(conversation.status),
+     channel:
+       blankToNull(customAttributes.channel) ||
++      channelFromPhoneMarkers(conversation, customAttributes) ||
+       channelFromMeta(conversation.meta),
+     // Raw creation instant (unix epoch seconds, same field
+     // agingDaysFromCreatedAt reads) alongside the derived agingDays --

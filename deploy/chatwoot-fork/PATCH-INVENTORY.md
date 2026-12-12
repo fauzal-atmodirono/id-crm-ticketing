@@ -1,6 +1,6 @@
 # Patch inventory — deploy/chatwoot-fork/patches/
 
-**156 patches**, applied in shell-glob (numeric) order by
+**157 patches**, applied in shell-glob (numeric) order by
 `deploy/chatwoot-fork/Dockerfile` at image build time. Pinned upstream:
 **v4.15.1** (`UPSTREAM_VERSION`).
 
@@ -184,13 +184,14 @@
 | 0161 | context menu: keep menu and label submenu open when focusing Search labels (MOM #23) | 2 file(s)<br>`app/javascript/dashboard/components/ui/ContextMenu.vue`<br>`app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue` | +15 / -2 | upstream-owned |
 | 0162 | Unify Cases page controls into one horizontal toolbar and fix full-width Status select | 2 file(s)<br>`app/javascript/dashboard/components/widgets/ProtonCasesTable.vue`<br>`app/javascript/dashboard/views/ProtonCasesPage.vue` | +292 / -110 | low |
 | 0163 | Move Cases to the top of the left sidebar menu (default landing view) | 1 file(s)<br>`app/javascript/dashboard/components-next/sidebar/Sidebar.vue` | +14 / -17 | upstream-owned |
+| 0164 | Display Phone Call instead of Api for Twilio voice conversations in Cases | 1 file(s)<br>`app/javascript/dashboard/api/protonCases.js` | +25 / -0 | low |
 
 ## What the totals mean for pricing the fork
 
-- **156 patches** in the series.
+- **157 patches** in the series.
 - **94** modify at least one upstream-owned file, so each one
   is exposed to every upstream release.
-- **62** touch only files this series created, so upstream cannot
+- **63** touch only files this series created, so upstream cannot
   conflict with them textually.
 
 Tooling reduces the cost of this liability; it does not remove it. A patch

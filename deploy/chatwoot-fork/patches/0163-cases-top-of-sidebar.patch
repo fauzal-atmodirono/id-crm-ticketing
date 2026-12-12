@@ -1,0 +1,52 @@
+Subject: [PATCH] Move Cases to the top of the left sidebar menu (default landing view)
+
+---
+diff --git a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+index 0c4dba5..a6b795f 100644
+--- a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
++++ b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+@@ -340,6 +340,20 @@ const reportRoutes = computed(() => newReportRoutes());
+ 
+ const menuItems = computed(() => {
+   return [
++    // Cases list — default landing view (0136) so it sits at the top of the
++    // sidebar. Reads Chatwoot conversation data directly (protonCases.js), so
++    // Chatwoot's own conversation visibility scopes what each user sees.
++    // FIX-84: gated on `cases.view`, granted to the default `agent` role.
++    ...(protonHasFeature('cases') && protonHasPermission('cases.view')
++      ? [
++          {
++            name: 'ProtonCases',
++            icon: 'i-lucide-list-checks',
++            label: 'Cases',
++            to: accountScopedRoute('proton_cases'),
++          },
++        ]
++      : []),
+     {
+       name: 'Inbox',
+       label: t('SIDEBAR.INBOX'),
+@@ -658,23 +672,6 @@ const menuItems = computed(() => {
+           },
+         ]
+       : []),
+-    // Cases list — reads Chatwoot conversation data directly (see
+-    // dashboard/api/protonCases.js), so Chatwoot's own conversation
+-    // visibility scopes what each user sees. FIX-84: gated on `cases.view`,
+-    // the key the backend's custom-feature registry names for this surface
+-    // and which features/authz/seed.py grants to the default `agent` role
+-    // (it used to borrow the admin-only `customer360.view`, which hid the
+-    // page from every agent).
+-    ...(protonHasFeature('cases') && protonHasPermission('cases.view')
+-      ? [
+-          {
+-            name: 'ProtonCases',
+-            icon: 'i-lucide-list-checks',
+-            label: 'Cases',
+-            to: accountScopedRoute('proton_cases'),
+-          },
+-        ]
+-      : []),
+     // Alert preferences — every agent, not just administrators. The nav gate
+     // is `alerts.set_own_preferences`, which features/authz/seed.py grants to
+     // the default `agent` role, because choosing how loudly your own alerts

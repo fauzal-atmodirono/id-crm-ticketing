@@ -1,0 +1,539 @@
+Subject: [PATCH] Unify Cases page controls into one horizontal toolbar and fix full-width Status select
+
+---
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index 988bd17..6c75a02 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -117,6 +117,48 @@ export default {
+         this.showChildren,
+       ].filter(Boolean).length;
+     },
++    hasActiveFilters() {
++      const defaultStatus = this.compact ? DEFAULT_COMPACT_STATUS : ALL;
++      return (
++        Boolean(this.searchQuery.trim()) ||
++        this.statusFilter !== defaultStatus ||
++        this.moreFiltersCount > 0
++      );
++    },
++    activeMoreFilterChips() {
++      const chips = [];
++      if (this.dateFrom) {
++        chips.push({ key: 'dateFrom', label: `From: ${this.dateFrom}` });
++      }
++      if (this.dateTo) {
++        chips.push({ key: 'dateTo', label: `To: ${this.dateTo}` });
++      }
++      if (this.divisionFilter !== ALL) {
++        chips.push({
++          key: 'division',
++          label: `Division: ${this.divisionFilter}`,
++        });
++      }
++      if (this.caseTypeFilter !== ALL) {
++        chips.push({ key: 'caseType', label: `Type: ${this.caseTypeFilter}` });
++      }
++      if (this.channelFilter !== ALL) {
++        chips.push({
++          key: 'channel',
++          label: `Channel: ${this.channelFilter}`,
++        });
++      }
++      if (this.dealerFilter !== ALL) {
++        chips.push({
++          key: 'dealer',
++          label: `${this.t('partner')}: ${this.dealerFilter}`,
++        });
++      }
++      if (this.showChildren) {
++        chips.push({ key: 'showChildren', label: 'Including child cases' });
++      }
++      return chips;
++    },
+     channelOptions() {
+       return filterOptions(this.cases, 'channel');
+     },
+@@ -246,6 +288,21 @@ export default {
+       this.dateTo = '';
+       this.showChildren = false;
+     },
++    clearFilter(key) {
++      if (key === 'dateFrom') this.dateFrom = '';
++      else if (key === 'dateTo') this.dateTo = '';
++      else if (key === 'division') this.divisionFilter = ALL;
++      else if (key === 'caseType') this.caseTypeFilter = ALL;
++      else if (key === 'channel') this.channelFilter = ALL;
++      else if (key === 'dealer') this.dealerFilter = ALL;
++      else if (key === 'showChildren') this.showChildren = false;
++    },
++    statusBadgeClass(status) {
++      if (status === 'open') return 'bg-n-teal-3 text-n-teal-11';
++      if (status === 'pending') return 'bg-n-amber-3 text-n-amber-11';
++      if (status === 'snoozed') return 'bg-n-blue-3 text-n-blue-11';
++      return 'bg-n-alpha-black2 text-n-slate-11';
++    },
+     childLabel(row) {
+       const n = this.childCounts[row.id] || 0;
+       if (!n) return '';
+@@ -276,54 +333,130 @@ export default {
+ 
+ <template>
+   <div v-if="compact">
+-    <div class="flex flex-wrap items-end gap-3 mb-4">
+-      <div class="min-w-[260px] flex-1">
++    <!-- Unified single-row toolbar: Search | Scope, Status, Sort | More filters, Reset -->
++    <div
++      data-test="cases-toolbar"
++      class="proton-cases-toolbar flex flex-wrap items-center gap-2 p-2 mb-3 border rounded-xl border-n-weak bg-n-solid-2"
++    >
++      <div class="relative flex-1 min-w-[240px]">
++        <svg
++          aria-hidden="true"
++          viewBox="0 0 20 20"
++          fill="none"
++          class="absolute w-4 h-4 -translate-y-1/2 pointer-events-none left-3 top-1/2 text-n-slate-10"
++        >
++          <path
++            d="M9 3.5a5.5 5.5 0 1 0 3.473 9.766l3.63 3.63a.75.75 0 1 0 1.06-1.06l-3.63-3.63A5.5 5.5 0 0 0 9 3.5ZM5 9a4 4 0 1 1 8 0 4 4 0 0 1-8 0Z"
++            fill="currentColor"
++          />
++        </svg>
+         <input
+           id="proton-cases-search"
+           v-model="searchQuery"
+           type="search"
+           placeholder="Search case #, plate, phone or name"
+           aria-label="Search cases"
+-          class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++          class="w-full h-9 pl-9 pr-3 py-1.5 !mb-0 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12 placeholder:text-n-slate-10 focus:outline-none focus:border-n-brand"
+         />
+       </div>
+-      <select
+-        id="proton-cases-status"
+-        v-model="statusFilter"
+-        aria-label="Status"
+-        data-test="status-filter"
+-        class="px-3 py-2 text-sm capitalize border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-      >
+-        <option v-for="option in statusOptions" :key="option" :value="option">
+-          {{ option === 'all' ? 'All statuses' : option }}
+-        </option>
+-      </select>
+-      <button
+-        type="button"
+-        data-test="more-filters"
+-        :aria-expanded="showMoreFilters"
+-        class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-        @click="showMoreFilters = !showMoreFilters"
+-      >
+-        More filters{{ moreFiltersCount ? ` (${moreFiltersCount})` : '' }}
+-      </button>
+-      <button
+-        type="button"
+-        data-test="reset-filters"
+-        class="px-3 py-2 text-sm text-n-slate-11 hover:underline"
+-        @click="resetFilters"
++      <div class="hidden w-px h-5 md:block bg-n-weak shrink-0" />
++      <div class="flex flex-wrap items-center gap-2 shrink-0">
++        <slot name="toolbar-scope" />
++        <label for="proton-cases-status" class="sr-only">Status</label>
++        <select
++          id="proton-cases-status"
++          v-model="statusFilter"
++          aria-label="Status"
++          title="Filter by status"
++          data-test="status-filter"
++          class="h-9 !w-auto !mb-0 shrink-0 px-3 py-1.5 text-sm capitalize border rounded-lg border-n-weak bg-n-background text-n-slate-12 focus:outline-none focus:border-n-brand"
++        >
++          <option v-for="option in statusOptions" :key="option" :value="option">
++            {{ option === 'all' ? 'All statuses' : option }}
++          </option>
++        </select>
++        <slot name="toolbar-sort" />
++      </div>
++      <div class="hidden w-px h-5 md:block bg-n-weak shrink-0" />
++      <div class="flex items-center gap-1.5 shrink-0">
++        <button
++          type="button"
++          data-test="more-filters"
++          :aria-expanded="showMoreFilters"
++          class="inline-flex items-center gap-1.5 h-9 !mb-0 px-3 py-1.5 text-sm font-medium border rounded-lg transition-colors whitespace-nowrap"
++          :class="
++            showMoreFilters || moreFiltersCount
++              ? 'border-n-brand bg-n-alpha-black2 text-n-slate-12'
++              : 'border-n-weak bg-n-background text-n-slate-12 hover:bg-n-alpha-black2'
++          "
++          @click="showMoreFilters = !showMoreFilters"
++        >
++          <svg
++            aria-hidden="true"
++            viewBox="0 0 20 20"
++            fill="none"
++            class="w-3.5 h-3.5 text-n-slate-11"
++          >
++            <path
++              d="M3 5.25a.75.75 0 0 1 .75-.75h12.5a.75.75 0 0 1 0 1.5H3.75A.75.75 0 0 1 3 5.25Zm2.5 4.75a.75.75 0 0 1 .75-.75h7.5a.75.75 0 0 1 0 1.5h-7.5A.75.75 0 0 1 5.5 10Zm3 4.75a.75.75 0 0 1 .75-.75h1.5a.75.75 0 0 1 0 1.5h-1.5a.75.75 0 0 1-.75-.75Z"
++              fill="currentColor"
++            />
++          </svg>
++          <span>More filters</span>
++          <span
++            v-if="moreFiltersCount"
++            class="px-1.5 py-0.5 text-xs font-semibold leading-none rounded-full bg-n-brand text-white tabular-nums"
++          >
++            {{ moreFiltersCount }}
++          </span>
++        </button>
++        <button
++          type="button"
++          data-test="reset-filters"
++          class="h-9 !mb-0 px-2.5 py-1.5 text-sm rounded-lg transition-colors whitespace-nowrap"
++          :class="
++            hasActiveFilters
++              ? 'text-n-slate-12 hover:bg-n-alpha-black2'
++              : 'text-n-slate-10 hover:text-n-slate-11'
++          "
++          @click="resetFilters"
++        >
++          Reset
++        </button>
++      </div>
++    </div>
++
++    <div
++      v-if="!showMoreFilters && activeMoreFilterChips.length"
++      data-test="active-filter-chips"
++      class="flex flex-wrap items-center gap-1.5 mb-3"
++    >
++      <span
++        v-for="chip in activeMoreFilterChips"
++        :key="chip.key"
++        class="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-full border border-n-weak bg-n-solid-2 text-n-slate-12"
+       >
+-        Reset
+-      </button>
++        <span>{{ chip.label }}</span>
++        <button
++          type="button"
++          :aria-label="`Remove ${chip.label}`"
++          class="text-n-slate-10 hover:text-n-slate-12 leading-none"
++          @click="clearFilter(chip.key)"
++        >
++          ×
++        </button>
++      </span>
+     </div>
++
+     <div
+       v-if="showMoreFilters"
+-      class="flex flex-wrap items-end gap-3 p-3 mb-4 border rounded-lg border-n-weak"
++      data-test="more-filters-panel"
++      class="proton-cases-drawer grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 p-3 mb-3 border rounded-xl border-n-weak bg-n-solid-2"
+     >
+       <div>
+         <label
+           for="proton-cases-from"
+-          class="block mb-1 text-xs text-n-slate-11"
++          class="block mb-1 text-xs font-medium text-n-slate-11"
+         >
+           Created from
+         </label>
+@@ -331,26 +464,31 @@ export default {
+           id="proton-cases-from"
+           v-model="dateFrom"
+           type="date"
+-          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++          class="w-full h-9 !mb-0 px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12"
+         />
+       </div>
+       <div>
+-        <label for="proton-cases-to" class="block mb-1 text-xs text-n-slate-11">
++        <label
++          for="proton-cases-to"
++          class="block mb-1 text-xs font-medium text-n-slate-11"
++        >
+           Created to
+         </label>
+         <input
+           id="proton-cases-to"
+           v-model="dateTo"
+           type="date"
+-          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++          class="w-full h-9 !mb-0 px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12"
+         />
+       </div>
+       <div>
+-        <label class="block mb-1 text-xs text-n-slate-11">Division</label>
++        <label class="block mb-1 text-xs font-medium text-n-slate-11">
++          Division
++        </label>
+         <select
+           v-model="divisionFilter"
+           data-test="division-filter"
+-          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++          class="w-full h-9 !mb-0 px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12"
+         >
+           <option
+             v-for="option in divisionOptions"
+@@ -362,11 +500,13 @@ export default {
+         </select>
+       </div>
+       <div>
+-        <label class="block mb-1 text-xs text-n-slate-11">Case type</label>
++        <label class="block mb-1 text-xs font-medium text-n-slate-11">
++          Case type
++        </label>
+         <select
+           v-model="caseTypeFilter"
+           data-test="case-type-filter"
+-          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++          class="w-full h-9 !mb-0 px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12"
+         >
+           <option
+             v-for="option in caseTypeOptions"
+@@ -378,11 +518,13 @@ export default {
+         </select>
+       </div>
+       <div>
+-        <label class="block mb-1 text-xs text-n-slate-11">Channel</label>
++        <label class="block mb-1 text-xs font-medium text-n-slate-11">
++          Channel
++        </label>
+         <select
+           v-model="channelFilter"
+           data-test="channel-filter"
+-          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++          class="w-full h-9 !mb-0 px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12"
+         >
+           <option
+             v-for="option in channelOptions"
+@@ -394,13 +536,13 @@ export default {
+         </select>
+       </div>
+       <div>
+-        <label class="block mb-1 text-xs text-n-slate-11">{{
+-          t('partner')
+-        }}</label>
++        <label class="block mb-1 text-xs font-medium text-n-slate-11">
++          {{ t('partner') }}
++        </label>
+         <select
+           v-model="dealerFilter"
+           data-test="dealer-filter"
+-          class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
++          class="w-full h-9 !mb-0 px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12"
+         >
+           <option v-for="option in dealerOptions" :key="option" :value="option">
+             {{
+@@ -409,24 +551,31 @@ export default {
+           </option>
+         </select>
+       </div>
+-      <label class="flex items-center gap-2 text-sm text-n-slate-12">
+-        <input
+-          v-model="showChildren"
+-          type="checkbox"
+-          data-test="show-children"
+-        />
+-        Show child cases
+-      </label>
++      <div
++        class="flex items-center justify-between pt-2 border-t col-span-full border-n-weak"
++      >
++        <label class="inline-flex items-center gap-2 !mb-0 text-sm text-n-slate-12 cursor-pointer">
++          <input
++            v-model="showChildren"
++            type="checkbox"
++            data-test="show-children"
++            class="!mb-0"
++          />
++          <span>Show child cases</span>
++        </label>
++      </div>
+     </div>
+ 
+     <p v-if="!cases.length" class="text-sm text-n-slate-11">No cases yet.</p>
+     <p v-else-if="!filteredCases.length" class="text-sm text-n-slate-11">
+       No cases match the selected filters.
+     </p>
+-    <div v-else class="overflow-x-auto border rounded-lg border-n-weak">
++    <div v-else class="overflow-x-auto border rounded-xl border-n-weak">
+       <table class="w-full text-sm border-collapse text-n-slate-11">
+         <thead>
+-          <tr class="text-left border-b border-n-weak text-n-slate-12">
++          <tr
++            class="text-left border-b border-n-weak bg-n-alpha-black2 text-n-slate-12"
++          >
+             <th class="px-3 py-2 font-medium whitespace-nowrap">Case</th>
+             <th class="px-3 py-2 font-medium whitespace-nowrap">Customer</th>
+             <th class="px-3 py-2 font-medium whitespace-nowrap">Concern</th>
+@@ -500,7 +649,8 @@ export default {
+             </td>
+             <td class="px-3 py-2 whitespace-nowrap">
+               <span
+-                class="px-2 py-0.5 text-xs capitalize rounded-full bg-n-alpha-black2 text-n-slate-12"
++                class="inline-flex items-center px-2 py-0.5 text-xs font-medium capitalize rounded-full"
++                :class="statusBadgeClass(row.status)"
+               >
+                 {{ row.status ?? '—' }}
+               </span>
+@@ -769,3 +919,30 @@ export default {
+     </p>
+   </div>
+ </template>
++
++<style scoped>
++/* Override Chatwoot's global Foundation form defaults (width: 100%,
++   margin-bottom: 1rem) so compact toolbar controls stay on one horizontal row. */
++.proton-cases-toolbar :deep(select) {
++  width: auto;
++  height: 2.25rem;
++  margin-bottom: 0;
++}
++
++.proton-cases-toolbar :deep(input[type='search']) {
++  height: 2.25rem;
++  margin-bottom: 0;
++}
++
++.proton-cases-drawer select,
++.proton-cases-drawer input[type='date'] {
++  width: 100%;
++  height: 2.25rem;
++  margin-bottom: 0;
++}
++
++.proton-cases-drawer input[type='checkbox'] {
++  width: auto;
++  margin-bottom: 0;
++}
++</style>
+diff --git a/app/javascript/dashboard/views/ProtonCasesPage.vue b/app/javascript/dashboard/views/ProtonCasesPage.vue
+index 875a845..8856b78 100644
+--- a/app/javascript/dashboard/views/ProtonCasesPage.vue
++++ b/app/javascript/dashboard/views/ProtonCasesPage.vue
+@@ -162,66 +162,20 @@ export default {
+       Could not load cases.
+     </div>
+     <template v-else>
+-      <div class="flex flex-wrap items-end gap-3 mb-4">
+-        <h1 class="mb-0 mr-2 text-lg font-medium text-n-slate-12">
++      <div class="flex flex-wrap items-center gap-2.5 mb-3">
++        <h1 class="mb-0 text-lg font-semibold text-n-slate-12">
+           {{ title }}
+         </h1>
+-        <span class="pb-1 text-sm text-n-slate-11">
++        <span
++          class="px-2 py-0.5 text-xs font-medium rounded-full bg-n-alpha-black2 text-n-slate-11 tabular-nums"
++        >
+           {{ visibleCount }} {{ visibleCount === 1 ? 'case' : 'cases' }}
+         </span>
+-        <span v-if="sorting" class="pb-1 text-sm text-n-slate-11">
++        <span v-if="sorting" class="text-xs text-n-slate-10">
+           Updating…
+         </span>
+-        <div class="flex items-end gap-3 ml-auto">
+-          <div>
+-            <label
+-              for="proton-cases-show"
+-              class="block mb-1 text-xs text-n-slate-11"
+-            >
+-              Show
+-            </label>
+-            <select
+-              id="proton-cases-show"
+-              :value="assigneeType"
+-              :disabled="sorting"
+-              class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 disabled:opacity-50"
+-              @change="chooseAssignee($event.target.value)"
+-            >
+-              <option
+-                v-for="option in assigneeOptions"
+-                :key="option.value"
+-                :value="option.value"
+-              >
+-                {{ option.label }}
+-              </option>
+-            </select>
+-          </div>
+-          <div>
+-            <label
+-              for="proton-cases-sort"
+-              class="block mb-1 text-xs text-n-slate-11"
+-            >
+-              Sort
+-            </label>
+-            <select
+-              id="proton-cases-sort"
+-              v-model="sortBy"
+-              :disabled="sorting"
+-              class="px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12 disabled:opacity-50"
+-              @change="resort"
+-            >
+-              <option
+-                v-for="option in sortOptions"
+-                :key="option.value"
+-                :value="option.value"
+-              >
+-                {{ option.label }}
+-              </option>
+-            </select>
+-          </div>
+-        </div>
+       </div>
+-      <Banner v-if="truncated" color="amber" class="mb-4">
++      <Banner v-if="truncated" color="amber" class="mb-3">
+         Showing the first {{ fetchedCount }} of {{ totalCount }} cases. This
+         list stops loading after {{ fetchedCount }} conversations, so
+         {{ totalCount - fetchedCount }} more exist but are not shown here or
+@@ -233,7 +187,48 @@ export default {
+         :show-agent="assigneeType !== 'me'"
+         @date-range-change="changeDateRange"
+         @filtered-count="visibleCount = $event"
+-      />
++      >
++        <template #toolbar-scope>
++          <label for="proton-cases-show" class="sr-only">Show</label>
++          <select
++            id="proton-cases-show"
++            :value="assigneeType"
++            :disabled="sorting"
++            aria-label="Show"
++            title="Case ownership scope"
++            class="h-9 !w-auto !mb-0 shrink-0 px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12 disabled:opacity-50 focus:outline-none focus:border-n-brand"
++            @change="chooseAssignee($event.target.value)"
++          >
++            <option
++              v-for="option in assigneeOptions"
++              :key="option.value"
++              :value="option.value"
++            >
++              {{ option.label }}
++            </option>
++          </select>
++        </template>
++        <template #toolbar-sort>
++          <label for="proton-cases-sort" class="sr-only">Sort</label>
++          <select
++            id="proton-cases-sort"
++            v-model="sortBy"
++            :disabled="sorting"
++            aria-label="Sort"
++            title="Sort order"
++            class="h-9 !w-auto !mb-0 shrink-0 px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-background text-n-slate-12 disabled:opacity-50 focus:outline-none focus:border-n-brand"
++            @change="resort"
++          >
++            <option
++              v-for="option in sortOptions"
++              :key="option.value"
++              :value="option.value"
++            >
++              {{ option.label }}
++            </option>
++          </select>
++        </template>
++      </ProtonCasesTable>
+     </template>
+   </div>
+ </template>

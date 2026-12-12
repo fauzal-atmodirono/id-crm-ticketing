@@ -1,0 +1,59 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] context menu: keep menu and label submenu open when focusing Search labels (MOM #23)
+
+Found in live Playwright E2E (MOM-23): ContextMenu.vue bound @blur="handleClose"
+on its focusable wrapper div, so clicking patch 0114's "Search labels" input
+transferred focus to a descendant, fired blur on menuRef, and immediately closed
+the entire right-click menu before the agent could type.
+
+Replace @blur with @focusout guarded by menuRef.contains(event.relatedTarget),
+and add &:focus-within alongside &:hover on menuItemWithSubmenu.vue so the
+label submenu stays open while typing even if the pointer drifts away.
+---
+diff --git a/app/javascript/dashboard/components/ui/ContextMenu.vue b/app/javascript/dashboard/components/ui/ContextMenu.vue
+index 0773e4f..1419308 100644
+--- a/app/javascript/dashboard/components/ui/ContextMenu.vue
++++ b/app/javascript/dashboard/components/ui/ContextMenu.vue
+@@ -77,6 +77,19 @@ const handleClose = () => {
+   emit('close');
+ };
+ 
++// Patch 0161: focus moving into a descendant (e.g. patch 0114's Search labels
++// input) must not close the context menu; focus leaving the menu still closes it.
++const handleFocusOut = event => {
++  if (
++    menuRef.value &&
++    event?.relatedTarget &&
++    menuRef.value.contains(event.relatedTarget)
++  ) {
++    return;
++  }
++  handleClose();
++};
++
+ onUnmounted(() => {
+   isLocked.value = false;
+ });
+@@ -89,7 +102,7 @@ onUnmounted(() => {
+       class="fixed outline-none z-[9999] cursor-pointer"
+       :style="position"
+       tabindex="0"
+-      @blur="handleClose"
++      @focusout="handleFocusOut"
+     >
+       <slot />
+     </div>
+diff --git a/app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue b/app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue
+index 32fc718..64f46ac 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue
+@@ -62,7 +62,8 @@ const submenuPosition = computed(() => [
+ .menu-with-submenu {
+   min-width: calc(6.25rem * 2);
+ 
+-  &:hover {
++  &:hover,
++  &:focus-within {
+     .submenu {
+       @apply block;
+     }

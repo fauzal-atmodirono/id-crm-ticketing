@@ -76,7 +76,7 @@ RUN pnpm install --frozen-lockfile
 # stays byte-reproducible and exactly one dependency is added, explicitly and
 # pinned. Editing package.json in the patch instead would break
 # --frozen-lockfile, since we cannot regenerate pnpm-lock.yaml here.
-RUN pnpm add @twilio/voice-sdk@2.18.3
+RUN pnpm add @twilio/voice-sdk@2.18.3 chart.js@4.4.4 vue-chartjs@5.3.1
 RUN pnpm exec vite build
 
 # Overwrite the baked-in upstream .git_sha with our own build identifier —

@@ -1,8 +1,8 @@
 From: Proton CRM <noreply@proton.local>
-Subject: [PATCH] Proton fork-owned views, components, composables, API modules, and specs (200 files)
+Subject: [PATCH] Proton fork-owned views, components, composables, API modules, and specs (201 files)
 
-All Proton-created frontend modules (Knowledge, Cases, Escalation dialog, Reply modes,
-Customer 360, Master/child cases, Softphone, Reports C1/C2, Workforce, Alerts, RBAC).
+All Proton-created frontend modules (including ProtonBarChart.vue for Chart.js v4 reports
+so upstream v4.20.3 @chatwoot/viz BarChart.vue remains untouched).
 ---
 diff --git a/app/javascript/dashboard/api/protonAdmin.js b/app/javascript/dashboard/api/protonAdmin.js
 new file mode 100644
@@ -19454,13 +19454,13 @@ index 00000000..21c9950d
 +</template>
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
 new file mode 100644
-index 00000000..8b44f2ee
+index 00000000..633a2b8c
 --- /dev/null
 +++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonCaseLifecycle.vue
 @@ -0,0 +1,527 @@
 +<script setup>
 +import { ref, computed, onMounted, watch } from 'vue';
-+import BarChart from 'shared/components/charts/BarChart.vue';
++import BarChart from 'dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue';
 +import LineChart from 'shared/components/charts/LineChart.vue';
 +import ReportFilterBar from './components/proton/ReportFilterBar.vue';
 +import ProtonWipAgingSection from './components/proton/ProtonWipAgingSection.vue';
@@ -19987,13 +19987,13 @@ index 00000000..8b44f2ee
 +</template>
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
 new file mode 100644
-index 00000000..f5813ba1
+index 00000000..c66e5950
 --- /dev/null
 +++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonDepartments.vue
 @@ -0,0 +1,646 @@
 +<script setup>
 +import { ref, computed, onMounted, watch } from 'vue';
-+import BarChart from 'shared/components/charts/BarChart.vue';
++import BarChart from 'dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue';
 +import ReportFilterBar from './components/proton/ReportFilterBar.vue';
 +import { getDepartments, getCallCentre } from 'dashboard/api/protonMetrics';
 +import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
@@ -20639,7 +20639,7 @@ index 00000000..f5813ba1
 +</template>
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
 new file mode 100644
-index 00000000..ecc62fee
+index 00000000..9654d26d
 --- /dev/null
 +++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonMonthlyReport.vue
 @@ -0,0 +1,1867 @@
@@ -20676,7 +20676,7 @@ index 00000000..ecc62fee
 +import EscalationResponseTable from './components/proton/EscalationResponseTable.vue';
 +import ProtonResponseAttainmentSection from './components/proton/ProtonResponseAttainmentSection.vue';
 +import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
-+import BarChart from 'shared/components/charts/BarChart.vue';
++import BarChart from 'dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue';
 +import { fetchAllCases } from 'dashboard/api/protonCases';
 +import { listRsaIncidents } from 'dashboard/api/protonRsa';
 +import {
@@ -22512,7 +22512,7 @@ index 00000000..ecc62fee
 +</template>
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
 new file mode 100644
-index 00000000..bbb0d441
+index 00000000..fc7b7bdc
 --- /dev/null
 +++ b/app/javascript/dashboard/routes/dashboard/settings/reports/ProtonWeeklyReport.vue
 @@ -0,0 +1,2043 @@
@@ -22568,7 +22568,7 @@ index 00000000..bbb0d441
 +import ProtonCasesTable from 'dashboard/components/widgets/ProtonCasesTable.vue';
 +import { fetchAllCases } from 'dashboard/api/protonCases';
 +import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
-+import BarChart from 'shared/components/charts/BarChart.vue';
++import BarChart from 'dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue';
 +import {
 +  getVolumeByType,
 +  getLifecycle,
@@ -26476,9 +26476,92 @@ index 00000000..d3d06edc
 +    </div>
 +  </section>
 +</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue
+new file mode 100644
+index 00000000..dd01e586
+--- /dev/null
++++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue
+@@ -0,0 +1,77 @@
++<script setup>
++import { computed } from 'vue';
++import { Bar } from 'vue-chartjs';
++import {
++  Chart as ChartJS,
++  Title,
++  Tooltip,
++  BarElement,
++  CategoryScale,
++  LinearScale,
++} from 'chart.js';
++
++const props = defineProps({
++  collection: {
++    type: Object,
++    default: () => ({}),
++  },
++  chartOptions: {
++    type: Object,
++    default: () => ({}),
++  },
++});
++
++ChartJS.register(Title, Tooltip, BarElement, CategoryScale, LinearScale);
++
++const fontFamily =
++  'Inter,-apple-system,system-ui,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif';
++
++const defaultChartOptions = {
++  responsive: true,
++  maintainAspectRatio: false,
++  legend: {
++    display: false,
++    labels: {
++      fontFamily,
++    },
++  },
++  animation: {
++    duration: 0,
++  },
++  datasets: {
++    bar: {
++      barPercentage: 1.0,
++    },
++  },
++  scales: {
++    x: {
++      ticks: {
++        fontFamily: fontFamily,
++      },
++      grid: {
++        drawOnChartArea: false,
++      },
++    },
++    y: {
++      type: 'linear',
++      position: 'left',
++      ticks: {
++        fontFamily: fontFamily,
++        beginAtZero: true,
++        stepSize: 1,
++      },
++      grid: {
++        drawOnChartArea: false,
++      },
++    },
++  },
++};
++
++const options = computed(() => {
++  return { ...defaultChartOptions, ...props.chartOptions };
++});
++</script>
++
++<template>
++  <Bar :data="collection" :options="options" />
++</template>
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
 new file mode 100644
-index 00000000..07b58b43
+index 00000000..9ca8b3da
 --- /dev/null
 +++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonBotSection.vue
 @@ -0,0 +1,755 @@
@@ -26488,7 +26571,7 @@ index 00000000..07b58b43
 +import ProtonScopeBadge from './ProtonScopeBadge.vue';
 +import { SCOPE_STATUS } from './reportScope';
 +import { useReportFilters } from 'dashboard/composables/useReportFilters';
-+import BarChart from 'shared/components/charts/BarChart.vue';
++import BarChart from 'dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue';
 +import DoughnutChart from 'shared/components/charts/DoughnutChart.vue';
 +import ReportExportButton from './ReportExportButton.vue';
 +import ReportMetricCard from '../ReportMetricCard.vue';
@@ -27916,7 +27999,7 @@ index 00000000..09caae5e
 +</template>
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
 new file mode 100644
-index 00000000..2d659d23
+index 00000000..414029eb
 --- /dev/null
 +++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonCsatSection.vue
 @@ -0,0 +1,346 @@
@@ -27927,7 +28010,7 @@ index 00000000..2d659d23
 +import ReportExportButton from './ReportExportButton.vue';
 +import { SCOPE_STATUS } from './reportScope';
 +import { useReportFilters } from 'dashboard/composables/useReportFilters';
-+import BarChart from 'shared/components/charts/BarChart.vue';
++import BarChart from 'dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue';
 +import DoughnutChart from 'shared/components/charts/DoughnutChart.vue';
 +import ReportMetricCard from '../ReportMetricCard.vue';
 +import { getDashboard, getCallCentre } from 'dashboard/api/protonMetrics';
@@ -28786,7 +28869,7 @@ index 00000000..d893a6a8
 +</template>
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
 new file mode 100644
-index 00000000..225c3841
+index 00000000..f6ec32dd
 --- /dev/null
 +++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaComplianceSection.vue
 @@ -0,0 +1,202 @@
@@ -28794,7 +28877,7 @@ index 00000000..225c3841
 +import { ref, computed, onMounted, watch } from 'vue';
 +import { useLatestRequest } from 'dashboard/composables/useLatestRequest';
 +import { useReportFilters } from 'dashboard/composables/useReportFilters';
-+import BarChart from 'shared/components/charts/BarChart.vue';
++import BarChart from 'dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue';
 +import { getSlaBuckets } from 'dashboard/api/protonMetrics';
 +import ProtonScopeBadge from './ProtonScopeBadge.vue';
 +import ReportExportButton from './ReportExportButton.vue';
@@ -28994,7 +29077,7 @@ index 00000000..225c3841
 +</template>
 diff --git a/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
 new file mode 100644
-index 00000000..128a52c0
+index 00000000..a3a2ccd4
 --- /dev/null
 +++ b/app/javascript/dashboard/routes/dashboard/settings/reports/components/proton/ProtonSlaSection.vue
 @@ -0,0 +1,147 @@
@@ -29007,7 +29090,7 @@ index 00000000..128a52c0
 +import ReportFilterNote from './ReportFilterNote.vue';
 +import { SCOPE_STATUS } from './reportScope';
 +import { useReportFilters } from 'dashboard/composables/useReportFilters';
-+import BarChart from 'shared/components/charts/BarChart.vue';
++import BarChart from 'dashboard/routes/dashboard/settings/reports/components/proton/ProtonBarChart.vue';
 +import ReportMetricCard from '../ReportMetricCard.vue';
 +import { getCallCentre } from 'dashboard/api/protonMetrics';
 +

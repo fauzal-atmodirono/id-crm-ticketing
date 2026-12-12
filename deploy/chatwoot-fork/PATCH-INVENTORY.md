@@ -1,6 +1,6 @@
 # Patch inventory — deploy/chatwoot-fork/patches/
 
-**155 patches**, applied in shell-glob (numeric) order by
+**156 patches**, applied in shell-glob (numeric) order by
 `deploy/chatwoot-fork/Dockerfile` at image build time. Pinned upstream:
 **v4.15.1** (`UPSTREAM_VERSION`).
 
@@ -183,11 +183,12 @@
 | 0160 | inbound alerts: move #proton-alert-setup banner to bottom-left so it never covers composer Send buttons | 1 file(s)<br>`app/javascript/dashboard/helper/protonAlerts.js` | +3 / -1 | low |
 | 0161 | context menu: keep menu and label submenu open when focusing Search labels (MOM #23) | 2 file(s)<br>`app/javascript/dashboard/components/ui/ContextMenu.vue`<br>`app/javascript/dashboard/components/widgets/conversation/contextMenu/menuItemWithSubmenu.vue` | +15 / -2 | upstream-owned |
 | 0162 | Unify Cases page controls into one horizontal toolbar and fix full-width Status select | 2 file(s)<br>`app/javascript/dashboard/components/widgets/ProtonCasesTable.vue`<br>`app/javascript/dashboard/views/ProtonCasesPage.vue` | +292 / -110 | low |
+| 0163 | Move Cases to the top of the left sidebar menu (default landing view) | 1 file(s)<br>`app/javascript/dashboard/components-next/sidebar/Sidebar.vue` | +14 / -17 | upstream-owned |
 
 ## What the totals mean for pricing the fork
 
-- **155 patches** in the series.
-- **93** modify at least one upstream-owned file, so each one
+- **156 patches** in the series.
+- **94** modify at least one upstream-owned file, so each one
   is exposed to every upstream release.
 - **62** touch only files this series created, so upstream cannot
   conflict with them textually.

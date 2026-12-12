@@ -48,7 +48,8 @@ def test_table_has_search_and_date_range_inputs(tmp_path):
     assert 'type="search"' in table
     assert 'v-model="dateFrom"' in table
     assert 'v-model="dateTo"' in table
-    assert table.count('type="date"') == 2
+    # 2 date inputs in the compact Cases layout (0136) + 2 in the full layout
+    assert table.count('type="date"') == 4
     assert "this.searchQuery = '';" in table
     assert "this.dateFrom = '';" in table
     assert "this.dateTo = '';" in table

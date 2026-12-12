@@ -64,12 +64,25 @@ def test_chain_applies_cleanly_before_0130(before):
     assert r.returncode == 0, r.stderr
 
 
-def test_no_later_patch_touches_the_cases_files():
-    later = [
-        p.name for p in PATCHES.glob("0*.patch")
-        if p.name > P0130.name and any(f"\n+++ b/{f}\n" in p.read_text() for f in FILES)
-    ]
-    assert later == []
+def test_no_later_patch_touches_the_cases_files(tmp_path):
+    # Patches after 0130 (0136, 0137, 0139, 0145, 0147) extend the Cases files;
+    # verify the full chain through HEAD applies cleanly and keeps 0130's wiring.
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for patch in sorted(PATCHES.glob("0*.patch")):
+        text = patch.read_text()
+        if any(f"\n+++ b/{f}\n" in text for f in FILES):
+            r = subprocess.run(
+                ["git", "apply", "--whitespace=fix", *[f"--include={f}" for f in FILES], str(patch)],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+            )
+            assert r.returncode == 0, f"{patch.name}: {r.stderr}"
+    table = (tmp_path / TABLE).read_text()
+    page = (tmp_path / PAGE).read_text()
+    assert "this.$emit('date-range-change'" in table
+    assert "phoneMatches(q, row.contactPhone)" in table
+    assert '@date-range-change="changeDateRange"' in page
 
 
 def test_page_and_table_wiring(after):

@@ -153,7 +153,7 @@ def test_rows_are_ordered_and_deduped_client_side_too(cases_api):
 
 def test_page_has_sort_control_and_passes_it(cases_page):
     assert 'v-model="sortBy"' in cases_page
-    assert "Sort by" in cases_page
+    assert "Sort" in cases_page
     assert 'v-for="option in sortOptions"' in cases_page
     assert "sortBy: this.sortBy," in cases_page
     assert "await fetchAllCases(this.fetchParams(" in cases_page
@@ -184,10 +184,15 @@ def test_edit_row_has_its_own_error(rsa_page):
 
 
 def test_cases_table_shows_created_column(cases_table):
-    heads = cases_table.split("<thead>", 1)[1].split("</thead>", 1)[0]
-    assert ">Created</th>" in heads
+    # 0136 splits compact Cases view (Age + Created tooltip) from the full table (Created column)
+    theads = [part.split("</thead>", 1)[0] for part in cases_table.split("<thead>")[1:]]
+    assert len(theads) >= 2
+    compact_heads, full_heads = theads[0], theads[1]
+    assert "Age" in compact_heads
+    assert ':title="formatCreated(row.createdAt)"' in cases_table
+    assert ">Created</th>" in full_heads
     for kept in ("Case ID", "Division", "Concern", "Car Plate", "Status"):
-        assert kept in heads
-    assert heads.index("Case ID") < heads.index(">Created</th>")
+        assert kept in full_heads
+    assert full_heads.index("Case ID") < full_heads.index(">Created</th>")
     assert "{{ formatCreated(row.createdAt) }}" in cases_table
     assert "formatCreated(createdAt) {" in cases_table

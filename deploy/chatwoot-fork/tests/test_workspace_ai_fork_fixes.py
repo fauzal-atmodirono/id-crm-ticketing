@@ -357,7 +357,7 @@ def test_cases_table_has_hide_prop_and_note(tmp_path):
 
 def test_weekly_report_hides_search_and_dates(tmp_path):
     weekly = _rebuild(tmp_path, WEEKLY)
-    assert re.search(r"<ProtonCasesTable\s+v-else\s+:cases=\"weekCases\"\s+hide-search-and-dates\s*/>", weekly)
+    assert re.search(r'<ProtonCasesTable\s+(?:v-else\s+)?:cases="weekCases"\s+hide-search-and-dates\s*/>', weekly)
 
 
 @needs_node
@@ -378,7 +378,8 @@ const run = (cases, searchQuery) => {
       if (d.startsWith('00')) d = d.slice(2);
       if (d.startsWith('60')) d = d.slice(2); else if (d.startsWith('0')) d = d.slice(1); return d; };
     return n(q).length >= 3 && n(p).includes(n(q)); };
-  return new Function('ALL', 'phoneMatches', 'return function () {' + body + '}')(ALL, phoneMatches).call(ctx).map(r => r.id);
+  const isCreatedInDateRange = (createdAt, from, to) => !from && !to;
+  return new Function('ALL', 'phoneMatches', 'isCreatedInDateRange', 'return function () {' + body + '}')(ALL, phoneMatches, isCreatedInDateRange).call(ctx).map(r => r.id);
 };
 const rows = [
   { id: 1, carPlate: 'VAB 1234', contactName: 'Siti Rahmah', contactPhone: '+60 12-345 6789' },

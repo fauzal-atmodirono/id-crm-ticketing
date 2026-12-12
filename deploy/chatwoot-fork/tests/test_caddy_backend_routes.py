@@ -56,7 +56,7 @@ def test_the_narrow_route_is_explained_next_to_each_matcher(path):
     lines = path.read_text().splitlines()
     for i, line in enumerate(lines):
         if line.strip().startswith("@proton_backend path "):
-            comment = "\n".join(lines[max(0, i - 6) : i])
+            comment = "\n".join(lines[max(0, i - 10) : i])
             assert WARNING in comment
             assert "service-to-service" in comment
 

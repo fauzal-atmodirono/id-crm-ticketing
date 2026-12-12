@@ -73,9 +73,10 @@ def test_weekly_report_call_is_unchanged():
 
 def test_page_defaults_agents_to_mine_and_refetches_on_change(tmp_path):
     page = _rebuild(tmp_path, PAGE)
-    assert "this.$store.getters.getCurrentRole === 'administrator' ? 'all' : 'me'," in page
-    assert ':aria-pressed="assigneeType === option.value"' in page
-    assert '@click="chooseAssignee(option.value)"' in page
+    # 0136 defaults every login (agent and admin) to My cases and uses a Show select
+    assert "assigneeType: 'me'," in page
+    assert ':value="assigneeType"' in page
+    assert '@change="chooseAssignee($event.target.value)"' in page
     assert page.count("await fetchAllCases(this.fetchParams(") == 2  # load() and resort()
     assert "assigneeType: this.assigneeType," in page  # now built once by fetchParams() (0130)
     choose = page.split("async chooseAssignee(value) {", 1)[1].split("},", 1)[0]

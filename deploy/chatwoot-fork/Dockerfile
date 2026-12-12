@@ -31,6 +31,10 @@ ARG UPSTREAM_VERSION=v4.20.3
 # reflects what's deployed.
 ARG PROTON_BUILD_SHA=unknown
 
+# ── Stage 0: pnpm@10.2.0 toolchain (upstream v4.20.3 strips npm/corepack from runtime) ─
+FROM node:24.22.1-alpine AS pnpm-tools
+RUN npm install -g pnpm@10.2.0
+
 # ── Stage 1: patch + rebuild frontend ───────────────────────────────
 FROM chatwoot/chatwoot:${UPSTREAM_VERSION} AS builder
 
@@ -41,14 +45,11 @@ ARG PROTON_BUILD_SHA
 USER root
 WORKDIR /app
 
-# Activate pnpm via the bundled corepack, then drop a shim on PATH.
-# `corepack enable` fails in this image (it looks for a `corepack` binary on
-# PATH to symlink and there isn't one), so we `prepare` the pinned version and
-# invoke pnpm through corepack directly via a tiny wrapper.
-ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-RUN node /usr/local/lib/node_modules/corepack/dist/corepack.js prepare pnpm@10.2.0 --activate \
- && printf '#!/bin/sh\nexec node /usr/local/lib/node_modules/corepack/dist/corepack.js pnpm "$@"\n' > /usr/local/bin/pnpm \
- && chmod +x /usr/local/bin/pnpm \
+# Upstream v4.20.3 production image removes /usr/local/lib/node_modules (npm/corepack).
+# Bring pnpm@10.2.0 in from the matching node:24.22.1-alpine stage, and ensure git is present.
+COPY --from=pnpm-tools /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm \
+ && (command -v git >/dev/null 2>&1 || apk add --no-cache git) \
  && pnpm --version
 
 # Initialise a throwaway git repo so git-apply works against the working tree.

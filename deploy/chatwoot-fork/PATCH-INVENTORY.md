@@ -1,6 +1,6 @@
 # Patch inventory — deploy/chatwoot-fork/patches/
 
-**157 patches**, applied in shell-glob (numeric) order by
+**158 patches**, applied in shell-glob (numeric) order by
 `deploy/chatwoot-fork/Dockerfile` at image build time. Pinned upstream:
 **v4.15.1** (`UPSTREAM_VERSION`).
 
@@ -185,11 +185,12 @@
 | 0162 | Unify Cases page controls into one horizontal toolbar and fix full-width Status select | 2 file(s)<br>`app/javascript/dashboard/components/widgets/ProtonCasesTable.vue`<br>`app/javascript/dashboard/views/ProtonCasesPage.vue` | +292 / -110 | low |
 | 0163 | Move Cases to the top of the left sidebar menu (default landing view) | 1 file(s)<br>`app/javascript/dashboard/components-next/sidebar/Sidebar.vue` | +14 / -17 | upstream-owned |
 | 0164 | Display Phone Call instead of Api for Twilio voice conversations in Cases | 1 file(s)<br>`app/javascript/dashboard/api/protonCases.js` | +25 / -0 | low |
+| 0165 | Route permission-bounce, account-switch, and onboarding fallbacks to Cases | 7 file(s)<br>`app/javascript/dashboard/components-next/sidebar/SidebarAccountSwitcher.vue`<br>`app/javascript/dashboard/components/app/AddAccountModal.vue`<br>`app/javascript/dashboard/helper/routeHelpers.js`<br>`app/javascript/dashboard/helper/specs/routeHelpers.spec.js`<br>`app/javascript/dashboard/routes/dashboard/onboarding/Index.vue`<br>`app/javascript/dashboard/routes/index.js`<br>`app/javascript/dashboard/routes/index.spec.js` | +49 / -21 | upstream-owned |
 
 ## What the totals mean for pricing the fork
 
-- **157 patches** in the series.
-- **94** modify at least one upstream-owned file, so each one
+- **158 patches** in the series.
+- **95** modify at least one upstream-owned file, so each one
   is exposed to every upstream release.
 - **63** touch only files this series created, so upstream cannot
   conflict with them textually.

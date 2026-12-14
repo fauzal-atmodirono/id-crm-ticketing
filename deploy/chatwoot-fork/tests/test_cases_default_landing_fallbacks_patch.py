@@ -15,6 +15,7 @@ EXPECTED_FILES = [
     "app/javascript/dashboard/components/app/AddAccountModal.vue",
     "app/javascript/dashboard/helper/routeHelpers.js",
     "app/javascript/dashboard/helper/specs/routeHelpers.spec.js",
+    "app/javascript/dashboard/routes/dashboard/onboarding/InboxSetup.vue",
     "app/javascript/dashboard/routes/dashboard/onboarding/Index.vue",
     "app/javascript/dashboard/routes/index.js",
     "app/javascript/dashboard/routes/index.spec.js",
@@ -74,8 +75,15 @@ def test_account_switch_create_and_onboarding_finish_go_to_cases():
         text,
         "app/javascript/dashboard/routes/dashboard/onboarding/Index.vue",
     )
-    assert "-    router.push(frontendURL(`accounts/${accountId.value}/dashboard`));" in onboarding
-    assert "+    router.push(frontendURL(`accounts/${accountId.value}/proton/cases`));" in onboarding
+    assert "-      router.push({ name: 'home', params: { accountId: accountId.value } });" in onboarding
+    assert "+        name: 'proton_cases'," in onboarding
+
+    inbox_setup = _diff_section(
+        text,
+        "app/javascript/dashboard/routes/dashboard/onboarding/InboxSetup.vue",
+    )
+    assert "-    router.push({ name: 'home', params: { accountId: accountId.value } });" in inbox_setup
+    assert "+      name: 'proton_cases'," in inbox_setup
 
 
 def test_specs_cover_custom_role_agent_bounce_to_cases():

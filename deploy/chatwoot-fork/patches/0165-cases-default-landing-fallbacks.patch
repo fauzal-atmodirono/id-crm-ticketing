@@ -46,10 +46,10 @@ index 463958f..2f1ac0f 100644
          if (error.response.status === 422) {
            useAlert(this.$t('CREATE_ACCOUNT.API.EXIST_MESSAGE'));
 diff --git a/app/javascript/dashboard/helper/routeHelpers.js b/app/javascript/dashboard/helper/routeHelpers.js
-index 292e5e6..86c2b06 100644
+index 4da4c17..39c4f14 100644
 --- a/app/javascript/dashboard/helper/routeHelpers.js
 +++ b/app/javascript/dashboard/helper/routeHelpers.js
-@@ -20,10 +20,12 @@ export const routeIsAccessibleFor = (route, userPermissions = []) => {
+@@ -21,10 +21,12 @@ export const routeIsAccessibleFor = (route, userPermissions = []) => {
  export const defaultRedirectPage = (to, permissions) => {
    const { accountId } = to.params;
  
@@ -63,7 +63,7 @@ index 292e5e6..86c2b06 100644
      },
      { permissions: [CONTACT_PERMISSIONS], path: 'contacts' },
      { permissions: [REPORTS_PERMISSIONS], path: 'reports/overview' },
-@@ -34,12 +36,12 @@ export const defaultRedirectPage = (to, permissions) => {
+@@ -35,12 +37,12 @@ export const defaultRedirectPage = (to, permissions) => {
      hasPermissions(routePermissions, permissions)
    );
  
@@ -79,7 +79,7 @@ index 292e5e6..86c2b06 100644
    // If the user is trying to access suspended route, redirect them to dashboard
    if (to.name === 'account_suspended') {
 diff --git a/app/javascript/dashboard/helper/specs/routeHelpers.spec.js b/app/javascript/dashboard/helper/specs/routeHelpers.spec.js
-index 30cd51a..0e620d7 100644
+index 65987e3..0f08dc1 100644
 --- a/app/javascript/dashboard/helper/specs/routeHelpers.spec.js
 +++ b/app/javascript/dashboard/helper/specs/routeHelpers.spec.js
 @@ -22,9 +22,9 @@ describe('#defaultRedirectPage', () => {
@@ -126,7 +126,7 @@ index 30cd51a..0e620d7 100644
    });
  });
  
-@@ -115,7 +115,7 @@ describe('#validateLoggedInRoutes', () => {
+@@ -153,7 +153,7 @@ describe('#validateLoggedInRoutes', () => {
          });
        });
        describe('when route is not accessible', () => {
@@ -135,7 +135,7 @@ index 30cd51a..0e620d7 100644
            expect(
              validateLoggedInRoutes(
                {
-@@ -125,17 +125,43 @@ describe('#validateLoggedInRoutes', () => {
+@@ -163,17 +163,43 @@ describe('#validateLoggedInRoutes', () => {
                },
                { accounts: [{ id: 1, role: 'agent', status: 'active' }] }
              )
@@ -182,25 +182,44 @@ index 30cd51a..0e620d7 100644
          });
        });
      });
+diff --git a/app/javascript/dashboard/routes/dashboard/onboarding/InboxSetup.vue b/app/javascript/dashboard/routes/dashboard/onboarding/InboxSetup.vue
+index 3ad07a5..251bf28 100644
+--- a/app/javascript/dashboard/routes/dashboard/onboarding/InboxSetup.vue
++++ b/app/javascript/dashboard/routes/dashboard/onboarding/InboxSetup.vue
+@@ -83,7 +83,10 @@ const completeOnboarding = async event => {
+     await finishOnboarding({ onboarding_step: 'inbox_setup' });
+     useTrack(event);
+     await store.dispatch('setUser');
+-    router.push({ name: 'home', params: { accountId: accountId.value } });
++    router.push({
++      name: 'proton_cases',
++      params: { accountId: accountId.value },
++    });
+   } catch {
+     useAlert(t('ONBOARDING_INBOX_SETUP.ERROR'));
+   } finally {
 diff --git a/app/javascript/dashboard/routes/dashboard/onboarding/Index.vue b/app/javascript/dashboard/routes/dashboard/onboarding/Index.vue
-index 3a1d65b..b894972 100644
+index 7e4fbc8..993f069 100644
 --- a/app/javascript/dashboard/routes/dashboard/onboarding/Index.vue
 +++ b/app/javascript/dashboard/routes/dashboard/onboarding/Index.vue
-@@ -261,7 +261,7 @@ const handleSubmit = async () => {
- 
-     useAlert(t('ONBOARDING_NEXT.SUCCESS'));
-     store.commit('RESET_ONBOARDING', accountId.value);
--    router.push(frontendURL(`accounts/${accountId.value}/dashboard`));
-+    router.push(frontendURL(`accounts/${accountId.value}/proton/cases`));
+@@ -194,7 +194,10 @@ const handleSubmit = async () => {
+       });
+     } else {
+       await store.dispatch('setUser');
+-      router.push({ name: 'home', params: { accountId: accountId.value } });
++      router.push({
++        name: 'proton_cases',
++        params: { accountId: accountId.value },
++      });
+     }
    } catch {
      useAlert(t('ONBOARDING_NEXT.ERROR'));
-   } finally {
 diff --git a/app/javascript/dashboard/routes/index.js b/app/javascript/dashboard/routes/index.js
-index fa85652..960c6ec 100644
+index 5901e25..217f10c 100644
 --- a/app/javascript/dashboard/routes/index.js
 +++ b/app/javascript/dashboard/routes/index.js
-@@ -48,7 +48,7 @@ export const validateAuthenticateRoutePermission = async (to, next) => {
-     return next(frontendURL(`accounts/${routeAccountId}/onboarding`));
+@@ -165,7 +165,7 @@ export const validateAuthenticateRoutePermission = async (to, next) => {
+     );
    }
    if (!needsOnboarding && isOnOnboardingView(to)) {
 -    return next(frontendURL(`accounts/${routeAccountId}/dashboard`));
@@ -209,10 +228,10 @@ index fa85652..960c6ec 100644
  
    // FIX-44 (patch 0082): an expired password (server flag, PASSWORD_MAX_AGE_DAYS)
 diff --git a/app/javascript/dashboard/routes/index.spec.js b/app/javascript/dashboard/routes/index.spec.js
-index c60e544..660681e 100644
+index 6e0640d..eac0748 100644
 --- a/app/javascript/dashboard/routes/index.spec.js
 +++ b/app/javascript/dashboard/routes/index.spec.js
-@@ -62,7 +62,7 @@ describe('#validateAuthenticateRoutePermission', () => {
+@@ -133,7 +133,7 @@ describe('#validateAuthenticateRoutePermission', () => {
      });
  
      describe('when route is not accessible to current user', () => {
@@ -221,9 +240,9 @@ index c60e544..660681e 100644
          const to = {
            name: 'general_settings_index',
            params: { accountId: 1 },
-@@ -71,7 +71,7 @@ describe('#validateAuthenticateRoutePermission', () => {
+@@ -142,7 +142,7 @@ describe('#validateAuthenticateRoutePermission', () => {
  
-         await validateAuthenticateRoutePermission(to, next);
+         await validateAuthenticateRoutePermission({ query: {}, ...to }, next);
  
 -        expect(next).toHaveBeenCalledWith('/app/accounts/1/dashboard');
 +        expect(next).toHaveBeenCalledWith('/app/accounts/1/proton/cases');

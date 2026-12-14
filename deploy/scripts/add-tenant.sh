@@ -119,7 +119,7 @@ FIRESTORE_DB="${TENANT}-db"
 # remove are back, and none of the Knowledge / RBAC / SLA / Audit Log pages
 # this platform exists to provide are present. It looks like a working CRM,
 # which is exactly why it went unnoticed on the bahana tenant.
-CHATWOOT_IMAGE_PIN="${CHATWOOT_IMAGE_PIN:-asia-southeast1-docker.pkg.dev/lv-playground-genai/proton-images/proton-chatwoot:v4.15.1-custom-rc12}"
+CHATWOOT_IMAGE_PIN="${CHATWOOT_IMAGE_PIN:-asia-southeast2-docker.pkg.dev/nbs-presales/proton-images/proton-chatwoot:v4.20.3-custom-rc1}"
 
 # --- 1. Generate per-tenant secrets + env file ------------------------------
 # New tenants are industry-neutral. The backend's TERM_PROFILE default is
@@ -147,6 +147,8 @@ sed \
   -e "s|^HOST_PREFIX=.*|HOST_PREFIX=${HOST_PREFIX}|" \
   -e "s/^# TERM_PROFILE=generic$/TERM_PROFILE=generic/" \
   -e "s|^CHATWOOT_IMAGE=.*|CHATWOOT_IMAGE=${CHATWOOT_IMAGE_PIN}|" \
+  -e "s|^VERTEX_PROJECT_ID=.*|VERTEX_PROJECT_ID=${FIRESTORE_PROJECT_ID_VALUE}|" \
+  -e "s|^VERTEX_SEARCH_PROJECT_ID=.*|VERTEX_SEARCH_PROJECT_ID=${FIRESTORE_PROJECT_ID_VALUE}|" \
   -e "s|^FIRESTORE_PROJECT_ID=.*|FIRESTORE_PROJECT_ID=${FIRESTORE_PROJECT_ID_VALUE}|" \
   -e "s|^FIRESTORE_DATABASE_ID=.*|FIRESTORE_DATABASE_ID=${FIRESTORE_DB}|" \
   -e "s|^PROTON_BACKEND_PUBLIC_URL=.*|PROTON_BACKEND_PUBLIC_URL=${PROTON_BACKEND_PUBLIC_URL_VALUE}|" \

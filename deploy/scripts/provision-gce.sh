@@ -21,14 +21,44 @@ REGION="${ZONE%-*}"
 VM_NAME="${VM_NAME:-crm-ticketing}"
 MACHINE_TYPE="${MACHINE_TYPE:-e2-standard-4}"
 ADDRESS_NAME="${ADDRESS_NAME:-${VM_NAME}-ip}"
+NETWORK_NAME="${NETWORK_NAME:-crm-vpc}"
+SUBNET_NAME="${SUBNET_NAME:-crm-subnet-id}"
 NETWORK_TAG="${NETWORK_TAG:-crm-ticketing}"
 FIREWALL_RULE_NAME="${FIREWALL_RULE_NAME:-allow-${NETWORK_TAG}-http}"
+IAP_FIREWALL_RULE_NAME="${IAP_FIREWALL_RULE_NAME:-allow-${NETWORK_TAG}-iap-ssh}"
+SERVICE_ACCOUNT="${SERVICE_ACCOUNT:-crm-ticketing-vm@${PROJECT_ID}.iam.gserviceaccount.com}"
 BOOT_DISK_SIZE="${BOOT_DISK_SIZE:-60GB}"
 BOOT_DISK_TYPE="${BOOT_DISK_TYPE:-pd-balanced}"
 IMAGE_FAMILY="${IMAGE_FAMILY:-debian-12}"
 IMAGE_PROJECT="${IMAGE_PROJECT:-debian-cloud}"
 
 echo "==> Project: ${PROJECT_ID}  Zone: ${ZONE}  VM: ${VM_NAME}"
+
+# ---------------------------------------------------------------------------
+# 0. VPC network + regional subnet (idempotent)
+# ---------------------------------------------------------------------------
+if gcloud compute networks describe "${NETWORK_NAME}" \
+    --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  echo "==> VPC network ${NETWORK_NAME} already exists, skipping create"
+else
+  echo "==> Creating custom-mode VPC network ${NETWORK_NAME}"
+  gcloud compute networks create "${NETWORK_NAME}" \
+    --project="${PROJECT_ID}" \
+    --subnet-mode=custom
+fi
+
+if gcloud compute networks subnets describe "${SUBNET_NAME}" \
+    --project="${PROJECT_ID}" --region="${REGION}" >/dev/null 2>&1; then
+  echo "==> Subnet ${SUBNET_NAME} already exists, skipping create"
+else
+  echo "==> Creating subnet ${SUBNET_NAME} in ${REGION}"
+  gcloud compute networks subnets create "${SUBNET_NAME}" \
+    --project="${PROJECT_ID}" \
+    --network="${NETWORK_NAME}" \
+    --region="${REGION}" \
+    --range=10.10.0.0/24 \
+    --enable-private-ip-google-access
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Reserve a static external IP
@@ -63,8 +93,11 @@ else
     --image-project="${IMAGE_PROJECT}" \
     --boot-disk-size="${BOOT_DISK_SIZE}" \
     --boot-disk-type="${BOOT_DISK_TYPE}" \
+    --subnet="${SUBNET_NAME}" \
     --tags="${NETWORK_TAG}" \
-    --address="${EXTERNAL_IP}"
+    --address="${EXTERNAL_IP}" \
+    --service-account="${SERVICE_ACCOUNT}" \
+    --scopes=cloud-platform
 fi
 
 # ---------------------------------------------------------------------------
@@ -77,12 +110,27 @@ else
   echo "==> Creating firewall rule ${FIREWALL_RULE_NAME}"
   gcloud compute firewall-rules create "${FIREWALL_RULE_NAME}" \
     --project="${PROJECT_ID}" \
-    --network=default \
+    --network="${NETWORK_NAME}" \
     --direction=INGRESS \
     --action=ALLOW \
     --rules=tcp:80,tcp:443 \
     --target-tags="${NETWORK_TAG}" \
     --source-ranges=0.0.0.0/0
+fi
+
+if gcloud compute firewall-rules describe "${IAP_FIREWALL_RULE_NAME}" \
+    --project="${PROJECT_ID}" >/dev/null 2>&1; then
+  echo "==> Firewall rule ${IAP_FIREWALL_RULE_NAME} already exists, skipping create"
+else
+  echo "==> Creating IAP SSH firewall rule ${IAP_FIREWALL_RULE_NAME}"
+  gcloud compute firewall-rules create "${IAP_FIREWALL_RULE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --network="${NETWORK_NAME}" \
+    --direction=INGRESS \
+    --action=ALLOW \
+    --rules=tcp:22 \
+    --target-tags="${NETWORK_TAG}" \
+    --source-ranges=35.235.240.0/20
 fi
 
 # ---------------------------------------------------------------------------

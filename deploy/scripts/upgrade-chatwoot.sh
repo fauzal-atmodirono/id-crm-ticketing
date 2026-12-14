@@ -313,6 +313,9 @@ wait_healthy() {
   login_html="$("${DOCKER}" exec "${RAILS_CTR}" wget -qO- http://127.0.0.1:3000/app/login 2>/dev/null || true)"
   if printf '%s' "${login_html}" | grep -q '__PROTON_CONFIG__'; then
     say "ok: /app/login returns 200 with __PROTON_CONFIG__"
+  elif printf '%s' "${login_html}" | grep -q 'action="/installation/onboarding"' \
+       && "${DOCKER}" exec "${RAILS_CTR}" grep -q '__PROTON_CONFIG__' /app/app/views/layouts/vueapp.html.erb 2>/dev/null; then
+    say "ok: fresh installation redirects /app/login -> /installation/onboarding (200) and vueapp.html.erb has __PROTON_CONFIG__"
   else
     say "FAIL: /app/login missing __PROTON_CONFIG__ (or non-200)" >&2
     return 1

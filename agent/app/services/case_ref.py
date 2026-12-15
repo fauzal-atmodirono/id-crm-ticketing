@@ -4,9 +4,10 @@ On `conversation_created` the CRM assigns a human-readable reference and
 stores it as the conversation custom attribute `case_ref`; the fork UI shows
 it beside `#id`. Off unless `CASE_REF_PATTERN` is set.
 
-Pattern tokens: `{yyyy}`, `{yy}`, `{mm}`, `{seq:N}` (zero-padded to N).
-The sequence resets per period: `{yyyy}{mm}` when the pattern contains
-`{mm}`, else `{yyyy}`.
+Pattern tokens: `{yyyy}`, `{yy}`, `{mm}`, `{dd}`, `{seq:N}` (zero-padded to N).
+The sequence resets per period (`{yyyy}{mm}` when the pattern contains `{mm}`,
+else `{yyyy}`), unless `CASE_REF_SEQUENCE_SCOPE=all` is set for an all-time
+running total (e.g. PRONET's `{dd}{mm}{yy}-PROEV-{seq:5}`).
 
 Concurrency: the sequence number comes from one atomic
 `INSERT ... ON CONFLICT (period) DO UPDATE SET last = last + 1 RETURNING last`
@@ -56,7 +57,7 @@ _WRITE_ATTEMPTS = 3
 _RETRYABLE_4XX = {408, 429}
 _TOKEN = re.compile(r"\{([^{}]*)\}")
 _SEQ = re.compile(r"seq:(\d+)")
-_SIMPLE_TOKENS = {"yyyy", "yy", "mm"}
+_SIMPLE_TOKENS = {"yyyy", "yy", "mm", "dd"}
 
 # Patterns already warned about, so a bad config logs once, not per webhook.
 _warned_patterns: set[str] = set()
@@ -90,6 +91,8 @@ def format_case_ref(pattern: str, seq: int, now: datetime) -> str:
             return f"{now.year % 100:02d}"
         if token == "mm":
             return f"{now.month:02d}"
+        if token == "dd":
+            return f"{now.day:02d}"
         seq_match = _SEQ.fullmatch(token)
         if seq_match:
             return str(seq).zfill(int(seq_match.group(1)))
@@ -110,6 +113,9 @@ def _zone() -> ZoneInfo | timezone:
 
 
 def _period_key(pattern: str, now: datetime) -> str:
+    scope = (getattr(get_settings(), "case_ref_sequence_scope", "period") or "period").strip().lower()
+    if scope in ("all", "global"):
+        return "all"
     if "{mm}" in pattern:
         return f"{now.year:04d}{now.month:02d}"
     return f"{now.year:04d}"
@@ -174,7 +180,7 @@ async def assign_case_ref(payload: dict) -> None:
             _warned_patterns.add(pattern)
             logger.warning(
                 "assign_case_ref: invalid case_ref_pattern %r (needs exactly one "
-                "{seq:N} and only {yyyy}/{yy}/{mm} besides); assigning nothing",
+                "{seq:N} and only {yyyy}/{yy}/{mm}/{dd} besides); assigning nothing",
                 pattern,
             )
         return

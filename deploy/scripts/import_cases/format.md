@@ -11,15 +11,33 @@ Blank lines are ignored.
 | `case_id` | yes | Your own unique id for the case (text). Used to avoid importing the same case twice. |
 | `created_at` | yes | When the case was opened. ISO-8601 **with a UTC offset** (see below). |
 | `customer.name` | yes | Customer name. |
-| `customer.phone` | yes | International format with `+` and country code, digits only after it, e.g. `+60123456789`. Cases with the same phone are attached to one customer. |
+| `customer.phone` | yes* | International format with `+` and country code, digits only after it, e.g. `+60123456789`. Cases with the same phone are attached to one customer. *At least one of `customer.phone` or `customer.email` is required. |
+| `customer.email` | no* | Customer email address (used for email-only cases with no phone). |
 | `customer.plate` | no | Vehicle plate number, e.g. `TEST 1234`. |
 | `messages` | yes | List, at least one. Oldest first (we sort by `at` anyway). |
 | `messages[].at` | yes | When the message was sent. Same timestamp format. |
 | `messages[].from` | yes | `customer` or `agent`. |
+| `messages[].private` | no | `true` for internal/operator notes and dealer escalation logs (requires `from: "agent"`). Defaults to `false`. |
 | `messages[].text` | yes* | Message text. *May be empty only if there are attachments. |
 | `messages[].attachments` | no | List of `https://` URLs (see below). |
 | `status` | yes | `resolved` or `open`. |
 | `agent_email` | no | Email of the agent who handled the case. Kept on the case as a note field; it does not assign the case or notify anyone. |
+| `case_ref` | no | Original Proton case reference (e.g. `030626-PROEV-31728`), stored on `custom_attributes.case_ref`. |
+| `channel` | no | Original channel name (`Whatsapp`, `Phone Call`, `Email`), stored on `custom_attributes.imported_channel`. |
+| `case_type` | no | L1 classification (`Inquiry`, `Complaint`), stored on `custom_attributes.case_type`. |
+| `division` | no | L2 classification (`After Sales`, `Apps`, `Charging`, `Others`, `Product`, `Sales`), stored on `custom_attributes.division`. |
+| `modified_by` | no | Last modifying operator name, stored on `custom_attributes.imported_modified_by`. |
+
+## Converting from CaseSmart / Carfix Excel exports
+
+If Proton provides the 4-sheet Excel report (`Case List`, `Phone Logs`, `Email Logs`, `Whatsapp Logs`), convert it to validated JSONL first:
+
+```bash
+python3 deploy/scripts/import_cases/convert_casesmart_xlsx.py \
+  CRMReport_Sample.xlsx -o cases.jsonl
+```
+
+The converter normalizes the mixed date formats (`MM/DD/YYYY` on `Case List`/`Phone Logs`, `DD/MM/YYYY` on `Email Logs`/`Whatsapp Logs`) to `+08:00`, normalizes Malaysian `01...` phone numbers to `+60...`, keeps `Phone Logs` and dealer/team `Email Logs` as `private: true` notes, and validates every generated line with `importer.parse_cases`.
 
 ## Timestamps
 

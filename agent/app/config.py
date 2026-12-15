@@ -157,8 +157,12 @@ class Settings(BaseSettings):
     # conversation_created, e.g. "PRT-{yy}{mm}-{seq:5}" -> PRT-2612-00042.
     # Empty = off. See services/case_ref.py.
     case_ref_pattern: str = ""
-    # Timezone that decides {yy}/{mm} and the counter period of a case_ref.
+    # Timezone that decides {dd}/{yy}/{mm} and the counter period of a case_ref.
     case_ref_timezone: str = "Asia/Kuala_Lumpur"
+    # Counter reset scope: "period" (resets per {yyyy}{mm} or {yyyy}, default)
+    # or "all" (single all-time running total across days/months/years, e.g.
+    # PRONET's {dd}{mm}{yy}-PROEV-{seq:5}).
+    case_ref_sequence_scope: str = "period"
 
     # Link an emailed reply (dealer/PIC/customer) back onto the conversation
     # it was escalated from. Requires the backend's

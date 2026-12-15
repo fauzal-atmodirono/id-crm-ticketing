@@ -80,6 +80,7 @@ from client import (  # noqa: E402
 )
 
 PHONE_RE = re.compile(r"^\+[1-9]\d{7,14}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 STATUSES = ("open", "resolved")
 ROLES = {"customer": "incoming", "agent": "outgoing"}
 
@@ -108,6 +109,7 @@ class ImportMessage:
     at: datetime
     role: str  # "incoming" | "outgoing"
     text: str
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -120,6 +122,12 @@ class ImportCase:
     messages: list[ImportMessage]
     status: str
     agent_email: str
+    email: str = ""
+    case_ref: str = ""
+    channel: str = ""
+    case_type: str = ""
+    division: str = ""
+    modified_by: str = ""
 
 
 def _aware(value: Any, what: str) -> datetime:
@@ -145,16 +153,26 @@ def _parse_case(raw: Any) -> ImportCase:
     if not isinstance(customer, dict):
         raise ValueError("customer must be an object {name, phone, plate}")
     name = customer.get("name")
-    phone = customer.get("phone")
+    phone = customer.get("phone") or ""
+    email = (customer.get("email") or "").strip().lower()
     plate = customer.get("plate") or ""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("customer.name must be a non-empty string")
-    if not isinstance(phone, str) or not PHONE_RE.match(phone):
+    if phone and (not isinstance(phone, str) or not PHONE_RE.match(phone)):
         raise ValueError(f"customer.phone {phone!r} must be international format, e.g. +60123456789")
+    if email and not EMAIL_RE.match(email):
+        raise ValueError(f"customer.email {email!r} is not a valid email address")
+    if not phone and not email:
+        raise ValueError("customer must provide at least one of phone or email")
     status = raw.get("status")
     if status not in STATUSES:
         raise ValueError(f"status {status!r} must be one of {STATUSES}")
     agent_email = raw.get("agent_email") or ""
+    case_ref = str(raw.get("case_ref") or "").strip()
+    channel = str(raw.get("channel") or "").strip()
+    case_type = str(raw.get("case_type") or "").strip()
+    division = str(raw.get("division") or "").strip()
+    modified_by = str(raw.get("modified_by") or "").strip()
     raw_messages = raw.get("messages")
     if not isinstance(raw_messages, list) or not raw_messages:
         raise ValueError("messages must be a non-empty list")
@@ -165,6 +183,9 @@ def _parse_case(raw: Any) -> ImportCase:
         role = ROLES.get(m.get("from"))
         if role is None:
             raise ValueError(f"messages[{i}].from must be 'customer' or 'agent'")
+        is_private = bool(m.get("private", False))
+        if is_private and role != "outgoing":
+            raise ValueError(f"messages[{i}] private notes must have from='agent'")
         text = m.get("text") or ""
         attachments = m.get("attachments") or []
         if not isinstance(text, str) or not isinstance(attachments, list):
@@ -176,9 +197,26 @@ def _parse_case(raw: Any) -> ImportCase:
             raise ValueError(f"messages[{i}] has neither text nor attachments")
         # Attachments are LINKED in the message body, never downloaded or uploaded.
         body = text + "".join(f"\n\nAttachment: {url}" for url in attachments)
-        messages.append(ImportMessage(at=_aware(m.get("at"), f"messages[{i}].at"), role=role, text=body.strip()))
+        messages.append(
+            ImportMessage(at=_aware(m.get("at"), f"messages[{i}].at"), role=role, text=body.strip(), private=is_private)
+        )
     messages.sort(key=lambda m: m.at)  # stable: equal timestamps keep file order
-    return ImportCase(case_id.strip(), created_at, name.strip(), phone, plate, messages, status, agent_email)
+    return ImportCase(
+        case_id.strip(),
+        created_at,
+        name.strip(),
+        phone,
+        plate,
+        messages,
+        status,
+        agent_email,
+        email=email,
+        case_ref=case_ref,
+        channel=channel,
+        case_type=case_type,
+        division=division,
+        modified_by=modified_by,
+    )
 
 
 def parse_cases(lines: Iterable[str]) -> tuple[list[ImportCase], list[str]]:
@@ -230,8 +268,24 @@ def _attributes(case: ImportCase, complete: bool) -> dict:
     }
     if case.plate:
         attrs["vehicle_no"] = case.plate
+        attrs["vehicle_plate"] = case.plate
     if case.agent_email:
         attrs["imported_agent_email"] = case.agent_email
+    if case.case_ref:
+        attrs["case_ref"] = case.case_ref
+    if case.channel:
+        # `channel` is read by protonCases.js so Channel::Api imports show
+        # Whatsapp / Phone Call / Email instead of "Api" in the Cases table.
+        attrs["channel"] = case.channel
+        attrs["imported_channel"] = case.channel
+    if case.case_type:
+        attrs["case_type"] = case.case_type
+    if case.division:
+        attrs["division"] = case.division
+        # `case_category` is read by metrics/mapping.py for BigQuery reports.
+        attrs["case_category"] = case.division
+    if case.modified_by:
+        attrs["imported_modified_by"] = case.modified_by
     return attrs
 
 
@@ -252,7 +306,11 @@ async def run_import(
 
     report = ImportReport()
     for case in cases:
-        contact_id = await api.find_contact_by_phone(case.phone)
+        contact_id = None
+        if case.phone:
+            contact_id = await api.find_contact_by_phone(case.phone)
+        if contact_id is None and case.email:
+            contact_id = await api.find_contact_by_email(case.email)
         prior = None
         if contact_id is not None:
             for conv in await api.list_contact_conversations(contact_id):
@@ -274,7 +332,10 @@ async def run_import(
             continue
 
         if contact_id is None:
-            contact_id = await api.create_contact(case.name, case.phone, case.plate)
+            if case.email:
+                contact_id = await api.create_contact(case.name, case.phone, case.plate, email=case.email)
+            else:
+                contact_id = await api.create_contact(case.name, case.phone, case.plate)
         created = await api.create_conversation(contact_id, _source_id(case.case_id), "open")
         display_id = int(created["id"])
         status_refusal = created_conversation_status_refusal_reason(display_id, "open", created.get("status"))
@@ -284,7 +345,10 @@ async def run_import(
         await api.set_attributes(display_id, _attributes(case, complete=False))
         stamps: list[tuple[int, datetime]] = []
         for message in case.messages:
-            message_id = await api.post_message(display_id, message.role, message.text)
+            if message.private:
+                message_id = await api.post_message(display_id, message.role, message.text, private=True)
+            else:
+                message_id = await api.post_message(display_id, message.role, message.text)
             stamps.append((message_id, message.at))
         if case.status == "resolved":
             await api.resolve(display_id)
@@ -337,11 +401,22 @@ class LiveApi:
                 return int(contact["id"])
         return None
 
+    async def find_contact_by_email(self, email: str) -> int | None:
+        target = email.strip().lower()
+        for contact in client._payload_list(await self._get("/contacts/search", q=target)):
+            if (contact.get("email") or "").strip().lower() == target:
+                return int(contact["id"])
+        return None
+
     async def list_contact_conversations(self, contact_id: int) -> list[dict]:
         return client._payload_list(await self._get(f"/contacts/{contact_id}/conversations"))
 
-    async def create_contact(self, name: str, phone: str, plate: str) -> int:
-        body = {"inbox_id": self._inbox_id, "name": name, "phone_number": phone}
+    async def create_contact(self, name: str, phone: str, plate: str, *, email: str = "") -> int:
+        body: dict[str, Any] = {"inbox_id": self._inbox_id, "name": name}
+        if phone:
+            body["phone_number"] = phone
+        if email:
+            body["email"] = email
         if plate:
             body["custom_attributes"] = {"vehicle_no": plate}
         data = await self._post("/contacts", body)
@@ -363,10 +438,10 @@ class LiveApi:
     async def set_attributes(self, display_id: int, attributes: dict) -> None:
         await self._post(f"/conversations/{display_id}/custom_attributes", {"custom_attributes": attributes})
 
-    async def post_message(self, display_id: int, role: str, text: str) -> int:
+    async def post_message(self, display_id: int, role: str, text: str, *, private: bool = False) -> int:
         body = {"content": text, "message_type": role}
         if role == "outgoing":
-            body["private"] = False
+            body["private"] = bool(private)
         data = await self._post(f"/conversations/{display_id}/messages", body)
         if data.get("id") is None:
             raise RuntimeError(f"message create returned no id: {data!r}")

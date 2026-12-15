@@ -65,7 +65,7 @@ async def test_a_pattern_without_seq_assigns_nothing(monkeypatch, caplog):
 
 @respx.mock
 async def test_unknown_token_assigns_nothing(monkeypatch):
-    monkeypatch.setattr(get_settings(), "case_ref_pattern", "PRT-{dd}-{seq:5}")
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", "PRT-{foo}-{seq:5}")
     monkeypatch.setattr(case_ref, "_warned_patterns", set())
     get = respx.get(_conv_url(1))
     await assign_case_ref(_payload(1))
@@ -322,3 +322,23 @@ async def test_a_ref_that_appears_between_draw_and_write_is_not_overwritten(monk
     )
     await assign_case_ref(_payload(33))
     assert not post.called
+
+
+@respx.mock
+async def test_pronet_ddmmyy_pattern_with_all_time_sequence_scope(monkeypatch):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", "{dd}{mm}{yy}-PROEV-{seq:5}")
+    monkeypatch.setattr(get_settings(), "case_ref_sequence_scope", "all")
+
+    for cid, created_at, expected in (
+        (61, "2026-06-03T16:44:04+08:00", "030626-PROEV-00001"),
+        (62, "2026-07-15T09:00:00+08:00", "150726-PROEV-00002"),
+        (63, "2027-01-02T01:00:00+08:00", "020127-PROEV-00003"),
+    ):
+        respx.get(_conv_url(cid)).mock(
+            return_value=httpx.Response(200, json={"id": cid, "custom_attributes": {}})
+        )
+        post = respx.post(f"{_conv_url(cid)}/custom_attributes").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        await assign_case_ref({"id": cid, "created_at": created_at})
+        assert _sent_ref(post) == expected

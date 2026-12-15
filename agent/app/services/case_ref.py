@@ -65,8 +65,10 @@ _warned_patterns: set[str] = set()
 _warned_zones: set[str] = set()
 
 _INCREMENT_SQL = text(
-    "INSERT INTO case_ref_counters (period, last) VALUES (:period, 1) "
-    "ON CONFLICT (period) DO UPDATE SET last = case_ref_counters.last + 1 "
+    "INSERT INTO case_ref_counters (period, last) VALUES (:period, :first) "
+    "ON CONFLICT (period) DO UPDATE SET last = CASE "
+    "WHEN case_ref_counters.last < :floor THEN :floor + 1 "
+    "ELSE case_ref_counters.last + 1 END "
     "RETURNING last"
 )
 
@@ -151,8 +153,12 @@ async def _claim_and_draw(conversation_id: int, pattern: str, now: datetime) -> 
     async with async_session_maker() as session:
         claimed = (await session.execute(_CLAIM_SQL, {"cid": conversation_id})).first()
         if claimed is not None:
+            floor = max(0, int(getattr(get_settings(), "case_ref_sequence_start", 0) or 0))
             seq = (
-                await session.execute(_INCREMENT_SQL, {"period": _period_key(pattern, now)})
+                await session.execute(
+                    _INCREMENT_SQL,
+                    {"period": _period_key(pattern, now), "first": floor + 1, "floor": floor},
+                )
             ).scalar_one()
             ref = format_case_ref(pattern, int(seq), now)
             await session.execute(

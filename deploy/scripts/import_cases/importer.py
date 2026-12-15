@@ -289,6 +289,20 @@ def _attributes(case: ImportCase, complete: bool) -> dict:
     return attrs
 
 
+def _load_checkpoint(path: Path | None) -> set[str]:
+    if path is None or not path.exists():
+        return set()
+    return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def _append_checkpoint(path: Path | None, case_id: str) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(case_id + "\n")
+
+
 async def run_import(
     cases: list[ImportCase],
     *,
@@ -297,71 +311,101 @@ async def run_import(
     inbox_id: int,
     apply: bool,
     out: Callable[..., None] = print,
+    checkpoint_path: Path | None = None,
+    concurrency: int = 1,
 ) -> ImportReport:
     """Import `cases` into `inbox_id`. With `apply=False` nothing is written:
-    the inbox is still checked and each case is classified."""
+    the inbox is still checked and each case is classified.
+
+    `checkpoint_path` skips already-completed `case_id`s without re-querying
+    Chatwoot, allowing instant resume on 30k+ historical migrations.
+    `concurrency` > 1 runs up to N cases concurrently (default 1 = sequential).
+    """
     refusal = inbox_seeding_refusal_reason(inbox_id, await api.get_inbox(inbox_id), await api.get_agent_bot(inbox_id))
     if refusal is not None:
         raise UnsafeInboxError(f"Import refused: {refusal}")
 
+    done_ids = _load_checkpoint(checkpoint_path)
     report = ImportReport()
-    for case in cases:
-        contact_id = None
-        if case.phone:
-            contact_id = await api.find_contact_by_phone(case.phone)
-        if contact_id is None and case.email:
-            contact_id = await api.find_contact_by_email(case.email)
-        prior = None
-        if contact_id is not None:
-            for conv in await api.list_contact_conversations(contact_id):
-                attrs = conv.get("custom_attributes") or {}
-                if attrs.get("imported_case_id") == case.case_id:
-                    prior = attrs
-                    break
-        if prior is not None:
-            if prior.get("import_complete") is True:
-                report.skipped += 1
-                out(f"skip     {case.case_id}: already imported")
-            else:
-                report.incomplete.append(case.case_id)
-                out(f"INCOMPLETE {case.case_id}: an earlier run stopped mid-case; delete that conversation, then re-run")
-            continue
-        if not apply:
-            report.would_import += 1
-            out(f"would import {case.case_id}: {len(case.messages)} messages, {case.created_at.isoformat()}, {case.status}")
-            continue
+    sem = asyncio.Semaphore(max(1, int(concurrency or 1)))
+    db_lock = asyncio.Lock()
 
-        if contact_id is None:
-            if case.email:
-                contact_id = await api.create_contact(case.name, case.phone, case.plate, email=case.email)
-            else:
-                contact_id = await api.create_contact(case.name, case.phone, case.plate)
-        created = await api.create_conversation(contact_id, _source_id(case.case_id), "open")
-        display_id = int(created["id"])
-        status_refusal = created_conversation_status_refusal_reason(display_id, "open", created.get("status"))
-        if status_refusal is not None:
-            raise RuntimeError(status_refusal)
-        # Marker first: see module docstring.
-        await api.set_attributes(display_id, _attributes(case, complete=False))
-        stamps: list[tuple[int, datetime]] = []
-        for message in case.messages:
-            if message.private:
-                message_id = await api.post_message(display_id, message.role, message.text, private=True)
-            else:
-                message_id = await api.post_message(display_id, message.role, message.text)
-            stamps.append((message_id, message.at))
-        if case.status == "resolved":
-            await api.resolve(display_id)
-        backdater.backdate(
-            display_id=display_id,
-            case_id=case.case_id,
-            created_at=case.created_at,
-            stamps=stamps,
-            last_activity_at=case.messages[-1].at,
-        )
-        await api.set_attributes(display_id, _attributes(case, complete=True))
-        report.imported += 1
-        out(f"imported {case.case_id}: conversation #{display_id}, {len(case.messages)} messages")
+    async def _process_case(case: ImportCase) -> None:
+        async with sem:
+            if case.case_id in done_ids:
+                report.skipped += 1
+                out(f"skip     {case.case_id}: in checkpoint")
+                return
+            contact_id = None
+            if case.phone:
+                contact_id = await api.find_contact_by_phone(case.phone)
+            if contact_id is None and case.email:
+                contact_id = await api.find_contact_by_email(case.email)
+            prior = None
+            if contact_id is not None:
+                for conv in await api.list_contact_conversations(contact_id):
+                    attrs = conv.get("custom_attributes") or {}
+                    if attrs.get("imported_case_id") == case.case_id:
+                        prior = attrs
+                        break
+            if prior is not None:
+                if prior.get("import_complete") is True:
+                    report.skipped += 1
+                    _append_checkpoint(checkpoint_path, case.case_id)
+                    done_ids.add(case.case_id)
+                    out(f"skip     {case.case_id}: already imported")
+                else:
+                    report.incomplete.append(case.case_id)
+                    out(f"INCOMPLETE {case.case_id}: an earlier run stopped mid-case; delete that conversation, then re-run")
+                return
+            if not apply:
+                report.would_import += 1
+                out(f"would import {case.case_id}: {len(case.messages)} messages, {case.created_at.isoformat()}, {case.status}")
+                return
+
+            if contact_id is None:
+                if case.email:
+                    contact_id = await api.create_contact(case.name, case.phone, case.plate, email=case.email)
+                else:
+                    contact_id = await api.create_contact(case.name, case.phone, case.plate)
+            created = await api.create_conversation(contact_id, _source_id(case.case_id), "open")
+            display_id = int(created["id"])
+            status_refusal = created_conversation_status_refusal_reason(display_id, "open", created.get("status"))
+            if status_refusal is not None:
+                raise RuntimeError(status_refusal)
+            # Marker first: see module docstring.
+            await api.set_attributes(display_id, _attributes(case, complete=False))
+            stamps: list[tuple[int, datetime]] = []
+            for message in case.messages:
+                if message.private:
+                    message_id = await api.post_message(display_id, message.role, message.text, private=True)
+                else:
+                    message_id = await api.post_message(display_id, message.role, message.text)
+                stamps.append((message_id, message.at))
+            if case.status == "resolved" and not getattr(backdater, "supports_status_write", False):
+                await api.resolve(display_id)
+            backdate_kwargs = dict(
+                display_id=display_id,
+                case_id=case.case_id,
+                created_at=case.created_at,
+                stamps=stamps,
+                last_activity_at=case.messages[-1].at,
+            )
+            if getattr(backdater, "supports_status_write", False):
+                backdate_kwargs["status"] = case.status
+            async with db_lock:
+                backdater.backdate(**backdate_kwargs)
+            await api.set_attributes(display_id, _attributes(case, complete=True))
+            _append_checkpoint(checkpoint_path, case.case_id)
+            done_ids.add(case.case_id)
+            report.imported += 1
+            out(f"imported {case.case_id}: conversation #{display_id}, {len(case.messages)} messages")
+
+    if int(concurrency or 1) <= 1:
+        for case in cases:
+            await _process_case(case)
+    else:
+        await asyncio.gather(*(_process_case(c) for c in cases))
     return report
 
 
@@ -486,14 +530,26 @@ class LiveApi:
 
 
 class PgBackdater:
-    """Rewrites one imported conversation's timestamps via the seeder's
-    `backdate.py`, in one transaction per case."""
+    """Rewrites one imported conversation's timestamps (and optional resolved
+    status, avoiding Chatwoot CSAT / auto-summary side effects) via the
+    seeder's `backdate.py`, in one transaction per case."""
+
+    supports_status_write = True
 
     def __init__(self, connection: Any, account_id: int):
         self._conn = connection
         self._account_id = account_id
 
-    def backdate(self, *, display_id, case_id, created_at, stamps, last_activity_at) -> None:
+    def backdate(
+        self,
+        *,
+        display_id,
+        case_id,
+        created_at,
+        stamps,
+        last_activity_at,
+        status: str | None = None,
+    ) -> None:
         with self._conn.cursor() as cur:
             found = backdate_conversation(
                 cur, self._account_id, display_id, created_at, case_id, guard_attribute="imported_case_id"
@@ -504,6 +560,11 @@ class PgBackdater:
                     f"in account {self._account_id}; timestamps NOT rewritten"
                 )
             set_message_timestamps(cur, found[0], stamps, last_activity_at)
+            if status == "resolved":
+                # Chatwoot enum: 0=open, 1=resolved. Setting status directly in
+                # the guarded transaction prevents CSAT survey templates,
+                # "marked resolved by bot" activity lines, and LLM auto-summary.
+                cur.execute("UPDATE conversations SET status = 1 WHERE id = %(id)s", {"id": found[0]})
         self._conn.commit()
 
 
@@ -526,6 +587,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="name of the env var holding Chatwoot's Postgres URL (required with --apply)",
     )
     p.add_argument("--yes", action="store_true", help="skip the typed confirmation before --apply")
+    p.add_argument("--checkpoint", type=Path, help="resumable file recording completed case_ids (instant skip on re-run)")
+    p.add_argument("--concurrency", type=int, default=1, help="concurrent case workers (default: 1; e.g. 4 for bulk runs)")
     return p
 
 
@@ -579,10 +642,24 @@ async def _amain(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
 
             with psycopg.connect(database_url) as conn:
                 report = await run_import(
-                    cases, api=api, backdater=PgBackdater(conn, int(account)), inbox_id=args.inbox_id, apply=True
+                    cases,
+                    api=api,
+                    backdater=PgBackdater(conn, int(account)),
+                    inbox_id=args.inbox_id,
+                    apply=True,
+                    checkpoint_path=args.checkpoint,
+                    concurrency=args.concurrency,
                 )
         else:
-            report = await run_import(cases, api=api, backdater=None, inbox_id=args.inbox_id, apply=False)
+            report = await run_import(
+                cases,
+                api=api,
+                backdater=None,
+                inbox_id=args.inbox_id,
+                apply=False,
+                checkpoint_path=args.checkpoint,
+                concurrency=args.concurrency,
+            )
     except UnsafeInboxError as exc:
         print(f"\n{exc}", file=sys.stderr)
         return 2

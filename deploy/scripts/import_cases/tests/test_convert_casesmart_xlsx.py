@@ -190,3 +190,111 @@ async def test_importer_posts_private_notes_and_email_only_contact():
     assert attrs["case_category"] == "Sales"
     assert attrs["channel"] == "Email"
     assert attrs["imported_channel"] == "Email"
+
+
+async def test_pg_backdater_sets_resolved_status_without_calling_toggle_status():
+    raw = make_case("030626-PROEV-88888", n=2, status="resolved")
+    api = ExtendedFakeApi()
+
+    class StatusFakeBackdater(FakeBackdater):
+        supports_status_write = True
+
+        def backdate(self, *, display_id, case_id, created_at, stamps, last_activity_at, status=None):
+            self.calls.append(dict(display_id=display_id, case_id=case_id, status=status))
+
+    bd = StatusFakeBackdater()
+    report = await run(parse(raw), api, bd, apply=True)
+    assert report.imported == 1
+    assert not any(w[0] == "resolve" for w in api.writes)
+    assert bd.calls == [{"display_id": 501, "case_id": "030626-PROEV-88888", "status": "resolved"}]
+
+
+def test_mirror_attachments_dedupes_caches_and_rewrites_urls():
+    import mirror_attachments
+
+    uploads = []
+
+    class FakeUploader:
+        def upload(self, object_path, data, content_type):
+            uploads.append((object_path, data, content_type))
+
+    fetched = []
+
+    def fake_fetch(url):
+        fetched.append(url)
+        return (b"img-bytes", "image/jpeg")
+
+    records = [
+        {
+            "case_id": "030626-PROEV-1",
+            "messages": [
+                {"at": "2026-06-03T10:00:00+08:00", "from": "customer", "text": "a", "attachments": ["https://img.carfix.my/Data/p1.jpeg"]},
+                {"at": "2026-06-03T10:05:00+08:00", "from": "agent", "text": "b", "attachments": ["https://img.carfix.my/Data/p1.jpeg"]},
+            ],
+        }
+    ]
+    rewritten, manifest, stats = mirror_attachments.mirror_records(
+        records,
+        bucket="pronet-hist",
+        prefix="hist",
+        fetcher=fake_fetch,
+        uploader=FakeUploader(),
+    )
+    assert stats.total_links == 2
+    assert stats.unique_urls == 1
+    assert stats.mirrored == 1
+    assert len(fetched) == 1 and len(uploads) == 1
+    new_url = rewritten[0]["messages"][0]["attachments"][0]
+    assert new_url.startswith("https://storage.googleapis.com/pronet-hist/hist/")
+    assert new_url.endswith("/p1.jpeg")
+    assert rewritten[0]["messages"][1]["attachments"][0] == new_url
+
+    # Re-run with saved manifest skips download & upload completely
+    rewritten2, _, stats2 = mirror_attachments.mirror_records(
+        records,
+        bucket="pronet-hist",
+        prefix="hist",
+        manifest=manifest,
+        fetcher=fake_fetch,
+        uploader=FakeUploader(),
+    )
+    assert stats2.reused_from_manifest == 1
+    assert stats2.mirrored == 0
+    assert len(fetched) == 1
+    assert rewritten2[0]["messages"][0]["attachments"][0] == new_url
+
+
+def test_multi_workbook_dedup_and_agent_map(tmp_path: Path):
+    row_wip = [1, "030626-PROEV-10001", "WIP", None, "WAA1234", "Aina", "60123456789", "Whatsapp", "Inquiry", "Sales", 1, "Joel Lee Kwan Teng", "06/03/2026 10:00:00", None]
+    row_closed = [1, "030626-PROEV-10001", "Closed", None, "WAA1234", "Aina", "60123456789", "Whatsapp", "Inquiry", "Sales", 1, "Joel Lee Kwan Teng", "06/04/2026 10:00:00", None]
+    wa_msg = ["030626-PROEV-10001", "Inbound", "Aina", "60123456789", "Hi", "03/06/2026 09:00:00", ""]
+
+    d = tmp_path / "exports"
+    d.mkdir()
+    _make_workbook(d / "2026-05.xlsx", cases=[row_wip], was=[wa_msg])
+    _make_workbook(d / "2026-06.xlsx", cases=[row_closed], was=[wa_msg])
+
+    agent_csv = tmp_path / "agents.csv"
+    agent_csv.write_text("name,email\nJoel Lee Kwan Teng,joel@proton.com\n", encoding="utf-8")
+
+    out_jsonl = tmp_path / "merged.jsonl"
+    rc = conv.main([str(d), "-o", str(out_jsonl), "--agent-map", str(agent_csv)])
+    assert rc == 0
+    recs = [json.loads(l) for l in out_jsonl.read_text(encoding="utf-8").splitlines()]
+    assert len(recs) == 1
+    assert recs[0]["status"] == "resolved"  # later export wins
+    assert len(recs[0]["messages"]) == 1    # duplicate message deduped
+    assert recs[0]["agent_email"] == "joel@proton.com"
+
+
+async def test_checkpoint_and_concurrency_resume(tmp_path: Path):
+    ckpt = tmp_path / "import.ckpt"
+    ckpt.write_text("C-1\n", encoding="utf-8")
+    api, bd = ExtendedFakeApi(), FakeBackdater()
+    cases = parse(make_case("C-1", phone="+60000000001"), make_case("C-2", phone="+60000000002"), make_case("C-3", phone="+60000000003"))
+    report = await importer.run_import(
+        cases, api=api, backdater=bd, inbox_id=7, apply=True, out=lambda *_: None, checkpoint_path=ckpt, concurrency=2
+    )
+    assert report.skipped == 1 and report.imported == 2
+    saved = set(ckpt.read_text(encoding="utf-8").splitlines())
+    assert saved == {"C-1", "C-2", "C-3"}

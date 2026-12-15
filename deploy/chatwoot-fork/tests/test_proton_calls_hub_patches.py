@@ -19,6 +19,7 @@ PATCHES = FORK / "patches"
 P0169 = PATCHES / "0169-proton-calls-sync-and-unlock.patch"
 P0170 = PATCHES / "0170-proton-calls-recording-player.patch"
 P0171 = PATCHES / "0171-proton-calls-hub-controls.patch"
+P0172 = PATCHES / "0172-calls-default-to-current-user.patch"
 
 
 def _files_in(patch: Path) -> list[str]:
@@ -84,3 +85,16 @@ def test_0171_scope_and_singleton_softphone_view(tmp_path):
     assert "export function useProtonSoftphoneView()" in rebuilt
     assert "const status = softphoneShared.status;" in rebuilt
     assert "ProtonCallsHubBar" in P0171.read_text()
+
+
+def test_0172_defaults_calls_to_signed_in_user():
+    files = _files_in(P0172)
+    assert files == [
+        "app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue",
+    ]
+    text = P0172.read_text()
+    assert "\r" not in text
+    assert "resolveInitialAssigneeId" in text
+    assert "route.query.assignee_id === 'all'" in text
+    assert "Number(route.query.assignee_id) || currentUserId.value || null" in text
+    assert "assignee_id: assigneeId.value || 'all'" in text

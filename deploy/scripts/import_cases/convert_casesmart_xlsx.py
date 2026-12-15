@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import re
 import sys
@@ -32,6 +33,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import importer  # noqa: E402
+import mirror_attachments  # noqa: E402
 
 NA_VALUES = {"", "na", "n/a", "-", "none", "nil", "null"}
 INTERNAL_EMAIL_DOMAINS = ("@cc.pronet.my", "@proton.com", "@acotech.my")
@@ -179,6 +181,96 @@ def _format_email_log(row: dict[str, Any], *, is_private: bool) -> str:
     return "\n".join(header_lines)
 
 
+def load_agent_map(path: Path | None) -> dict[str, str]:
+    """Load optional CSV mapping CaseSmart operator `Modified By Name` -> email."""
+    if path is None:
+        return {}
+    mapping: dict[str, str] = {}
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            name = _clean(row.get("name") or row.get("operator_name") or row.get("modified_by")).lower()
+            email = _clean(row.get("email") or row.get("agent_email")).lower()
+            if name and email and EMAIL_RE.match(email):
+                mapping[name] = email
+    return mapping
+
+
+def expand_input_paths(inputs: list[Path]) -> list[Path]:
+    """Accept one or more `.xlsx` files or directories containing `.xlsx` files."""
+    files: list[Path] = []
+    for p in inputs:
+        if p.is_dir():
+            files.extend(sorted(f for f in p.glob("*.xlsx") if not f.name.startswith("~$")))
+        else:
+            files.append(p)
+    return files
+
+
+def convert_workbooks(
+    xlsx_paths: list[Path],
+    *,
+    tz: timezone = MYT,
+    refs: set[str] | None = None,
+    limit: int | None = None,
+    allow_anonymous: bool = False,
+    agent_map: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], ConversionStats]:
+    """Convert one or more CaseSmart Excel workbooks into deduplicated JSONL-ready
+    case dicts (safe across overlapping monthly 2024-2026 exports)."""
+    case_rows_by_ref: dict[str, dict[str, Any]] = {}
+    case_ref_order: list[str] = []
+    phones_by_ref: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    emails_by_ref: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    wa_by_ref: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen_phone: set[tuple] = set()
+    seen_email: set[tuple] = set()
+    seen_wa: set[tuple] = set()
+    total_rows = 0
+
+    for xlsx_path in xlsx_paths:
+        wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+        for r in _load_sheet(wb, "Case List"):
+            total_rows += 1
+            ref = _clean(r.get("Reference No"))
+            if not ref:
+                continue
+            if ref not in case_rows_by_ref:
+                case_ref_order.append(ref)
+            case_rows_by_ref[ref] = r  # later export wins for latest status
+        for r in _load_sheet(wb, "Phone Logs"):
+            ref = _clean(r.get("ReferenceNo"))
+            key = (ref, _clean(r.get("CallDate")), _clean(r.get("CallType")), _clean(r.get("Remarks")))
+            if ref and key not in seen_phone:
+                seen_phone.add(key)
+                phones_by_ref[ref].append(r)
+        for r in _load_sheet(wb, "Email Logs"):
+            ref = _clean(r.get("ReferenceNo"))
+            key = (ref, _clean(r.get("CreatedDate")), _clean(r.get("Sender")), _clean(r.get("Subject")), _clean(r.get("Message"))[:120])
+            if ref and key not in seen_email:
+                seen_email.add(key)
+                emails_by_ref[ref].append(r)
+        for r in _load_sheet(wb, "Whatsapp Logs"):
+            ref = _clean(r.get("ReferenceNo"))
+            key = (ref, _clean(r.get("CreatedDate")), _clean(r.get("Direction")), _clean(r.get("Message"))[:120], _clean(r.get("Attachments")))
+            if ref and key not in seen_wa:
+                seen_wa.add(key)
+                wa_by_ref[ref].append(r)
+
+    return _build_records(
+        [case_rows_by_ref[r] for r in case_ref_order],
+        phones_by_ref=phones_by_ref,
+        emails_by_ref=emails_by_ref,
+        wa_by_ref=wa_by_ref,
+        total_rows=total_rows,
+        tz=tz,
+        refs=refs,
+        limit=limit,
+        allow_anonymous=allow_anonymous,
+        agent_map=agent_map or {},
+    )
+
+
 def convert_workbook(
     xlsx_path: Path,
     *,
@@ -186,33 +278,33 @@ def convert_workbook(
     refs: set[str] | None = None,
     limit: int | None = None,
     allow_anonymous: bool = False,
+    agent_map: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], ConversionStats]:
-    """Convert a CaseSmart Excel workbook into validated JSONL-ready case dicts."""
-    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
-    case_rows = _load_sheet(wb, "Case List")
-    phone_rows = _load_sheet(wb, "Phone Logs")
-    email_rows = _load_sheet(wb, "Email Logs")
-    wa_rows = _load_sheet(wb, "Whatsapp Logs")
+    """Convert a single CaseSmart Excel workbook into validated JSONL-ready case dicts."""
+    return convert_workbooks(
+        [xlsx_path],
+        tz=tz,
+        refs=refs,
+        limit=limit,
+        allow_anonymous=allow_anonymous,
+        agent_map=agent_map,
+    )
 
-    phones_by_ref: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in phone_rows:
-        ref = _clean(r.get("ReferenceNo"))
-        if ref:
-            phones_by_ref[ref].append(r)
 
-    emails_by_ref: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in email_rows:
-        ref = _clean(r.get("ReferenceNo"))
-        if ref:
-            emails_by_ref[ref].append(r)
-
-    wa_by_ref: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in wa_rows:
-        ref = _clean(r.get("ReferenceNo"))
-        if ref:
-            wa_by_ref[ref].append(r)
-
-    stats = ConversionStats(total_rows=len(case_rows))
+def _build_records(
+    case_rows: list[dict[str, Any]],
+    *,
+    phones_by_ref: dict[str, list[dict[str, Any]]],
+    emails_by_ref: dict[str, list[dict[str, Any]]],
+    wa_by_ref: dict[str, list[dict[str, Any]]],
+    total_rows: int,
+    tz: timezone,
+    refs: set[str] | None,
+    limit: int | None,
+    allow_anonymous: bool,
+    agent_map: dict[str, str],
+) -> tuple[list[dict[str, Any]], ConversionStats]:
+    stats = ConversionStats(total_rows=total_rows)
     records: list[dict[str, Any]] = []
 
     for row in case_rows:
@@ -360,6 +452,8 @@ def convert_workbook(
             customer_obj["email"] = customer_email
 
         modified_by = _clean(row.get("Modified By Name"))
+        clean_mod = "" if _is_na(modified_by) else modified_by
+        mapped_email = agent_map.get(clean_mod.lower(), "") if clean_mod else ""
         record: dict[str, Any] = {
             "case_id": ref,
             "case_ref": ref,
@@ -370,7 +464,8 @@ def convert_workbook(
             "channel": channel,
             "case_type": _clean(row.get("Smart Case Classification L1 Name")),
             "division": _clean(row.get("Smart Case Classification L2 Name")),
-            "modified_by": "" if _is_na(modified_by) else modified_by,
+            "modified_by": clean_mod,
+            **({"agent_email": mapped_email} if mapped_email else {}),
         }
         records.append(record)
         stats.converted += 1
@@ -383,9 +478,9 @@ def convert_workbook(
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Convert PRONET CaseSmart Excel export (.xlsx) into JSONL for importer.py."
+        description="Convert one or more PRONET CaseSmart Excel exports (.xlsx or directory) into JSONL for importer.py."
     )
-    p.add_argument("xlsx", type=Path, help="Path to CaseSmart Excel workbook (.xlsx)")
+    p.add_argument("xlsx", type=Path, nargs="+", help="Path(s) to CaseSmart .xlsx file(s) or a directory of .xlsx files")
     p.add_argument("-o", "--out", type=Path, required=True, help="Output JSONL path")
     p.add_argument("--limit", type=int, help="Convert only the first N valid cases (e.g. 2 for pilot)")
     p.add_argument("--refs", help="Comma-separated Reference No list to extract specifically")
@@ -394,6 +489,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include cases with neither phone nor email using a deterministic synthetic @imported.invalid email",
     )
+    p.add_argument("--agent-map", type=Path, help="Optional CSV (name,email) mapping Modified By Name -> agent_email")
+    p.add_argument("--mirror-gcs-bucket", help="Optional GCS bucket to mirror attachment URLs into (Phase 2B)")
+    p.add_argument("--mirror-gcs-prefix", default="historical-attachments", help="Object prefix inside GCS bucket")
+    p.add_argument("--mirror-base-url", help="Optional base URL for rewritten mirrored attachment links")
+    p.add_argument("--mirror-manifest", type=Path, help="Resumable JSON manifest for GCS attachment mirroring")
+    p.add_argument("--mirror-dry-run", action="store_true", help="Compute GCS URLs without uploading")
     p.add_argument("--tz-offset", type=int, default=8, help="UTC offset in hours for naive Excel dates (default: 8 for MYT)")
     return p
 
@@ -402,14 +503,35 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     tz = timezone(timedelta(hours=args.tz_offset))
     refs = {r.strip() for r in args.refs.split(",") if r.strip()} if args.refs else None
+    input_files = expand_input_paths(args.xlsx)
+    if not input_files:
+        print("ERROR: no .xlsx files found", file=sys.stderr)
+        return 1
 
-    records, stats = convert_workbook(
-        args.xlsx,
+    records, stats = convert_workbooks(
+        input_files,
         tz=tz,
         refs=refs,
         limit=args.limit,
         allow_anonymous=args.allow_anonymous,
+        agent_map=load_agent_map(args.agent_map),
     )
+
+    if args.mirror_gcs_bucket:
+        manifest = mirror_attachments.load_manifest(args.mirror_manifest)
+        records, updated, mstats = mirror_attachments.mirror_records(
+            records,
+            bucket=args.mirror_gcs_bucket,
+            prefix=args.mirror_gcs_prefix,
+            base_url=args.mirror_base_url,
+            manifest=manifest,
+            dry_run=args.mirror_dry_run,
+        )
+        mirror_attachments.save_manifest(args.mirror_manifest, updated)
+        print(
+            f"Attachment mirror ({args.mirror_gcs_bucket}): {mstats.mirrored} mirrored, "
+            f"{mstats.reused_from_manifest} cached, {len(mstats.failed)} failed"
+        )
 
     lines = [json.dumps(r, ensure_ascii=False) for r in records]
     # Validate every generated line against importer.parse_cases before writing
@@ -423,8 +545,9 @@ def main(argv: list[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
+    src_label = input_files[0].name if len(input_files) == 1 else f"{len(input_files)} workbooks"
     print(
-        f"Converted {len(parsed)} case(s) from {args.xlsx.name} -> {args.out}\n"
+        f"Converted {len(parsed)} case(s) from {src_label} -> {args.out}\n"
         f"  WhatsApp turns : {stats.whatsapp_messages}\n"
         f"  Phone log notes: {stats.phone_log_notes} (private)\n"
         f"  Email logs     : {stats.email_messages}\n"

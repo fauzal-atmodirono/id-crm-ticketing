@@ -1,0 +1,473 @@
+Subject: [PATCH] Add server-side status, archive search, Load More pagination, and imported operator display to Cases
+
+With PRONET migrating all historical cases since 2024 (~30k-40k closed cases),
+loading status='all' up to a 1,000-row client cap would slow down Open triage
+and hide older cases from search. This patch:
+
+1. Passes `status` server-side from ProtonCasesPage (defaulting to 'open' to
+   match ProtonCasesTable, while fetchAllCases keeps default status='all' so
+   Weekly Report callers are unchanged).
+2. Adds `startPage` / `nextPage` cursoring to `fetchAllCases` and a "Load more
+   cases" button in the truncated banner.
+3. Adds `searchCasesServerSide` (combining /conversations/search, custom
+   attribute filter on case_ref/vehicle_plate, and numeric display_id lookup)
+   triggered on debounced search when the loaded slice is truncated.
+4. Falls back to `custom_attributes.imported_modified_by` (excluding "SYSTEM")
+   in `assigneeName` and `vehicle_plate` in `carPlate` so historical CaseSmart
+   operators and vehicle plates render cleanly in the Cases table.
+
+---
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index 93228b2..dcc0f0f 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -128,6 +128,7 @@ export function isCreatedInDateRange(createdAt, dateFrom, dateTo) {
+ export function buildCreatedAtFilter({
+   dateFrom,
+   dateTo,
++  status,
+   assigneeType,
+   currentUserId,
+ } = {}) {
+@@ -150,6 +151,13 @@ export function buildCreatedAtFilter({
+     });
+   }
+   if (!conditions.length) return null;
++  if (status && status !== 'all') {
++    conditions.push({
++      attribute_key: 'status',
++      filter_operator: 'equal_to',
++      values: [status],
++    });
++  }
+   if (assigneeType === 'me' && !currentUserId) {
+     // Never fall back to an unscoped range under the Mine tab.
+     throw new Error('Cannot load Mine cases without a signed-in user');
+@@ -272,7 +280,10 @@ export function mapConversationToCaseRow(conversation) {
+     // introduced without moving the dealer filter's data source.
+     escalatedTo: dealer,
+     dealer,
+-    carPlate: blankToNull(senderAttributes.vehicle_no),
++    carPlate:
++      blankToNull(senderAttributes.vehicle_no) ||
++      blankToNull(customAttributes.vehicle_plate) ||
++      blankToNull(customAttributes.vehicle_no),
+     agingDays: agingDaysFromCreatedAt(conversation.created_at),
+     status: blankToNull(conversation.status),
+     channel:
+@@ -293,11 +304,20 @@ export function mapConversationToCaseRow(conversation) {
+     // the same object mapping.py's _chatwoot_agent_id reads via `.id`. Read
+     // here (not fetched per row) because /conversations already embeds it on
+     // every conversation the same way meta.sender is embedded above.
+-    assigneeName: blankToNull(
+-      conversation.meta &&
+-        conversation.meta.assignee &&
+-        conversation.meta.assignee.name
+-    ),
++    assigneeName:
++      blankToNull(
++        conversation.meta &&
++          conversation.meta.assignee &&
++          conversation.meta.assignee.name
++      ) ||
++      (() => {
++        // 0175: Show historical CaseSmart operator name on unassigned imported
++        // cases (skipping generic "SYSTEM") until mapped to real CRM agents.
++        const importedBy = blankToNull(customAttributes.imported_modified_by);
++        return importedBy && importedBy.toUpperCase() !== 'SYSTEM'
++          ? importedBy
++          : null;
++      })(),
+     // 0139: a child case stores its master's display id here (patch 0138's
+     // parser reads it as a number; anything unreadable is not a link).
+     masterCaseId: parseCaseNumber(customAttributes.master_case_id),
+@@ -389,35 +409,46 @@ const COUNT_KEY = {
+ // /conversations, so cases older than the loaded pages are found. Same page
+ // size and MAX_PAGES cap; `truncated` works the same. `currentUserId` is the
+ // signed-in agent, needed only for the Mine tab. Both unset = today's call.
++// 0175: Server-side status scoping (`status` defaults to 'all' so Weekly Report
++// callers are unchanged) and `startPage` / `nextPage` cursoring so large 2024+
++// historical archives (>1,000 closed cases) stay fast on Open and support
++// "Load more" + server-side search without truncating silently.
+ export async function fetchAllCases({
+   sortBy,
+   assigneeType,
++  status = 'all',
+   dateFrom,
+   dateTo,
+   currentUserId,
+   isStale,
++  startPage = 1,
++  maxPages = MAX_PAGES,
+ } = {}) {
++  const effectiveStatus = status || 'all';
+   const queryData = buildCreatedAtFilter({
+     dateFrom,
+     dateTo,
++    status: effectiveStatus,
+     assigneeType,
+     currentUserId,
+   });
+   const rows = [];
+-  let page = 1;
++  const firstPage = Math.max(1, Number(startPage) || 1);
++  const lastAllowedPage = firstPage + Math.max(1, Number(maxPages) || MAX_PAGES) - 1;
++  let page = firstPage;
+   let keepGoing = true;
+   let allCount = 0;
+   let hitPageCap = false;
+   while (keepGoing) {
+-    if (page > MAX_PAGES) {
++    if (page > lastAllowedPage) {
+       hitPageCap = true;
+       break;
+     }
+     // eslint-disable-next-line no-await-in-loop
+     const response = queryData
+-      ? await ConversationApi.filter({ queryData, page })
++      ? await ConversationApi.filter({ queryData, page, sortBy })
+       : await ConversationApi.get({
+-          status: 'all',
++          status: effectiveStatus,
+           page,
+           sortBy,
+           ...(assigneeType ? { assigneeType } : {}),
+@@ -446,10 +477,118 @@ export async function fetchAllCases({
+     const order = sortBy || DEFAULT_CASE_SORT;
+     rows.splice(0, rows.length, ...sortCaseRows(rows, order));
+   }
++  const reachedEnd = !hitPageCap || (page - 1) * RESULTS_PER_PAGE >= allCount;
+   return {
+     rows,
+     fetchedCount: rows.length,
+     totalCount: allCount,
+-    truncated: hitPageCap && rows.length < allCount,
++    truncated: !reachedEnd,
++    nextPage: reachedEnd ? null : page,
++  };
++}
++
++function buildAttributeContainsFilter({
++  attributeKey,
++  value,
++  status,
++  assigneeType,
++  currentUserId,
++}) {
++  const conditions = [
++    {
++      attribute_key: attributeKey,
++      filter_operator: 'contains',
++      values: [value],
++    },
++  ];
++  if (status && status !== 'all') {
++    conditions.push({
++      attribute_key: 'status',
++      filter_operator: 'equal_to',
++      values: [status],
++    });
++  }
++  if (assigneeType === 'me' && currentUserId) {
++    conditions.push({
++      attribute_key: 'assignee_id',
++      filter_operator: 'equal_to',
++      values: [currentUserId],
++    });
++  } else if (assigneeType === 'unassigned') {
++    conditions.push({
++      attribute_key: 'assignee_id',
++      filter_operator: 'is_not_present',
++      values: [],
++    });
++  }
++  return {
++    payload: conditions.map((condition, index) => ({
++      ...condition,
++      query_operator: index < conditions.length - 1 ? 'and' : null,
++    })),
+   };
+ }
++
++// 0175: Server-side search across the full Chatwoot database when the loaded
++// Cases slice is truncated (e.g. >1,000 historical 2024+ cases). Combines
++// /conversations/search, custom-attribute filter on case_ref/vehicle_plate,
++// and direct display_id lookup for numeric queries, then enforces the active
++// status and assigneeType scope.
++export async function searchCasesServerSide({
++  query,
++  status = 'all',
++  assigneeType,
++  currentUserId,
++  sortBy,
++} = {}) {
++  const q = String(query || '').trim();
++  if (!q) return [];
++
++  const tasks = [
++    ConversationApi.search({ q })
++      .then(res => (res && res.data && res.data.payload) || [])
++      .catch(() => []),
++  ];
++
++  const numericMatch = q.match(/^#?(\d{1,9})$/);
++  if (numericMatch) {
++    tasks.push(
++      ConversationApi.show(Number(numericMatch[1]))
++        .then(res => (res && res.data && res.data.id ? [res.data] : []))
++        .catch(() => [])
++    );
++  }
++
++  for (const attributeKey of ['case_ref', 'vehicle_plate']) {
++    const queryData = buildAttributeContainsFilter({
++      attributeKey,
++      value: q,
++      status,
++      assigneeType,
++      currentUserId,
++    });
++    tasks.push(
++      ConversationApi.filter({ queryData, page: 1, sortBy })
++        .then(res => (res && res.data && res.data.payload) || [])
++        .catch(() => [])
++    );
++  }
++
++  const settled = await Promise.all(tasks);
++  const rawConversations = settled.flat().filter(Boolean);
++  const filtered = rawConversations.filter(conv => {
++    if (status && status !== 'all' && conv.status !== status) return false;
++    const assigneeId = conv.meta && conv.meta.assignee && conv.meta.assignee.id;
++    if (assigneeType === 'me' && currentUserId && Number(assigneeId) !== Number(currentUserId)) {
++      return false;
++    }
++    if (assigneeType === 'unassigned' && assigneeId) {
++      return false;
++    }
++    return true;
++  });
++  return sortCaseRows(
++    filtered.map(mapConversationToCaseRow),
++    sortBy || DEFAULT_CASE_SORT
++  );
++}
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index cf1b30e..ee762c8 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -61,7 +61,7 @@ export default {
+       default: false,
+     },
+   },
+-  emits: ['date-range-change', 'filtered-count'],
++  emits: ['date-range-change', 'filtered-count', 'status-change', 'search-change'],
+   setup() {
+     const { t } = useCustomFeatures();
+     return { t };
+@@ -80,8 +80,12 @@ export default {
+       showMoreFilters: false,
+       // 0139: child cases are hidden on the compact Cases page until asked.
+       showChildren: false,
++      searchDebounceTimer: null,
+     };
+   },
++  beforeUnmount() {
++    if (this.searchDebounceTimer) clearTimeout(this.searchDebounceTimer);
++  },
+   computed: {
+     // 0130: one value for both dates so a reset (which clears both) emits once.
+     dateRangeKey() {
+@@ -258,6 +262,20 @@ export default {
+     dateRangeKey() {
+       this.emitDateRange();
+     },
++    // 0175: notify ProtonCasesPage so status filtering happens server-side.
++    statusFilter(next) {
++      if (this.compact) this.$emit('status-change', next);
++    },
++    // 0175: debounced search emission so truncated 30k+ archives can run
++    // server-side search without firing on every keystroke.
++    searchQuery(next) {
++      if (!this.compact) return;
++      if (this.searchDebounceTimer) clearTimeout(this.searchDebounceTimer);
++      const trimmed = String(next || '').trim();
++      this.searchDebounceTimer = setTimeout(() => {
++        this.$emit('search-change', trimmed);
++      }, 350);
++    },
+   },
+   methods: {
+     // CASE-002: the case's creation instant (unix epoch seconds, from
+diff --git a/app/javascript/dashboard/views/ProtonCasesPage.vue b/app/javascript/dashboard/views/ProtonCasesPage.vue
+index 8856b78..404271e 100644
+--- a/app/javascript/dashboard/views/ProtonCasesPage.vue
++++ b/app/javascript/dashboard/views/ProtonCasesPage.vue
+@@ -20,6 +20,8 @@
+ import { useAlert } from 'dashboard/composables';
+ import {
+   fetchAllCases,
++  searchCasesServerSide,
++  sortCaseRows,
+   CASE_SORTS,
+   DEFAULT_CASE_SORT,
+ } from 'dashboard/api/protonCases';
+@@ -45,6 +47,13 @@ export default {
+       truncated: false,
+       fetchedCount: 0,
+       totalCount: 0,
++      nextPage: null,
++      loadingMore: false,
++      searchingServer: false,
++      // 0175: matches ProtonCasesTable's compact default so initial load only
++      // fetches Open cases instead of paging through 30k+ closed history.
++      statusFilter: 'open',
++      searchQuery: '',
+       // CASE-002: server-side order of the list; Newest first by default.
+       sortBy: DEFAULT_CASE_SORT,
+       sortOptions: CASE_SORTS,
+@@ -94,11 +103,71 @@ export default {
+         this.dateTo = previous.dateTo;
+       }
+     },
++    // 0175: server-side status switch (Open / Resolved / All / etc.).
++    async changeStatus(nextStatus) {
++      const target = nextStatus || 'all';
++      if (target === this.statusFilter) return;
++      const previous = this.statusFilter;
++      this.statusFilter = target;
++      const ok = await this.resort();
++      if (!ok) this.statusFilter = previous;
++    },
++    // 0175: when the loaded slice is truncated (>1,000 cases), query Chatwoot
++    // server-side so any 2024+ case is found and merged into the table.
++    async changeSearch(query) {
++      this.searchQuery = query || '';
++      if (!this.searchQuery || (!this.truncated && this.fetchedCount >= this.totalCount)) {
++        return;
++      }
++      this.searchingServer = true;
++      const mine = this.requestId;
++      try {
++        const extra = await searchCasesServerSide({
++          query: this.searchQuery,
++          status: this.statusFilter,
++          assigneeType: this.assigneeType,
++          currentUserId: this.$store.getters.getCurrentUserID,
++          sortBy: this.sortBy,
++        });
++        if (mine !== this.requestId || !extra.length) return;
++        this.cases = sortCaseRows([...this.cases, ...extra], this.sortBy);
++      } catch {
++        // Fail-open: client-side filtering on already-loaded rows still works.
++      } finally {
++        if (mine === this.requestId) this.searchingServer = false;
++      }
++    },
++    // 0175: fetch the next batch of pages beyond MAX_PAGES when user clicks Load more.
++    async loadMore() {
++      if (!this.nextPage || this.loadingMore || this.sorting) return;
++      this.loadingMore = true;
++      const mine = this.requestId;
++      try {
++        const { rows, truncated, totalCount, nextPage } = await fetchAllCases({
++          ...this.fetchParams(mine),
++          startPage: this.nextPage,
++        });
++        if (mine !== this.requestId) return;
++        this.cases = sortCaseRows([...this.cases, ...rows], this.sortBy);
++        this.fetchedCount = this.cases.length;
++        this.totalCount = totalCount || this.totalCount;
++        this.truncated = truncated;
++        this.nextPage = nextPage;
++      } catch (err) {
++        if (mine !== this.requestId) return;
++        useAlert(
++          'Failed to load more cases: ' + (err.message || String(err))
++        );
++      } finally {
++        if (mine === this.requestId) this.loadingMore = false;
++      }
++    },
+     fetchParams(requestId) {
+       return {
+         isStale: requestId ? () => requestId !== this.requestId : undefined,
+         sortBy: this.sortBy,
+         assigneeType: this.assigneeType,
++        status: this.statusFilter,
+         dateFrom: this.dateFrom,
+         dateTo: this.dateTo,
+         currentUserId: this.$store.getters.getCurrentUserID,
+@@ -113,13 +182,14 @@ export default {
+       this.requestId += 1;
+       const mine = this.requestId;
+       try {
+-        const { rows, truncated, fetchedCount, totalCount } =
++        const { rows, truncated, fetchedCount, totalCount, nextPage } =
+           await fetchAllCases(this.fetchParams(mine));
+         if (mine !== this.requestId) return true;
+         this.cases = rows;
+         this.truncated = truncated;
+         this.fetchedCount = fetchedCount;
+         this.totalCount = totalCount;
++        this.nextPage = nextPage;
+         return true;
+       } catch (err) {
+         // A superseded request that fails must not toast or revert anything.
+@@ -136,12 +206,13 @@ export default {
+       this.loading = true;
+       this.errored = false;
+       try {
+-        const { rows, truncated, fetchedCount, totalCount } =
++        const { rows, truncated, fetchedCount, totalCount, nextPage } =
+           await fetchAllCases(this.fetchParams());
+         this.cases = rows;
+         this.truncated = truncated;
+         this.fetchedCount = fetchedCount;
+         this.totalCount = totalCount;
++        this.nextPage = nextPage;
+       } catch (err) {
+         this.errored = true;
+         useAlert('Failed to load cases: ' + (err.message || String(err)));
+@@ -171,21 +242,35 @@ export default {
+         >
+           {{ visibleCount }} {{ visibleCount === 1 ? 'case' : 'cases' }}
+         </span>
+-        <span v-if="sorting" class="text-xs text-n-slate-10">
+-          Updating…
++        <span v-if="sorting || searchingServer" class="text-xs text-n-slate-10">
++          {{ searchingServer ? 'Searching archive…' : 'Updating…' }}
+         </span>
+       </div>
+       <Banner v-if="truncated" color="amber" class="mb-3">
+-        Showing the first {{ fetchedCount }} of {{ totalCount }} cases. This
+-        list stops loading after {{ fetchedCount }} conversations, so
+-        {{ totalCount - fetchedCount }} more exist but are not shown here or
+-        included in the filters below.
++        <div class="flex flex-wrap items-center justify-between gap-3">
++          <span>
++            Showing {{ fetchedCount }} of {{ totalCount }} cases. Use search to
++            query the full archive, or load more rows.
++          </span>
++          <button
++            v-if="nextPage"
++            type="button"
++            data-test="proton-cases-load-more"
++            :disabled="loadingMore || sorting"
++            class="px-3 py-1 text-xs font-medium rounded-md border border-n-amber-7 bg-n-background text-n-slate-12 hover:bg-n-alpha-2 disabled:opacity-50"
++            @click="loadMore"
++          >
++            {{ loadingMore ? 'Loading…' : 'Load more cases' }}
++          </button>
++        </div>
+       </Banner>
+       <ProtonCasesTable
+         :cases="cases"
+         compact
+         :show-agent="assigneeType !== 'me'"
+         @date-range-change="changeDateRange"
++        @status-change="changeStatus"
++        @search-change="changeSearch"
+         @filtered-count="visibleCount = $event"
+       >
+         <template #toolbar-scope>

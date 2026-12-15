@@ -163,6 +163,9 @@ class Settings(BaseSettings):
     # or "all" (single all-time running total across days/months/years, e.g.
     # PRONET's {dd}{mm}{yy}-PROEV-{seq:5}).
     case_ref_sequence_scope: str = "period"
+    # Optional starting floor for the running sequence (e.g. 31728 after
+    # migrating historical CaseSmart cases so the next live case draws 31729).
+    case_ref_sequence_start: int = 0
 
     # Link an emailed reply (dealer/PIC/customer) back onto the conversation
     # it was escalated from. Requires the backend's

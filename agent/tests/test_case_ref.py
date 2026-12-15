@@ -342,3 +342,20 @@ async def test_pronet_ddmmyy_pattern_with_all_time_sequence_scope(monkeypatch):
         )
         await assign_case_ref({"id": cid, "created_at": created_at})
         assert _sent_ref(post) == expected
+
+
+@respx.mock
+async def test_case_ref_sequence_start_resumes_after_migrated_cases(monkeypatch):
+    monkeypatch.setattr(get_settings(), "case_ref_pattern", "{dd}{mm}{yy}-PROEV-{seq:5}")
+    monkeypatch.setattr(get_settings(), "case_ref_sequence_scope", "all")
+    monkeypatch.setattr(get_settings(), "case_ref_sequence_start", 31728)
+
+    for cid, expected in ((71, "151226-PROEV-31729"), (72, "151226-PROEV-31730")):
+        respx.get(_conv_url(cid)).mock(
+            return_value=httpx.Response(200, json={"id": cid, "custom_attributes": {}})
+        )
+        post = respx.post(f"{_conv_url(cid)}/custom_attributes").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        await assign_case_ref({"id": cid, "created_at": "2026-12-15T10:00:00+08:00"})
+        assert _sent_ref(post) == expected

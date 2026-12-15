@@ -372,20 +372,39 @@ class LiveApi:
     """The Chatwoot calls `run_import` needs, over the seeder's configured
     client (`client.configure` must have been called)."""
 
-    def __init__(self, inbox_id: int):
+    def __init__(self, inbox_id: int, *, max_429_retries: int = 8):
         self._inbox_id = inbox_id
+        self._max_429_retries = max_429_retries
+        self._phone_cache: dict[str, int] = {}
+        self._email_cache: dict[str, int] = {}
+
+    async def _request(self, method: str, path: str, *, params: dict | None = None, body: dict | None = None):
+        url = client._account_path(path)
+        for attempt in range(self._max_429_retries + 1):
+            if method == "GET":
+                response = await client._chatwoot.get(url, params=params or None)
+            else:
+                response = await client._chatwoot.post(url, json=body)
+            if response.status_code == 429 and attempt < self._max_429_retries:
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    wait = max(1.0, float(retry_after)) if retry_after else min(60.0, 5.0 * (attempt + 1))
+                except ValueError:
+                    wait = min(60.0, 5.0 * (attempt + 1))
+                print(f"  [rate-limit 429 on {method} {path}] sleeping {wait:.1f}s (attempt {attempt + 1}/{self._max_429_retries})...", flush=True)
+                await asyncio.sleep(wait)
+                continue
+            response.raise_for_status()
+            await client._throttle()
+            return response.json()
+        response.raise_for_status()
+        return response.json()
 
     async def _get(self, path: str, **params):
-        response = await client._chatwoot.get(client._account_path(path), params=params or None)
-        response.raise_for_status()
-        await client._throttle()
-        return response.json()
+        return await self._request("GET", path, params=params or None)
 
     async def _post(self, path: str, body: dict):
-        response = await client._chatwoot.post(client._account_path(path), json=body)
-        response.raise_for_status()
-        await client._throttle()
-        return response.json()
+        return await self._request("POST", path, body=body)
 
     async def get_inbox(self, inbox_id: int) -> dict:
         data = await self._get(f"/inboxes/{inbox_id}")
@@ -396,16 +415,24 @@ class LiveApi:
         return data if isinstance(data, dict) else {}
 
     async def find_contact_by_phone(self, phone: str) -> int | None:
+        if phone in self._phone_cache:
+            return self._phone_cache[phone]
         for contact in client._payload_list(await self._get("/contacts/search", q=phone)):
             if contact.get("phone_number") == phone:
-                return int(contact["id"])
+                cid = int(contact["id"])
+                self._phone_cache[phone] = cid
+                return cid
         return None
 
     async def find_contact_by_email(self, email: str) -> int | None:
         target = email.strip().lower()
+        if target in self._email_cache:
+            return self._email_cache[target]
         for contact in client._payload_list(await self._get("/contacts/search", q=target)):
             if (contact.get("email") or "").strip().lower() == target:
-                return int(contact["id"])
+                cid = int(contact["id"])
+                self._email_cache[target] = cid
+                return cid
         return None
 
     async def list_contact_conversations(self, contact_id: int) -> list[dict]:
@@ -424,7 +451,12 @@ class LiveApi:
         contact = contact if isinstance(contact, dict) else data
         if contact.get("id") is None:
             raise RuntimeError(f"contact create returned no id: {data!r}")
-        return int(contact["id"])
+        cid = int(contact["id"])
+        if phone:
+            self._phone_cache[phone] = cid
+        if email:
+            self._email_cache[email.strip().lower()] = cid
+        return cid
 
     async def create_conversation(self, contact_id: int, source_id: str, status: str) -> dict:
         data = await self._post(

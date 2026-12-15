@@ -39,6 +39,7 @@ from chatbot.features.chat.nps import parse_nps, record_nps_agent_attribution, s
 from chatbot.features.chat.handoff_note import is_phone_conversation
 from chatbot.features.chat.phone.agent_client_resolver import assignee_to_agent_id
 from chatbot.features.chat.phone.agent_token import agent_id_from_identity, agent_identity
+from chatbot.features.chat.phone.audio_ambience import RoomAmbienceProcessor
 from chatbot.features.chat.phone.bridge import PhoneBridge
 from chatbot.features.chat.phone.call_end_note import post_call_ended_note
 from chatbot.features.chat.phone.caller_context import (
@@ -98,6 +99,7 @@ from chatbot.features.chat.phone.handoff_target import (
     within_business_hours,
 )
 from chatbot.features.chat.phone.after_hours import ai_path_after_hours_twiml
+from chatbot.features.chat.voice_locale import resolve_voice_locale
 from chatbot.features.chat.phone.ivr_router import IvrRoutes, ivr_base_url
 from chatbot.features.chat.phone.kb_tool import KB_SEARCH_TOOL
 from chatbot.features.chat.phone.rate_limit import RateLimiter
@@ -2333,10 +2335,21 @@ class ChatRouter:
             start_language = (
                 caller_ctx.start_language if caller_ctx is not None else ""
             ) or settings.gemini_live_language
+            voice_locale = resolve_voice_locale(
+                settings.voice_locale_profile,
+                tts_style_override=settings.gemini_tts_style_prompt,
+                phone_accent_override=settings.phone_accent_instruction,
+            )
+            accent_instruction = (
+                f"{voice_locale.phone_accent_instruction} "
+                if voice_locale is not None and voice_locale.phone_accent_instruction
+                else ""
+            )
             system_instruction = (
                 "You are Proton's friendly phone support agent. Answer spoken questions "
                 "concisely and naturally. "
                 + build_language_instruction(start_language)
+                + accent_instruction
                 + "Use the kb_search tool to ground answers in the "
                 "Proton knowledge base before giving facts. "
                 + (_KB_FILLER_INSTRUCTION if settings.phone_kb_filler_enabled else "")
@@ -2370,6 +2383,17 @@ class ChatRouter:
                         else ("missing" if notice_requested else "twiml_or_none")
                     ),
                 }
+                outbound_ambience = (
+                    RoomAmbienceProcessor(
+                        8000,
+                        er_level=settings.voice_ambience_er_level,
+                        tail_level=settings.voice_ambience_tail_level,
+                        tail_decay=settings.voice_ambience_tail_decay,
+                        headset_warmth=settings.voice_ambience_headset_warmth,
+                    )
+                    if settings.voice_ambience_enabled
+                    else None
+                )
                 bridge = PhoneBridge(
                     live,
                     self._phone_knowledge_port(settings, getattr(websocket, "app", None)),
@@ -2392,6 +2416,7 @@ class ChatRouter:
                         if settings.phone_fast_start_enabled
                         else None
                     ),
+                    outbound_ambience=outbound_ambience,
                 )
                 if notice_requested and notice_seconds is None:
                     # Asked to play the notice over the stream but had no

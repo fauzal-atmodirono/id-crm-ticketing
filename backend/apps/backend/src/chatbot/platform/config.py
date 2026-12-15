@@ -578,6 +578,19 @@ class Settings(BaseSettings):
     voice_default_lang: str = "en-US"
     gemini_tts_model: str = "gemini-3.1-flash-tts-preview"
     gemini_tts_voice: str = "Kore"
+    # Flag-gated voice locale profile (e.g. "my_friendly" for natural friendly KL
+    # Malaysian delivery) and optional raw prompt overrides. Empty = OFF so
+    # tenants that do not opt in stay byte-identical.
+    voice_locale_profile: str = ""
+    gemini_tts_style_prompt: str = ""
+    phone_accent_instruction: str = ""
+    # Outbound big-room ambience & headset-warmth DSP (see audio_ambience.py).
+    # Default False = raw TTS / Live audio untouched.
+    voice_ambience_enabled: bool = False
+    voice_ambience_er_level: float = 0.40
+    voice_ambience_tail_level: float = 0.32
+    voice_ambience_tail_decay: float = 0.75
+    voice_ambience_headset_warmth: bool = True
 
     # Phone (real-time Gemini Live) settings. Must be a Vertex publisher model
     # id: an AI-Studio-only name is rejected by Vertex with a 1008 close (that

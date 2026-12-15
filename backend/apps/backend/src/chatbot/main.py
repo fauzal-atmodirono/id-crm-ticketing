@@ -322,6 +322,7 @@ def _wire_agent_assist(
     timing_store: object,
     validator: object | None = None,
     session_validator: object | None = None,
+    resolved_case_repo: object | None = None,
 ) -> None:
     """Wire the agent-assist FAQ routers: kb-suggest (Vertex Search + live FAQ
     semantic merge), faq-feedback, and the real-time FAQ admin CRUD.
@@ -348,6 +349,7 @@ def _wire_agent_assist(
                 knowledge_port,
                 live_faq_store,
                 embedder,
+                resolved_case_repo=resolved_case_repo,  # type: ignore[arg-type]
                 search_log=build_kb_search_log_port(settings),
                 # The app's one session validator (RBAC's, else the fallback),
                 # never a second instance: its profile cache is per instance.
@@ -356,7 +358,14 @@ def _wire_agent_assist(
             )
         )
     else:
-        app.include_router(build_kb_suggest_router(knowledge_port, live_faq_store, embedder))
+        app.include_router(
+            build_kb_suggest_router(
+                knowledge_port,
+                live_faq_store,
+                embedder,
+                resolved_case_repo=resolved_case_repo,  # type: ignore[arg-type]
+            )
+        )
     faq_rating_store = build_faq_rating_store(settings)
     app.include_router(build_faq_admin_router(live_faq_store, settings, faq_rating_store))
     app.include_router(build_kb_documents_router(settings))
@@ -1152,6 +1161,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         timing_store=_shared_timing_store,
         validator=shared_token_validator,  # type: ignore[arg-type]
         session_validator=session_validator,
+        resolved_case_repo=_resolved_case_repo,
     )
 
     # Merge CRM-authored live-FAQ into the KB that /assist + Copilot ground on,

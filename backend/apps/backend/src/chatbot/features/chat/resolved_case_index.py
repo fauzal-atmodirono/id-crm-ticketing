@@ -78,7 +78,15 @@ if TYPE_CHECKING:
     from chatbot.features.chat.ports import TicketingPort
     from chatbot.platform.config import Settings
 
+from chatbot.features.privacy.pii import mask_pii_text
+
 _log = structlog.get_logger(__name__)
+
+
+def redact_resolved_summary(text: str) -> str:
+    """Deterministically mask PDPA identifiers (phone, email, MyKad/IC, VIN,
+    passport, card) before storing or indexing a resolved-case summary."""
+    return mask_pii_text(text) if text else text
 
 # Matches kb_db.EMBEDDING_DIM (text-embedding-004). Kept as this module's OWN
 # constant rather than importing kb_db's -- this table's schema is
@@ -477,14 +485,15 @@ class ResolvedCaseIndexer:
             _log.info("resolved_case_index_no_repository", conversation_id=conversation_id)
             return
         try:
-            embedding = await self._embedder.embed(summary) if self._embedder is not None else []
+            safe_summary = redact_resolved_summary(summary)
+            embedding = await self._embedder.embed(safe_summary) if self._embedder is not None else []
             record = ResolvedCaseRecord(
                 conversation_id=conversation_id,
-                summary=summary,
+                summary=safe_summary,
                 category=category,
                 subcategory=subcategory,
                 case_detail=case_detail,
-                resolution=resolution,
+                resolution=redact_resolved_summary(resolution) if resolution else resolution,
                 outcome=outcome,
             )
             await self._repository.add(record, embedding)

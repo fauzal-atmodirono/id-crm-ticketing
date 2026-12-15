@@ -28,6 +28,7 @@ from fastapi import APIRouter, BackgroundTasks, Header
 if TYPE_CHECKING:
     from chatbot.features.chat.adapters.live_faq import Embedder
     from chatbot.features.chat.ports import KnowledgePort, LiveFaqPort
+    from chatbot.features.chat.resolved_case_index import ResolvedCaseRepository
     from chatbot.features.metrics.kb_search_log import KbSearchLogPort
 
 _log = structlog.get_logger(__name__)
@@ -50,6 +51,8 @@ def build_kb_suggest_router(
     live_faq_store: LiveFaqPort | None = None,
     embedder: Embedder | None = None,
     *,
+    resolved_case_repo: ResolvedCaseRepository | None = None,
+    resolved_case_score_floor: float = 0.55,
     search_log: KbSearchLogPort | None = None,
     validator: Any | None = None,
     score_floor: float = 0.55,
@@ -61,17 +64,27 @@ def build_kb_suggest_router(
 
     install_customer360_access_log_redaction()
 
-    async def _live_faq_search(query: str, limit: int) -> tuple[list[dict[str, Any]], bool]:
+    async def _embed_query(query: str) -> list[float]:
+        if embedder is None:
+            return []
+        try:
+            return await embedder.embed(query) or []
+        except Exception as e:
+            _log.error("kb_suggest_embed_failed", query_length=len(query), error=str(e))
+            return []
+
+    async def _live_faq_search(
+        query: str, limit: int, query_embedding: list[float]
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Semantic live-FAQ hits ([] if the store/embedder is unavailable), and
         whether the answer is trustworthy: `ok` is False only when a configured
         store could not be asked, so the search log can tell "no FAQ answered"
         from "the FAQ store was down"."""
         if live_faq_store is None or embedder is None:
             return [], live_faq_store is None
+        if not query_embedding:
+            return [], False
         try:
-            query_embedding = await embedder.embed(query)
-            if not query_embedding:
-                return [], False
             # `query` is passed raw for the authored-keywords signal that
             # `faq_keyword_weight` blends in; without it the tunable is inert.
             # This path is not normalised at all (see the register's note on the
@@ -98,6 +111,38 @@ def build_kb_suggest_router(
             }
             for entry, score in hits
         ], True
+
+    async def _resolved_case_search(
+        query_embedding: list[float], limit: int
+    ) -> list[dict[str, Any]]:
+        """Semantic past-case lesson-learnt hits from `resolved_case_summaries`.
+        Never carries `answer` (so composer auto-apply never pastes unapproved
+        past-case notes into a customer reply) and always carries `source_type:
+        "resolved_case"` with an explicit non-policy title."""
+        if resolved_case_repo is None or not query_embedding:
+            return []
+        try:
+            hits = await resolved_case_repo.search(query_embedding, limit)
+        except Exception as e:
+            _log.error("resolved_case_suggest_failed", error=str(e))
+            return []
+        out: list[dict[str, Any]] = []
+        for hit in hits:
+            if hit.score < resolved_case_score_floor:
+                continue
+            cid = hit.record.conversation_id
+            cat_suffix = f" ({hit.record.category})" if hit.record.category else ""
+            out.append(
+                {
+                    "id": f"resolved_case:{cid}",
+                    "title": f"Past Case Reference (Not Official Policy) — Case #{cid}{cat_suffix}",
+                    "snippet": hit.record.summary[:_SNIPPET],
+                    "url": None,
+                    "source_type": hit.source_label,
+                    "score": round(hit.score, 4),
+                }
+            )
+        return out
 
     async def _log_search(
         query: str,
@@ -161,9 +206,15 @@ def build_kb_suggest_router(
         if not query:
             return {"query": "", "suggestions": []}
 
-        # Live FAQ (semantic) first, then Vertex Search. Live hits rank ahead so
-        # CRM edits win; Vertex fills the remaining slots.
-        live_suggestions, live_ok = await _live_faq_search(query, limit)
+        # Live FAQ (semantic) first, then Vertex/KB Search, then Past Case
+        # References (clearly labelled, agent-reference only). Curated sources
+        # always rank ahead of machine-generated past-case summaries.
+        query_embedding = (
+            await _embed_query(query)
+            if (live_faq_store is not None or resolved_case_repo is not None)
+            else []
+        )
+        live_suggestions, live_ok = await _live_faq_search(query, limit, query_embedding)
 
         articles = await knowledge_port.search_kb(query, limit)
         vertex_suggestions = [
@@ -176,9 +227,11 @@ def build_kb_suggest_router(
             for a in articles
         ]
 
+        resolved_suggestions = await _resolved_case_search(query_embedding, limit)
+
         merged: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for item in [*live_suggestions, *vertex_suggestions]:
+        for item in [*live_suggestions, *vertex_suggestions, *resolved_suggestions]:
             key = (item.get("title") or "").strip().lower()
             if key and key in seen:
                 continue

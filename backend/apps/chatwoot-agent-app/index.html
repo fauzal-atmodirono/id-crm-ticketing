@@ -190,6 +190,30 @@
       font-size: 12px;
     }
 
+    .suggestion.resolved-case {
+      border-left: 3px solid #d97706;
+      background: #fffbeb;
+    }
+
+    .source-badge {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 4px;
+      margin-bottom: 6px;
+    }
+
+    .source-badge.resolved-case {
+      background: #fef3c7;
+      color: #92400e;
+    }
+
+    .source-badge.official {
+      background: #e0f2fe;
+      color: #075985;
+    }
+
     .note {
       font-size: 10px;
       color: #999;
@@ -336,11 +360,16 @@
 
         contentDiv.innerHTML = suggestions.map((suggestion, idx) => {
           const url = suggestion.url || '';
+          const isResolvedCase = suggestion.source_type === 'resolved_case';
+          const badgeHtml = isResolvedCase
+            ? '<span class="source-badge resolved-case">Past Case Reference · Lesson Learnt (Not Official Policy)</span>'
+            : '<span class="source-badge official">Official Knowledge / FAQ</span>';
           const sourceLink = url
             ? `<a href="${escapeAttr(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(suggestion.source_type || 'source')}</a>`
             : escapeHtml(suggestion.source_type || 'unknown');
           return `
-            <div class="suggestion" data-article-id="${escapeHtml(suggestion.title)}" data-index="${idx}">
+            <div class="suggestion${isResolvedCase ? ' resolved-case' : ''}" data-article-id="${escapeHtml(suggestion.title)}" data-index="${idx}">
+              ${badgeHtml}
               <div class="suggestion-title">${escapeHtml(suggestion.title)}</div>
               <div class="suggestion-snippet">${escapeHtml(suggestion.snippet || '')}</div>
               <div class="suggestion-source">Source: ${sourceLink}</div>

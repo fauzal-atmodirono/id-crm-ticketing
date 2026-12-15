@@ -26,7 +26,12 @@ from chatbot.features.chat.handoff_note import (
 from chatbot.features.chat.nps import record_nps_agent_attribution, record_nps_on_ticket
 from chatbot.features.chat.phone.after_hours import ai_path_after_hours_twiml
 from chatbot.features.chat.phone.agent_client_resolver import AgentClientResolver, ChainedResolver
-from chatbot.features.chat.phone.audio_codec import mulaw8k_to_pcm16k, pcm24k_to_mulaw8k
+from chatbot.features.chat.phone.audio_codec import (
+    mulaw8k_to_pcm16k,
+    pcm8k_to_mulaw8k,
+    pcm24k_to_mulaw8k,
+    pcm24k_to_pcm8k,
+)
 from chatbot.features.chat.phone.call_control import CallControl
 from chatbot.features.chat.phone.call_end_note import CALL_ENDED_NOTE
 from chatbot.features.chat.phone.caller_context import (
@@ -70,6 +75,7 @@ from chatbot.features.chat.phone.transcript_sink import TranscriptSink
 from chatbot.features.chat.ports import ConversationLogResult
 
 if TYPE_CHECKING:
+    from chatbot.features.chat.phone.audio_ambience import RoomAmbienceProcessor
     from chatbot.features.chat.phone.caller_context import CallerContextService
     from chatbot.features.chat.phone.gemini_live import LiveSession
     from chatbot.features.chat.phone.softphone_registry import SoftphoneRegistry
@@ -276,9 +282,11 @@ class PhoneBridge:
         timing: dict[str, Any] | None = None,
         stream_started_at: float | None = None,
         greeting_prompt: str | None = None,
+        outbound_ambience: RoomAmbienceProcessor | None = None,
     ) -> None:
         self._live = live
         self._now = clock or time.monotonic
+        self._outbound_ambience = outbound_ambience
         # 2026-11-09 turn-taking. `announcement_mark` is set when router.py
         # played the PDPA recording notice over the stream itself (fast
         # start) and asked Twilio to echo this mark once it has played:
@@ -1187,7 +1195,11 @@ class PhoneBridge:
             )
             self._last_caller_at = None
         self._assistant_speaking = True
-        mulaw = pcm24k_to_mulaw8k(event.pcm)
+        if self._outbound_ambience is not None:
+            pcm8k = pcm24k_to_pcm8k(event.pcm)
+            mulaw = pcm8k_to_mulaw8k(self._outbound_ambience.process_pcm16(pcm8k))
+        else:
+            mulaw = pcm24k_to_mulaw8k(event.pcm)
         frame: dict[str, object] = {
             "event": "media",
             "streamSid": self.stream_sid,
@@ -1210,6 +1222,8 @@ class PhoneBridge:
         line (Twilio "clear") and drop what is still in flight of it. During
         the PDPA notice nothing is cleared -- only the held model audio is
         dropped, the notice keeps playing."""
+        if self._outbound_ambience is not None:
+            self._outbound_ambience.reset()
         self._drop_until = self._now() + self._interrupt_drop_seconds
         self._assistant_turn_ended = True
         if self._announcement_pending:
@@ -1932,6 +1946,13 @@ class PhoneBridge:
         except Exception as e:
             _log.error("phone_after_hours_mark_failed", call_sid=self.call_sid, error=str(e))
 
+    def _on_turn_complete(self) -> None:
+        self._assistant_speaking = False
+        self._drop_until = None
+        self._assistant_turn_ended = True
+        if self._outbound_ambience is not None:
+            self._outbound_ambience.reset()
+
     async def pump(self) -> None:
         async for event in self._live.events():
             if isinstance(event, AudioOut):
@@ -1940,9 +1961,7 @@ class PhoneBridge:
                 self._assistant_speaking = False
                 await self._on_interrupted()
             elif isinstance(event, TurnComplete):
-                self._assistant_speaking = False
-                self._drop_until = None
-                self._assistant_turn_ended = True
+                self._on_turn_complete()
             elif isinstance(event, InputTranscript):
                 # Any caller transcript means the caller's new turn: the
                 # cancelled answer's tail is behind us.

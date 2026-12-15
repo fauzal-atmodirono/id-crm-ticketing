@@ -56,6 +56,7 @@ from chatbot.features.chat.ports import (
     TicketingPort,
 )
 from chatbot.features.chat.prompts import AGENT_INSTRUCTION, build_agent_instruction
+from chatbot.features.chat.voice_locale import resolve_voice_locale
 from chatbot.features.contact_context.personal import BOOKING_LINE
 from chatbot.features.contact_context.router import instruction_for
 from chatbot.features.metrics.events import build_turn_event
@@ -1617,7 +1618,16 @@ class OrchestratorService:
                     reply_text = _EMPTY_REPLY_FALLBACK
         except Exception as e:
             _log.exception("adk_voice_execution_failed", session_id=session_id, error=str(e))
-            fallback_text = "Maaf, terjadi kendala teknis. Mohon coba beberapa saat lagi."
+            locale = resolve_voice_locale(
+                self._settings.voice_locale_profile,
+                tts_style_override=self._settings.gemini_tts_style_prompt,
+                phone_accent_override=self._settings.phone_accent_instruction,
+            )
+            fallback_text = (
+                locale.voice_error_fallback
+                if locale is not None and locale.voice_error_fallback
+                else "Maaf, terjadi kendala teknis. Mohon coba beberapa saat lagi."
+            )
             err_audio = await self._tts_port.synthesize(
                 text=fallback_text, language_code=language_code
             )

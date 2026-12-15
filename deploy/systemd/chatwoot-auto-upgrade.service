@@ -1,0 +1,14 @@
+[Unit]
+Description=Canary-gated automatic Chatwoot image updater
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/platform/deploy
+EnvironmentFile=-/etc/default/chatwoot-auto-upgrade
+ExecStart=/opt/platform/deploy/scripts/auto-upgrade-chatwoot.sh
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=chatwoot-auto-upgrade

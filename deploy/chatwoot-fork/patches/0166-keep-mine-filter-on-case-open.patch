@@ -1,0 +1,44 @@
+Subject: [PATCH] Keep Conversations filtered to Mine when opening a case from Cases
+
+---
+diff --git a/app/javascript/dashboard/helper/myConversationsFilter.js b/app/javascript/dashboard/helper/myConversationsFilter.js
+index 1d4babc..4d74fcc 100644
+--- a/app/javascript/dashboard/helper/myConversationsFilter.js
++++ b/app/javascript/dashboard/helper/myConversationsFilter.js
+@@ -15,10 +15,11 @@ export const myConversationsFilter = (user, view) => {
+     conversationId,
+     isInitialLoad,
+   } = view;
+-  // 0137: a URL that names a conversation (a case opened from Cases) must load
+-  // and select it even when it is unassigned or someone else's.
+-  // Later reloads (status, sort) keep the filter, so only the first load skips.
+-  if (conversationId && isInitialLoad) return null;
++  // 0166: keep the "Assignee name = me" filter active even when opening a
++  // conversation by URL (e.g. clicking a case from Cases), so the left queue
++  // stays Mine-only and never flashes the Unassigned / All tabs.
++  void conversationId;
++  void isInitialLoad;
+   if (conversationInbox || label || teamId || foldersId || conversationType) {
+     return null;
+   }
+diff --git a/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js b/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js
+index cfa6688..b51da28 100644
+--- a/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js
++++ b/app/javascript/dashboard/helper/specs/myConversationsFilter.spec.js
+@@ -39,14 +39,14 @@ describe('myConversationsFilter', () => {
+ });
+ 
+ describe('myConversationsFilter with a named conversation', () => {
+-  it('opens a case outside My cases', () => {
++  it('keeps the My filter even on initial load of a named conversation', () => {
+     expect(
+       myConversationsFilter(user, {
+         ...plainView,
+         conversationId: '999',
+         isInitialLoad: true,
+       })
+-    ).toBeNull();
++    ).toEqual([expect.objectContaining({ attribute_key: 'assignee_id' })]);
+   });
+ });
+ 

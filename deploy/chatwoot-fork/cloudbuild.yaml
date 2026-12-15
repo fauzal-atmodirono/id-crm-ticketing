@@ -27,7 +27,7 @@
 #     --substitutions _REGISTRY=asia-southeast1-docker.pkg.dev/lv-playground-genai/proton-images,_BUILD_SHA=$(git rev-parse --short HEAD)
 
 substitutions:
-  _REGISTRY: asia-southeast1-docker.pkg.dev/lv-playground-genai/proton-images
+  _REGISTRY: asia-southeast2-docker.pkg.dev/nbs-presales/proton-images
   _BUILD_SHA: unknown
   _TAG_SUFFIX: ""
   # Image (repository) name inside _REGISTRY. Defaults to the historical

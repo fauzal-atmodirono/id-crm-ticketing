@@ -10,6 +10,12 @@ from structlog.testing import capture_logs
 
 import chatbot.features.chat.phone.bridge as bridge_module
 from chatbot.features.chat.models import KbArticle
+from chatbot.features.chat.phone.audio_codec import (
+    mulaw8k_to_pcm16k,
+    pcm8k_to_mulaw8k,
+    pcm24k_to_mulaw8k,
+    pcm24k_to_pcm8k,
+)
 from chatbot.features.chat.phone.bridge import HANDED_OVER_NOTE, PhoneBridge
 from chatbot.features.chat.phone.live_events import (
     AudioOut,
@@ -18,6 +24,7 @@ from chatbot.features.chat.phone.live_events import (
     LiveEvent,
     OutputTranscript,
     ToolCall,
+    TurnComplete,
 )
 from chatbot.features.chat.ports import ConversationLogResult
 from chatbot.platform.config import Settings
@@ -1574,3 +1581,119 @@ async def test_transfer_resolves_a_client_target_when_the_ticket_is_created_asyn
     twiml = bridge._call_control.redirect.await_args.args[1]
     assert "<Identity>agent_17</Identity>" in twiml, twiml
     assert "<Number>" not in twiml, twiml
+
+
+# --- Streaming outbound room ambience (Task 4) ------------------------------
+
+
+async def test_outbound_audio_passes_through_ambience_and_inbound_is_untouched() -> None:
+    pcm24k = b"\x20\x10\xe0\xef" * 120  # 240 samples @ 24 kHz
+    expected_pcm8k = pcm24k_to_pcm8k(pcm24k)
+    processed_pcm8k = b"\x01\x02" * (len(expected_pcm8k) // 2)
+
+    ambience = MagicMock()
+    ambience.process_pcm16.return_value = processed_pcm8k
+
+    sent: list[dict[str, object]] = []
+
+    async def send(msg: dict[str, object]) -> None:
+        sent.append(msg)
+
+    live = _FakeLive([AudioOut(pcm24k)])
+    bridge = PhoneBridge(
+        live,
+        _FakeKnowledge(),
+        _FakeLog(),
+        send,
+        Settings(_env_file=None),
+        outbound_ambience=ambience,
+    )
+    await bridge.handle_twilio({"event": "start", "start": {"streamSid": "S1", "callSid": "C1"}})
+
+    # Inbound caller audio must NEVER pass through outbound_ambience.
+    inbound_mulaw = b"\x7f" * 160
+    await bridge.handle_twilio(
+        {
+            "event": "media",
+            "media": {"payload": base64.b64encode(inbound_mulaw).decode()},
+        }
+    )
+    assert ambience.process_pcm16.call_count == 0
+    assert live.audio_sent == [mulaw8k_to_pcm16k(inbound_mulaw)]
+
+    # Outbound AI audio passes 8 kHz PCM through ambience before μ-law encoding.
+    await bridge.pump()
+    ambience.process_pcm16.assert_called_once_with(expected_pcm8k)
+    media_frames = [m for m in sent if m.get("event") == "media"]
+    assert len(media_frames) == 1
+    payload = base64.b64decode(str(media_frames[0]["media"]["payload"]))  # type: ignore[index]
+    assert payload == pcm8k_to_mulaw8k(processed_pcm8k)
+
+
+async def test_outbound_audio_without_ambience_is_byte_identical() -> None:
+    pcm24k = b"\x20\x10\xe0\xef" * 120
+    sent: list[dict[str, object]] = []
+
+    async def send(msg: dict[str, object]) -> None:
+        sent.append(msg)
+
+    live = _FakeLive([AudioOut(pcm24k)])
+    bridge = PhoneBridge(
+        live,
+        _FakeKnowledge(),
+        _FakeLog(),
+        send,
+        Settings(_env_file=None),
+    )
+    await bridge.handle_twilio({"event": "start", "start": {"streamSid": "S1", "callSid": "C1"}})
+    await bridge.pump()
+
+    media_frames = [m for m in sent if m.get("event") == "media"]
+    assert len(media_frames) == 1
+    payload = base64.b64decode(str(media_frames[0]["media"]["payload"]))  # type: ignore[index]
+    assert payload == pcm24k_to_mulaw8k(pcm24k)
+
+
+async def test_on_interrupted_resets_outbound_ambience() -> None:
+    ambience = MagicMock()
+    sent: list[dict[str, object]] = []
+
+    async def send(msg: dict[str, object]) -> None:
+        sent.append(msg)
+
+    live = _FakeLive([Interrupted()])
+    bridge = PhoneBridge(
+        live,
+        _FakeKnowledge(),
+        _FakeLog(),
+        send,
+        Settings(_env_file=None),
+        outbound_ambience=ambience,
+    )
+    await bridge.handle_twilio({"event": "start", "start": {"streamSid": "S1", "callSid": "C1"}})
+    await bridge.pump()
+
+    ambience.reset.assert_called_once_with()
+    assert any(m.get("event") == "clear" for m in sent)
+
+
+async def test_turn_complete_resets_outbound_ambience() -> None:
+    ambience = MagicMock()
+    sent: list[dict[str, object]] = []
+
+    async def send(msg: dict[str, object]) -> None:
+        sent.append(msg)
+
+    live = _FakeLive([TurnComplete()])
+    bridge = PhoneBridge(
+        live,
+        _FakeKnowledge(),
+        _FakeLog(),
+        send,
+        Settings(_env_file=None),
+        outbound_ambience=ambience,
+    )
+    await bridge.handle_twilio({"event": "start", "start": {"streamSid": "S1", "callSid": "C1"}})
+    await bridge.pump()
+
+    ambience.reset.assert_called_once_with()

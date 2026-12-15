@@ -44,6 +44,8 @@ ROLLBACK_DIR=""
 CANARY_TENANT="default"
 ASSUME_YES=0
 FORCE_DB_RESTORE=0
+UPDATE_ENV=0
+AUTO_PROMOTE=0
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -63,7 +65,13 @@ Dry run is the default; nothing changes until --apply or --rollback is passed.
                           (default: "default"; use "none" to bypass explicitly)
   --restore-db            On --rollback, force DB restore even if 0 migrations ran
   --yes                   Skip typed confirmation (allowed on canary or zero-migration
-                          rollback; REFUSED on in-place DB rollback of non-canary tenant)
+                          rollback; REFUSED on in-place DB rollback of non-canary tenant
+                          unless --auto-promote is also passed)
+  --update-env            Atomically update CHATWOOT_IMAGE in tenants/<tenant>.env after
+                          pre-flight checks and backup snapshot (for automated runs)
+  --auto-promote          Allow unattended --yes on non-canary schema-migrating apply or
+                          auto-rollback (intended for auto-upgrade-chatwoot.sh after
+                          canary bake verification)
   -h, --help              Show this help text
 
 Examples:
@@ -91,6 +99,8 @@ while [[ $# -gt 0 ]]; do
     --canary-tenant) CANARY_TENANT="${2:-}"; shift 2 ;;
     --restore-db) FORCE_DB_RESTORE=1; shift ;;
     --yes) ASSUME_YES=1; shift ;;
+    --update-env) UPDATE_ENV=1; shift ;;
+    --auto-promote) AUTO_PROMOTE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown argument '$1'" ;;
   esac
@@ -155,6 +165,31 @@ env_value() {
   line="${line%\'}"
   line="${line#\'}"
   printf '%s' "${line}"
+}
+
+# Atomically rewrite only CHATWOOT_IMAGE= in ENV_FILE without sed -i pitfalls.
+set_chatwoot_image_env() {
+  local new_img="$1" tmp
+  tmp="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
+  awk -v val="${new_img}" '
+    BEGIN { found = 0 }
+    /^CHATWOOT_IMAGE=/ {
+      if (!found) {
+        print "CHATWOOT_IMAGE=" val
+        found = 1
+      }
+      next
+    }
+    { print }
+    END {
+      if (!found) {
+        print "CHATWOOT_IMAGE=" val
+      }
+    }
+  ' "${ENV_FILE}" > "${tmp}"
+  chmod 600 "${tmp}" 2>/dev/null || true
+  mv "${tmp}" "${ENV_FILE}"
+  say "ok: updated CHATWOOT_IMAGE=${new_img} in ${ENV_FILE}"
 }
 
 ctr_image_id() {
@@ -278,6 +313,9 @@ wait_healthy() {
   login_html="$("${DOCKER}" exec "${RAILS_CTR}" wget -qO- http://127.0.0.1:3000/app/login 2>/dev/null || true)"
   if printf '%s' "${login_html}" | grep -q '__PROTON_CONFIG__'; then
     say "ok: /app/login returns 200 with __PROTON_CONFIG__"
+  elif printf '%s' "${login_html}" | grep -q 'action="/installation/onboarding"' \
+       && "${DOCKER}" exec "${RAILS_CTR}" grep -q '__PROTON_CONFIG__' /app/app/views/layouts/vueapp.html.erb 2>/dev/null; then
+    say "ok: fresh installation redirects /app/login -> /installation/onboarding (200) and vueapp.html.erb has __PROTON_CONFIG__"
   else
     say "FAIL: /app/login missing __PROTON_CONFIG__ (or non-200)" >&2
     return 1
@@ -363,8 +401,10 @@ dry-run)
 
 apply)
   say "==> upgrade-chatwoot.sh — APPLY (${TENANT} -> $(tag_of "${IMAGE}"))"
-  [[ "$(env_value CHATWOOT_IMAGE)" == "${IMAGE}" ]] \
-    || die "set CHATWOOT_IMAGE=${IMAGE} in ${DEPLOY_DIR}/${ENV_FILE} first (this script never edits .env files)"
+  if [[ "${UPDATE_ENV}" -ne 1 ]]; then
+    [[ "$(env_value CHATWOOT_IMAGE)" == "${IMAGE}" ]] \
+      || die "set CHATWOOT_IMAGE=${IMAGE} in ${DEPLOY_DIR}/${ENV_FILE} first (this script never edits .env files unless --update-env is given)"
+  fi
 
   "${DOCKER}" pull -q "${IMAGE}" >/dev/null || die "cannot pull target image ${IMAGE}; nothing changed"
   check_canary_gate
@@ -376,7 +416,7 @@ apply)
   PREV_SIDEKIQ="$(ctr_image_ref "${SIDEKIQ_CTR}")"
 
   ALLOW_YES=0
-  [[ "${TENANT}" == "${CANARY_TENANT}" || "${PENDING_COUNT}" -eq 0 ]] && ALLOW_YES=1
+  [[ "${TENANT}" == "${CANARY_TENANT}" || "${PENDING_COUNT}" -eq 0 || "${AUTO_PROMOTE}" -eq 1 ]] && ALLOW_YES=1
   confirm_action "About to upgrade '${TENANT}' (${PREV_RAILS} -> ${IMAGE}, ${PENDING_COUNT} pending migrations)." "${ALLOW_YES}"
 
   BEFORE_OTHERS="$(others_snapshot)"
@@ -408,6 +448,10 @@ apply)
   say "ok: verified backup saved in ${BK}"
   say "    ROLLBACK COMMAND (after reverting CHATWOOT_IMAGE=${PREV_RAILS} in ${ENV_FILE}):"
   say "      deploy/scripts/upgrade-chatwoot.sh --tenant ${TENANT} --rollback ${BK}"
+
+  if [[ "${UPDATE_ENV}" -eq 1 && "$(env_value CHATWOOT_IMAGE)" != "${IMAGE}" ]]; then
+    set_chatwoot_image_env "${IMAGE}"
+  fi
 
   if [[ "${PENDING_COUNT}" -gt 0 ]]; then
     say "==> Stopping ${SIDEKIQ_CTR} (graceful 30s) and ${RAILS_CTR} before running ${PENDING_COUNT} migration(s)"
@@ -455,8 +499,10 @@ rollback)
   say "ok: backup archive verified"
 
   PREV_IMG="$(cat "${ROLLBACK_DIR}/prev-rails-image")"
-  [[ "$(env_value CHATWOOT_IMAGE)" == "${PREV_IMG}" ]] \
-    || die "revert CHATWOOT_IMAGE=${PREV_IMG} in ${DEPLOY_DIR}/${ENV_FILE} first (this script never edits .env files)"
+  if [[ "${UPDATE_ENV}" -ne 1 ]]; then
+    [[ "$(env_value CHATWOOT_IMAGE)" == "${PREV_IMG}" ]] \
+      || die "revert CHATWOOT_IMAGE=${PREV_IMG} in ${DEPLOY_DIR}/${ENV_FILE} first (this script never edits .env files unless --update-env is given)"
+  fi
 
   MIG_COUNT="$(sed '/^$/d' "${ROLLBACK_DIR}/pending-migrations.txt" 2>/dev/null | wc -l | tr -d '[:space:]')"
   NEED_DB_RESTORE=0
@@ -465,13 +511,17 @@ rollback)
   fi
 
   ALLOW_YES=0
-  if [[ "${NEED_DB_RESTORE}" -eq 0 || "${TENANT}" == "${CANARY_TENANT}" ]]; then
+  if [[ "${NEED_DB_RESTORE}" -eq 0 || "${TENANT}" == "${CANARY_TENANT}" || "${AUTO_PROMOTE}" -eq 1 ]]; then
     ALLOW_YES=1
   fi
   if [[ "${NEED_DB_RESTORE}" -eq 1 ]]; then
     confirm_action "!!! Rollback will DROP and restore ${DB_NAME} from ${ROLLBACK_DIR} (${MIG_COUNT} migration(s) ran). Writes since the backup will be LOST." "${ALLOW_YES}"
   else
     confirm_action "Rolling back '${TENANT}' image to ${PREV_IMG} (0 migrations ran; DB untouched)." "${ALLOW_YES}"
+  fi
+
+  if [[ "${UPDATE_ENV}" -eq 1 && "$(env_value CHATWOOT_IMAGE)" != "${PREV_IMG}" ]]; then
+    set_chatwoot_image_env "${PREV_IMG}"
   fi
 
   BEFORE_OTHERS="$(others_snapshot)"

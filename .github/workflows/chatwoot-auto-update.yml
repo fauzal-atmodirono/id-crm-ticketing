@@ -1,0 +1,120 @@
+name: Chatwoot Upstream Auto-Rebase & Build
+
+on:
+  schedule:
+    # Check daily at 18:30 UTC (01:30 WIB, right before the 01:00-04:59 WIB VM promotion window).
+    - cron: "30 18 * * *"
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Optional upstream Chatwoot tag to rebase/build (e.g. v4.21.0). Leave empty to auto-detect latest release."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  id-token: write
+
+jobs:
+  check-rebase-and-build:
+    runs-on: ubuntu-latest
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'nbs-presales' }}
+      CHATWOOT_AR_REGISTRY: ${{ vars.CHATWOOT_AR_REGISTRY || 'asia-southeast2-docker.pkg.dev/nbs-presales/proton-images' }}
+      CLOUDBUILD_SA: ${{ vars.CLOUDBUILD_SA || 'projects/nbs-presales/serviceAccounts/crm-cloudbuild@nbs-presales.iam.gserviceaccount.com' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Detect latest upstream Chatwoot release tag
+        id: detect
+        run: |
+          CURRENT="$(tr -d '[:space:]' < deploy/chatwoot-fork/UPSTREAM_VERSION)"
+          if [[ -n "${{ github.event.inputs.target_tag }}" ]]; then
+            LATEST="${{ github.event.inputs.target_tag }}"
+          else
+            LATEST="$(curl -fsSL https://api.github.com/repos/chatwoot/chatwoot/releases/latest | jq -r '.tag_name')"
+          fi
+          echo "current=${CURRENT}" >> "$GITHUB_OUTPUT"
+          echo "latest=${LATEST}" >> "$GITHUB_OUTPUT"
+          echo "Current pinned: ${CURRENT} | Target upstream: ${LATEST}"
+          if [[ -z "${LATEST}" || "${LATEST}" == "null" ]]; then
+            echo "Failed to resolve upstream tag" >&2
+            exit 1
+          fi
+          if [[ "${CURRENT}" == "${LATEST}" && -z "${{ github.event.inputs.target_tag }}" ]]; then
+            echo "update_needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "update_needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Shallow-clone target upstream Chatwoot & verify patch series
+        id: rebase
+        if: steps.detect.outputs.update_needed == 'true'
+        continue-on-error: true
+        run: |
+          git clone --depth 1 --branch "${{ steps.detect.outputs.latest }}" \
+            https://github.com/chatwoot/chatwoot.git /tmp/chatwoot-upstream
+          deploy/chatwoot-fork/rebase.sh --src /tmp/chatwoot-upstream | tee /tmp/rebase-report.txt
+          pip install -q pytest
+          pytest deploy/chatwoot-fork/tests/test_dockerfile_runtime_copies.py
+
+      - name: Open conflict issue if patches fail to apply cleanly
+        if: steps.detect.outputs.update_needed == 'true' && steps.rebase.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TITLE="Chatwoot auto-rebase conflict for ${{ steps.detect.outputs.latest }}"
+          EXISTING="$(gh issue list --state open --search "${TITLE} in:title" --json number -q '.[0].number')"
+          BODY="$(printf 'Automated rebase check onto `%s` reported patch conflicts:\n\n```\n%s\n```\n' \
+            "${{ steps.detect.outputs.latest }}" "$(tail -n 120 /tmp/rebase-report.txt)")"
+          if [[ -z "${EXISTING}" ]]; then
+            gh issue create --title "${TITLE}" --body "${BODY}"
+          fi
+          exit 1
+
+      - name: Authenticate to Google Cloud (Workload Identity or SA JSON)
+        if: steps.detect.outputs.update_needed == 'true' && steps.rebase.outcome == 'success' && (vars.GCP_WIF_PROVIDER != '' || secrets.GCP_SA_KEY != '')
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_WIF_SERVICE_ACCOUNT }}
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Bump UPSTREAM_VERSION and build & push amd64 image via Cloud Build
+        if: steps.detect.outputs.update_needed == 'true' && steps.rebase.outcome == 'success' && (vars.GCP_WIF_PROVIDER != '' || secrets.GCP_SA_KEY != '')
+        run: |
+          echo "${{ steps.detect.outputs.latest }}" > deploy/chatwoot-fork/UPSTREAM_VERSION
+          deploy/chatwoot-fork/rebase.sh --inventory
+          BUILD_SHA="$(git rev-parse --short HEAD)"
+          gcloud builds submit deploy/chatwoot-fork \
+            --project="${GCP_PROJECT_ID}" \
+            --service-account="${CLOUDBUILD_SA}" \
+            --config=deploy/chatwoot-fork/cloudbuild.yaml \
+            --substitutions="_REGISTRY=${CHATWOOT_AR_REGISTRY},_BUILD_SHA=${BUILD_SHA}" \
+            --quiet
+
+      - name: Commit & fast-forward UPSTREAM_VERSION bump (or open PR)
+        if: steps.detect.outputs.update_needed == 'true' && steps.rebase.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${{ steps.detect.outputs.latest }}" > deploy/chatwoot-fork/UPSTREAM_VERSION
+          deploy/chatwoot-fork/rebase.sh --inventory
+          BRANCH="chore/auto-chatwoot-${{ steps.detect.outputs.latest }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BRANCH}"
+          git add deploy/chatwoot-fork/UPSTREAM_VERSION deploy/chatwoot-fork/PATCH-INVENTORY.md
+          git diff --cached --quiet || git commit -m "chore(chatwoot-fork): bump upstream Chatwoot to ${{ steps.detect.outputs.latest }}"
+          git push -f origin "${BRANCH}"
+          gh pr create --fill --title "chore(chatwoot-fork): auto-bump Chatwoot to ${{ steps.detect.outputs.latest }}" || true

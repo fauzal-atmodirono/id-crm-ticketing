@@ -36,6 +36,33 @@ _CONTACT_EVENTS = {"contact_created", "contact_updated"}
 _STATUS_ONLY_EVENTS = {"conversation_status_changed", "conversation_resolved"}
 
 
+def _is_imported_conversation_payload(payload: dict) -> bool:
+    """True when a Chatwoot webhook payload belongs to a historical import
+    (`imported_case_id` custom attribute or `source_id` starting with `import-`).
+    Historical imports carry their own original case_ref, taxonomy, timestamps,
+    and messages, so automated webhooks must not mutate or spam them.
+    """
+    if not isinstance(payload, dict):
+        return False
+    conv = payload.get("conversation")
+    targets = [payload] + ([conv] if isinstance(conv, dict) else [])
+    for obj in targets:
+        attrs = obj.get("custom_attributes")
+        if isinstance(attrs, dict) and attrs.get("imported_case_id"):
+            return True
+        contact_inbox = obj.get("contact_inbox")
+        if isinstance(contact_inbox, dict):
+            src = contact_inbox.get("source_id")
+            if isinstance(src, str) and src.startswith("import-"):
+                return True
+        meta = obj.get("meta")
+        if isinstance(meta, dict):
+            src = meta.get("source_id")
+            if isinstance(src, str) and src.startswith("import-"):
+                return True
+    return False
+
+
 @router.post("/webhooks/chatwoot")
 async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
     settings = get_settings()
@@ -58,6 +85,13 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
         payload = json.loads(body) if body else {}
     except ValueError:
         logger.warning("chatwoot_webhook: could not parse JSON body, skipping")
+        return {"ok": True}
+
+    if _is_imported_conversation_payload(payload):
+        logger.info(
+            "chatwoot_webhook: skipping automated tasks for imported case event=%r",
+            payload.get("event"),
+        )
         return {"ok": True}
 
     settings_flags = get_settings()

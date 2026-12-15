@@ -198,6 +198,11 @@ async def _get_inbox(chatwoot, inbox_id, cache: dict) -> dict:
 async def _process_one(conv, settings, chatwoot, now, inbox_cache) -> None:
     if not isinstance(conv, dict):
         return
+    # Historical imports carry `imported_case_id` and backdated timestamps
+    # (often months or years old); never warn, auto-close, or survey them.
+    custom_attrs = conv.get("custom_attributes") or {}
+    if isinstance(custom_attrs, dict) and custom_attrs.get("imported_case_id"):
+        return
     conversation_id = conv.get("id")
     inbox_id = conv.get("inbox_id")
     if conversation_id is None or inbox_id is None:

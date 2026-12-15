@@ -1883,7 +1883,8 @@ class ChatRouter:
         if turn_result.user_transcription:
             headers["X-User-Transcription"] = quote(turn_result.user_transcription, safe="")
 
-        return Response(content=audio_reply, media_type="audio/mpeg", headers=headers)
+        media_type = "audio/wav" if audio_reply[:4] == b"RIFF" else "audio/mpeg"
+        return Response(content=audio_reply, media_type=media_type, headers=headers)
 
     def _phone_wss_url(self) -> str:
         base = self.orchestrator._settings.public_wss_base_url
@@ -2153,7 +2154,8 @@ class ChatRouter:
             audio_bytes = await self.orchestrator._tts_port.synthesize(
                 text=payload.text, language_code=payload.language
             )
-            return Response(content=audio_bytes, media_type="audio/mpeg")
+            media_type = "audio/wav" if audio_bytes[:4] == b"RIFF" else "audio/mpeg"
+            return Response(content=audio_bytes, media_type=media_type)
         except Exception as e:
             _log.error("voice_tts_synthesis_failed", error=str(e))
             raise HTTPException(status_code=500, detail="Voice synthesis failed") from e

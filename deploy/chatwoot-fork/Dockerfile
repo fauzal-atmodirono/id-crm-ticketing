@@ -124,6 +124,16 @@ COPY --from=builder /app/app/services/filter_service.rb /app/app/services/filter
 COPY --from=builder /app/app/mailers/conversation_reply_mailer.rb /app/app/mailers/conversation_reply_mailer.rb
 COPY --from=builder /app/app/views/mailers/conversation_reply_mailer/email_reply.html.erb /app/app/views/mailers/conversation_reply_mailer/email_reply.html.erb
 
+# Patch 0169 (Proton Twilio voice sync into Chatwoot native /calls) edits
+# routes, CallsController, Call model/concern, CallFinder, and the call JSON
+# partial — all server-side files that must be copied into the runtime stage.
+COPY --from=builder /app/config/routes.rb /app/config/routes.rb
+COPY --from=builder /app/enterprise/app/controllers/api/v1/accounts/calls_controller.rb /app/enterprise/app/controllers/api/v1/accounts/calls_controller.rb
+COPY --from=builder /app/enterprise/app/models/call.rb /app/enterprise/app/models/call.rb
+COPY --from=builder /app/enterprise/app/models/concerns/call_assignment_hold.rb /app/enterprise/app/models/concerns/call_assignment_hold.rb
+COPY --from=builder /app/enterprise/app/finders/call_finder.rb /app/enterprise/app/finders/call_finder.rb
+COPY --from=builder /app/enterprise/app/views/api/v1/models/_call.json.jbuilder /app/enterprise/app/views/api/v1/models/_call.json.jbuilder
+
 # Overwrite the baked-in upstream .git_sha so the in-app "Build <sha>" display
 # (and GET /api) reflects OUR commit, not upstream's frozen v4.15.1 release
 # commit — see the PROTON_BUILD_SHA comment near the top of this file.

@@ -1414,6 +1414,45 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             attrs["call_recording_transcript_object"] = transcript_object
         await self._merge_custom_attributes(ticket_id, attrs)
 
+    async def upsert_call_record(
+        self,
+        *,
+        call_sid: str,
+        conversation_display_id: str | int,
+        direction: str = "incoming",
+        status: str = "completed",
+        started_at: str | int | None = None,
+        duration_seconds: int | None = None,
+        end_reason: str | None = None,
+        accepted_by_agent_id: str | int | None = None,
+        transcript: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> bool:
+        """Idempotently upsert one Proton Twilio Voice call into Chatwoot's
+        native `calls` table (`POST /api/v1/accounts/:id/calls/sync`, fork
+        patch 0169). Fail-open: returns False when Chatwoot is disabled,
+        unreachable, or on an older image without the endpoint."""
+        body: dict[str, Any] = {
+            "call_sid": call_sid,
+            "conversation_display_id": str(conversation_display_id),
+            "direction": direction,
+            "status": status,
+        }
+        if started_at is not None:
+            body["started_at"] = started_at
+        if duration_seconds is not None:
+            body["duration_seconds"] = int(duration_seconds)
+        if end_reason:
+            body["end_reason"] = end_reason
+        if accepted_by_agent_id is not None and str(accepted_by_agent_id).strip():
+            body["accepted_by_agent_id"] = str(accepted_by_agent_id)
+        if transcript:
+            body["transcript"] = transcript
+        if meta:
+            body["meta"] = meta
+        res = await self._request("POST", "/calls/sync", body)
+        return isinstance(res, dict) and res.get("id") is not None
+
     async def get_inbox_working_hours(self, inbox_id: int) -> dict[str, Any] | None:
         """GET one inbox's business-hours config for the Task 6 handoff
         gate. Same ``_request`` fail-open shape as ``list_inboxes`` just

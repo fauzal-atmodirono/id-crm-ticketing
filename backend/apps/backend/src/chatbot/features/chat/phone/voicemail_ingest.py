@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chatbot.features.chat.phone.call_sync import parse_duration_seconds, sync_call_to_chatwoot
 from chatbot.features.metrics.business_hours import next_working_instant
 
 if TYPE_CHECKING:
@@ -218,6 +219,20 @@ async def ingest_voicemail(
             recording_url=recording_url,
         )
         await log_port.add_ticket_tag(ticket_id, VOICEMAIL_TAG)
+        await sync_call_to_chatwoot(
+            log_port,
+            call_sid=call_sid or f"vm-{payload['RecordingSid']}",
+            ticket_id=ticket_id,
+            direction="incoming",
+            status="no_answer",
+            duration_seconds=parse_duration_seconds(payload.get("RecordingDuration")),
+            end_reason="voicemail",
+            meta={
+                "recording_sid": str(payload.get("RecordingSid", "")),
+                "to_number": settings.twilio_phone_number,
+                "handled_by": "voicemail",
+            },
+        )
         _log.info("voicemail_conversation_written", ticket_id=ticket_id, category=category, reason=reason)
         return str(ticket_id)
     except Exception as e:

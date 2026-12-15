@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chatbot.features.chat.phone.call_sync import sync_call_to_chatwoot
 from chatbot.features.chat.phone.recording_archive import (
     archive_call,
     note_archive_locations,
@@ -439,6 +440,7 @@ async def process_recording(
             except Exception as e:
                 _log.error("recording_transcript_attach_failed", ticket_id=ticket_id, error=str(e))
 
+    uris: dict[str, str] = {}
     if settings.phone_recording_archive_enabled:
         sid = recording_sid or recording_sid_from_url(recording_url)
         uris = await archive_call(
@@ -454,6 +456,22 @@ async def process_recording(
             await remove_twilio_copy(
                 settings, sid, _object_name(settings, uris["audio"]), len(audio)
             )
+    if call_sid and (text or uris):
+        sid = recording_sid or recording_sid_from_url(recording_url)
+        await sync_call_to_chatwoot(
+            log_port,
+            call_sid=call_sid,
+            ticket_id=ticket_id,
+            direction="incoming",
+            status="completed",
+            transcript=text,
+            meta={
+                "recording_sid": sid,
+                "call_recording_object": _object_name(settings, uris.get("audio")),
+                "call_recording_transcript_object": _object_name(settings, uris.get("transcript")),
+                "to_number": settings.twilio_phone_number,
+            },
+        )
     # Last of all: additive, bounded, and only after the archive and the Twilio
     # cleanup (the retention/residency step) can no longer be delayed by it.
     if text and transcript_posted:

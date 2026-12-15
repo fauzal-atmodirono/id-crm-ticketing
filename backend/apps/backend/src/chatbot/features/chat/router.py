@@ -89,6 +89,7 @@ from chatbot.features.chat.phone.human_survey import (
     survey_instruction,
     verify_survey,
 )
+from chatbot.features.chat.phone.call_sync import parse_duration_seconds, sync_call_to_chatwoot
 from chatbot.features.chat.phone.recording_transcriber import process_recording
 from chatbot.features.chat.phone import ivr
 from chatbot.features.chat.phone.handoff_target import (
@@ -2687,6 +2688,19 @@ class ChatRouter:
             )
         except Exception as e:
             _log.error("phone_recording_status_write_failed", call_sid=call_sid, error=str(e))
+
+        await sync_call_to_chatwoot(
+            port,
+            call_sid=call_sid,
+            ticket_id=ticket_id,
+            direction="incoming",
+            status="completed",
+            duration_seconds=parse_duration_seconds(params.get("RecordingDuration")),
+            meta={
+                "recording_sid": params.get("RecordingSid", ""),
+                "to_number": settings.twilio_phone_number,
+            },
+        )
 
         # Post-call transcription of the finished recording. QUEUED, never
         # awaited: downloading the audio and running it through the model takes

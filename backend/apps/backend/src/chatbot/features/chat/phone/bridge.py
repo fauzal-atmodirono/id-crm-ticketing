@@ -34,6 +34,7 @@ from chatbot.features.chat.phone.audio_codec import (
 )
 from chatbot.features.chat.phone.call_control import CallControl
 from chatbot.features.chat.phone.call_end_note import CALL_ENDED_NOTE
+from chatbot.features.chat.phone.call_sync import sync_call_to_chatwoot
 from chatbot.features.chat.phone.caller_context import (
     NO_MATCH_GUIDANCE,
     SOURCE_CALLER_ID,
@@ -1335,6 +1336,18 @@ class PhoneBridge:
                 _log.info("phone_ticket_create_skipped_chatwoot_disabled", session_id=session_id)
             return
         self.ticket_id = ticket_id
+        await sync_call_to_chatwoot(
+            self._log_port,
+            call_sid=call_sid,
+            ticket_id=ticket_id,
+            direction="incoming",
+            status="in_progress",
+            started_at=int(time.time()),
+            meta={
+                "to_number": self._settings.twilio_phone_number,
+                "handled_by": "ai",
+            },
+        )
 
     def _recording_status_callback_url(self) -> str:
         base = self._settings.twilio_webhook_base_url
@@ -2281,6 +2294,19 @@ class PhoneBridge:
             ticket_id, "[Call ended — no conversation]", status="solved"
         )
         await self._log_port.set_ticket_external_id(ticket_id, session_id)
+        if self.call_sid:
+            await sync_call_to_chatwoot(
+                self._log_port,
+                call_sid=self.call_sid,
+                ticket_id=ticket_id,
+                direction="incoming",
+                status="no_answer",
+                end_reason="abandoned",
+                meta={
+                    "to_number": self._settings.twilio_phone_number,
+                    "handled_by": "ai",
+                },
+            )
 
     def _closing_marker(self) -> str:
         """FIX-78: the short closing comment. `_transfer_dialed` = we moved
@@ -2434,6 +2460,20 @@ class PhoneBridge:
             else:
                 await self._log_port.append_conversation_comment(ticket_id, body, status=status)
             await self._log_port.set_ticket_external_id(ticket_id, session_id)
+            if self.call_sid:
+                transferred_live = self._transfer_dialed and not self._after_hours_redirected
+                await sync_call_to_chatwoot(
+                    self._log_port,
+                    call_sid=self.call_sid,
+                    ticket_id=ticket_id,
+                    direction="incoming",
+                    status="in_progress" if transferred_live else "completed",
+                    transcript=body or None,
+                    meta={
+                        "to_number": self._settings.twilio_phone_number,
+                        "handled_by": "human" if self._transfer_dialed else "ai",
+                    },
+                )
             if self.handoff is None and self.nps_score is not None:
                 # P8 task 5: attribute to whoever is assigned AT THIS MOMENT
                 # (call finalize is the survey-answer instant for phone --

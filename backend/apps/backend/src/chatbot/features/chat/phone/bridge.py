@@ -1946,6 +1946,13 @@ class PhoneBridge:
         except Exception as e:
             _log.error("phone_after_hours_mark_failed", call_sid=self.call_sid, error=str(e))
 
+    def _on_turn_complete(self) -> None:
+        self._assistant_speaking = False
+        self._drop_until = None
+        self._assistant_turn_ended = True
+        if self._outbound_ambience is not None:
+            self._outbound_ambience.reset()
+
     async def pump(self) -> None:
         async for event in self._live.events():
             if isinstance(event, AudioOut):
@@ -1954,9 +1961,7 @@ class PhoneBridge:
                 self._assistant_speaking = False
                 await self._on_interrupted()
             elif isinstance(event, TurnComplete):
-                self._assistant_speaking = False
-                self._drop_until = None
-                self._assistant_turn_ended = True
+                self._on_turn_complete()
             elif isinstance(event, InputTranscript):
                 # Any caller transcript means the caller's new turn: the
                 # cancelled answer's tail is behind us.

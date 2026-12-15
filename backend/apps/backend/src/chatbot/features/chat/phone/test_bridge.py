@@ -24,6 +24,7 @@ from chatbot.features.chat.phone.live_events import (
     LiveEvent,
     OutputTranscript,
     ToolCall,
+    TurnComplete,
 )
 from chatbot.features.chat.ports import ConversationLogResult
 from chatbot.platform.config import Settings
@@ -1674,3 +1675,25 @@ async def test_on_interrupted_resets_outbound_ambience() -> None:
 
     ambience.reset.assert_called_once_with()
     assert any(m.get("event") == "clear" for m in sent)
+
+
+async def test_turn_complete_resets_outbound_ambience() -> None:
+    ambience = MagicMock()
+    sent: list[dict[str, object]] = []
+
+    async def send(msg: dict[str, object]) -> None:
+        sent.append(msg)
+
+    live = _FakeLive([TurnComplete()])
+    bridge = PhoneBridge(
+        live,
+        _FakeKnowledge(),
+        _FakeLog(),
+        send,
+        Settings(_env_file=None),
+        outbound_ambience=ambience,
+    )
+    await bridge.handle_twilio({"event": "start", "start": {"streamSid": "S1", "callSid": "C1"}})
+    await bridge.pump()
+
+    ambience.reset.assert_called_once_with()

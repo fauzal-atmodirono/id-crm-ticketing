@@ -52,7 +52,7 @@ def build_kb_suggest_router(
     embedder: Embedder | None = None,
     *,
     resolved_case_repo: ResolvedCaseRepository | None = None,
-    resolved_case_score_floor: float = 0.55,
+    resolved_case_score_floor: float = 0.48,
     search_log: KbSearchLogPort | None = None,
     validator: Any | None = None,
     score_floor: float = 0.55,
@@ -229,15 +229,35 @@ def build_kb_suggest_router(
 
         resolved_suggestions = await _resolved_case_search(query_embedding, limit)
 
+        # Live FAQ (curated, semantic) always ranks FIRST. When `limit >= 3`,
+        # reserve up to 2 slots for high-confidence Past Case References so
+        # generic unscored website links don't crowd out relevant lessons learnt.
         merged: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for item in [*live_suggestions, *vertex_suggestions, *resolved_suggestions]:
-            key = (item.get("title") or "").strip().lower()
-            if key and key in seen:
-                continue
-            if key:
-                seen.add(key)
-            merged.append(item)
+
+        def _append_unique(items: list[dict[str, Any]], cap: int | None = None) -> None:
+            added = 0
+            for item in items:
+                if cap is not None and added >= cap:
+                    break
+                key = (item.get("title") or "").strip().lower()
+                if key and key in seen:
+                    continue
+                if key:
+                    seen.add(key)
+                merged.append(item)
+                added += 1
+
+        _append_unique(live_suggestions)
+        if limit >= 3 and resolved_suggestions:
+            rc_cap = min(2, max(1, limit - len(merged)))
+            vertex_cap = max(0, limit - len(merged) - min(rc_cap, len(resolved_suggestions)))
+            _append_unique(vertex_suggestions, cap=vertex_cap)
+            _append_unique(resolved_suggestions, cap=rc_cap)
+            _append_unique(vertex_suggestions)
+        else:
+            _append_unique(vertex_suggestions)
+            _append_unique(resolved_suggestions)
 
         if (
             search_log is not None

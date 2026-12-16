@@ -65,11 +65,15 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from typing import TYPE_CHECKING, Any
+import mimetypes
+import re
+from pathlib import Path as FilePath
+from typing import TYPE_CHECKING, Any, Callable, Coroutine
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Path, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
+from pydantic import BaseModel, Field, ValidationError
+from starlette.datastructures import UploadFile
 
 from chatbot.features.authz.data_scope import (
     Scope,
@@ -115,6 +119,127 @@ if TYPE_CHECKING:
 _log = structlog.get_logger(__name__)
 
 _NO_REPLY_TO = "Replies could not reach the case: ESCALATION_REPLY_TO_TEMPLATE is not set"
+
+TEAM_REPLY_MAX_FILES = 10
+TEAM_REPLY_MAX_TOTAL_BYTES = 50 * 1024 * 1024  # 50 MB total
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._() -]+")
+
+TEAM_REPLY_ALLOWED_MIMES = frozenset(
+    {
+        "application/pdf",
+        "text/plain",
+        "text/csv",
+        "application/json",
+        "application/rtf",
+        "application/zip",
+        "application/msword",
+        "application/vnd.ms-excel",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "image/heic",
+        "video/mp4",
+        "audio/ogg",
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/wav",
+    }
+)
+
+
+def _sanitise_filename(raw: str | None, index: int) -> str:
+    name = FilePath(raw or "").name
+    cleaned = _SAFE_FILENAME_RE.sub("_", name).strip(" ._")
+    return cleaned[:120] or f"attachment-{index + 1}"
+
+
+def _resolve_mime(upload_ct: str | None, filename: str) -> str:
+    ct = (upload_ct or "").split(";")[0].strip().lower()
+    if ct and ct != "application/octet-stream":
+        return ct
+    guessed = (mimetypes.guess_type(filename)[0] or "").lower()
+    return guessed or ct or "application/octet-stream"
+
+
+async def _parse_team_reply_request(
+    req: Request,
+) -> tuple[TeamReplyIn, list[tuple[str, bytes, str]]]:
+    """Accept both ``application/json`` (existing contract) and
+    ``multipart/form-data`` (with optional ``files`` uploads)."""
+    ctype = (req.headers.get("content-type") or "").lower()
+    if ctype.startswith("multipart/form-data"):
+        form = await req.form()
+        to_vals = [str(v) for v in form.getlist("to") if isinstance(v, str)]
+        cc_vals = [str(v) for v in form.getlist("cc") if isinstance(v, str)]
+        raw_msg = str(form.get("message") or "")
+        raw_hist = str(form.get("include_history") or "true").strip().lower()
+        inc_hist = raw_hist not in {"false", "0", "no", "off"}
+        try:
+            parsed = TeamReplyIn(
+                to=to_vals,
+                cc=cc_vals,
+                message=raw_msg,
+                include_history=inc_hist,
+            )
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=exc.errors(),
+            ) from exc
+
+        uploads = [u for u in form.getlist("files") if isinstance(u, UploadFile) and (u.filename or "").strip()]
+        if len(uploads) > TEAM_REPLY_MAX_FILES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Too many attachments (maximum {TEAM_REPLY_MAX_FILES} files)",
+            )
+        attachments: list[tuple[str, bytes, str]] = []
+        total_bytes = 0
+        for idx, up in enumerate(uploads):
+            fname = _sanitise_filename(up.filename, idx)
+            mime = _resolve_mime(up.content_type, fname)
+            if mime not in TEAM_REPLY_ALLOWED_MIMES:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Unsupported file type for '{fname}' ({mime})",
+                )
+            data = await up.read()
+            if not data:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Attachment '{fname}' is empty",
+                )
+            total_bytes += len(data)
+            if total_bytes > TEAM_REPLY_MAX_TOTAL_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Total attachment size exceeds 50 MB limit",
+                )
+            attachments.append((fname, data, mime))
+        return parsed, attachments
+
+    try:
+        raw_json = await req.json()
+        parsed = TeamReplyIn.model_validate(raw_json)
+    except HTTPException:
+        raise
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=exc.errors(),
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid request body",
+        ) from exc
+    return parsed, []
 
 
 class TeamReplyIn(BaseModel):
@@ -175,6 +300,10 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
     dealer_store: DealerStore | None,
     repo: AuthzRepository | None = None,
     validator: TokenValidator | None = None,
+    post_note_with_attachments: Callable[
+        [str, dict[str, Any], list[tuple[str, bytes, str]]], Coroutine[Any, Any, Any]
+    ]
+    | None = None,
 ) -> APIRouter:
     async def _check_enabled() -> None:  # async: no threadpool hop per request
         if not settings.team_reply_enabled:
@@ -281,12 +410,13 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
 
     @router.post("/escalation/team-reply/{conversation_id}")
     async def team_reply(
-        body: TeamReplyIn,
+        request: Request,
         conversation_id: int = Path(gt=0),
         _enabled: None = Depends(_check_enabled),
         user_id: int = Depends(identity_dep),
         scope: Scope = Depends(data_scope),  # noqa: B008 - FastAPI dependency
     ) -> dict[str, Any]:
+        body, attachments = await _parse_team_reply_request(request)
         message = body.message.strip()
         if not message:
             raise HTTPException(
@@ -317,6 +447,7 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
                 message=message,
                 include_history=body.include_history,
                 reply_to=reply_to,
+                attachments=attachments,
             )
         )
         return await asyncio.shield(task)
@@ -331,6 +462,7 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
         message: str,
         include_history: bool,
         reply_to: str,
+        attachments: list[tuple[str, bytes, str]],
     ) -> dict[str, Any]:
         async with round_lock(conv_id):
             request = _one_page_reader(chatwoot_request, newest_page_only=False)
@@ -363,7 +495,7 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
                 cc=cc,
                 subject=email.subject,
                 body=email.text,
-                attachments=[],
+                attachments=attachments,
                 reply_to=reply_to,
                 html=email.html,
             )
@@ -373,19 +505,36 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail="The email was not sent; nothing was recorded",
                 )
-            await post_note(
-                chatwoot_request,
-                conv_id,
-                build_note(
-                    "team_message",
-                    message,
-                    sender=agent_name or "Proton CRM",
-                    groups=[[*to, *cc]],
-                    mode=marker_mode(settings),
-                ),
+            note_body = message
+            if attachments:
+                names_line = ", ".join(fname for fname, _, _ in attachments)
+                note_body = f"{message}\n\nAttached ({len(attachments)}): {names_line}"
+            note_payload = build_note(
+                "team_message",
+                note_body,
+                sender=agent_name or "Proton CRM",
+                groups=[[*to, *cc]],
+                mode=marker_mode(settings),
             )
-            _log.info("team_reply_sent", conv_id=conv_id, recipients=len(to) + len(cc))
-            return {"sent": True, "to": to, "cc": cc}
+            posted = False
+            if attachments and post_note_with_attachments is not None:
+                try:
+                    res = await post_note_with_attachments(conv_id, note_payload, attachments)
+                    posted = res is not None
+                except Exception as exc:
+                    _log.warning("team_reply_multipart_note_failed", conv_id=conv_id, error=str(exc))
+            if not posted:
+                await post_note(chatwoot_request, conv_id, note_payload)
+            _log.info(
+                "team_reply_sent",
+                conv_id=conv_id,
+                recipients=len(to) + len(cc),
+                attachments=len(attachments),
+            )
+            resp: dict[str, Any] = {"sent": True, "to": to, "cc": cc}
+            if attachments:
+                resp["attachments"] = [fname for fname, _, _ in attachments]
+            return resp
 
     async def _check_forward_enabled() -> None:
         if not (settings.team_reply_enabled and settings.team_reply_forward_enabled):

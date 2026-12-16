@@ -1545,6 +1545,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
                 dealer_store=dealer_store,
                 repo=authz_repo,
                 validator=authz_validator,
+                post_note_with_attachments=chatwoot_client.post_multipart_message,
             )
         )
 

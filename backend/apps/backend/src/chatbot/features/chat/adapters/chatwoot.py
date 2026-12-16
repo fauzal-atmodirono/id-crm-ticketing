@@ -365,6 +365,50 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             _log.error("chatwoot_request_failed", method=method, path=path, error=str(e))
             return None
 
+    async def post_multipart_message(
+        self,
+        conv_id: str,
+        payload: dict[str, Any],
+        attachments: list[tuple[str, bytes, str]],
+    ) -> dict[str, Any] | None:
+        """POST a message with binary ``attachments[]`` via ``multipart/form-data``
+        (used by ``Reply to dealer & team`` so files emailed to a dealer are also
+        attached onto the marked private note in Chatwoot)."""
+        if not self._settings.chatwoot_enabled:
+            _log.info("chatwoot_disabled_skipping_multipart", conv_id=conv_id)
+            return None
+        url = f"{self._base()}/conversations/{conv_id}/messages"
+        token = self._settings.chatwoot_api_token
+        headers = {
+            "api_access_token": token,
+            "Api-Access-Token": token,
+        }
+        data: list[tuple[str, str]] = [
+            ("content", str(payload.get("content") or "")),
+            ("message_type", str(payload.get("message_type") or "outgoing")),
+            ("private", "true" if payload.get("private") else "false"),
+        ]
+        attrs = payload.get("content_attributes")
+        if isinstance(attrs, dict):
+            for k, v in attrs.items():
+                if isinstance(v, list):
+                    for item in v:
+                        data.append((f"content_attributes[{k}][]", str(item)))
+                elif v is not None:
+                    data.append((f"content_attributes[{k}]", str(v)))
+        files = [
+            ("attachments[]", (fname, content, mime))
+            for fname, content, mime in attachments
+        ]
+        try:
+            async with httpx.AsyncClient() as client:
+                res = await client.post(url, data=data, files=files, headers=headers, timeout=30.0)
+                res.raise_for_status()
+                return res.json() if res.content else {}
+        except Exception as e:
+            _log.error("chatwoot_multipart_message_failed", conv_id=conv_id, error=str(e))
+            return None
+
     def _ticket_lock(self, ticket_id: str) -> asyncio.Lock:
         """Per-conversation mutex for the GET->union->POST helpers below.
 

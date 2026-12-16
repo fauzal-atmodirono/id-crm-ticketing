@@ -1,0 +1,207 @@
+From: Proton CRM <dev@proton.local>
+Subject: [PATCH 0177] Add document and file attachments (50 MB max) to Reply to dealer & team
+
+Adds a multi-file attachment picker, removable file chips, and 50 MB total size
+validation to ProtonTeamReplyPanel.vue, and sends FormData via protonTeamReply.js
+when files are attached while keeping JSON requests unchanged when text-only.
+---
+diff --git a/app/javascript/dashboard/api/protonTeamReply.js b/app/javascript/dashboard/api/protonTeamReply.js
+index 1b9e111..9d90239 100644
+--- a/app/javascript/dashboard/api/protonTeamReply.js
++++ b/app/javascript/dashboard/api/protonTeamReply.js
+@@ -11,9 +11,20 @@ export const fetchTeamReplyRecipients = conversationId =>
+ 
+ export const sendTeamReply = (
+   conversationId,
+-  { to, cc, message, includeHistory }
+-) =>
+-  adminRequest(`/escalation/team-reply/${encodeURIComponent(conversationId)}`, {
++  { to, cc, message, includeHistory, files = [] }
++) => {
++  const path = `/escalation/team-reply/${encodeURIComponent(conversationId)}`;
++  if (Array.isArray(files) && files.length > 0) {
++    const form = new FormData();
++    (to || []).forEach(addr => form.append('to', addr));
++    (cc || []).forEach(addr => form.append('cc', addr));
++    form.append('message', message);
++    form.append('include_history', includeHistory ? 'true' : 'false');
++    files.forEach(file => form.append('files', file, file.name));
++    return adminRequest(path, { method: 'POST', form });
++  }
++  return adminRequest(path, {
+     method: 'POST',
+     body: { to, cc, message, include_history: includeHistory },
+   });
++};
+diff --git a/app/javascript/dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue b/app/javascript/dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue
+index 7d4c6c8..b98e0be 100644
+--- a/app/javascript/dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue
++++ b/app/javascript/dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue
+@@ -21,14 +21,68 @@ const to = ref([]);
+ const cc = ref([]);
+ const message = ref('');
+ const includeHistory = ref(true);
++const files = ref([]);
++const fileInput = ref(null);
+ const sending = ref(false);
+ const error = ref('');
+ const picking = ref('');
+ const query = ref('');
+ 
++const MAX_FILES = 10;
++const MAX_TOTAL_BYTES = 50 * 1024 * 1024; // 50 MB total
++const ACCEPTED_TYPES =
++  '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.txt,.json,.rtf,.zip,.odt,.jpg,.jpeg,.png,.gif,.webp,.heic,.mp4,.ogg,.mp3,.m4a,.wav';
++
++const formatBytes = bytes => {
++  if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes || 0} B`;
++  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
++  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
++};
++
++const totalBytes = computed(() =>
++  files.value.reduce((sum, f) => sum + (f.size || 0), 0)
++);
++
++const openFileDialog = () => {
++  fileInput.value?.click();
++};
++
++const onFilesSelected = event => {
++  const picked = Array.from(event?.target?.files || []);
++  if (event?.target) event.target.value = '';
++  if (!picked.length) return;
++  error.value = '';
++  const merged = [...files.value];
++  for (const file of picked) {
++    const dup = merged.some(
++      existing =>
++        existing.name === file.name &&
++        existing.size === file.size &&
++        existing.lastModified === file.lastModified
++    );
++    if (!dup) merged.push(file);
++  }
++  if (merged.length > MAX_FILES) {
++    error.value = `You can attach up to ${MAX_FILES} files per message.`;
++    return;
++  }
++  const nextTotal = merged.reduce((sum, f) => sum + (f.size || 0), 0);
++  if (nextTotal > MAX_TOTAL_BYTES) {
++    error.value = 'Total attachment size cannot exceed 50 MB.';
++    return;
++  }
++  files.value = merged;
++};
++
++const removeFile = index => {
++  files.value = files.value.filter((_, idx) => idx !== index);
++};
++
+ const seed = () => {
+   to.value = [...(state.data?.suggested_to || [])];
+   cc.value = [...(state.data?.suggested_cc || [])];
++  files.value = [];
++  error.value = '';
+ };
+ seed();
+ watch(() => props.conversationId, seed);
+@@ -85,11 +139,13 @@ const send = async () => {
+       cc: cc.value.map(r => r.email),
+       message: message.value.trim(),
+       includeHistory: includeHistory.value,
++      files: files.value,
+     });
+     useAlert(
+       `Sent to dealer & team. Added to case #${state.data?.case_no ?? props.conversationId} as a note.`
+     );
+     message.value = '';
++    files.value = [];
+   } catch (err) {
+     error.value = err?.message || 'The message could not be sent. Try again.';
+   } finally {
+@@ -101,9 +157,11 @@ defineExpose({
+   send,
+   add,
+   remove,
++  removeFile,
+   to,
+   cc,
+   message,
++  files,
+   options,
+   query,
+   sending,
+@@ -191,14 +249,64 @@ defineExpose({
+       class="!mb-0 !h-auto resize-y"
+     />
+ 
+-    <label class="flex items-center gap-2 text-sm text-n-slate-12">
+-      <input
+-        v-model="includeHistory"
+-        type="checkbox"
+-        class="flex-shrink-0 size-4 !m-0"
+-      />
+-      <span>Include case history</span>
+-    </label>
++    <div
++      v-if="files.length"
++      data-test="team-reply-attachments"
++      class="flex flex-wrap items-center gap-1.5"
++    >
++      <span
++        v-for="(file, index) in files"
++        :key="`${file.name}-${file.size}-${index}`"
++        class="flex items-center gap-1.5 px-2.5 py-1 text-xs border rounded-lg border-n-weak bg-n-alpha-2 text-n-slate-12"
++      >
++        <span class="i-lucide-paperclip size-3.5 text-n-slate-11 shrink-0" aria-hidden="true" />
++        <span class="max-w-52 truncate" :title="file.name">{{ file.name }}</span>
++        <span class="text-n-slate-10 shrink-0">{{ formatBytes(file.size) }}</span>
++        <button
++          type="button"
++          class="flex items-center text-n-slate-11 hover:text-n-ruby-11"
++          :aria-label="`Remove ${file.name}`"
++          @click="removeFile(index)"
++        >
++          <span class="i-lucide-x size-3" aria-hidden="true" />
++        </button>
++      </span>
++      <span class="text-xs text-n-slate-10">
++        {{ formatBytes(totalBytes) }} / 50 MB
++      </span>
++    </div>
++
++    <div class="flex flex-wrap items-center justify-between gap-3">
++      <div class="flex flex-wrap items-center gap-4">
++        <input
++          ref="fileInput"
++          type="file"
++          multiple
++          :accept="ACCEPTED_TYPES"
++          data-test="team-reply-file-input"
++          class="hidden"
++          @change="onFilesSelected"
++        />
++        <button
++          type="button"
++          data-test="team-reply-attach-btn"
++          class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border rounded-lg border-n-weak bg-n-alpha-1 text-n-slate-12 hover:bg-n-alpha-2"
++          @click="openFileDialog"
++        >
++          <span class="i-lucide-paperclip size-3.5" aria-hidden="true" />
++          <span>Attach file</span>
++        </button>
++
++        <label class="flex items-center gap-2 text-sm text-n-slate-12 !mb-0">
++          <input
++            v-model="includeHistory"
++            type="checkbox"
++            class="flex-shrink-0 size-4 !m-0"
++          />
++          <span>Include case history</span>
++        </label>
++      </div>
++    </div>
+ 
+     <p class="mb-0 text-xs text-n-slate-11">
+       Dealers must reply all so everyone keeps the same history. Nothing here is sent to the customer.

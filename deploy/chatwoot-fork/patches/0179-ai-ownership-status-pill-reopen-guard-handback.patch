@@ -1,0 +1,245 @@
+diff --git a/app/javascript/dashboard/components/buttons/ResolveAction.vue b/app/javascript/dashboard/components/buttons/ResolveAction.vue
+index 9a2ebc3..c0508f7 100644
+--- a/app/javascript/dashboard/components/buttons/ResolveAction.vue
++++ b/app/javascript/dashboard/components/buttons/ResolveAction.vue
+@@ -30,12 +30,16 @@ const { checkMissingAttributes } = useConversationRequiredAttributes();
+ const arrowDownButtonRef = ref(null);
+ const isLoading = ref(false);
+ const resolveAttributesModalRef = ref(null);
++// 0179: confirmation modal before reopening a Resolved case (prevents
++// accidental reopens that silently pause AI auto-reply).
++const showReopenConfirm = ref(false);
+ 
+ const [showActionsDropdown, toggleDropdown] = useToggle();
+ const closeDropdown = () => toggleDropdown(false);
+ const openDropdown = () => toggleDropdown(true);
+ 
+ const currentChat = computed(() => getters.getSelectedChat.value);
++const currentUserId = computed(() => getters.getCurrentUserID.value);
+ 
+ const isOpen = computed(
+   () => currentChat.value.status === wootConstants.STATUS_TYPE.OPEN
+@@ -81,7 +85,12 @@ const getConversationParams = () => {
+ const openSnoozeModal = () =>
+   openCommandBar({ page: SNOOZE_CONVERSATION_PAGE });
+ 
+-const toggleStatus = (status, snoozedUntil, customAttributes = null) => {
++const toggleStatus = (
++  status,
++  snoozedUntil,
++  customAttributes = null,
++  { alertText = null, afterSuccess = null } = {}
++) => {
+   closeDropdown();
+   isLoading.value = true;
+ 
+@@ -95,10 +104,21 @@ const toggleStatus = (status, snoozedUntil, customAttributes = null) => {
+     payload.customAttributes = customAttributes;
+   }
+ 
+-  store.dispatch('toggleStatus', payload).then(() => {
+-    useAlert(t('CONVERSATION.CHANGE_STATUS'));
+-    isLoading.value = false;
+-  });
++  return store
++    .dispatch('toggleStatus', payload)
++    .then(async () => {
++      if (typeof afterSuccess === 'function') {
++        try {
++          await afterSuccess();
++        } catch {
++          // Best-effort follow-up (e.g. auto-assign / unassign); status change succeeded.
++        }
++      }
++      useAlert(alertText || t('CONVERSATION.CHANGE_STATUS'));
++    })
++    .finally(() => {
++      isLoading.value = false;
++    });
+ };
+ 
+ const handleResolveWithAttributes = ({ attributes, context }) => {
+@@ -113,8 +133,55 @@ const handleResolveWithAttributes = ({ attributes, context }) => {
+   }
+ };
+ 
++// 0179: Auto-assign to the agent who opens/reopens an unassigned case so it
++// never sits Open + Unassigned with AI paused and nobody notified.
++const openAndAssignIfUnassigned = ({ isReopen = false } = {}) => {
++  const convId = currentChat.value?.id;
++  const hasAssignee = Boolean(currentChat.value?.meta?.assignee?.id);
++  const agentId = currentUserId.value;
++  const shouldAutoAssign = !hasAssignee && Boolean(agentId);
++  toggleStatus(wootConstants.STATUS_TYPE.OPEN, null, null, {
++    alertText: isReopen
++      ? shouldAutoAssign
++        ? 'Case reopened in Human Agent mode and assigned to you (AI paused).'
++        : 'Case reopened in Human Agent mode (AI paused).'
++      : null,
++    afterSuccess: shouldAutoAssign
++      ? () => store.dispatch('assignAgent', { conversationId: convId, agentId })
++      : null,
++  });
++};
++
+ const onCmdOpenConversation = () => {
+-  toggleStatus(wootConstants.STATUS_TYPE.OPEN);
++  if (isResolved.value) {
++    showReopenConfirm.value = true;
++    return;
++  }
++  openAndAssignIfUnassigned({ isReopen: false });
++};
++
++const confirmReopenConversation = () => {
++  showReopenConfirm.value = false;
++  openAndAssignIfUnassigned({ isReopen: true });
++};
++
++const cancelReopenConversation = () => {
++  showReopenConfirm.value = false;
++};
++
++// 0179: One-click handback from Open (Human Agent) -> Pending (AI Bot),
++// unassigning the human agent so the AI bot takes over cleanly.
++const onHandBackToAi = () => {
++  const convId = currentChat.value?.id;
++  const hasAssignee = Boolean(currentChat.value?.meta?.assignee?.id);
++  toggleStatus(wootConstants.STATUS_TYPE.PENDING, null, null, {
++    alertText:
++      'Handed back to AI — AI will reply to the customer’s next message.',
++    afterSuccess: hasAssignee
++      ? () =>
++          store.dispatch('assignAgent', { conversationId: convId, agentId: 0 })
++      : null,
++  });
+ };
+ 
+ const onCmdResolveConversation = () => {
+@@ -229,6 +296,19 @@ useEmitter(CMD_RESOLVE_CONVERSATION, onCmdResolveConversation);
+       class="border rounded-lg shadow-lg border-n-strong dark:border-n-strong box-content p-2 w-fit z-10 bg-n-alpha-3 backdrop-blur-[100px] absolute block left-auto top-full mt-0.5 start-0 xl:start-auto xl:end-0 max-w-[12.5rem] min-w-[9.75rem] [&_ul>li]:mb-0"
+     >
+       <WootDropdownMenu class="mb-0">
++        <WootDropdownItem v-if="isOpen">
++          <Button
++            label="Hand back to AI"
++            data-test="hand-back-to-ai"
++            ghost
++            slate
++            sm
++            start
++            icon="i-lucide-bot"
++            class="w-full"
++            @click="onHandBackToAi"
++          />
++        </WootDropdownItem>
+         <WootDropdownItem v-if="!isPending">
+           <Button
+             :label="t('CONVERSATION.RESOLVE_DROPDOWN.SNOOZE_UNTIL')"
+@@ -241,7 +321,7 @@ useEmitter(CMD_RESOLVE_CONVERSATION, onCmdResolveConversation);
+             @click="() => openSnoozeModal()"
+           />
+         </WootDropdownItem>
+-        <WootDropdownItem v-if="!isPending">
++        <WootDropdownItem v-if="!isPending && !isOpen">
+           <Button
+             :label="t('CONVERSATION.RESOLVE_DROPDOWN.MARK_PENDING')"
+             ghost
+@@ -255,6 +335,46 @@ useEmitter(CMD_RESOLVE_CONVERSATION, onCmdResolveConversation);
+         </WootDropdownItem>
+       </WootDropdownMenu>
+     </div>
++    <div
++      v-if="showReopenConfirm"
++      class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
++      data-test="proton-reopen-confirm-modal"
++      role="dialog"
++      aria-modal="true"
++    >
++      <div
++        class="w-full max-w-md rounded-xl border border-n-weak bg-n-solid-1 p-5 shadow-xl"
++      >
++        <h3 class="m-0 text-sm font-semibold text-n-slate-12">
++          Reopen case in Human Agent mode?
++        </h3>
++        <p class="mt-2 mb-0 text-xs leading-relaxed text-n-slate-11">
++          Reopening switches this case to
++          <strong class="text-n-slate-12">Open (Human Agent mode)</strong>,
++          assigns it to you if unassigned, and
++          <strong class="text-n-slate-12">pauses AI auto-reply</strong>
++          for this customer. If you only want to review a closed case, leave it
++          Resolved.
++        </p>
++        <div class="mt-4 flex items-center justify-end gap-2">
++          <Button
++            label="Cancel"
++            size="sm"
++            faded
++            slate
++            data-test="proton-reopen-cancel"
++            @click="cancelReopenConversation"
++          />
++          <Button
++            label="Reopen & assign to me"
++            size="sm"
++            color="blue"
++            data-test="proton-reopen-confirm"
++            @click="confirmReopenConversation"
++          />
++        </div>
++      </div>
++    </div>
+     <ConversationResolveAttributesModal
+       ref="resolveAttributesModalRef"
+       @submit="handleResolveWithAttributes"
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+index 899d382..8296251 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+@@ -116,13 +116,28 @@ const hasSlaPolicyId = computed(
+   () => props.chat?.applied_sla?.id && !currentContact.value?.blocked
+ );
+ 
+-// Proton (0115, MOM #1/#3): every conversation is a case. Say so in the
+-// header, with its status, and link back to the Cases list. Snoozed already
+-// has its own line below, so it gets no second badge.
++// Proton (0115, MOM #1/#3; updated 0179): show clear AI vs. Human ownership
++// pill in the header so agents can see at a glance whether the AI bot is
++// actively replying (Pending) or paused for a human agent (Open).
+ const PROTON_CASE_STATUS = {
+-  open: { text: 'Open', tone: 'text-n-teal-11' },
+-  pending: { text: 'Pending', tone: 'text-n-amber-11' },
+-  resolved: { text: 'Resolved', tone: 'text-n-slate-11' },
++  open: {
++    text: 'Open · Agent handling (AI paused)',
++    tone: 'bg-n-teal-3 text-n-teal-11 border-n-teal-7',
++    tooltip:
++      'Human agent mode — AI auto-reply is paused so it will not interrupt you. Use "Hand back to AI" in the dropdown to let the AI reply again.',
++  },
++  pending: {
++    text: 'Pending · AI handling',
++    tone: 'bg-n-amber-3 text-n-amber-11 border-n-amber-7',
++    tooltip:
++      'AI bot is actively handling this conversation and replying automatically.',
++  },
++  resolved: {
++    text: 'Resolved',
++    tone: 'bg-n-slate-3 text-n-slate-11 border-n-slate-7',
++    tooltip:
++      'Case is closed. No need to Reopen just to view it — the customer’s next message opens a new AI case.',
++  },
+ };
+ const protonCaseStatus = computed(
+   () => PROTON_CASE_STATUS[currentChat.value?.status] || null
+@@ -209,8 +224,9 @@ const copyConversationId = async () => {
+           <template v-if="protonCaseStatus">
+             <span>•</span>
+             <span
+-              v-tooltip="'Resolve closes the case'"
+-              class="font-medium"
++              v-tooltip="protonCaseStatus.tooltip"
++              data-test="proton-ownership-pill"
++              class="shrink-0 inline-flex items-center px-1.5 py-0.5 rounded-full border text-[11px] font-medium leading-none"
+               :class="protonCaseStatus.tone"
+             >
+               {{ protonCaseStatus.text }}

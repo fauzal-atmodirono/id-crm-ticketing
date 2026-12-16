@@ -75,15 +75,32 @@ BOOKING_LINE = (
 )
 
 
+_PLACEHOLDER_MODELS = frozenset({"not applicable", "n/a", "na", "none", "-", "unknown"})
+
+
+def _is_placeholder_model(model: Any) -> bool:
+    return str(model or "").strip().lower() in _PLACEHOLDER_MODELS
+
+
 def _car(v: Mapping[str, Any]) -> str:
-    model = str(v.get("model") or "") or "car"
-    ending = str(v.get("plate_ending") or "")
+    raw_model = str(v.get("model") or "").strip()
+    model = "" if _is_placeholder_model(raw_model) else raw_model
+    model = model or "car"
+    ending = str(v.get("plate_ending") or "").strip()
     return f"{model} (plate ending {ending})" if ending else model
 
 
 def _cars(customer: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     raw = customer.get("vehicles") or []
-    return [v for v in raw if isinstance(v, Mapping) and (v.get("model") or v.get("plate_ending"))]
+    out: list[Mapping[str, Any]] = []
+    for v in raw:
+        if not isinstance(v, Mapping):
+            continue
+        model = str(v.get("model") or "").strip()
+        ending = str(v.get("plate_ending") or "").strip()
+        if (model and not _is_placeholder_model(model)) or ending:
+            out.append(v)
+    return out
 
 
 def _facts(customer: Mapping[str, Any], cars: list[Mapping[str, Any]], extra: Sequence[str]) -> str:
@@ -102,13 +119,25 @@ def _facts(customer: Mapping[str, Any], cars: list[Mapping[str, Any]], extra: Se
     return ", ".join(parts) or "no details on file"
 
 
-def _greeting(first: str, cars: list[Mapping[str, Any]], when: str) -> str:
+def _greeting(
+    first: str, cars: list[Mapping[str, Any]], when: str, *, channel: Channel
+) -> str:
     single_model = str(cars[0].get("model") or "") if len(cars) == 1 else ""
     if not first:
         text = f"We have no first name on file: in your {when}, greet them and ask for their name once. "
-        if single_model:
+        if single_model and channel == "call":
             text += f"Refer to their car as their {single_model}. "
         return text
+    if channel == "chat":
+        # Jinny UAT (16 Dec): proactively offer help without asking the customer
+        # to specify a car model upfront; let them explain their concern first.
+        return (
+            f"Be personal from your {when}: greet them by first name and proactively "
+            f"offer assistance without asking them to specify a car model upfront, e.g. "
+            f"'Hi {first}! Thank you for contacting the Proton e.MAS Centre. How may I "
+            "assist you today?'. Let the customer explain their issue or concern first, "
+            "then ask relevant follow-up questions if needed. "
+        )
     if single_model:
         return (
             f"Be personal from your {when}: greet them by first name and, where natural, "
@@ -163,12 +192,20 @@ def recognised_paragraph(
             "them, do not greet them again)"
         )
         who = "customer"
-    text = head + _greeting(first, cars, when)
+    text = head + _greeting(first, cars, when, channel=channel)
     if len(cars) > 1:
-        text += (
-            "They have more than one car on file: ask which car this is about (name the "
-            "models, or the plate ending if two models are the same). "
-        )
+        if channel == "chat":
+            text += (
+                "They have more than one car on file: do NOT ask which car upfront — "
+                "let them explain their issue first, and only ask which car it is about "
+                "(name the models, or the plate ending if two models are the same) if "
+                "their question depends on a specific vehicle. "
+            )
+        else:
+            text += (
+                "They have more than one car on file: ask which car this is about (name the "
+                "models, or the plate ending if two models are the same). "
+            )
     # Only what is actually on file (R50); the number is, since it matched.
     have = (["name"] if first else []) + ["phone number"]
     have += (["car"] if cars else []) + (["dealer"] if dealer else [])

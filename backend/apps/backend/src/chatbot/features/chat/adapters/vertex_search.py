@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import html
+import re
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from google.cloud import discoveryengine_v1beta as discoveryengine
@@ -12,6 +15,42 @@ if TYPE_CHECKING:
     from chatbot.platform.config import Settings
 
 _log = structlog.get_logger(__name__)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_SCRAPED_GCS_RE = re.compile(r"^gs://[^/]+/scraped_data/([^/]+)\.html$")
+_MAX_EXTRACTED_CHARS = 1800
+
+
+def _clean_text(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    cleaned = html.unescape(_HTML_TAG_RE.sub("", raw))
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _extract_field_texts(items: Any, field: str) -> list[str]:
+    """Read text values from a protobuf RepeatedComposite/list of MapComposite/dicts."""
+    if items is None or isinstance(items, str | bytes) or not isinstance(items, Iterable):
+        return []
+    out: list[str] = []
+    for item in items:
+        if isinstance(item, Mapping):
+            val = _clean_text(item.get(field))
+            if val:
+                out.append(val)
+    return out
+
+
+def _normalise_link(link: str) -> str:
+    """Convert raw scraped GCS URIs (gs://.../scraped_data/emas.proton.com_e-mas-5.html)
+    into clickable https://emas.proton.com/e-mas-5 URLs."""
+    m = _SCRAPED_GCS_RE.match(link.strip())
+    if not m:
+        return link
+    slug = m.group(1)
+    if "_" in slug:
+        host, path = slug.split("_", 1)
+        return f"https://{host}/{path.replace('_', '/')}"
+    return f"https://{slug}"
 
 
 class VertexAISearchAdapter(KnowledgePort):
@@ -32,23 +71,44 @@ class VertexAISearchAdapter(KnowledgePort):
         _log.info("searching_vertex_ai_search", query=query, limit=limit)
 
         try:
-            # Note: client init can be cached if needed, but creating it is lightweight.
-            # We don't make async calls inside Google clients directly unless using an async stub,
-            # so we run it synchronously (or in a threadpool if it blocks the loop).
-            # FastAPI's route handler is async, but calling synchronous library methods works fine
-            # for low concurrency. To prevent blocking the main event loop, we can run it in a separate thread.
             import asyncio
 
             def run_search() -> list[KbArticle]:
                 client = discoveryengine.SearchServiceClient()
 
-                request = discoveryengine.SearchRequest(
+                spec_request = discoveryengine.SearchRequest(
                     serving_config=self._serving_config_path,
                     query=query,
                     page_size=limit,
+                    content_search_spec=discoveryengine.SearchRequest.ContentSearchSpec(
+                        snippet_spec=discoveryengine.SearchRequest.ContentSearchSpec.SnippetSpec(
+                            return_snippet=True
+                        ),
+                        extractive_content_spec=discoveryengine.SearchRequest.ContentSearchSpec.ExtractiveContentSpec(
+                            max_extractive_answer_count=1,
+                            max_extractive_segment_count=2,
+                        ),
+                    ),
                 )
 
-                response = client.search(request=request)
+                try:
+                    response = client.search(request=spec_request)
+                except Exception as spec_err:
+                    # Standard-tier engines reject extractive/snippet specs with
+                    # InvalidArgument/FailedPrecondition; retry plain search.
+                    err_text = str(spec_err).lower()
+                    if any(k in err_text for k in ("enterprise", "extractive", "snippet", "invalid")):
+                        _log.info("vertex_ai_search_retrying_without_content_spec", error=str(spec_err))
+                        response = client.search(
+                            request=discoveryengine.SearchRequest(
+                                serving_config=self._serving_config_path,
+                                query=query,
+                                page_size=limit,
+                            )
+                        )
+                    else:
+                        raise
+
                 articles = []
 
                 for result in response.results:
@@ -66,25 +126,37 @@ class VertexAISearchAdapter(KnowledgePort):
                         or doc.id
                         or "PROTON Page"
                     )
-                    link = struct_data.get("link") or derived_data.get("link") or ""
+                    raw_link = struct_data.get("link") or derived_data.get("link") or ""
+                    link = _normalise_link(str(raw_link)) if raw_link else ""
 
-                    # Snippets + extractive segments require Enterprise edition
-                    # on the engine — this project is Standard tier. We pre-
-                    # extracted a ~1.2 kB body excerpt at ingest time and
-                    # stashed it in struct_data so the agent has real content
-                    # to ground its reply in.
+                    # Prefer ingest-time body_excerpt; otherwise read Enterprise
+                    # extractive_segments / extractive_answers / snippets from
+                    # derived_struct_data (which arrive as protobuf
+                    # RepeatedComposite / MapComposite, NOT plain list/dict).
                     content = ""
                     excerpt = struct_data.get("body_excerpt")
-                    if isinstance(excerpt, str):
-                        content = excerpt
+                    if isinstance(excerpt, str) and excerpt.strip():
+                        content = excerpt.strip()
                     if not content:
-                        snippets = derived_data.get("snippets", [])
-                        if snippets and isinstance(snippets, list):
-                            first = snippets[0]
-                            if isinstance(first, dict):
-                                content = first.get("snippet", "") or ""
+                        segments = _extract_field_texts(
+                            derived_data.get("extractive_segments"), "content"
+                        )
+                        if segments:
+                            content = "\n\n".join(segments)[:_MAX_EXTRACTED_CHARS]
                     if not content:
-                        content = derived_data.get("snippet", "") or ""
+                        answers = _extract_field_texts(
+                            derived_data.get("extractive_answers"), "content"
+                        )
+                        if answers:
+                            content = "\n\n".join(answers)[:_MAX_EXTRACTED_CHARS]
+                    if not content:
+                        snippets = _extract_field_texts(
+                            derived_data.get("snippets"), "snippet"
+                        )
+                        if snippets:
+                            content = " ".join(snippets)[:_MAX_EXTRACTED_CHARS]
+                    if not content:
+                        content = _clean_text(derived_data.get("snippet"))
                     if not content:
                         content = f"See: {title}"
 

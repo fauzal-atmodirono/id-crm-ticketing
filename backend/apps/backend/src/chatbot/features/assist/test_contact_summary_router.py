@@ -224,3 +224,19 @@ async def test_404_when_flag_off(tmp_path, respx_mock):
     )
     res = client.get("/assist/contact-summary?conversation_id=10", headers=HEADERS)
     assert res.status_code == 404
+
+
+def test_summary_prompt_requests_bullet_points_and_cleans_stored_markdown():
+    from chatbot.features.assist.contact_summary_router import (
+        _SUMMARY_PROMPT,
+        _clean_stored_summary,
+    )
+
+    assert "bullet points" in _SUMMARY_PROMPT.lower()
+    assert "- Case #<id> (<status>):" in _SUMMARY_PROMPT
+    cleaned = _clean_stored_summary(
+        "* **Customer's issue:** Unable to sync app.\n* **Resolution:** Guided to re-pair."
+    )
+    assert "**" not in cleaned
+    assert "Customer's issue: Unable to sync app." in cleaned
+    assert "Resolution: Guided to re-pair." in cleaned

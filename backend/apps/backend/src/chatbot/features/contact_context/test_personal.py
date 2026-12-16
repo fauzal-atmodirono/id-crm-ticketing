@@ -182,3 +182,23 @@ def test_call_paragraph_flag_off_is_byte_identical() -> None:
     assert recognised_paragraph(AHMAD, channel="call") == recognised_paragraph(
         AHMAD, channel="call", single_car_model_line=False
     )
+
+
+def test_chat_greeting_does_not_ask_model_upfront_and_ignores_not_applicable() -> None:
+    yuda: dict[str, Any] = {
+        "first_name": "Yuda",
+        "vehicles": [{"model": "Not Applicable"}, {"model": "e.MAS 7"}],
+        "usual_dealer": "",
+    }
+    chat = recognised_paragraph(yuda, channel="chat")
+    assert "Not Applicable" not in chat
+    assert "without asking them to specify a car model upfront" in chat
+    assert "Let the customer explain their issue or concern first" in chat
+    assert "How can I help with your e.MAS 7" not in chat
+    assert "more than one car" not in chat
+
+
+def test_chat_several_cars_waits_for_customer_issue_before_asking_which_car() -> None:
+    chat = recognised_paragraph(LIM, channel="chat")
+    assert "do NOT ask which car upfront" in chat
+    assert "let them explain their issue first" in chat

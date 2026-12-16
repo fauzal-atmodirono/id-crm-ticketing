@@ -383,19 +383,23 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             "api_access_token": token,
             "Api-Access-Token": token,
         }
-        data: list[tuple[str, str]] = [
-            ("content", str(payload.get("content") or "")),
-            ("message_type", str(payload.get("message_type") or "outgoing")),
-            ("private", "true" if payload.get("private") else "false"),
-        ]
+        # httpx requires `data` to be a Mapping (dict) when sending multipart
+        # with AsyncClient; passing a list of tuples makes httpx treat `data` as
+        # a sync byte stream and raise RuntimeError on AsyncClient.post().
+        data: dict[str, str | list[str]] = {
+            "content": str(payload.get("content") or ""),
+            "message_type": str(payload.get("message_type") or "outgoing"),
+            "private": "true" if payload.get("private") else "false",
+        }
         attrs = payload.get("content_attributes")
         if isinstance(attrs, dict):
             for k, v in attrs.items():
                 if isinstance(v, list):
-                    for item in v:
-                        data.append((f"content_attributes[{k}][]", str(item)))
+                    items = [str(item) for item in v if item is not None]
+                    if items:
+                        data[f"content_attributes[{k}][]"] = items
                 elif v is not None:
-                    data.append((f"content_attributes[{k}]", str(v)))
+                    data[f"content_attributes[{k}]"] = str(v)
         files = [
             ("attachments[]", (fname, content, mime))
             for fname, content, mime in attachments

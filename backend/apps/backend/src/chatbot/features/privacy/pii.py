@@ -216,6 +216,18 @@ _DISPLAY_PHONE_RE = re.compile(r"(?<![\w:+/=.#&?-])(?:\+\d|0)[\d\s().-]{7,19}\d(
 # WhatsApp delivers it). Same anti-date/anti-id look-arounds as the main rule;
 # runs after the IC and card rules, so a 12-digit IC-shaped run is an IC.
 _BARE_MY_PHONE_RE = re.compile(r"(?<![\w:+/=.#&?-])60\d{8,10}(?![\w:/-])")
+# A number written straight after a short contact label and a separator
+# ("HP:0123456789", "no.0123456789", "Phone#0123456789", "h/p:012-3456789").
+# The main rule will not start after ":" "." "#" "=" -- that is what keeps
+# "10:30", URLs and "CASE-0123..." intact -- so a phone glued to its label
+# slipped through. Here the label itself says it is a phone: the label must be
+# a whole word and the separator must follow it directly. The number is
+# masked by the main phone rule's own substitution.
+_LABELLED_PHONE_RE = re.compile(
+    r"(?<![\w/])((?:h/p|hp|tel\s+no|tel|phone\s+no|phone|mobile|mob|no|ph|call|whatsapp|wa|contact)"
+    r"\s*[:.#=]\s*)((?:\+\d|0)[\d\s().-]{7,19}\d)(?![\w:/-])",
+    re.IGNORECASE,
+)
 # Case-insensitive (a chassis typed in lower case is still a chassis), but
 # I, O and Q are never VIN characters in either case.
 _VIN_RE = re.compile(r"(?<![A-Za-z0-9])[A-HJ-NPR-Za-hj-npr-z0-9]{17}(?![A-Za-z0-9])")
@@ -257,6 +269,10 @@ def _sub_phone(m: re.Match[str]) -> str:
     return raw
 
 
+def _sub_labelled_phone(m: re.Match[str]) -> str:
+    return m.group(1) + _DISPLAY_PHONE_RE.sub(_sub_phone, m.group(2))
+
+
 def _sub_vin(m: re.Match[str]) -> str:
     raw = m.group(0)
     letters = sum(c.isalpha() for c in raw)
@@ -291,6 +307,7 @@ def mask_pii_text(value: str) -> str:
     for rule in DEFAULT_RULES:
         value = rule.pattern.sub(_SUBSTITUTIONS[rule.name], value)
         if rule.name == "phone":
+            value = _LABELLED_PHONE_RE.sub(_sub_labelled_phone, value)
             value = _URI_PHONE_RE.sub(lambda m: m.group(1) + mask_phone_value(m.group(2)), value)
             value = _BARE_MY_PHONE_RE.sub(lambda m: mask_phone_value(m.group(0)), value)
     return value

@@ -45,9 +45,8 @@ def test_vad_defaults_to_low_sensitivity_for_telephony():
     assert vad.start_of_speech_sensitivity == types.StartSensitivity.START_SENSITIVITY_LOW
     assert vad.end_of_speech_sensitivity == types.EndSensitivity.END_SENSITIVITY_LOW
     assert vad.silence_duration_ms == 900
-    # 2026-11-09: prefix padding is the speech needed BEFORE a start of
-    # speech is committed; 300 ms let a cough or background voice barge in
-    # (27 Oct call: noise transcribed as Hindi interrupted the answer).
+    # 2026-11-09: 300 -> 600 ms. 900 (MOM #30) is a proton env value set at
+    # the rehearsal, never the default.
     assert vad.prefix_padding_ms == 600
     # barge-in stays on by default
     assert cfg.realtime_input_config.activity_handling is None
@@ -90,3 +89,28 @@ def test_unknown_sensitivity_falls_back_to_low_rather_than_raising():
     cfg = _build_live_config(_s(gemini_live_vad_start_sensitivity="banana"), "sys", [])
     vad = cfg.realtime_input_config.automatic_activity_detection
     assert vad.start_of_speech_sensitivity == types.StartSensitivity.START_SENSITIVITY_LOW
+
+
+async def test_connect_live_uses_the_live_location_when_set(monkeypatch) -> None:
+    """The phone's Live client is the only one built for GEMINI_LIVE_LOCATION:
+    Live models 1008 on Vertex's `global` endpoint (2026-12-10 probe), which
+    is where gemini-4-hydrogen and the other text calls must go."""
+    import pytest
+
+    from chatbot.features.chat.phone import gemini_live
+
+    seen: list[object] = []
+
+    def _capture(_settings, **kw):
+        seen.append(kw.get("location"))
+        return None  # connect_live raises on a missing client: stop there
+
+    monkeypatch.setattr(gemini_live, "build_metered_genai_client", _capture)
+    for location in ("us-central1", ""):
+        with pytest.raises(RuntimeError):
+            async with gemini_live.connect_live(
+                _s(gemini_live_location=location), "sys instruction", []
+            ):
+                pass
+    # "" is passed as None so the builder falls back to VERTEX_LOCATION.
+    assert seen == ["us-central1", None]

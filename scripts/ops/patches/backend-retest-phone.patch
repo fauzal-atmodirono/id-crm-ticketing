@@ -1,0 +1,568 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py b/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py
+index a613a80e..712362b4 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py
+@@ -26,6 +26,7 @@ from chatbot.features.chat.phone.after_hours import ai_path_after_hours_twiml
+ from chatbot.features.chat.phone.agent_client_resolver import AgentClientResolver, ChainedResolver
+ from chatbot.features.chat.phone.audio_codec import mulaw8k_to_pcm16k, pcm24k_to_mulaw8k
+ from chatbot.features.chat.phone.call_control import CallControl
++from chatbot.features.chat.phone.call_end_note import CALL_ENDED_NOTE
+ from chatbot.features.chat.phone.caller_context import (
+     NO_MATCH_GUIDANCE,
+     SOURCE_CALLER_ID,
+@@ -114,6 +115,14 @@ _FINALIZE_TAIL_TIMEOUT_SECONDS = 60.0
+ # call without dumping the whole conversation into log storage.
+ _LOG_TRANSCRIPT_MAX_CHARS = 400
+ 
++# FIX-78: finalize()'s short closing comment when the stream ended because
++# the caller was redirected to a human (a dial or the call queue), not
++# because they hung up. The call goes on -- answered, held, transferred --
++# so "[Call ended]" here (proton conv 336, written before the agent even
++# answered) told agents a live call was over. "[Call ended]" itself is now
++# written when the caller's call really ends: see `call_end_note.py`.
++HANDED_OVER_NOTE = "[AI handed the call over — the caller is still on the line]"
++
+ # Review fix (Important 1): unlike the ticket-create/recording-start tasks
+ # above (both detached, precisely so a slow Chatwoot/Twilio call never
+ # stalls audio), `_attempt_transfer` runs INLINE inside `pump()` -- it's
+@@ -2119,6 +2128,16 @@ class PhoneBridge:
+         )
+         await self._log_port.set_ticket_external_id(ticket_id, session_id)
+ 
++    def _closing_marker(self) -> str:
++        """FIX-78: the short closing comment. `_transfer_dialed` = we moved
++        the caller to a human (dial or queue): the call is still live, and
++        its real end gets its own "[Call ended]" later. The after-hours
++        voicemail redirect keeps today's marker -- nothing writes a later
++        one on that path."""
++        if self._transfer_dialed and not self._after_hours_redirected:
++            return HANDED_OVER_NOTE
++        return CALL_ENDED_NOTE
++
+     async def finalize(self) -> None:
+         """Teardown: settle the detached call-start tasks, drain whatever
+         live transcript is still queued, then do the closing CRM writes.
+@@ -2238,7 +2257,7 @@ class PhoneBridge:
+                 and not self._live_blocks_failed
+             ):
+                 await self._log_port.append_conversation_comment(
+-                    ticket_id, "[Call ended]", status=status
++                    ticket_id, self._closing_marker(), status=status
+                 )
+             else:
+                 await self._log_port.append_conversation_comment(ticket_id, body, status=status)
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/call_end_note.py b/backend/apps/backend/src/chatbot/features/chat/phone/call_end_note.py
+new file mode 100644
+index 00000000..f49dac7d
+--- /dev/null
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/call_end_note.py
+@@ -0,0 +1,52 @@
++"""FIX-78: write "[Call ended]" when the caller's call really ends.
++
++The AI bridge's `finalize()` runs when the Media Stream closes. On a human
++handoff that is the moment WE redirect the caller to an agent -- the call
++goes on (answered, held, transferred) -- so it now writes `HANDED_OVER_NOTE`
++there instead, and the call's real end is marked from the two places that
++see it:
++
++- a plain `<Dial>` bridge: the dial-status `completed` callback
++  (`ChatRouter._dial_status_response`);
++- a call moved into a hold/transfer conference: the caller leg's own status
++  callback (`/webhooks/phone/caller-status`), which Twilio posts when the
++  caller's call ends however it ended -- caller hang-up, last agent leaving,
++  the hold cap.
++
++Same gate as the marker it replaces (`phone_transcript_live_enabled`: with
++it off the bridge posts the whole transcript and never wrote "[Call ended]"
++at all). A private note with no status change: the conversation belongs to
++the agent now. Background work, after the Twilio response; never raises.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import structlog
++
++if TYPE_CHECKING:
++    from chatbot.features.chat.ports import ConversationLogPort
++    from chatbot.platform.config import Settings
++
++_log = structlog.get_logger(__name__)
++
++CALL_ENDED_NOTE = "[Call ended]"
++
++
++async def post_call_ended_note(
++    settings: Settings, log_port: ConversationLogPort, caller_sid: str
++) -> None:
++    """Post `CALL_ENDED_NOTE` on the conversation of the phone call whose
++    caller leg is `caller_sid`. Never creates a conversation: no ticket
++    found is a silent skip, like every other late Twilio callback."""
++    if not settings.phone_transcript_live_enabled or not caller_sid:
++        return
++    try:
++        ticket_id = await log_port.find_conversation_ticket(f"phone-{caller_sid}")
++        if ticket_id is None:
++            _log.info("phone_call_ended_note_no_ticket", call_sid=caller_sid)
++            return
++        await log_port.append_conversation_comment(ticket_id, CALL_ENDED_NOTE)
++    except Exception as e:
++        _log.error("phone_call_ended_note_failed", call_sid=caller_sid, error=str(e))
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/hold_transfer.py b/backend/apps/backend/src/chatbot/features/chat/phone/hold_transfer.py
+index 2fdaccc6..98825906 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/hold_transfer.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/hold_transfer.py
+@@ -330,6 +330,11 @@ class CallbackJob:
+     # "L2 callback requested by <from> for <target><note_tail>".
+     from_agent_id: int | None = None
+     note_tail: str = ""
++    # FIX-78: set on an ANSWERED transfer's job (the agent who handed the
++    # call over): `run_job` looks up names and writes "[Call transferred]
++    # from <from> to <who answered> (team <team>)", so the case says where
++    # the live call went.
++    transferred_by: int | None = None
+ 
+ 
+ def _resolve_job(job: CallbackJob, names: dict[int, str], teams: list[Any]) -> CallbackJob:
+@@ -356,6 +361,21 @@ def _resolve_job(job: CallbackJob, names: dict[int, str], teams: list[Any]) -> C
+     )
+ 
+ 
++def _transfer_note_job(job: CallbackJob, names: dict[int, str], teams: list[Any]) -> CallbackJob:
++    """`job` (an answered transfer's) with its "[Call transferred]" note,
++    names falling back to "Agent #<id>" / "Team #<id>". Names go to Chatwoot
++    only, never to the log."""
++    from_id = job.transferred_by
++    from_name = (names.get(from_id) if from_id is not None else None) or f"Agent #{from_id}"
++    to = job.assignee_id
++    to_name = (names.get(to) if to is not None else None) or f"Agent #{to}"
++    note = f"[Call transferred] from {from_name} to {to_name}"
++    if job.team_id is not None:
++        team = next((t.name for t in teams if t.id == job.team_id), "") or f"#{job.team_id}"
++        note += f" (team {team})"
++    return replace(job, note=note, transferred_by=None)
++
++
+ class _FirestoreCollection:
+     def __init__(self, client: Any, ref: Any) -> None:
+         self._client = client
+@@ -502,6 +522,7 @@ class HoldTransferController:
+         presence: Any,
+         find_ticket: Callable[[str], Awaitable[str | None]],
+         on_agent_leave: Callable[[int], Awaitable[None]] | None = None,
++        on_call_ended: Callable[[str], Awaitable[None]] | None = None,
+         clock: Callable[[], float] = time.time,
+         teams: TeamDirectory | None = None,
+         crm: Any | None = None,
+@@ -515,6 +536,7 @@ class HoldTransferController:
+         self._presence = presence
+         self._find_ticket = find_ticket
+         self._on_agent_leave = on_agent_leave
++        self._on_call_ended = on_call_ended
+         self._clock = clock
+ 
+     # --- helpers --------------------------------------------------------
+@@ -557,6 +579,17 @@ class HoldTransferController:
+         except Exception as e:
+             _log.error("hold_transfer_agent_leave_hook_failed", agent_id=agent_id, error=str(e))
+ 
++    async def notify_call_ended(self, caller_sid: str) -> None:
++        """FIX-78: the caller's call really ended (its status callback, set
++        at conversion, said so -- however it ended). "[Call ended]" hook;
++        run as a background task, never raises."""
++        if self._on_call_ended is None:
++            return
++        try:
++            await self._on_call_ended(caller_sid)
++        except Exception as e:
++            _log.error("hold_transfer_call_ended_hook_failed", caller_sid=caller_sid, error=str(e))
++
+     async def _teardown(self, s: CallSession, *, end_caller: bool) -> list[int]:
+         """End every agent leg and a ringing transfer, optionally the caller,
+         drop the session. Returns the agents released (for ACW)."""
+@@ -1108,6 +1141,12 @@ class HoldTransferController:
+             except Exception as e:
+                 _log.warning("phone_callback_resolve_failed", error_type=type(e).__name__)
+                 job = _resolve_job(job, {}, [])
++        if job.transferred_by is not None:
++            try:
++                job = _transfer_note_job(job, *await self._lookup())
++            except Exception as e:
++                _log.warning("phone_transfer_note_resolve_failed", error_type=type(e).__name__)
++                job = _transfer_note_job(job, {}, [])
+         try:
+             ok = await self._crm.assign_conversation(
+                 job.conversation_id, assignee_id=job.assignee_id, team_id=job.team_id
+@@ -1274,7 +1313,12 @@ class HoldTransferController:
+         if self._crm is not None:
+             if s.conversation_id:
+                 job = CallbackJob(
+-                    s.conversation_id, assignee_id=target, team_id=team_id, label=None, note=None
++                    s.conversation_id,
++                    assignee_id=target,
++                    team_id=team_id,
++                    label=None,
++                    note=None,
++                    transferred_by=from_agent,
+                 )
+             else:
+                 _log.info("phone_transfer_no_conversation_to_assign", caller_sid=caller_sid)
+@@ -1521,10 +1565,12 @@ def build_hold_transfer_webhooks_router(
+     async def caller_status(request: Request, background_tasks: BackgroundTasks) -> dict:
+         params, caller_sid = await _verified(request)
+         if caller_sid:
+-            _acw(
+-                background_tasks,
+-                await controller.on_caller_status(caller_sid, params.get("CallStatus", "")),
+-            )
++            status = params.get("CallStatus", "")
++            _acw(background_tasks, await controller.on_caller_status(caller_sid, status))
++            if status in _ENDED:
++                # FIX-78: the one signal that the caller's call is really over,
++                # whether they hung up or our teardown ended it.
++                background_tasks.add_task(controller.notify_call_ended, caller_sid)
+         return {"status": "ok"}
+ 
+     @router.post("/webhooks/phone/hold/next")
+diff --git a/backend/apps/backend/src/chatbot/features/chat/router.py b/backend/apps/backend/src/chatbot/features/chat/router.py
+index f3ae3467..65b38417 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/router.py
+@@ -39,6 +39,7 @@ from chatbot.features.chat.handoff_note import is_phone_conversation
+ from chatbot.features.chat.phone.agent_client_resolver import assignee_to_agent_id
+ from chatbot.features.chat.phone.agent_token import agent_id_from_identity, agent_identity
+ from chatbot.features.chat.phone.bridge import PhoneBridge
++from chatbot.features.chat.phone.call_end_note import post_call_ended_note
+ from chatbot.features.chat.phone.caller_context import (
+     SOURCE_CALLER_ID,
+     SOURCE_WEB_CALL_AS,
+@@ -2626,6 +2627,18 @@ class ChatRouter:
+                 background_tasks.add_task(
+                     self._enter_acw_best_effort, call_sid, params.get("DialCallSid") or None
+                 )
++            # FIX-78: the caller's call really ends here (TwiML: hang up), so
++            # this -- not the AI bridge's finalize(), which runs when we
++            # redirect the caller to the agent -- is where "[Call ended]" goes.
++            # Background, after the response, like ACW; a held call (FIX-15)
++            # returned above and gets its note from the caller-status callback.
++            if settings.phone_transcript_live_enabled:
++                background_tasks.add_task(
++                    post_call_ended_note,
++                    settings,
++                    self.orchestrator._conversation_log_port,
++                    call_sid,
++                )
+             # Call queue: a completed dial means an agent took the call, so
+             # the open queue visit (if any) ends as answered. AWAITED inline,
+             # not a background task: the queue status callback closes inline,
+diff --git a/backend/apps/backend/src/chatbot/features/routing/acw.py b/backend/apps/backend/src/chatbot/features/routing/acw.py
+index 826f5d0b..397fd2db 100644
+--- a/backend/apps/backend/src/chatbot/features/routing/acw.py
++++ b/backend/apps/backend/src/chatbot/features/routing/acw.py
+@@ -36,7 +36,9 @@ Two mechanisms both rely on that same derived check, per the task brief's
+ - ``expire_if_due(agent_id)`` -- call this from anywhere that is about to
+   look at one agent's status (e.g. before assigning them new work): if
+   they've been in ``acw`` longer than ``settings.acw_timeout_seconds``,
+-  it exits them for you and returns ``True``.
++  it exits them -- back to the status they had before the call -- and
++  returns ``True``. "In ``acw``" includes an ACW period the presence
++  poller's observations have landed on top of (FIX-77; see its docstring).
+ - ``sweep()`` -- the explicit belt: iterates every Chatwoot agent (via the
+   injected ``_PresenceProbe.fetch_agents``) and calls ``expire_if_due`` on
+   each. ``start_acw_sweeper`` (bottom of this file) puts it on the presence
+@@ -59,7 +61,9 @@ import structlog
+ from apscheduler.schedulers.background import BackgroundScheduler
+ 
+ from chatbot.features.routing.custom_status import (
++    SYSTEM_MANAGED_KEYS,
+     build_custom_status_store,
++    catalogue_key_for,
+ )
+ from chatbot.features.routing.presence import AgentRecord, PresenceFetcher
+ from chatbot.features.routing.presence_store import (
+@@ -75,13 +79,28 @@ _log = structlog.get_logger(__name__)
+ # The seeded catalogue key entered automatically on call-end (task-2
+ # report). Never chosen by an agent directly.
+ ACW_STATUS_KEY = "acw"
+-# Where a manual/auto exit lands. "available" is the sole routable, native
+-# "online" status in the seeded catalogue -- the ordinary resting state.
++# Where a manual exit lands, and where the auto exit lands when there is no
++# pre-call status to restore (FIX-77: see `expire_if_due`). "available" is
++# the sole routable, native "online" status in the seeded catalogue -- the
++# ordinary resting state.
+ ACW_EXIT_STATUS_KEY = "available"
+ # The one native value that means "gone for the day" -- see enter()'s
+ # docstring for why this specific value (not any custom-status key) is
+ # checked.
+ _OFFLINE = "offline"
++# FIX-77: how far back `expire_if_due` looks for the `acw` event that
++# presence-poller observations landed on top of. The poller appends only on a
++# change, so each poll event is one real flip -- this is dozens of logins and
++# logouts deep (proton's stranded agent had 16 by the next day) -- and the
++# read happens only for an agent Chatwoot currently reports `busy` whose
++# latest event is a poll (see `expire_if_due`), at most once per sweep tick.
++_ACW_LOOKBACK_EVENTS = 50
++# Native values the poller may observe while ACW's stored `busy` is still in
++# place: `busy` (agent present) and `offline` (auto_offline: no browser
++# presence for 20 s). Anything else -- `online` -- means the stored
++# availability was changed in Chatwoot itself, so ACW is already over.
++_CONSISTENT_WITH_ACW = frozenset({"busy", _OFFLINE})
++_POLL = "poll"
+ 
+ 
+ class _AssigneeResolver(Protocol):
+@@ -109,10 +128,12 @@ class _StatusCatalogue(Protocol):
+ 
+ 
+ class _PresenceReader(Protocol):
+-    """The one `PresenceEventStore` method the timeout check depends on."""
++    """The two `PresenceEventStore` methods the timeout check depends on."""
+ 
+     async def latest(self, agent_id: int) -> PresenceEvent | None: ...
+ 
++    async def recent(self, agent_id: int, limit: int) -> list[PresenceEvent]: ...
++
+ 
+ class _PresenceProbe(Protocol):
+     """The two `PresenceFetcher` methods this module depends on: a
+@@ -225,31 +246,106 @@ class ACWController:
+         return ok
+ 
+     async def leave(
+-        self, agent_id: int, *, source: str = "agent", now: datetime | None = None
++        self,
++        agent_id: int,
++        *,
++        source: str = "agent",
++        now: datetime | None = None,
++        key: str = ACW_EXIT_STATUS_KEY,
+     ) -> bool:
+-        """Exit ACW back to `available`. `source` distinguishes an agent's
+-        own action (default) from the auto-exit timeout (`expire_if_due`
+-        passes `source="system"`)."""
+-        return await self._custom_status_store.set_status(
+-            agent_id, ACW_EXIT_STATUS_KEY, source=source, now=now
+-        )
+-
+-    async def expire_if_due(self, agent_id: int, *, now: datetime | None = None) -> bool:
+-        """Derived timeout check: True (and auto-exits) when `agent_id`'s
+-        LATEST presence event is `acw` and has been running longer than
+-        `settings.acw_timeout_seconds`. Computed fresh from the stored
+-        event timestamp every call -- see the module docstring for why this
+-        is what makes ACW's timeout survive a process restart.
++        """Exit ACW to `key` (default `available`). `source` distinguishes an
++        agent's own action (default) from the auto-exit timeout
++        (`expire_if_due` passes `source="system"` and the status the agent
++        had before the call)."""
++        return await self._custom_status_store.set_status(agent_id, key, source=source, now=now)
++
++    async def expire_if_due(
++        self, agent_id: int, *, now: datetime | None = None, observed: str | None = None
++    ) -> bool:
++        """Derived timeout check: True (and auto-exits) when `agent_id` is
++        still in an ACW period that has run longer than
++        `settings.acw_timeout_seconds`. Computed fresh from the stored event
++        timestamp every call -- see the module docstring for why this is what
++        makes ACW's timeout survive a process restart.
++
++        **Still in ACW (FIX-77).** Usually the latest event is the `acw` one.
++        But the presence poller appends what it *observes* on top of it:
++        Chatwoot reports `offline` for an auto_offline agent with no browser
++        presence for 20 s (closed tab, sleeping laptop, network blip), then
++        `busy` again when they return -- ACW's own stored availability.
++        Neither changes what Chatwoot has stored, so that ACW period is still
++        in force; checking only "latest is `acw`" left those agents on
++        Chatwoot `busy` -- the catalogue's "Busy (On Call)" -- for good
++        (proton, agent 9, 9 Dec). So when the latest event is such a poll
++        observation, this looks back past poll events to the last DELIBERATE
++        write (agent/admin/system): if that is `acw`, ACW is still running.
++        A deliberate write after it (the agent picked a status) or a polled
++        `online` (the stored value was changed in Chatwoot itself) ends the
++        search with nothing to do -- a status someone chose is never
++        overwritten.
++
++        **Never while offline.** Chatwoot's `offline` is the same for "no
++        browser" and "chose Offline in Chatwoot's own menu", so a masked ACW
++        is exited only once the agent is seen again as `busy` (their next
++        login, at the next sweep tick). `observed` is that live status when
++        the caller already has it (the sweep does); otherwise it is fetched,
++        and a failed fetch waits for the next tick. The ordinary path (latest
++        event is `acw`) makes no such check, exactly as before.
++
++        **Where it lands.** The status from before the call: the `acw`
++        event's `previous`, mapped to a catalogue key (`online` ->
++        `available`). A system-managed value there (`offline`, a second
++        `acw`) or none at all lands on `available`, as before; so does a
++        restore Chatwoot refuses (e.g. a status since removed).
+         """
+         now = now or datetime.now(UTC)
+-        latest = await self._presence_store.latest(agent_id)
+-        if latest is None or latest.status != ACW_STATUS_KEY:
++        acw_event = await self._acw_in_force(agent_id, observed)
++        if acw_event is None:
+             return False
+-        elapsed_seconds = (now - latest.at).total_seconds()
++        elapsed_seconds = (now - acw_event.at).total_seconds()
+         if elapsed_seconds < self._settings.acw_timeout_seconds:
+             return False
++        resume = _resume_key(acw_event.previous)
++        if await self.leave(agent_id, source="system", now=now, key=resume):
++            return True
++        if resume == ACW_EXIT_STATUS_KEY:
++            return False
++        _log.warning("acw_restore_previous_failed", agent_id=agent_id, key=resume)
+         return await self.leave(agent_id, source="system", now=now)
+ 
++    async def _acw_in_force(self, agent_id: int, observed: str | None) -> PresenceEvent | None:
++        """The `acw` event `agent_id` is still in, or None (`expire_if_due`)."""
++        latest = await self._presence_store.latest(agent_id)
++        if latest is None:
++            return None
++        if latest.status == ACW_STATUS_KEY:
++            return latest
++        if latest.source != _POLL or latest.status not in _CONSISTENT_WITH_ACW:
++            return None
++        if not await self._seen_busy(agent_id, observed):
++            return None
++        return await self._open_acw_event(agent_id)
++
++    async def _seen_busy(self, agent_id: int, observed: str | None) -> bool:
++        if observed is None:
++            try:
++                observed = await self._presence_fetcher.fetch_agent_availability(agent_id)
++            except Exception as e:
++                _log.error("acw_availability_check_failed", agent_id=agent_id, error=str(e))
++                return False
++        return observed == "busy"
++
++    async def _open_acw_event(self, agent_id: int) -> PresenceEvent | None:
++        """The `acw` event still in force under a run of poll observations,
++        or None (see `expire_if_due`). Bounded by `_ACW_LOOKBACK_EVENTS`."""
++        for event in await self._presence_store.recent(agent_id, _ACW_LOOKBACK_EVENTS):
++            if event.source == _POLL:
++                if event.status in _CONSISTENT_WITH_ACW:
++                    continue
++                return None
++            return event if event.status == ACW_STATUS_KEY else None
++        return None
++
+     async def sweep(self, *, now: datetime | None = None) -> int:
+         """Belt-and-braces sweep: check every known Chatwoot agent for an
+         expired ACW window and auto-exit them. Returns how many agents were
+@@ -265,13 +361,24 @@ class ACWController:
+         exited = 0
+         for agent in agents:
+             try:
+-                if await self.expire_if_due(agent.id, now=now):
++                if await self.expire_if_due(agent.id, now=now, observed=agent.availability_status):
+                     exited += 1
+             except Exception as e:
+                 _log.error("acw_sweep_agent_failed", agent_id=agent.id, error=str(e))
+         return exited
+ 
+ 
++def _resume_key(previous: str | None) -> str:
++    """What ACW's timeout restores: the status from before the call (see
++    `expire_if_due`), never a system-managed one."""
++    if not previous:
++        return ACW_EXIT_STATUS_KEY
++    key = catalogue_key_for(previous)
++    if key in SYSTEM_MANAGED_KEYS:
++        return ACW_EXIT_STATUS_KEY
++    return key
++
++
+ def build_acw_controller(settings: Settings, assigner: _AssigneeResolver) -> ACWController:
+     """Wiring-wave factory: `assigner` should be the same
+     `RoutingAssigner(settings)` instance the tenant already constructs for
+diff --git a/backend/apps/backend/src/chatbot/features/routing/custom_status.py b/backend/apps/backend/src/chatbot/features/routing/custom_status.py
+index 4897df4a..09af0488 100644
+--- a/backend/apps/backend/src/chatbot/features/routing/custom_status.py
++++ b/backend/apps/backend/src/chatbot/features/routing/custom_status.py
+@@ -237,6 +237,15 @@ _NATIVE_TO_KEY: dict[str, str] = {
+ # Chatwoot's own availability control. Consumed by `status_router.py`.
+ SYSTEM_MANAGED_KEYS: frozenset[str] = frozenset({"acw", "offline"})
+ 
++
++def catalogue_key_for(observed: str) -> str:
++    """The catalogue key an observed presence-log value means: a native
++    Chatwoot value mapped through `_NATIVE_TO_KEY` (`online` -> `available`),
++    anything else (already a catalogue key) unchanged. No catalogue read --
++    for callers that only need the key, e.g. ACW deciding what to restore."""
++    return _NATIVE_TO_KEY.get(observed, observed)
++
++
+ # Lookup form of SEED_STATUSES, for `get()`'s "the seed never ran here"
+ # fallback. Derived, never hand-maintained, so it cannot drift.
+ _SEED_BY_KEY: dict[str, CustomStatus] = {status.key: status for status in SEED_STATUSES}
+diff --git a/backend/apps/backend/src/chatbot/features/routing/presence_store.py b/backend/apps/backend/src/chatbot/features/routing/presence_store.py
+index 04d28a5a..3ae92226 100644
+--- a/backend/apps/backend/src/chatbot/features/routing/presence_store.py
++++ b/backend/apps/backend/src/chatbot/features/routing/presence_store.py
+@@ -295,6 +295,32 @@ class PresenceEventStore:
+             _log.error("presence_store_latest_failed", agent_id=agent_id, error=str(e))
+             return None
+ 
++    async def recent(self, agent_id: int, limit: int) -> list[PresenceEvent]:
++        """`agent_id`'s newest `limit` events, newest first; `[]` on an outage.
++
++        Same bounded query (and index) as `latest()`, just a caller-chosen
++        depth. For a reader that must look past the latest event -- ACW's
++        timeout looks back through presence-poller observations to the
++        `acw` event they landed on top of (FIX-77) -- without streaming the
++        agent's whole history.
++        """
++        try:
++
++            def _query() -> list[PresenceEvent]:
++                docs = (
++                    self._collection()
++                    .where("agent_id", "==", agent_id)
++                    .order_by("at", direction=firestore.Query.DESCENDING)
++                    .limit(limit)
++                    .stream()
++                )
++                return [e for e in (_from_document(d) for d in docs) if e is not None]
++
++            return await asyncio.to_thread(_query)
++        except Exception as e:
++            _log.error("presence_store_recent_failed", agent_id=agent_id, error=str(e))
++            return []
++
+     async def elapsed_in_current_status(self, agent_id: int, now: datetime) -> timedelta | None:
+         """How long `agent_id` has been in its current (latest) status as of `now`.
+ 
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index f5c889f4..3a519491 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -916,12 +916,20 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+     # fires when the call ENTERS the conference, not when the agent leaves).
+     _hold_transfer = None
+     if settings.phone_hold_transfer_enabled:
++        from chatbot.features.chat.phone.call_end_note import (  # noqa: PLC0415
++            post_call_ended_note,
++        )
+         from chatbot.features.chat.phone.hold_transfer import (  # noqa: PLC0415
+             CallSessionStore,
+             HoldTransferController,
+             build_hold_transfer_webhooks_router,
+         )
+ 
++        async def _hold_transfer_call_ended(caller_sid: str) -> None:
++            # FIX-78: "[Call ended]" when a held/transferred caller's call
++            # really ends (the AI bridge now says "handed over" at handoff).
++            await post_call_ended_note(settings, orchestrator._conversation_log_port, caller_sid)
++
+         async def _hold_transfer_acw(agent_id: int) -> None:
+             if settings.acw_enabled:
+                 await _acw_controller.enter(agent_id)
+@@ -947,6 +955,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
+             presence=_routing_presence,
+             find_ticket=orchestrator._conversation_log_port.find_conversation_ticket,
+             on_agent_leave=_hold_transfer_acw,
++            on_call_ended=_hold_transfer_call_ended,
+             teams=_team_directory,
+             crm=_team_crm,
+         )

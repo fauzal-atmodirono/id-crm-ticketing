@@ -23,7 +23,7 @@ def wired(monkeypatch):
     # One WhatsApp conversation, no assignee, idle 12 minutes.
     now = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
     last_activity = int((now.timestamp())) - 12 * 60
-    client.list_conversations.side_effect = lambda status=None, assignee_type=None: (
+    client.list_conversations.side_effect = lambda status=None, assignee_type=None, page=1: {"data": {"payload": []}} if page > 1 else (
         {"data": {"payload": [
             {"id": 70, "inbox_id": 4, "last_activity_at": last_activity,
              "meta": {"assignee": None}},
@@ -59,7 +59,7 @@ def _assigned_conv_client(idle_minutes: int, now: datetime):
     `idle_minutes` minutes (in inbox 4, WhatsApp)."""
     client = AsyncMock()
     last_activity = int(now.timestamp()) - idle_minutes * 60
-    client.list_conversations.side_effect = lambda status=None, assignee_type=None: (
+    client.list_conversations.side_effect = lambda status=None, assignee_type=None, page=1: {"data": {"payload": []}} if page > 1 else (
         {"data": {"payload": [
             {"id": 71, "inbox_id": 4, "last_activity_at": last_activity,
              "meta": {"assignee": {"id": 1}}},
@@ -278,7 +278,7 @@ async def _warned_conv_wired(monkeypatch, minutes_since_warning: float):
     base = datetime.now(timezone.utc)
     now = base + timedelta(minutes=minutes_since_warning)
     # last_activity_at == the warning message, so idle == minutes_since_warning
-    client.list_conversations.side_effect = lambda status=None, assignee_type=None: (
+    client.list_conversations.side_effect = lambda status=None, assignee_type=None, page=1: {"data": {"payload": []}} if page > 1 else (
         {"data": {"payload": [
             {"id": 71, "inbox_id": 4, "last_activity_at": int(base.timestamp()),
              "meta": {"assignee": None}},
@@ -324,7 +324,7 @@ async def test_scan_does_not_close_when_customer_replied_after_warning(monkeypat
     base = datetime.now(timezone.utc)
     now = base + timedelta(minutes=6)
     reply_at = base + timedelta(minutes=3)
-    client.list_conversations.side_effect = lambda status=None, assignee_type=None: (
+    client.list_conversations.side_effect = lambda status=None, assignee_type=None, page=1: {"data": {"payload": []}} if page > 1 else (
         {"data": {"payload": [
             {"id": 72, "inbox_id": 4, "last_activity_at": int(reply_at.timestamp()),
              "meta": {"assignee": None}},
@@ -375,7 +375,7 @@ async def test_slow_sweep_warning_post_is_not_mistaken_for_a_reply(monkeypatch):
     t0 = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
     post_time = t0 + timedelta(seconds=31)
     activity = {"ts": int((t0 - timedelta(minutes=12)).timestamp())}
-    client.list_conversations.side_effect = lambda status=None, assignee_type=None: (
+    client.list_conversations.side_effect = lambda status=None, assignee_type=None, page=1: {"data": {"payload": []}} if page > 1 else (
         {"data": {"payload": [
             {"id": 73, "inbox_id": 4, "last_activity_at": activity["ts"],
              "meta": {"assignee": None}},
@@ -413,7 +413,7 @@ async def test_outgoing_agent_message_after_warning_blocks_the_grace_close(monke
     client = AsyncMock()
     base = datetime.now(timezone.utc)
     agent_msg_at = base + timedelta(minutes=2)
-    client.list_conversations.side_effect = lambda status=None, assignee_type=None: (
+    client.list_conversations.side_effect = lambda status=None, assignee_type=None, page=1: {"data": {"payload": []}} if page > 1 else (
         {"data": {"payload": [
             {"id": 74, "inbox_id": 4, "last_activity_at": int(agent_msg_at.timestamp()),
              "meta": {"assignee": None}},
@@ -430,3 +430,189 @@ async def test_outgoing_agent_message_after_warning_blocks_the_grace_close(monke
     await lifecycle_scanner.scan_once()
     assert await lifecycle_store.get_state(74) == "idle_warned"
     client.create_message.assert_not_awaited()
+
+
+# ── 8 Dec 2026: a CLOSED lifecycle row must not exclude a conversation forever ──
+# WhatsApp reuses ONE Chatwoot conversation per contact, so a conversation whose
+# lifecycle once reached CLOSED comes back (resolved -> pending on the customer's
+# next message, or reopened by an agent). Live case: proton conv 108, CLOSED
+# since 13 Aug, reopened + assigned 26 Nov, never auto-resolved, AI silent.
+
+
+async def _close_row_at(conversation_id: int, when: datetime) -> None:
+    """Put the lifecycle row in CLOSED with state_changed_at = `when`."""
+    from sqlalchemy import update
+
+    from app.db.models import ConversationLifecycle
+
+    await lifecycle_store.transition(conversation_id, lifecycle.CLOSED)
+    async with lifecycle_store.async_session_maker() as session:
+        await session.execute(
+            update(ConversationLifecycle)
+            .where(ConversationLifecycle.conversation_id == conversation_id)
+            .values(state_changed_at=when)
+        )
+        await session.commit()
+
+
+def _one_conv_client(conv: dict, status: str):
+    client = AsyncMock()
+    wanted = status
+
+    def _list(status=None, assignee_type=None, page=1):
+        if page > 1 or status != wanted:
+            return {"data": {"payload": []}}
+        return {"data": {"payload": [conv]}}
+
+    client.list_conversations.side_effect = _list
+    client.get_inbox.return_value = {
+        "channel_type": "Channel::TwilioSms", "working_hours_enabled": False,
+    }
+    return client
+
+
+def _wire(monkeypatch, client, now):
+    monkeypatch.setattr(lifecycle_scanner, "get_chatwoot_client", lambda: client)
+    monkeypatch.setattr(lifecycle, "get_chatwoot_client", lambda: client)
+    monkeypatch.setattr(lifecycle_scanner, "_now", lambda: now)
+
+
+def _set_assigned_sla(monkeypatch, minutes: int) -> None:
+    from app.config import get_settings
+
+    monkeypatch.setattr(
+        get_settings(), "lifecycle_assigned_idle_resolve_minutes", minutes, raising=False
+    )
+
+
+async def test_stale_handoff_resolves_even_when_the_lifecycle_row_is_closed(monkeypatch):
+    # Conv 108's shape: CLOSED months ago, then reopened and assigned to an
+    # agent, idle 40 min past a 30 min SLA -> must be resolved (hand back to AI).
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    conv = {"id": 108, "inbox_id": 3, "last_activity_at": int(now.timestamp()) - 40 * 60,
+            "meta": {"assignee": {"id": 10}}}
+    client = _one_conv_client(conv, "open")
+    _wire(monkeypatch, client, now)
+    _set_assigned_sla(monkeypatch, 30)
+    await _close_row_at(108, datetime(2026, 8, 13, 3, 24, tzinfo=timezone.utc))
+    await lifecycle_scanner.scan_once()
+    client.toggle_status.assert_awaited_with(108, "resolved")
+
+
+async def test_returning_customer_on_a_closed_pending_conversation_gets_the_idle_flow(
+    monkeypatch,
+):
+    # Resolved long ago (CLOSED), the customer wrote again so Chatwoot moved it
+    # to `pending` (the bot owns it). Idle 12 min > warn 10 -> warned again.
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    conv = {"id": 120, "inbox_id": 3, "last_activity_at": int(now.timestamp()) - 12 * 60,
+            "meta": {"assignee": None}}
+    client = _one_conv_client(conv, "pending")
+    _wire(monkeypatch, client, now)
+    await _close_row_at(120, datetime(2026, 8, 13, 3, 24, tzinfo=timezone.utc))
+    await lifecycle_scanner.scan_once()
+    assert await lifecycle_store.get_state(120) == "idle_warned"
+    client.create_message.assert_awaited()
+
+
+async def test_closed_pending_conversation_without_new_activity_stays_closed(monkeypatch):
+    # We closed it but the resolve call failed, so it is still `pending` with
+    # nothing new since -> must not restart the warn/close cycle.
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    closed_at = datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc)
+    conv = {"id": 121, "inbox_id": 3, "last_activity_at": int(closed_at.timestamp()) - 5,
+            "meta": {"assignee": None}}
+    client = _one_conv_client(conv, "pending")
+    _wire(monkeypatch, client, now)
+    await _close_row_at(121, closed_at)
+    await lifecycle_scanner.scan_once()
+    assert await lifecycle_store.get_state(121) == "closed"
+    client.create_message.assert_not_awaited()
+
+
+async def test_closed_open_unassigned_conversation_stays_closed(monkeypatch):
+    # The customer answered NO to "is your case resolved?": we reopened it for
+    # an agent (open, CLOSED) and they wrote again while waiting. They must not
+    # be idle-warned and auto-closed while queued for a human.
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    closed_at = datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc)
+    conv = {"id": 122, "inbox_id": 3, "last_activity_at": int(now.timestamp()) - 15 * 60,
+            "meta": {"assignee": None}}
+    client = _one_conv_client(conv, "open")
+    _wire(monkeypatch, client, now)
+    await _close_row_at(122, closed_at)
+    await lifecycle_scanner.scan_once()
+    assert await lifecycle_store.get_state(122) == "closed"
+    client.create_message.assert_not_awaited()
+
+
+async def test_scan_reads_every_page_of_conversations(monkeypatch):
+    # Chatwoot returns 25 conversations per page, newest activity first, so the
+    # stalest (exactly the ones to resolve) sit on later pages.
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    fresh = int(now.timestamp()) - 60
+    page1 = [{"id": 200 + i, "inbox_id": 5, "last_activity_at": fresh,
+              "meta": {"assignee": {"id": 1}}} for i in range(25)]
+    page2 = [{"id": 300, "inbox_id": 3, "last_activity_at": int(now.timestamp()) - 40 * 60,
+              "meta": {"assignee": {"id": 10}}}]
+    pages = {1: page1, 2: page2}
+    client = AsyncMock()
+    client.list_conversations.side_effect = lambda status=None, assignee_type=None, page=1: (
+        {"data": {"payload": pages.get(page, [])}} if status == "open"
+        else {"data": {"payload": []}}
+    )
+    client.get_inbox.return_value = {
+        "channel_type": "Channel::TwilioSms", "working_hours_enabled": False,
+    }
+    _wire(monkeypatch, client, now)
+    _set_assigned_sla(monkeypatch, 30)
+    await lifecycle_scanner.scan_once()
+    client.toggle_status.assert_awaited_once_with(300, "resolved")
+
+
+@pytest.mark.parametrize(
+    ("env_minutes", "inbox_minutes", "resolved"),
+    [
+        (30, 60, False),   # inbox asks for longer: idle 40 < 60
+        (30, 0, False),    # inbox opts out (0 = never)
+        (0, 20, True),     # env off, inbox opts in: idle 40 >= 20
+        (30, None, True),  # inbox unset: inherit env 30
+    ],
+)
+async def test_per_inbox_assigned_idle_resolve_minutes_overrides_env(
+    monkeypatch, env_minutes, inbox_minutes, resolved
+):
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    conv = {"id": 130, "inbox_id": 3, "last_activity_at": int(now.timestamp()) - 40 * 60,
+            "meta": {"assignee": {"id": 10}}}
+    client = _one_conv_client(conv, "open")
+    _wire(monkeypatch, client, now)
+    _set_assigned_sla(monkeypatch, env_minutes)
+
+    async def _timing(inbox_id):
+        return {"assigned_idle_resolve_minutes": inbox_minutes}
+
+    monkeypatch.setattr(lifecycle, "_fetch_lifecycle_timing", _timing)
+    await lifecycle_scanner.scan_once()
+    if resolved:
+        client.toggle_status.assert_awaited_with(130, "resolved")
+    else:
+        client.toggle_status.assert_not_awaited()
+
+
+async def test_stale_handoff_never_resolves_an_assigned_phone_call(monkeypatch):
+    # Every call gets its own conversation, so resolving one hands nothing back
+    # to the AI -- and an assigned call conversation can be an L2 callback task
+    # (rc26) that must stay in the agent's queue until someone calls back.
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    conv = {"id": 275, "inbox_id": 1, "last_activity_at": int(now.timestamp()) - 600 * 60,
+            "meta": {"assignee": {"id": 10}},
+            "additional_attributes": {"session_id": "phone-CAc9a62d8f866d4e35"}}
+    client = _one_conv_client(conv, "open")
+    client.get_inbox.return_value = {"channel_type": "Channel::Api", "working_hours_enabled": False}
+    _wire(monkeypatch, client, now)
+    _set_assigned_sla(monkeypatch, 30)
+    await _close_row_at(275, datetime(2026, 11, 15, 23, 45, tzinfo=timezone.utc))
+    await lifecycle_scanner.scan_once()
+    client.toggle_status.assert_not_awaited()
+    assert await lifecycle_store.get_state(275) == "closed"

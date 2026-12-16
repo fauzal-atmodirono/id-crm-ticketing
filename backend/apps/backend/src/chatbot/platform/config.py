@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     google_genai_use_vertexai: bool = False
     vertex_project_id: str | None = None
     vertex_location: str = "us-central1"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-4-hydrogen"
     # On a handoff, return the model's own reply alongside the handoff signal
     # (default false: the reply is suppressed and the agent posts the tenant's
     # fixed handoff message). The agent sends this reply to the customer instead
@@ -100,6 +100,15 @@ class Settings(BaseSettings):
     # breach alerts on a production tenant, so the dark path is load-bearing.
     # Per-inbox override: SlaPolicyRepository.resolve().working_hours_enabled.
     sla_working_hours_enabled: bool = False
+    # The SAME env var the agent reads (both services load the tenant env file,
+    # deploy/docker-compose.tenant.yml). The metrics sync reads it to know
+    # whether a missing per-target reply stamp means "did not answer" (agent
+    # stamps replies) or "nobody is recording replies" (Task 28 fix 1).
+    escalation_reply_linking_enabled: bool = False
+    # Task 28: the response ranking shows a row measured on fewer replies than
+    # this, but ranks it after every qualifying row (and flags `low_sample`), so
+    # a 1-of-1 never outranks a 38-of-40. Same idea as csat_ranking_min_samples.
+    escalation_ranking_min_measured: int = 5
     # Let an explicit ACKNOWLEDGED audit transition (recorded by the escalation
     # reply linker via POST /escalation/acknowledge) satisfy the first-response
     # SLA, so "acknowledge the customer" and "update the customer" are two
@@ -124,6 +133,10 @@ class Settings(BaseSettings):
     # (WhatsApp-only, or nothing if sla_pic_whatsapp is also empty).
     sla_alert_email_enabled: bool = False
     sla_alert_note_enabled: bool = False
+    # SLA and tier-2 alert emails lead the subject with [CASE-n] (so a reply
+    # links to the case) and add the CRM link when crm_public_url is set
+    # (MOM 10 Dec #16). Default False = today's subject and body exactly.
+    sla_alert_case_link_enabled: bool = False
 
     # --- Task Timers & Agent Reminders (Phase 6) ---
     # How many minutes before SLA breach the My-Tasks app shows a warning colour
@@ -196,6 +209,26 @@ class Settings(BaseSettings):
     call_abandon_enabled: bool = False
     call_abandon_database_url: str = ""
 
+    # RFP 4.63/4.66 + B-IVR-09 call queue (data half): one row per caller put
+    # into the queue, hang-up tracking via a Twilio status callback, and a
+    # `queue` block on /metrics/callcenter. Default off. Empty database URL
+    # reuses call_abandon_database_url. Fail-open.
+    phone_queue_enabled: bool = False
+    phone_queue_database_url: str = ""
+    phone_queue_hold_seconds: int = 20
+    phone_queue_max_wait_seconds: int = 180
+    phone_queue_answer_target_seconds: int = 20
+    # Task 30: the RSA (roadside assistance) line's INBOUND number(s), comma-
+    # separated E.164. A call to one of them is flagged `is_rsa` on its queue
+    # visit so /metrics/callcenter reports it separately. Empty = no call is RSA.
+    phone_rsa_numbers: str = ""
+    # The queue's own hold clip, played once per lap after the busy prompt.
+    # Should be a short clip, about phone_queue_hold_seconds long, because
+    # Twilio plays the whole file before agents are re-rung. Empty = busy
+    # prompt then <Pause> for phone_queue_hold_seconds. Deliberately NOT
+    # phone_hold_media_url (the agent-hold music, a long track).
+    phone_queue_hold_media_url: str = ""
+
     # --- DMS/TSP integration shell (Package F) ---
     # Wires MockDmsClient into Customer 360's optional `dms` block. Phase 1
     # ships no real DMS adapter, so this is the ONLY thing that can put data
@@ -209,6 +242,20 @@ class Settings(BaseSettings):
     # enabled/base_url/credential config is operator-edited in the CRM admin
     # UI and stored in Firestore, NOT here.
     dms_mock_client_enabled: bool = False
+    # Customer 360 name-search branch (roadmap M1, MOM 10 Dec #4): queries that
+    # are neither phone nor plate-shaped search Chatwoot /contacts/search and
+    # return a pick list (`choices`) when multiple contacts match instead of
+    # guessing. Default False = byte-identical to today.
+    customer360_name_search_enabled: bool = False
+    # Sidebar AI customer summary & latest cases (roadmap M2, MOM 10 Dec #7, #8):
+    # GET /assist/contact-summary?conversation_id=. Default False = 404 (card hides).
+    contact_summary_enabled: bool = False
+    # FAQ suggestions while the agent types (fork patch 0118, MOM 10 Dec #37).
+    # Each typing pause costs one embedding call plus one Vertex search, so it
+    # has its own flag instead of riding on faq_suggestion_popup_enabled.
+    # Exposed to the SPA as the switchboard feature `faq_typing_suggestions`,
+    # which is listed only while this is true. Default False = byte-identical.
+    faq_typing_suggestions_enabled: bool = False
     # Which environment this deployment is. Its ONLY consumer is the mock-DMS
     # sandbox guard: `main.py` passes it to `MockDmsClient(environment=...)`,
     # which refuses to construct unless it is one of "sandbox", "test" or
@@ -238,6 +285,12 @@ class Settings(BaseSettings):
     # API key that guards write access to the /routing/priorities endpoints.
     # An empty value 401s every write (no unauthenticated mutation).
     routing_admin_api_key: str = ""
+    # Off = pick_agent and the phone fan-out consider any online agent. On =
+    # only agents who can open the conversation's inbox (members or
+    # administrators) are candidates.
+    routing_inbox_membership_enabled: bool = False
+    # How long an inbox's member list is cached. Inert while the flag is off.
+    routing_inbox_members_cache_seconds: int = 60
     # Per-agent round-robin ticket cap: max currently-open conversations an
     # agent may hold before pick_agent skips them. 0 = unlimited (today's
     # behavior, no cap enforced).
@@ -348,6 +401,53 @@ class Settings(BaseSettings):
     # Bot-metrics Phase 5 (FAQ feedback recording)
     bigquery_faq_feedback_table: str = "faq_feedback"
 
+    # Task 33 (RFP 4.56-4): creates v_ai_handoff_reasons (AI handoffs grouped
+    # by the reason the agent service stamps, AI_HANDOFF_REASON_STAMP_ENABLED)
+    # and mounts GET /metrics/ai-escalation-reasons; the ai-performance
+    # `escalation_reasons` block then reads it instead of the case
+    # subcategory. Off = no view, 404, ai-performance byte-identical.
+    ai_handoff_reason_report_enabled: bool = False
+    # Task 33 (RFP 4.56-5): creates v_ai_draft_accuracy (suggest-mode drafts by
+    # outcome, stamped by the agent's AI_DRAFT_OUTCOME_ENABLED) and mounts GET
+    # /metrics/ai-draft-accuracy. Off = no view, 404.
+    ai_draft_accuracy_report_enabled: bool = False
+    # Task 33 (RFP 4.56-8): log agent KB searches (GET /kb/suggest with the
+    # agent's Chatwoot session) to BigQuery `bigquery_kb_search_log_table`,
+    # masked, and mount GET /metrics/ai-kb-gaps over v_kb_search_gaps. Needs
+    # metrics_provider=bigquery. Off = nothing logged, no table, no view, 404.
+    kb_search_log_enabled: bool = False
+    # A query is a KB gap when at least this many DISTINCT agents searched it
+    # in the period and none of those searches found an FAQ above the floor.
+    kb_gap_min_agents: int = 3
+    bigquery_kb_search_log_table: str = "kb_search_log"
+
+    # Task 32 (RFP 4.70): creates v_complaint_ranking and v_complaint_peak_hours
+    # (complaint cases only, Kuala Lumpur days and hours) and mounts GET
+    # /metrics/complaint-ranking; /metrics/callcenter's `complaint_types` block
+    # then counts complaint cases only (still all-time, same row shape).
+    # Off = no views, 404, callcenter byte-identical.
+    complaint_ranking_enabled: bool = False
+    # Task 32 (RFP 4.56-7): creates v_complaint_root_cause (complaint cases
+    # only, week over week, with the case_detail breakdown) and the
+    # ai-performance `root_cause` block reads it instead of v_ai_root_cause.
+    # Off = no view, ai-performance byte-identical.
+    complaint_root_cause_enabled: bool = False
+    # Task 32 (RFP 4.65, C1-S8): creates v_response_attainment (of the cases
+    # whose first response is due -- answered, or unanswered past the
+    # target -- the share answered within the channel's target from
+    # sla_ack_minutes_by_channel_json; a channel with no target has no
+    # attainment) and mounts GET /metrics/response-attainment.
+    # Off = no view, 404.
+    response_attainment_enabled: bool = False
+
+    # Task 34 (RFP 4.73, 4.69-2): agent attendance and After-Call Work over a
+    # period. Mounts POST /routing/presence/session (the SPA records the
+    # caller's sign-in / sign-out in the Firestore `agent_sessions`
+    # collection, never in presence_events) and GET /admin/workforce/history
+    # (per agent and Kuala Lumpur day: worked, first login, last logout,
+    # minutes per status, ACW minutes). Off = both 404 and nothing is written.
+    workforce_history_enabled: bool = False
+
     # Bot-metrics export: SMTP settings for emailing scheduled reports
     smtp_host: str = ""
     smtp_port: int = 587
@@ -374,6 +474,17 @@ class Settings(BaseSettings):
     # empty = smtp_from. Gmail requires it to match the authenticated mailbox.
     weekly_report_smtp_from: str = ""
 
+    # Task 25 (Appendix C1): monthly report (scorecard + sections, XLSX) emailed
+    # on the 1st at 08:00 Asia/Kuala_Lumpur for the previous calendar month.
+    # Default OFF and no recipients: nothing is sent until both are set.
+    monthly_report_email_enabled: bool = False
+    # Comma-separated.
+    monthly_report_recipients: str = ""
+    # Per-tenant scorecard targets, create-only seed at startup (an operator edit
+    # in the store always wins). JSON: {"<target_key>": {"comparator": "lte|gte",
+    # "value": N, "unit": "seconds|percent|..."}}. Empty = seed nothing.
+    control_item_targets_json: str = ""
+
     # Bot-metrics anomaly detection thresholds
     # Z-score multiplier for channel-volume anomaly detection
     anomaly_zscore_k: float = 3.0
@@ -399,6 +510,9 @@ class Settings(BaseSettings):
         except ValueError:
             return 8
         return hour if 0 <= hour <= 23 else 8
+
+    def monthly_report_recipient_list(self) -> list[str]:
+        return [r.strip() for r in self.monthly_report_recipients.split(",") if r.strip()]
 
     def weekly_report_recipient_list(self) -> list[str]:
         return [r.strip() for r in self.weekly_report_email_recipients.split(",") if r.strip()]
@@ -462,12 +576,36 @@ class Settings(BaseSettings):
 
     # Voice settings
     voice_default_lang: str = "en-US"
-    gemini_tts_model: str = "gemini-2.5-flash-tts"
+    gemini_tts_model: str = "gemini-3.1-flash-tts-preview"
     gemini_tts_voice: str = "Kore"
+    # Flag-gated voice locale profile (e.g. "my_friendly" for natural friendly KL
+    # Malaysian delivery) and optional raw prompt overrides. Empty = OFF so
+    # tenants that do not opt in stay byte-identical.
+    voice_locale_profile: str = ""
+    gemini_tts_style_prompt: str = ""
+    phone_accent_instruction: str = ""
+    # Outbound big-room ambience & headset-warmth DSP (see audio_ambience.py).
+    # Default False = raw TTS / Live audio untouched.
+    voice_ambience_enabled: bool = False
+    voice_ambience_er_level: float = 0.40
+    voice_ambience_tail_level: float = 0.32
+    voice_ambience_tail_decay: float = 0.75
+    voice_ambience_headset_warmth: bool = True
 
-    # Phone (real-time Gemini Live) settings. Vertex publisher model id — the
-    # AI-Studio name "gemini-live-2.5-flash-preview" is rejected by Vertex (1008).
-    gemini_live_model: str = "gemini-live-2.5-flash-native-audio"
+    # Phone (real-time Gemini Live) settings. Must be a Vertex publisher model
+    # id: an AI-Studio-only name is rejected by Vertex with a 1008 close (that
+    # happened with "gemini-live-2.5-flash-preview"). 2026-12-10: moved off
+    # gemini-live-2.5-flash-native-audio (reported retiring 2026-12-13) to
+    # gemini-3.8-live; gemini-4-live was AI-Studio-only at the time, so not
+    # usable here until Vertex lists it.
+    gemini_live_model: str = "gemini-3.8-live"
+    # Vertex location for the phone's Live session only. Empty = use
+    # vertex_location (the behaviour before this setting existed). Exists
+    # because no single location serves both model families (2026-12-10 probe
+    # from proton): gemini-4-hydrogen is only on `global`, while Live models
+    # 1008 on `global` and only open in a region such as us-central1. So a
+    # tenant on Hydrogen sets VERTEX_LOCATION=global and this to us-central1.
+    gemini_live_location: str = ""
     # Barge-in sensitivity for the phone Live session. Gemini's DEFAULT VAD is
     # tuned for clean microphone audio; this bridge only ever carries mu-law
     # 8 kHz telephony, where line noise, a cough or a door closing were enough
@@ -484,6 +622,9 @@ class Settings(BaseSettings):
     # prefix_padding_ms): the higher, the less a short noise counts as the
     # caller talking. 2026-11-09: raised 300 -> 600 after a 27 Oct call where
     # background noise (transcribed as Hindi) barged in and cut the answer.
+    # MOM #30 (office chatter) wants 900 on proton, but that is an env value
+    # set at the rehearsal, not a default: at 900 ms a one-word answer or a
+    # spoken CSAT digit can be shorter than the window and never register.
     gemini_live_vad_prefix_padding_ms: int = 600
     # Silence required before the caller's turn is considered over. Twilio's
     # default is far shorter; on a phone call that produced the model talking
@@ -497,6 +638,22 @@ class Settings(BaseSettings):
     # 0 = no cap (today's behaviour). Over the cap the tool answers with no
     # results and the AI answers without the KB instead of staying silent.
     phone_kb_search_timeout_seconds: float = 0.0
+    # Point the phone's kb_search tool at the merged CRM FAQ + pgvector port
+    # (assist_knowledge_port) so phone answers match chat answers (roadmap P4).
+    # Default False = keeps orchestrator._knowledge_port unchanged. Measure
+    # added latency on a rehearsal call before enabling.
+    phone_kb_merged_enabled: bool = False
+    # Phone only (MOM 10 Dec #32): a caller with exactly one known car and a
+    # confirmed identity gets that model prefixed onto kb_search queries that
+    # name no Proton model, and the prompt says "my car" means that model.
+    # Default False = query and prompt unchanged on every channel.
+    phone_kb_single_car_model_enabled: bool = False
+    # Phone only: offers the model a deny_caller_identity tool for when the
+    # caller says "this is not <name>" after a caller-ID / told-number match.
+    # It clears the matched contact for the rest of the call (prefix and
+    # identity stop, the number link stays, the case records the denial).
+    # Default False = tool and prompt text not offered, call unchanged.
+    phone_caller_id_denial_enabled: bool = False
     # The phone AI says a short "let me check" before a kb_search lookup
     # instead of going silent. False = today's system instruction, unchanged.
     phone_kb_filler_enabled: bool = False
@@ -585,17 +742,36 @@ class Settings(BaseSettings):
     # call path. DEPENDS on phone_recording_enabled: with no recording there is
     # nothing to transcribe.
     phone_recording_transcription_enabled: bool = False
-    recording_transcription_model: str = "gemini-2.5-flash"
+    recording_transcription_model: str = "gemini-4-hydrogen"
+    # Auto-translate post-call transcripts into this language code (e.g. "en"
+    # for Proton, MOM 10 Dec #31) as a second private note when the transcript
+    # is in another language. Blank = disabled (no second note).
+    phone_transcript_translate_to: str = ""
+    # Post-call transcript prompts tell the model to mark voices in the room
+    # behind the caller as [background] while keeping both the AI assistant and
+    # the human agent as AGENT. Default False = the prompts exactly as before
+    # this instruction existed.
+    phone_transcript_background_tag_enabled: bool = False
     # Copy the finished recording and its transcript to a bucket the TENANT
     # owns. Twilio is otherwise the only copy, which puts residency in
     # Twilio's region, makes PHONE_RECORDING_RETENTION_DAYS unenforceable
-    # (no delete adapter exists), and bills storage forever. Layout is
-    # <prefix>/<YYYY-MM-DD>/<CallSid>.<mp3|txt> -- date-partitioned so a GCS
-    # lifecycle rule can make retention real.
+    # (no delete adapter exists), and bills storage forever unless
+    # phone_recording_twilio_delete_enabled (below) removes Twilio's copy.
+    # Layout is <prefix>/<YYYY-MM-DD>/<CallSid>.<mp3|txt> -- date-partitioned
+    # so a GCS lifecycle rule can make retention real.
     phone_recording_archive_enabled: bool = False
     phone_recording_archive_bucket: str = ""
     phone_recording_archive_prefix: str = "proton-crm/call-recording"
     phone_recording_archive_format: str = "mp3"  # mp3 | wav
+    # Delete Twilio's copy of a recording once the archive above holds it, so
+    # Twilio stops billing monthly storage on a duplicate (Twilio's one-time
+    # per-minute recording charge is unaffected). ONLY after the archived
+    # object is read back with the downloaded size and this recording's SID
+    # in its metadata -- any doubt keeps the Twilio copy, because deleting is
+    # irreversible. Does nothing unless the archive is on. The backfill for
+    # recordings already on Twilio is a separate, explicit operator command:
+    # python -m chatbot.features.chat.phone.twilio_recording_cleanup [--apply]
+    phone_recording_twilio_delete_enabled: bool = False
     # Browser-softphone access tokens (Twilio Voice grant)
     twilio_api_key_sid: str = ""
     twilio_api_key_secret: str = ""
@@ -664,12 +840,35 @@ class Settings(BaseSettings):
     # TwiML error that drops a live call, so this is a hard cap, not a
     # preference.
     phone_fanout_max_agents: int = 10
+    # Task 31 (RFP 4.63, 4.72): survey after a HUMAN-handled call. When the
+    # agent ends a handed-off call and the caller is still on the line, the
+    # dial-status `completed` callback reconnects the caller to a survey-only
+    # Gemini Live session (phone/human_survey.py) that asks the same CSAT (or
+    # sampled NPS) question the AI asks, records the score on the call's
+    # conversation (channel "phone") attributed to the agent who ANSWERED, and
+    # hangs up -- hard-capped at 60 s; silence records nothing. No survey when
+    # nobody answered, the caller hung up first, or the AI already asked on
+    # this call. Off (default) -> the completed callback hangs up exactly as
+    # today. Inert without phone_handoff_enabled (no dial-status route);
+    # attribution to the answering agent needs phone_agent_softphone_enabled
+    # (a PSTN leg, the softphone off or a failed lookup: the score is still
+    # recorded, stamped unattributed -- Unassigned in the reports, never the
+    # assignee).
+    phone_human_survey_enabled: bool = False
     # FIX-15 (RFP 4.6): Hold / Resume / Transfer buttons on the softphone.
     # Default off -> no hook in dial-status, /voice/agent/call/* 404, nothing
     # changes. DEPENDS ON phone_agent_softphone_enabled (validator below).
     # The call moves into a Twilio Conference only when an agent first presses
     # Hold or Transfer -- see features/chat/phone/hold_transfer.py.
     phone_hold_transfer_enabled: bool = False
+    # L1 -> L2 team transfer: an agent on a live call can ring a whole Chatwoot
+    # team (e.g. "L2 Support"). Default off -> every response and side effect
+    # is unchanged. DEPENDS ON phone_hold_transfer_enabled (validator below).
+    phone_team_transfer_enabled: bool = False
+    # Label stamped on a conversation when nobody on the chosen team answers
+    # (a callback is owed). Must NOT be "escalate": that label triggers the
+    # email escalation flow (validator below).
+    phone_l2_callback_label: str = "l2_callback"
     # What the caller hears on hold, looped. Placeholder: a Twilio-hosted
     # public hold track until Proton supplies its own recording (an https
     # mp3/wav Twilio can fetch). Blank = silence.
@@ -723,6 +922,18 @@ class Settings(BaseSettings):
     handoff_note_enabled: bool = False
     # Budget for the chat note's Chatwoot reads/writes (inline in /chat/turn).
     handoff_note_timeout_seconds: float = 5.0
+
+    # --- MOM #20: the AI asks which dealer (2026-12-11) ---------------------
+    # See features/chat/dealer_ask.py. On: the /chat/turn agent asks a LOW or
+    # MEDIUM priority dealer-type case (service, repair, parts, warranty,
+    # delivery) once which Proton dealer / service centre they use -- never on
+    # HIGH/URGENT, never holding up a handoff -- and gets a record_dealer_tool
+    # that matches the answer against the configured dealers. A single match
+    # is written to the crm- conversation as `suggested_dealer` (first write
+    # wins) on handoff, shown in the handoff note, and offered by the Escalate
+    # dialog as "AI suggests". Off (default) = instruction and tool list
+    # byte-identical.
+    ai_ask_dealer_enabled: bool = False
 
     # Test console "Demo" tab + `python -m chatbot.features.demo.seed`: seed /
     # reset the [DEMO] phone personas (contacts, history, Farid's RSA
@@ -797,7 +1008,7 @@ class Settings(BaseSettings):
     # gracefully (endpoints return 503) rather than leaving them open.
     proton_backend_key: str = ""
     # Gemini model for summarize/ask; defaults to the same model as the main agent.
-    assist_gemini_model: str = "gemini-2.5-flash"
+    assist_gemini_model: str = "gemini-4-hydrogen"
     # Chatwoot origins allowed to call /assist/* cross-origin. Add each tenant's
     # Chatwoot URL (e.g. http://crm.<IP>.nip.io and proton.crm.<IP>.nip.io).
     assist_cors_origins: list[str] = []
@@ -819,10 +1030,17 @@ class Settings(BaseSettings):
     # their Content-Length before the body is transferred; the rest are dropped
     # whole, video first and voice notes last (see assist/media_registry.py).
     assist_media_max_bytes: int = 14 * 1024 * 1024
+    # When True, POST /assist/describe-media is mounted: the agent service
+    # calls it to post one private note under each customer voice note, photo,
+    # video or PDF (transcript / English / likely issue / follow-up questions).
+    # Off = the route does not exist. Independent of
+    # `assist_media_understanding_enabled`; reuses `assist_media_max_bytes` as
+    # the per-attachment size ceiling.
+    assist_media_describe_enabled: bool = False
 
     # --- Ask Copilot (multi-turn agent) ------------------------------------
     # Model for the copilot tool-calling loop; defaults to the assist model.
-    copilot_gemini_model: str = "gemini-2.5-flash"
+    copilot_gemini_model: str = "gemini-4-hydrogen"
     # Hard cap on tool-call rounds per copilot turn, so a misbehaving model
     # cannot loop forever. Each round is one Gemini call.
     copilot_max_tool_iterations: int = 5
@@ -834,7 +1052,7 @@ class Settings(BaseSettings):
     # Phase 2 — dept→PIC mapping. JSON object keyed by department slug
     # (matches the dept_<x> label key, e.g. "apps", "sales"). Each value:
     # {pic_name, pic_email, pic_whatsapp, chatwoot_team_id?,
-    # cc_emails?}. cc_emails is a list of extra addresses CC'd on the escalation
+    # cc_emails?}. pic_whatsapp may be a string or a list of E.164 numbers. cc_emails is a list of extra addresses CC'd on the escalation
     # email (the "relevant personnel"), used when escalation_cc_pic is true.
     # Empty string disables PIC routing (no lookup attempted).
     pic_map_json: str = ""
@@ -1129,6 +1347,17 @@ class Settings(BaseSettings):
     # here: a chart built on a half-filled column that does not say so invites
     # precisely the wrong conclusion.
     report_coverage_disclosure: bool = True
+    # Twilio content SIDs for approved WhatsApp templates, as a JSON object keyed
+    # pic_alert / dealer_alert / sla_alert / agent_unavailable_alert. Empty (or
+    # malformed) keeps today's free-text alerts. See deploy/twilio/whatsapp-templates.md.
+    whatsapp_template_sids_json: str = ""
+    # Mock mode for STAFF WhatsApp alerts (pic/dealer/SLA/agent-unavailable/ladder):
+    # nothing goes to Twilio; each alert becomes a private note on the case showing
+    # what would be sent. For use until Proton's own Meta Business account is
+    # connected. Customer-facing WhatsApp is never affected.
+    whatsapp_alerts_mock_enabled: bool = False
+    # Public https base of the CRM, used for the case link in WhatsApp alerts.
+    crm_public_url: str = ""
     escalation_level2_whatsapp: str = ""  # E.164, e.g. "+60112345678"
     escalation_tier2_hours: float = 4.0  # hours after first breach before level-2 alert
 
@@ -1167,6 +1396,31 @@ class Settings(BaseSettings):
     # Empty = the SOP's five steps. Malformed = the SOP's five steps, logged
     # -- never a half-parsed ladder with a rung silently missing.
     escalation_policy_steps_json: str = ""
+
+    # E1: WhatsApp reminders to PIC / dealer-role numbers (approved templates
+    # only, never free text; ladder rungs also need "whatsapp" in the step's
+    # channels). Off = no new Twilio calls. Dry run follows
+    # ESCALATION_POLICY_DRY_RUN.
+    escalation_whatsapp_enabled: bool = False
+
+    # Send escalation mail as a designed HTML email (case number, CRM link, the
+    # agent's message, the customer's photo) alongside the plain-text part.
+    # Off (default) = the plain-text mail, byte-identical to today.
+    escalation_html_email_enabled: bool = False
+
+    # The CRM's Escalate dialog API (GET/POST /escalation/dialog/{id}): pick
+    # departments and dealers, email only those not yet notified. Off (default)
+    # = both routes 404. Needs RBAC on: callers act as themselves (cases.manage).
+    escalate_dialog_enabled: bool = False
+
+    # Master and child cases (docs/proposals/2026-12-11-master-child-cases.md):
+    # GET/POST/DELETE /case-links/{id}, the child's `master_case_id` attribute
+    # honoured by the SLA engine, the escalation ladder, the Escalate dialog
+    # and the BigQuery sync. Off (default) = the routes 404 and a stray
+    # `master_case_id` attribute changes nothing anywhere. Needs RBAC on:
+    # callers act as themselves (cases.manage). Read by the agent too (the
+    # close-the-children cascade).
+    master_child_cases_enabled: bool = False
 
     # Reply-To template for escalation mail, e.g.
     # "support+case{conv_id}@proton.example". Empty (default) means no
@@ -1332,6 +1586,11 @@ class Settings(BaseSettings):
     # Off = no rules exist and no preferences page is mounted, so every agent
     # gets the built-in defaults.
     alert_rules_enabled: bool = False
+    # new_inbound's default channels, comma-separated from sound,desktop,toast
+    # (features/alerts/rules_store.defaults_for). Blank = the built-in
+    # toast-only default. A stored account rule or agent override still wins.
+    # Proton: "sound,desktop,toast" (MOM 10 Dec #10).
+    inbound_alert_default_channels: str = ""
     # Task 4: the hourly channel-volume anomaly detector.
     #
     # Two properties are load-bearing and easy to "simplify" into uselessness.
@@ -1352,6 +1611,15 @@ class Settings(BaseSettings):
     # anomaly_min_baseline (20) because an hour legitimately carries far less
     # volume than a day.
     anomaly_hourly_min_baseline: int = 5
+    # Task 35 (RFP 4.79): the four anomaly thresholds above (daily k/floor,
+    # hourly k/floor) become editable in the CRM (GET/PUT
+    # /admin/anomaly-thresholds, `alerts.manage`, Firestore collection
+    # `anomaly_thresholds`). The env values stay the defaults a grain falls back
+    # to when nothing is stored or the store cannot be read. Both anomaly
+    # endpoints apply the values in force at request time -- no view rebuild --
+    # and echo them with `thresholds_source: admin|env`. Off = the admin routes
+    # 404 and both endpoints are byte-identical to today.
+    anomaly_thresholds_admin_enabled: bool = False
     # Task 5: the shared as-of/source freshness contract on every report page.
     # Off = pages render exactly as today, with no freshness line. On, a page
     # states what its numbers are as-of and where they came from: alerting and
@@ -1401,32 +1669,37 @@ class Settings(BaseSettings):
     # change on sync failure -- that trades a visible retry for a silent data
     # loss.
     taxonomy_admin_enabled: bool = False
-    # Task 3's Chatwoot custom-attribute push, split out of the flag above and
-    # DEFAULT-OFF BECAUSE IT IS KNOWN-WRONG FOR A PROVISIONED TENANT. It was
-    # dormant only while the store was empty; now that startup seeds the store,
-    # the first operator save would fire it, and
-    # `features/taxonomy/chatwoot_sync.py` derives:
-    #   - case_category from LEVEL-1 nodes -- the three case types plus the
-    #     neutral "Case divisions" root -- where Chatwoot holds the 8 DIVISION
-    #     labels (the `l1_options or l2_options` fallback never fires now that
-    #     level 1 is non-empty);
-    #   - case_detail from BARE level-4 labels ("Rejected", "Others") where
-    #     Chatwoot holds full "Division: Subcategory: Detail" strings;
-    #   - attribute_display_name from the attribute KEY, which would rename the
-    #     conversation-sidebar labels to "case_category"/"case_detail".
-    # Fork patch 0050 filters each attribute's options by prefix against its
-    # parent's selected value, so overwriting case_category with case types
-    # kills the sidebar cascade for every agent and strands every conversation
-    # already stamped case_category="Sales" outside its attribute's allowed
-    # values.
+    # Task 3's Chatwoot custom-attribute push, split out of the flag above.
+    # On -> every save/retire on the taxonomy admin page rewrites the
+    # case_category / case_subcategory / case_detail / case_type list values
+    # from the store's ACTIVE nodes, so agents see the change on their next
+    # page load.
     #
-    # `chatwoot-config/provision_case_taxonomy.py` (run 2026-08-08) is what
-    # provisioned the live definitions and remains the supported way to update
-    # them. Correcting the derivation means reproducing that script's exact
-    # formats -- including how the case-collapsed "Charging: Public Charging:
-    # others" spelling is handled -- which is a design task, not a flag flip.
-    # Do not turn this on to "make the picker update".
+    # FIX-76 (TAX-002) rewrote `features/taxonomy/chatwoot_sync.py` to write
+    # exactly what fork patch 0050's prefix cascade reads and what
+    # `chatwoot-config/provision_case_taxonomy.py` provisioned: "Division",
+    # "Division: Category", "Division: Category: Detail". Before that it wrote
+    # the case TYPES into case_category and bare detail labels into
+    # case_detail (killing the cascade), renamed the sidebar labels, and
+    # PATCHed by key where Chatwoot wants the id -- which is why this was
+    # pinned off. For the seeded Appendix A taxonomy the new output is
+    # byte-identical to the live pickers except one detail the store cannot
+    # hold ("Charging: Public Charging: Others", case-collapsed into "...:
+    # others" at seed time). It never writes an empty list, so a failed
+    # Firestore read cannot wipe the pickers.
+    #
+    # Still default-off: turning it on changes the live pickers on the next
+    # save. Run the dry run first, inside the backend container:
+    #   python -m chatbot.features.taxonomy.chatwoot_sync          # read-only
+    #   python -m chatbot.features.taxonomy.chatwoot_sync --apply  # one-off
+    # Retired values a conversation still carries stay displayed through fork
+    # patch 0109 -- deploy that image before (or with) turning this on.
     taxonomy_chatwoot_sync_enabled: bool = False
+    # Task 26b: at boot, create (never update/delete) the Chatwoot conversation
+    # attribute definitions delay_reason / wip_action_taken / wip_next_action so
+    # agents can fill the report WIP fields in the sidebar. Independent of the
+    # taxonomy sync above.
+    wip_fields_definitions_enabled: bool = False
     # Task 5: gates GET /admin/taxonomy/coverage (active categories with no
     # mapped department; dept_* slugs no category maps to). Off = that endpoint
     # 404s. Also requires taxonomy_admin_enabled, since the store is what the
@@ -1512,9 +1785,15 @@ class Settings(BaseSettings):
     # IVR menu calls after the category choice. On -> outside the SOP office
     # hours (phone_ivr_* below) a non-RSA caller hears the bilingual
     # after-hours message (then voicemail, if phone_voicemail_ingest_enabled).
-    # Only reachable with phone_dtmf_menu_enabled: without the menu the call
-    # cannot be told apart from an RSA call, so the AI bridge keeps taking
-    # every call 24/7 exactly as today.
+    # Task 4: also on the AI path (menu off), together with
+    # phone_voicemail_ingest_enabled and the call queue (phone_queue_enabled):
+    # when a handoff finds nobody / rings out and the tenant's Chatwoot inbox
+    # working hours say closed, a non-urgent caller hears the after-hours
+    # message and leaves a voicemail instead of joining the queue. Urgent
+    # (breakdown/safety) callers -- from the dial-status branch and the AI
+    # bridge alike -- still join the queue as urgent visits at night while
+    # phone_rsa_after_hours_bypass is on, and the queue's max-wait ending
+    # dials phone_ivr_rsa_number. Hours lookup failure -> in hours.
     phone_after_hours_enabled: bool = False
     # DEFAULT ON -- the only default-on flag in this programme, and deliberately
     # so. §8.1.6 requires roadside assistance 24/7, so when the after-hours path
@@ -1531,7 +1810,9 @@ class Settings(BaseSettings):
     # it into a Chatwoot conversation on the phone inbox with the recording
     # link, tagged `voicemail` (voicemail_ingest.py::ingest_voicemail). The
     # transcript is added when phone_recording_transcription_enabled is on.
-    # Only reachable with phone_dtmf_menu_enabled.
+    # Task 4: with the menu off, on -> only `/voice/phone/ivr/voicemail` is
+    # registered, used by the AI path's after-hours message (with
+    # phone_after_hours_enabled) and the call queue's max-wait voicemail.
     phone_voicemail_ingest_enabled: bool = False
     # **DOES NOT CURRENTLY GATE ANYTHING.** Task 6 (per-utterance transcript
     # flush when a human agent is on the call, vs today's fifteen-second cadence
@@ -1670,6 +1951,19 @@ class Settings(BaseSettings):
     # A superadmin's stored choice overrides this; see term_dictionary.py.
     term_profile: Literal["generic", "automotive"] = "automotive"
 
+    # --- Phase 2: reply modes (after the term dictionary on purpose: the phase tests slice fields by anchor) ---
+    # TEAM_REPLY_ENABLED: dealer replies are linked and marked on every
+    # reply, and the Escalate dialog's round note carries who was emailed.
+    # Read by the backend AND the agent. Default off = today's notes.
+    team_reply_enabled: bool = False
+    # CASE_NOTE_MARKER: "first_line" (marker line in the note) or
+    # "content_attributes" (kind carried in content_attributes).
+    case_note_marker: str = "first_line"
+    # TEAM_REPLY_FORWARD_ENABLED: a dealer reply that left people out is
+    # forwarded to them by the backend. Read by the backend AND the agent;
+    # inert without TEAM_REPLY_ENABLED.
+    team_reply_forward_enabled: bool = False
+
     # Settings configurations
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -1750,6 +2044,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 "PHONE_HOLD_TRANSFER_ENABLED requires PHONE_AGENT_SOFTPHONE_ENABLED=true: "
                 "hold and transfer act on a call an agent answered in the softphone."
+            )
+        if self.phone_l2_callback_label.strip().lower() == "escalate":
+            raise ValueError(
+                "PHONE_L2_CALLBACK_LABEL must not be 'escalate': that label triggers "
+                "the email escalation flow."
+            )
+        if self.phone_team_transfer_enabled and not self.phone_hold_transfer_enabled:
+            raise ValueError(
+                "PHONE_TEAM_TRANSFER_ENABLED requires PHONE_HOLD_TRANSFER_ENABLED=true: "
+                "team transfer extends the hold/transfer controls."
             )
         if self.phone_agent_softphone_enabled and not self.phone_handoff_enabled:
             raise ValueError(

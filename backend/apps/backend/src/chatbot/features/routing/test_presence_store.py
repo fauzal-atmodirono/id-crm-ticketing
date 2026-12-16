@@ -94,7 +94,7 @@ class _FakeQuery:
         self._limit_n = limit_n
 
     def where(self, field: str, op: str, value: Any) -> _FakeQuery:
-        assert op in ("==", ">=", "<="), "equality filters plus the `at` window bounds"
+        assert op in ("==", ">=", "<=", "<"), "equality filters plus the `at` window bounds"
         if op == "==":
             filtered = [(doc_id, data) for doc_id, data in self._docs if data.get(field) == value]
         elif op == "<=":
@@ -102,6 +102,12 @@ class _FakeQuery:
                 (doc_id, data)
                 for doc_id, data in self._docs
                 if data.get(field) is not None and data.get(field) <= value
+            ]
+        elif op == "<":
+            filtered = [
+                (doc_id, data)
+                for doc_id, data in self._docs
+                if data.get(field) is not None and data.get(field) < value
             ]
         else:
             filtered = [
@@ -335,9 +341,11 @@ async def test_the_store_is_append_only_and_exposes_no_update_method():
         "append",
         "since",
         "latest",
+        "recent",
         "elapsed_in_current_status",
         "time_in_status_since",
         "stamp_alert",
+        "window",
     }
 
 
@@ -511,6 +519,22 @@ async def test_stamp_alert_reads_a_bounded_number_of_documents_regardless_of_his
 
 
 @pytest.mark.asyncio
+async def test_recent_returns_the_newest_events_first_and_reads_only_that_many():
+    with patch("chatbot.features.routing.presence_store.firestore.Client", autospec=True) as C:
+        client = _FakeFirestoreClient()
+        C.return_value = client
+        store = _store()
+        for minute in range(30):
+            await store.append(_event(f"s{minute}", _dt(8, minute), previous=None))
+        client.stream_log.clear()
+
+        events = await store.recent(AGENT, 3)
+
+        assert [e.status for e in events] == ["s29", "s28", "s27"]
+        assert client.stream_log == [3]
+
+
+@pytest.mark.asyncio
 async def test_a_store_outage_fails_open_rather_than_raising():
     with patch("chatbot.features.routing.presence_store.firestore.Client", autospec=True) as C:
         C.side_effect = RuntimeError("firestore down")
@@ -518,8 +542,76 @@ async def test_a_store_outage_fails_open_rather_than_raising():
 
         assert await store.latest(AGENT) is None
         assert await store.since(AGENT, _dt(0)) == []
+        assert await store.recent(AGENT, 10) == []
         assert await store.elapsed_in_current_status(AGENT, _dt(1)) is None
         assert await store.time_in_status_since(AGENT, _dt(0), _dt(1)) == {}
         # None of these may raise, including the write path and the alert stamp.
         await store.append(_event("available", _dt(8), previous=None))
         await store.stamp_alert(AGENT, "x", _event("available", _dt(8), previous=None))
+
+
+# --- Task 34: the bounded, strict range read behind the attendance history --
+
+
+@pytest.mark.asyncio
+async def test_window_returns_the_carried_event_and_the_events_inside_the_range():
+    """The history report needs two things per agent: the status already in
+    force when the range opens (or the first KL day of the range would lose
+    its morning) and every transition inside the range, oldest first. An
+    event at or after `end` belongs to the next range and is not returned."""
+    with patch("chatbot.features.routing.presence_store.firestore.Client", autospec=True) as C:
+        C.return_value = _FakeFirestoreClient()
+        store = _store()
+        await store.append(_event("available", _dt(7), previous=None))
+        await store.append(_event("lunch", _dt(8), previous="available"))
+        await store.append(_event("acw", _dt(11), previous="lunch"))
+        await store.append(_event("available", _dt(10), previous="lunch"))
+        await store.append(_event("offline", _dt(12), previous="acw"))
+
+        carried, events = await store.window(AGENT, _dt(9), _dt(12))
+
+        assert carried is not None
+        assert carried.status == "lunch"
+        assert [(e.status, e.at) for e in events] == [("available", _dt(10)), ("acw", _dt(11))]
+
+
+@pytest.mark.asyncio
+async def test_window_reads_only_the_range_server_side():
+    """Bounded by agent AND both ends of the range in the query itself -- a
+    92-day report over months of poller events must not stream the agent's
+    whole history, and the carried-event read is a fixed-size lookup."""
+    with patch("chatbot.features.routing.presence_store.firestore.Client", autospec=True) as C:
+        client = _FakeFirestoreClient()
+        C.return_value = client
+        store = _store()
+        for hour in range(0, 9):
+            await store.append(_event("available", _dt(hour), previous=None))
+        await store.append(_event("on_call", _dt(10), previous="available"))
+        for hour in range(12, 24):
+            await store.append(_event("available", _dt(hour), previous=None))
+        await store.append(
+            PresenceEvent(
+                agent_id=AGENT + 1, status="lunch", at=_dt(10, 30), source="agent", previous=None
+            )
+        )
+
+        client.stream_log.clear()
+        _carried, events = await store.window(AGENT, _dt(9, 30), _dt(11))
+
+        assert [e.status for e in events] == ["on_call"]
+        assert len(client.stream_log) == 2
+        assert max(client.stream_log) <= 5, client.stream_log
+
+
+@pytest.mark.asyncio
+async def test_window_raises_on_an_outage_instead_of_failing_open():
+    """Every other read on this store fails open, because a routing decision
+    must not die with Firestore. A report is the opposite case: an outage
+    rendered as an empty list would print a period of blanks that reads as
+    "nobody worked". The caller turns this into a 503."""
+    with patch("chatbot.features.routing.presence_store.firestore.Client", autospec=True) as C:
+        C.side_effect = RuntimeError("firestore down")
+        store = _store()
+
+        with pytest.raises(RuntimeError):
+            await store.window(AGENT, _dt(0), _dt(1))

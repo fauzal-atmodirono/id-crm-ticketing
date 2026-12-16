@@ -1,0 +1,57 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/prompts.py b/backend/apps/backend/src/chatbot/features/chat/prompts.py
+index b93a24a2..4006895b 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/prompts.py
++++ b/backend/apps/backend/src/chatbot/features/chat/prompts.py
+@@ -37,7 +37,7 @@ AGENT_INSTRUCTION = (
+     "When a user shows intent to buy, negotiate pricing, download brochures, or book a test drive:\n"
+     "  1. Gather the following details politely and conversationally (one by one if necessary):\n"
+     "     • Full Name\n"
+-    "     • Phone Number\n"
++    "     • Phone Number (unless the customer context says you already have it: then never ask for it)\n"
+     "     • Email Address\n"
+     "     • Preferred Model (e.g., Proton X50, Saga, S70)\n"
+     "     • Preferred Dealer Location (or city/state)\n"
+diff --git a/backend/apps/backend/src/chatbot/features/chat/service.py b/backend/apps/backend/src/chatbot/features/chat/service.py
+index 2883d676..3fda540f 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/service.py
++++ b/backend/apps/backend/src/chatbot/features/chat/service.py
+@@ -51,8 +51,8 @@ from chatbot.features.chat.ports import (
+     TicketingPort,
+ )
+ from chatbot.features.chat.prompts import AGENT_INSTRUCTION, build_agent_instruction
+-from chatbot.features.contact_context.personal import BOOKING_LINE, has_facts
+-from chatbot.features.contact_context.router import contact_view, instruction_for
++from chatbot.features.contact_context.personal import BOOKING_LINE
++from chatbot.features.contact_context.router import instruction_for
+ from chatbot.features.metrics.events import build_turn_event
+ from chatbot.features.metrics.mapping import CATEGORY_TO_DIVISION
+ from chatbot.platform.metered_genai import (
+@@ -582,10 +582,11 @@ class OrchestratorService:
+             try:
+                 ctx = await asyncio.wait_for(self._caller_context_lookup(phone), timeout=timeout)
+                 paragraph = instruction_for(ctx)
+-                view = contact_view(ctx)
+-                if paragraph and view["match"] == "single" and has_facts(view["customers"][0]):
++                if paragraph:
+                     # Every phone reaching here is trusted (signed webhook or
+-                    # allowlisted persona -- _turn_caller_phone).
++                    # allowlisted persona -- _turn_caller_phone), whether or not
++                    # it matches a record: a new WhatsApp customer is writing
++                    # FROM that number, so asking for it is wasted (16 Nov).
+                     trusted = phone
+                     paragraph += " " + BOOKING_LINE
+             except Exception as e:  # includes TimeoutError
+diff --git a/backend/apps/backend/src/chatbot/features/contact_context/personal.py b/backend/apps/backend/src/chatbot/features/contact_context/personal.py
+index d895fccf..ce3187e7 100644
+--- a/backend/apps/backend/src/chatbot/features/contact_context/personal.py
++++ b/backend/apps/backend/src/chatbot/features/contact_context/personal.py
+@@ -65,7 +65,8 @@ _CHAT_UNKNOWN = (
+ )
+ 
+ 
+-# /chat/turn + /voice/turn, recognised customer on a trusted number (R51):
++# /chat/turn + /voice/turn, any customer on a trusted number (R51; since 16 Nov
++# also a new or shared-number customer, who is writing FROM that number):
+ # book_test_drive_tool is given the number server-side, so the model never
+ # needs to ask for it -- and still never reads it out (PRIVACY_FLOOR).
+ BOOKING_LINE = (

@@ -33,6 +33,7 @@ from chatbot.features.chat.adapters.zendesk import ZendeskAdapter
 from chatbot.features.chat.dms_client import DmsClient, MockDmsClient
 from chatbot.features.chat.dms_config_store import DmsConfigStore
 from chatbot.features.chat.escalation_attachments import ChatwootAttachmentFetcher
+from chatbot.features.chat.whatsapp_mock import build_staff_whatsapp_sender
 from chatbot.features.chat.escalation_notifier import EscalationNotifier, build_dealer_email_map
 from chatbot.features.chat.escalation_router import build_escalation_router
 from chatbot.features.chat.faq_admin_router import build_faq_admin_router
@@ -50,7 +51,12 @@ from chatbot.features.chat.phone.handoff_target import validate_handoff_target_s
 from chatbot.features.chat.phone.retention import start_recording_retention_job
 from chatbot.features.chat.pic_registry import build_pic_registry
 from chatbot.features.chat.escalation_ladder import start_ladder_scheduler
-from chatbot.features.chat.pic_store import DealerStore, PicStore, ProtonNetStore
+from chatbot.features.chat.pic_store import (
+    CustomerDealerStore,
+    DealerStore,
+    PicStore,
+    ProtonNetStore,
+)
 from chatbot.features.chat.ports import (
     ChatPort,
     ConversationLogPort,
@@ -75,7 +81,11 @@ from chatbot.features.chat.sla import start_sla_scheduler
 from chatbot.features.health_enrichment import build_health_router
 from chatbot.features.metrics.anomaly_router import build_metrics_anomaly_router
 from chatbot.features.metrics.dashboard_router import build_metrics_query_router
-from chatbot.features.metrics.email_port import build_email_report_port, build_weekly_email_port
+from chatbot.features.metrics.email_port import (
+    build_email_report_port,
+    build_monthly_email_port,
+    build_weekly_email_port,
+)
 from chatbot.features.metrics.email_sender import SmtpEmailSender
 from chatbot.features.metrics.export_router import build_metrics_export_router
 from chatbot.features.metrics.faq_feedback_adapter import build_faq_feedback_port
@@ -87,6 +97,7 @@ from chatbot.features.metrics.query_adapter import build_metrics_query_port
 from chatbot.features.metrics.scheduler import (
     start_metrics_scheduler,
     start_report_scheduler,
+    start_monthly_report_scheduler,
     start_weekly_report_scheduler,
 )
 from chatbot.features.routing.acw import build_acw_controller, start_acw_sweeper
@@ -108,6 +119,7 @@ from chatbot.platform.logger import configure_logging
 from chatbot.platform.metered_genai import (
     SURFACE_ASSIST_COPILOT,
     SURFACE_ASSIST_SUGGEST,
+    SURFACE_ASSIST_MEDIA_DESCRIBE,
     SURFACE_ASSIST_TRANSLATE,
     SURFACE_EMBED,
     build_metered_genai_client,
@@ -244,6 +256,34 @@ def _wire_assist(
     return assist_router
 
 
+def _wire_media_describe(
+    app: FastAPI,
+    settings: Settings,
+    genai_client: object,
+    tenant_settings_store: object | None,
+) -> None:
+    """Mount POST /assist/describe-media only when its flag is on.
+
+    Unlike translate, a disabled call has no useful shape to return, and the
+    agent service treats a 404 as "nothing to do", so the route simply does
+    not exist while the flag is off.
+    """
+    if not settings.assist_media_describe_enabled:
+        return
+    from chatbot.features.assist.media_describe_router import (  # noqa: PLC0415
+        build_media_describe_router,
+    )
+
+    app.include_router(
+        build_media_describe_router(
+            settings,
+            with_surface(genai_client, SURFACE_ASSIST_MEDIA_DESCRIBE),  # type: ignore[arg-type]
+            ChatwootContextClient(settings),
+            tenant_settings_store,
+        )
+    )
+
+
 def _wire_copilot(
     app: FastAPI,
     knowledge_port: KnowledgePort,
@@ -281,6 +321,8 @@ def _wire_agent_assist(
     assignment_store: object,
     timing_store: object,
     validator: object | None = None,
+    session_validator: object | None = None,
+    resolved_case_repo: object | None = None,
 ) -> None:
     """Wire the agent-assist FAQ routers: kb-suggest (Vertex Search + live FAQ
     semantic merge), faq-feedback, and the real-time FAQ admin CRUD.
@@ -293,7 +335,37 @@ def _wire_agent_assist(
         else None
     )
 
-    app.include_router(build_kb_suggest_router(knowledge_port, live_faq_store, embedder))
+    if settings.kb_search_log_enabled and settings.metrics_provider == "bigquery":
+        # Task 33 (RFP 4.56-8): log identified agent searches for the KB-gaps
+        # report. Off (the default) = the router is built exactly as before.
+        # Without a warehouse the writer would be the no-op, and wiring it
+        # would still spend a Chatwoot /profile lookup per search: not wired.
+        from chatbot.features.metrics.kb_search_log import (  # noqa: PLC0415
+            build_kb_search_log_port,
+        )
+
+        app.include_router(
+            build_kb_suggest_router(
+                knowledge_port,
+                live_faq_store,
+                embedder,
+                resolved_case_repo=resolved_case_repo,  # type: ignore[arg-type]
+                search_log=build_kb_search_log_port(settings),
+                # The app's one session validator (RBAC's, else the fallback),
+                # never a second instance: its profile cache is per instance.
+                validator=session_validator,
+                score_floor=settings.kb_score_floor,
+            )
+        )
+    else:
+        app.include_router(
+            build_kb_suggest_router(
+                knowledge_port,
+                live_faq_store,
+                embedder,
+                resolved_case_repo=resolved_case_repo,  # type: ignore[arg-type]
+            )
+        )
     faq_rating_store = build_faq_rating_store(settings)
     app.include_router(build_faq_admin_router(live_faq_store, settings, faq_rating_store))
     app.include_router(build_kb_documents_router(settings))
@@ -358,6 +430,32 @@ def _abandon_store_for(app: FastAPI, settings: Settings):
     return store
 
 
+def _call_queue_store_for(app: FastAPI, settings: Settings):
+    """Call queue store, or None when the flag is off or no URL is available.
+    An empty PHONE_QUEUE_DATABASE_URL reuses the abandoned-call URL. Built once
+    per app, shared by the chat router (writes) and metrics router (reads)."""
+    url = settings.phone_queue_database_url or settings.call_abandon_database_url
+    if not (settings.phone_queue_enabled and url):
+        return None
+    store = getattr(app.state, "call_queue_store", None)
+    if store is None:
+        from chatbot.features.chat.phone.call_queue import build_call_queue_store
+
+        store = build_call_queue_store(
+            url,
+            settings.reporting_timezone,
+            answer_target_seconds=settings.phone_queue_answer_target_seconds,
+            max_wait_seconds=settings.phone_queue_max_wait_seconds,
+        )
+        app.state.call_queue_store = store
+
+        @app.on_event("startup")
+        async def _init_call_queue_store() -> None:
+            await store.init()
+
+    return store
+
+
 def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
     """Wire QA-labelling router, dashboard read API, and metrics-scheduler shutdown."""
     qa_port = build_qa_label_port(settings)
@@ -369,22 +467,52 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
     # It reads the same BigQuery views the reporting endpoints do, so an unstamped
     # figure here is the one most likely to be quoted as live in a meeting.
     app.include_router(build_metrics_query_router(query_port, settings))
-    app.include_router(build_metrics_export_router(query_port, settings))
+    # Task 25 (Appendix C1): the scorecard's actuals provider reads the call
+    # queue (daily_stats) plus the BigQuery views; one scorecard function feeds
+    # the control-items page, the monthly export and the monthly cron.
+    from chatbot.features.metrics.control_items_actuals import build_actuals_provider
+    from chatbot.features.metrics.scorecard import build_scorecard
+    from chatbot.features.metrics.targets_store import build_targets_store
+
+    targets_store = build_targets_store(settings)
+    actuals_provider = build_actuals_provider(
+        query_port, lambda: _call_queue_store_for(app, settings)
+    )
+
+    @app.on_event("startup")
+    async def _seed_control_item_targets() -> None:
+        # Create-only and fail-open: an empty env does nothing, and a Firestore
+        # hiccup must never stop the backend booting.
+        try:
+            import structlog as _sl
+
+            created = await targets_store.seed_control_item_targets()
+            if created:
+                _sl.get_logger(__name__).info("control_item_targets_seeded", created=created)
+        except Exception as exc:
+            import structlog as _sl
+
+            _sl.get_logger(__name__).warning("control_item_targets_seed_failed", error=str(exc))
+
+    async def monthly_scorecard(period):
+        return await build_scorecard(period, "", targets_store, actuals_provider)
+
+    app.include_router(build_metrics_export_router(query_port, settings, monthly_scorecard))
     app.include_router(build_metrics_anomaly_router(query_port, settings))
     app.include_router(
         build_metrics_insights_router(
-            query_port, settings, abandon_reader=_abandon_store_for(app, settings)
+            query_port,
+            settings,
+            abandon_reader=_abandon_store_for(app, settings),
+            queue_reader=_call_queue_store_for(app, settings),
         )
     )
 
-    # P5: the fourteen-row control-item slide. The actuals provider is
-    # deliberately not wired yet -- every row then reports `no_data` with its
-    # reason, which is the honest state until the per-row queries land, and is
-    # never rendered as a missed target.
+    # C1 scorecard (15 rows, month + YTD). Rows with no source report `no_data`
+    # with the task that will supply them, never zero.
     from chatbot.features.metrics.control_items_router import build_control_items_router
-    from chatbot.features.metrics.targets_store import build_targets_store
 
-    app.include_router(build_control_items_router(build_targets_store(settings), settings))
+    app.include_router(build_control_items_router(targets_store, settings, actuals_provider))
 
     report_scheduler = start_report_scheduler(
         settings, query_port, build_email_report_port(settings)
@@ -403,6 +531,15 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
         @app.on_event("shutdown")
         def _stop_weekly_scheduler() -> None:
             weekly_scheduler.shutdown(wait=False)
+
+    monthly_scheduler = start_monthly_report_scheduler(
+        settings, query_port, build_monthly_email_port(settings), monthly_scorecard
+    )
+    if monthly_scheduler is not None:
+
+        @app.on_event("shutdown")
+        def _stop_monthly_scheduler() -> None:
+            monthly_scheduler.shutdown(wait=False)
 
     metrics_scheduler = start_metrics_scheduler(settings)
     if metrics_scheduler is not None:
@@ -494,6 +631,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
 
     pic_store = PicStore(settings)
     dealer_store = DealerStore(settings)
+    customer_dealer_store = CustomerDealerStore(settings)
     # Shared so the admin router's writes invalidate the escalation router's cache.
     from chatbot.features.chat.escalation_router import ContactsCache  # noqa: PLC0415
 
@@ -602,6 +740,16 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     if settings.twilio_account_sid and settings.twilio_auth_token:
         twilio_adapter = TwilioChannelAdapter(settings)
 
+    # STAFF WhatsApp alerts (PIC, dealer, SLA, ladder) go through ONE seam. With
+    # WHATSAPP_ALERTS_MOCK_ENABLED the real sender is swapped for the mock, which
+    # posts a private note on the case instead of calling Twilio. Customer-facing
+    # WhatsApp (chat router replies, CSAT, lifecycle) keeps `twilio_adapter`.
+    staff_whatsapp_sender = build_staff_whatsapp_sender(
+        settings,
+        twilio_adapter,
+        note_poster=chatwoot_client.add_private_note if chatwoot_client is not None else None,
+    )
+
     # --- Audit log (case state transition trail) ---
     # Built before the escalation router because POST /escalation/acknowledge
     # writes to it (P1 task 6).
@@ -615,12 +763,13 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             settings=settings,
             pic_registry=pic_registry,
             email_sender=email_sender,
-            twilio_adapter=twilio_adapter,
+            twilio_adapter=staff_whatsapp_sender,
             # Package C Task 5 review fix (Critical 1, round 2): inject the
             # merge-safe writer, not the raw request method -- a bare POST
             # to /custom_attributes REPLACES the whole object, and
             # notify() calls _write_case_state on every escalation.
             chatwoot_request=chatwoot_client._merge_custom_attributes,
+            chatwoot_get_conversation=chatwoot_client.get_conversation,
             dealer_email_map=build_dealer_email_map(settings),
             dealer_store=dealer_store,
             tenant_settings_store=_shared_tenant_settings_store,
@@ -654,8 +803,10 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
                 dealer_store=dealer_store,
                 audit=audit_log,
                 contacts_cache=escalation_contacts_cache,
-                # Used only with handoff_note_enabled (one-click dealer
-                # escalation from caller_dealer); merge-safe writers.
+                # Merge-safe writers. Used with handoff_note_enabled (one-click
+                # dealer escalation from caller_dealer); merge_attributes also
+                # records the label path's notified targets with
+                # escalate_dialog_enabled.
                 merge_attributes=chatwoot_client._merge_custom_attributes,
                 add_label=chatwoot_client.add_ticket_tag,
             )
@@ -686,6 +837,21 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         _handoff_note_service = HandoffNoteService(
             chatwoot_client, settings, dealer_source=_note_dealer_slugs
         )
+
+    # MOM #20 (features/chat/dealer_ask.py): the AI asks a low/medium case
+    # which dealer they use. record_dealer_tool matches against the same
+    # dealers the handoff note uses (DealerStore + DEALER_EMAIL_MAP_JSON);
+    # the crm- handoff writes `suggested_dealer` through the Chatwoot adapter.
+    # Flag off = neither is passed, so no tool and no write.
+    _ask_dealer_source = None
+    _ask_dealer_chatwoot = None
+    if settings.ai_ask_dealer_enabled:
+
+        async def _ask_dealer_source() -> list[object]:
+            records: list[object] = list(await dealer_store.list_all())
+            return records + list(build_dealer_email_map(settings))
+
+        _ask_dealer_chatwoot = chatwoot_client
 
     # Brief 6 (2026-11-09): /chat/turn + /voice/turn caller context. The
     # phone path's bounded, fail-open lookup, read-only here; built only with
@@ -718,6 +884,8 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         tenant_settings_store=_shared_tenant_settings_store,
         handoff_note_service=_handoff_note_service,
         caller_context_lookup=_turn_caller_lookup,
+        dealer_source=_ask_dealer_source,
+        crm_chatwoot=_ask_dealer_chatwoot,
     )
 
     # --- P6: after-call work, built before the chat router that consumes it ---
@@ -857,15 +1025,36 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     # fires when the call ENTERS the conference, not when the agent leaves).
     _hold_transfer = None
     if settings.phone_hold_transfer_enabled:
+        from chatbot.features.chat.phone.call_end_note import (  # noqa: PLC0415
+            post_call_ended_note,
+        )
         from chatbot.features.chat.phone.hold_transfer import (  # noqa: PLC0415
             CallSessionStore,
             HoldTransferController,
             build_hold_transfer_webhooks_router,
         )
 
+        async def _hold_transfer_call_ended(caller_sid: str) -> None:
+            # FIX-78: "[Call ended]" when a held/transferred caller's call
+            # really ends (the AI bridge now says "handed over" at handoff).
+            await post_call_ended_note(settings, orchestrator._conversation_log_port, caller_sid)
+
         async def _hold_transfer_acw(agent_id: int) -> None:
             if settings.acw_enabled:
                 await _acw_controller.enter(agent_id)
+
+        # L2 team transfer: teams in the picker, team ringing, and the
+        # conversation reassigned to whoever answers. Off (or no Chatwoot
+        # adapter) = both None, and every transfer behaves exactly as before.
+        _team_directory = None
+        _team_crm = None
+        if settings.phone_team_transfer_enabled and chatwoot_client is not None:
+            from chatbot.features.chat.phone.team_directory import (  # noqa: PLC0415
+                TeamDirectory,
+            )
+
+            _team_directory = TeamDirectory(chatwoot_client)
+            _team_crm = chatwoot_client
 
         _hold_transfer = HoldTransferController(
             settings,
@@ -875,6 +1064,10 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             presence=_routing_presence,
             find_ticket=orchestrator._conversation_log_port.find_conversation_ticket,
             on_agent_leave=_hold_transfer_acw,
+            on_call_ended=_hold_transfer_call_ended,
+            teams=_team_directory,
+            crm=_team_crm,
+            call_queue=_call_queue_store_for(app, settings),
         )
         app.include_router(build_hold_transfer_webhooks_router(settings, _hold_transfer))
 
@@ -903,6 +1096,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             handoff_bridge=handoff_bridge,
             human_agent_bridge=human_agent_bridge,
             twilio_adapter=twilio_adapter,
+            staff_whatsapp_sender=staff_whatsapp_sender,
             audit_log=audit_log,
             acw_controller=_acw_controller,
             resolved_case_index=_resolved_case_index,
@@ -910,6 +1104,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             presence_fetcher=_routing_presence,
             call_control=_call_control,
             abandon_store=_abandon_store_for(app, settings),
+            call_queue=_call_queue_store_for(app, settings),
             hold_transfer=_hold_transfer,
             caller_context_service=_caller_context_service,
         )
@@ -946,6 +1141,12 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         from chatbot.features.authz.identity import TokenValidator as _SharedTokenValidator  # noqa: PLC0415
 
         shared_token_validator = _SharedTokenValidator(settings)
+    # The consumers that need a session identity with RBAC off as well (the
+    # custom-features switchboard, Task 33's KB search log) share ONE
+    # instance: RBAC's when it built one, else this single fallback.
+    from chatbot.features.authz.identity import TokenValidator as _FallbackTokenValidator
+
+    session_validator = shared_token_validator or _FallbackTokenValidator(settings)
 
     # --- Agent-assist FAQ ---
     _wire_agent_assist(
@@ -959,6 +1160,8 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         assignment_store=_shared_assignment_store,
         timing_store=_shared_timing_store,
         validator=shared_token_validator,  # type: ignore[arg-type]
+        session_validator=session_validator,
+        resolved_case_repo=_resolved_case_repo,
     )
 
     # Merge CRM-authored live-FAQ into the KB that /assist + Copilot ground on,
@@ -1009,6 +1212,10 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         assist_knowledge_port = MergedKnowledgeAdapter(
             knowledge_port, _assist_live_store, _assist_embedder, pg_port=kb_pg_adapter
         )
+    # Roadmap P4: expose the finalized merged port (FAQ + pgvector) for the
+    # phone bridge when PHONE_KB_MERGED_ENABLED=true; default off keeps the
+    # orchestrator's base knowledge_port.
+    app.state.phone_knowledge_port = assist_knowledge_port
 
     @app.on_event("startup")
     async def _init_kb_db() -> None:
@@ -1134,6 +1341,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
                 settings,
                 # The ladder's regional CC list. Same permission, same page.
                 pronet_store=ProtonNetStore(settings),
+                customer_dealer_store=customer_dealer_store,
                 on_write=escalation_contacts_cache.invalidate,
                 audit=audit_log,
             )
@@ -1156,6 +1364,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
                     authz_validator,
                     settings,
                     dealer_store=dealer_store,
+                    audit=audit_log,
                 )
             )
 
@@ -1266,8 +1475,79 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             repo=authz_repo,
             validator=authz_validator,
             hold_transfer=_hold_transfer,
+            call_queue=_call_queue_store_for(app, settings),
+            call_control=_call_control,
         )
     )
+
+    # The CRM's Escalate dialog (GET/POST /escalation/dialog/{id}). Mounted
+    # here for the same reason as the softphone router: it gates on
+    # require_permission_with_identity, so it needs the authz pair the RBAC
+    # block above built (None pair = every call 401s). Chatwoot-only: the
+    # notifier exists only on that path. The routes 404 themselves while
+    # ESCALATE_DIALOG_ENABLED is off.
+    if chatwoot_client is not None:
+        from chatbot.features.chat.escalate_dialog_router import (  # noqa: PLC0415
+            build_escalate_dialog_router,
+        )
+
+        app.include_router(
+            build_escalate_dialog_router(
+                notifier=escalation_notifier,
+                chatwoot_request=chatwoot_client._request,  # type: ignore[arg-type]
+                settings=settings,
+                pic_store=pic_store,
+                dealer_store=dealer_store,
+                customer_dealer_store=customer_dealer_store,
+                # Merge-safe writers: a bare POST would replace every other
+                # attribute / label on the conversation.
+                merge_attributes=chatwoot_client._merge_custom_attributes,
+                add_label=chatwoot_client.add_ticket_tag,
+                # (conv_id, text) -> a private note; fail-open (returns FAILED).
+                post_private_note=chatwoot_client.append_conversation_comment,
+                repo=authz_repo,
+                validator=authz_validator,
+            )
+        )
+
+        # Master and child cases (GET /case-links/{id}, POST/DELETE
+        # /case-links/{id}/master). Same authz pair and the same merge-safe
+        # writer as the Escalate dialog; the routes 404 while
+        # MASTER_CHILD_CASES_ENABLED is off.
+        from chatbot.features.chat.master_child_router import (  # noqa: PLC0415
+            build_master_child_router,
+        )
+
+        app.include_router(
+            build_master_child_router(
+                chatwoot_request=chatwoot_client._request,  # type: ignore[arg-type]
+                settings=settings,
+                merge_attributes=chatwoot_client._merge_custom_attributes,
+                post_private_note=chatwoot_client.append_conversation_comment,
+                audit=audit_log,
+                repo=authz_repo,
+                validator=authz_validator,
+            )
+        )
+
+        # "Reply to dealer & team" (GET/POST /escalation/team-reply/{id}),
+        # same authz pair; the routes 404 while TEAM_REPLY_ENABLED is off.
+        from chatbot.features.chat.team_reply_router import (  # noqa: PLC0415
+            build_team_reply_router,
+        )
+
+        app.include_router(
+            build_team_reply_router(
+                chatwoot_request=chatwoot_client._request,  # type: ignore[arg-type]
+                settings=settings,
+                email_sender=email_sender,
+                pic_store=pic_store,
+                dealer_store=dealer_store,
+                repo=authz_repo,
+                validator=authz_validator,
+                post_note_with_attachments=chatwoot_client.post_multipart_message,
+            )
+        )
 
     @app.on_event("startup")
     async def _init_authz_db() -> None:
@@ -1392,6 +1672,31 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             )
         )
 
+    # Task 34 (RFP 4.73, 4.69-2): the attendance history and the session log
+    # that feeds it. Mounted only with its flag, so an unenabled tenant gets
+    # FastAPI's own 404 on both paths -- the fork's sign-in/sign-out post
+    # treats that as "nothing to record" and the History tab stays hidden.
+    # Here, after the RBAC block, for the same reason as the routers above;
+    # handed the SAME presence store, catalogue and fetcher instances, plus
+    # the app's one fallback `session_validator` so the session endpoint can
+    # identify the caller with RBAC off too.
+    if settings.workforce_history_enabled:
+        from chatbot.features.routing.workforce_history import (
+            build_workforce_history_router,
+        )
+
+        app.include_router(
+            build_workforce_history_router(
+                settings,
+                authz_repo,
+                authz_validator,
+                session_validator=session_validator,
+                presence_fetcher=_routing_presence,
+                presence_store=_presence_event_store,
+                status_store=_custom_status_store,
+            )
+        )
+
     # Seeding the catalogue (the eight §4.17 names plus `acw` and `offline`,
     # ten documents) is create-only -- an operator who re-tinted "Lunch" keeps
     # their edit across restarts, the same discipline as
@@ -1484,6 +1789,17 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     app.include_router(build_rules_router(settings, authz_repo, authz_validator))
     app.include_router(build_taxonomy_admin_router(settings, authz_repo, authz_validator, audit=audit_log))
 
+    # Task 35 A: the anomaly thresholds admin (`alerts.manage`, the same
+    # permission and the same repo/validator pair as the alert-rule defaults
+    # above). Mounted unconditionally like the rules router; the router 404s
+    # every request itself while ANOMALY_THRESHOLDS_ADMIN_ENABLED is off, and
+    # its store builds no Firestore client until a request reaches it.
+    from chatbot.features.metrics.anomaly_thresholds_router import (
+        build_anomaly_thresholds_router,
+    )
+
+    app.include_router(build_anomaly_thresholds_router(settings, authz_repo, authz_validator))
+
     @app.on_event("startup")
     async def _seed_taxonomy_store() -> None:
         """Seed the taxonomy store from the three CASE_*_JSON settings.
@@ -1523,6 +1839,18 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
 
         # Held on app.state so the task is not garbage-collected mid-flight.
         app.state.taxonomy_seed_task = asyncio.create_task(_run())
+
+    @app.on_event("startup")
+    async def _ensure_wip_field_definitions() -> None:
+        """Task 26b: dispatched, never awaited; fail-open and time-bounded."""
+        if not settings.wip_fields_definitions_enabled:
+            return
+
+        import asyncio
+
+        from chatbot.features.chat.wip_fields import run_at_startup
+
+        app.state.wip_fields_task = asyncio.create_task(run_at_startup(settings))
 
     # P11 task 1: `GET /calls/{conversation_id}/recording`. Mounted here for the
     # same reason the two above are: the router was written, unit-tested against
@@ -1640,6 +1968,25 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
         )
     )
 
+    if chatwoot_client is not None:
+        from chatbot.features.assist.contact_summary_router import (
+            build_contact_summary_router,
+        )
+
+        app.include_router(
+            build_contact_summary_router(
+                chatwoot=chatwoot_client,
+                settings=settings,
+                genai_client=with_surface(_assist_genai, SURFACE_ASSIST_SUGGEST),
+                resolved_case_repo=_resolved_case_repo,
+                transcript_port=_resolved_case_transcript,
+                authz_repo=authz_repo,
+                validator=authz_validator,
+            )
+        )
+
+    _wire_media_describe(app, settings, _assist_genai, _shared_tenant_settings_store)
+
     # --- Ask Copilot (multi-turn) ---
     _wire_copilot(
         app,
@@ -1657,7 +2004,6 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     # Mounted unconditionally, unlike the RBAC admin routers: the switchboard
     # is a platform-level authority that exists whether or not a tenant has
     # opted into RBAC, and the SPA reads it on every page load.
-    from chatbot.features.authz.identity import TokenValidator as _CustomFeaturesTokenValidator
     from chatbot.features.tenant_config.custom_features_router import (
         build_custom_features_router,
     )
@@ -1665,7 +2011,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     app.include_router(
         build_custom_features_router(
             custom_feature_store,
-            shared_token_validator or _CustomFeaturesTokenValidator(settings),
+            session_validator,
             settings,
         )
     )
@@ -1680,7 +2026,7 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
     sla_scheduler = start_sla_scheduler(
         settings,
         audit_log,
-        twilio_adapter=twilio_adapter,
+        twilio_adapter=staff_whatsapp_sender,
         policy_repo=sla_policy_repo,
         pic_registry=pic_registry,
         email_sender=email_sender,

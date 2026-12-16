@@ -73,7 +73,7 @@ def test_a_filter_a_view_cannot_honour_400s_naming_both():
 
 def test_the_rejection_lists_what_the_view_does_support():
     with pytest.raises(UnsupportedFilter) as excinfo:
-        MetricFilters(agent_id="7").predicates_for("v_dealer_escalation")
+        MetricFilters(department="sales").predicates_for("v_dealer_escalation")
     assert "dealer" in excinfo.value.detail
 
 

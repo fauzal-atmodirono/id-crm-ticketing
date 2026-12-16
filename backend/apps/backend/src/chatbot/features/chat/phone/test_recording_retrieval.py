@@ -856,6 +856,169 @@ def test_a_note_written_by_an_agent_is_404(settings, world) -> None:
     assert _note_meta(_client(settings, world), 9).status_code == 404
 
 
+# --- FIX-80 (VOICE-005): legacy archive notes with no author ----------------------
+#
+# The 13 archive notes posted on proton between 20 Aug and 9 Nov 2026 have
+# sender_type/sender_id NULL in Chatwoot (the backend's own user authors them
+# only since 15 Nov), so the "authored by the backend" check refused every one
+# and their recordings 404'd. An author-less note is accepted as legacy -- but
+# only as a private, outgoing archive note in this conversation, and its
+# objects are still proven exactly like a backend note's (metadata binding, or
+# a legacy CallSid matching this conversation's phone session).
+
+# The two shapes Chatwoot serialises a sender-less message in.
+_AUTHORLESS_SHAPES = [
+    {"sender_type": None, "sender_id": None},
+    {"sender": None, "sender_type": None, "sender_id": None},
+]
+
+
+def _legacy_note(mid: int, content: str = NOTE, shape: dict | None = None, **over) -> dict[str, Any]:
+    return {
+        "id": mid,
+        "private": True,
+        "message_type": 1,  # outgoing, as every prod legacy note is
+        "content": content,
+        **(shape if shape is not None else _AUTHORLESS_SHAPES[0]),
+        **over,
+    }
+
+
+def _legacy_world(world: World, *, bound: bool = False) -> None:
+    """Conversation 42 as the prod legacy calls look: no attribute hint, an
+    author-less archive note, and (by default) objects archived before the
+    metadata binding existed."""
+    _two_calls(world)
+    world.messages["42"][0] = _legacy_note(9)
+    if not bound:
+        world.storage.meta.pop(AUDIO)
+        world.storage.meta.pop(TEXT)
+
+
+@pytest.mark.parametrize("shape", _AUTHORLESS_SHAPES)
+def test_a_legacy_authorless_archive_note_plays_via_message_id(settings, world, shape) -> None:
+    _legacy_world(world)
+    world.messages["42"][0] = _legacy_note(9, shape=shape)
+    client = _client(settings, world)
+    res = _note_meta(client, 9)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["status"] == "available" and body["message_id"] == 9
+    assert world.storage.meta[AUDIO]["conversation_id"] == "42"  # backfilled on first play
+    assert client.get(body["play_url"]).content == AUDIO_BYTES
+    transcript = client.get(
+        body["transcript_url"], headers={"X-Recording-Token": body["transcript_token"]}
+    )
+    assert transcript.text == "CUSTOMER: hello"
+
+
+def test_a_legacy_authorless_note_with_bound_objects_plays(settings, world) -> None:
+    _legacy_world(world, bound=True)
+    client = _client(settings, world)
+    body = _note_meta(client, 9).json()
+    assert body["status"] == "available"
+    assert client.get(body["play_url"]).content == AUDIO_BYTES
+
+
+def test_a_legacy_authorless_note_is_found_without_message_id(settings, world) -> None:
+    _legacy_world(world)
+    world.messages["42"] = [world.messages["42"][0]]  # the legacy call only
+    client = _client(settings, world)
+    body = _meta(client)
+    assert body["status"] == "available"
+    assert client.get(body["play_url"]).content == AUDIO_BYTES
+
+
+def test_a_legacy_authorless_note_can_be_retranscribed(settings, world) -> None:
+    _legacy_world(world)
+    res = _client(settings, world).post(
+        "/calls/42/recording/retranscribe?message_id=9", headers=SESSION
+    )
+    assert res.status_code == 202, res.text
+
+
+def test_an_authorless_public_message_is_404(settings, world) -> None:
+    _legacy_world(world)
+    world.messages["42"][0] = _legacy_note(9, private=False)
+    assert _note_meta(_client(settings, world), 9).status_code == 404
+
+
+def test_an_authorless_note_in_another_conversation_is_404(settings, world) -> None:
+    _legacy_world(world)
+    world.conversations["43"] = {
+        "id": 43, "inbox_id": 5, "custom_attributes": {},
+        "additional_attributes": {"session_id": "phone-CA1"},
+    }
+    world.messages["43"] = [{"id": 2, "private": False, "content": "x", "sender": {"type": "contact", "id": 1}}]
+    # message 9 lives in conversation 42: conversation 43 cannot borrow it
+    assert _note_meta(_client(settings, world), 9, cid="43").status_code == 404
+
+
+def test_an_authorless_note_claiming_another_conversation_is_404(settings, world) -> None:
+    _legacy_world(world)
+    world.messages["42"][0] = _legacy_note(9, conversation_id=43)
+    assert _note_meta(_client(settings, world), 9).status_code == 404
+
+
+def test_an_authorless_private_note_without_the_archive_marker_is_404(settings, world) -> None:
+    _legacy_world(world)
+    world.messages["42"][0] = _legacy_note(
+        9, f"Recording here:\n- audio: gs://{BUCKET}/{AUDIO}"
+    )
+    assert _note_meta(_client(settings, world), 9).status_code == 404
+
+
+def test_an_authorless_note_in_another_bucket_is_404(settings, world) -> None:
+    _legacy_world(world)
+    world.messages["42"][0] = _legacy_note(9, NOTE.replace(BUCKET, "evil-bucket"))
+    assert _note_meta(_client(settings, world), 9).status_code == 404
+
+
+def test_an_authorless_note_naming_another_calls_legacy_object_is_404(settings, world) -> None:
+    _legacy_world(world)
+    world.storage.meta.pop(AUDIO_2)  # CA2 is not this conversation's session (phone-CA1)
+    world.storage.meta.pop(TEXT_2)
+    world.messages["42"][0] = _legacy_note(9, NOTE_2)
+    assert _note_meta(_client(settings, world), 9).status_code == 404
+    assert AUDIO_2 not in world.storage.meta  # nothing was bound
+
+
+def test_an_authorless_note_naming_an_object_bound_elsewhere_is_404(settings, world) -> None:
+    _legacy_world(world)
+    world.storage.meta[AUDIO] = {"conversation_id": "43", "call_sid": "CA1"}
+    assert _note_meta(_client(settings, world), 9).status_code == 404
+
+
+@pytest.mark.parametrize("message_type", [0, 2, 3, "activity", None])
+def test_an_authorless_note_that_is_not_outgoing_is_404(settings, world, message_type) -> None:
+    _legacy_world(world)
+    world.messages["42"][0] = _legacy_note(9, message_type=message_type)
+    assert _note_meta(_client(settings, world), 9).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "author",
+    [
+        {"sender": {"type": "user", "id": 5}},
+        {"sender_type": "User", "sender_id": 5},
+        {"sender": {"type": "agent_bot", "id": 900}},
+        {"sender_type": "AgentBot", "sender_id": 3},
+        {"sender_type": "Contact", "sender_id": 1},
+        {"sender_type": "User", "sender_id": None},  # typed but id-less: not author-less
+    ],
+)
+def test_a_note_by_any_other_author_is_still_404(settings, world, author) -> None:
+    _legacy_world(world)
+    world.messages["42"][0] = _legacy_note(9, shape=author)
+    assert _note_meta(_client(settings, world), 9).status_code == 404
+
+
+def test_a_legacy_authorless_note_keeps_permission_and_scope(settings, world) -> None:
+    _legacy_world(world)
+    assert _note_meta(_client(settings, world, perms={"cases.view"}), 9).status_code == 403
+    assert _client(settings, world).get("/calls/42/recording?message_id=9").status_code == 401
+
+
 def test_a_message_id_from_another_conversation_is_404(settings, world) -> None:
     _two_calls(world)
     world.conversations["43"] = {"id": 43, "inbox_id": 5, "custom_attributes": {}}

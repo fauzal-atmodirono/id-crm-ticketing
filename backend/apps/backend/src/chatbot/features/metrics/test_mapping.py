@@ -403,6 +403,24 @@ def test_chatwoot_reopen_count_from_additional_attributes() -> None:
     assert row.reopen_count == 3
 
 
+def test_reopen_count_is_read_from_custom_attributes() -> None:
+    """The agent service writes reopen_count to custom_attributes (sync.py)."""
+    row = map_chatwoot_conversation_to_row(
+        _conv(custom_attributes={"reopen_count": 2})
+    )
+    assert row is not None
+    assert row.reopen_count == 2
+
+
+def test_old_additional_attributes_reopen_count_still_read() -> None:
+    """Older rows carried it in additional_attributes; keep reading it as a fallback."""
+    row = map_chatwoot_conversation_to_row(
+        _conv(additional_attributes={"reopen_count": 4})
+    )
+    assert row is not None
+    assert row.reopen_count == 4
+
+
 def test_chatwoot_reopen_count_zero_is_kept() -> None:
     row = map_chatwoot_conversation_to_row(
         _conv(additional_attributes={"reopen_count": 0})

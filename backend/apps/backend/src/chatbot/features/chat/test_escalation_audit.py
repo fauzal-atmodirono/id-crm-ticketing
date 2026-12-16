@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from chatbot.features.chat.adapters.audit_log import InMemoryAuditLog
 from chatbot.features.chat.escalation_notifier import (
     ESCALATION_DELIVERED,
@@ -222,6 +224,41 @@ async def test_the_note_can_be_switched_off():
     poster = _Poster()
     await _notify(_Sender(fail_for={"pic@test"}), poster=poster, settings=settings)
     assert not [c for c in poster.calls if c.get("private")]
+
+
+class _RefusingSender(_Sender):
+    """send() as it is since the escalation rework: it never raises (a CR/LF
+    in a header or a bad attachment is caught inside it) and answers False."""
+
+    def __init__(self, refuse_for: set[str]) -> None:
+        super().__init__()
+        self._refuse_for = refuse_for
+
+    def send(self, to, cc, subject, body, attachments, *, reply_to=None, in_reply_to=None):
+        self.calls.append({"to": to})
+        return not (to and to[0] in self._refuse_for)
+
+
+@pytest.mark.parametrize(
+    ("recipient", "leg"),
+    [("customer@test", "customer_ack"), ("pic@test", "pic"), ("dealer@test", "dealer")],
+)
+async def test_a_send_answering_false_is_failed_as_a_raised_send_was(recipient, leg):
+    """Final review M2: each legacy leg treats send() == False exactly as it
+    treated a send() that raised before the rework -- a failed audit row,
+    the failure note naming the recipient -- never as delivered."""
+    audit = InMemoryAuditLog()
+    poster = _Poster()
+    await _notify(_RefusingSender({recipient}), audit=audit, poster=poster)
+
+    rows = {tuple(e.recipients or []): e for e in await audit.list_for_ticket("42")}
+    assert rows[(recipient,)].delivery_status == ESCALATION_FAILED
+    assert rows[(recipient,)].to_state == f"ESCALATION_{leg.upper()}"
+    assert rows[(recipient,)].remark == "the mail server did not accept the message"
+    others = [e for key, e in rows.items() if key != (recipient,)]
+    assert others and all(e.delivery_status == ESCALATION_DELIVERED for e in others)
+    notes = [c["content"] for c in poster.calls if c.get("private")]
+    assert len(notes) == 1 and recipient in notes[0]
 
 
 async def test_phone_shaped_recipients_are_masked_in_the_trail_like_the_ladder():

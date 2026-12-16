@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from chatbot.platform.config import Settings
 
 _log = structlog.get_logger(__name__)
+_BAD_VALID_UNTIL_LOGGED: set[str] = set()
 
 # Cosine scores below this are treated as "not a real semantic match" and
 # dropped, so a query with no relevant FAQ returns nothing rather than noise.
@@ -99,6 +100,29 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
     return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
+
+
+def _parse_valid_until(raw: Any) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+    text = str(raw).strip()
+    if not text:
+        return None
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        # Bare YYYY-MM-DD means valid through the end of that UTC day.
+        text = f"{text}T23:59:59+00:00"
+    dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _is_expired(valid_until: datetime | None, *, now: datetime | None = None) -> bool:
+    if valid_until is None:
+        return False
+    ref = now or datetime.now(UTC)
+    vu = valid_until if valid_until.tzinfo is not None else valid_until.replace(tzinfo=UTC)
+    return vu <= ref
 
 
 def _embed_text(entry: LiveFaqEntry) -> str:
@@ -203,6 +227,7 @@ class InMemoryLiveFaqStore:
             embedding=embedding,
             active=entry.active,
             updated_at=datetime.now(UTC).isoformat(),
+            valid_until=_parse_valid_until(entry.valid_until),
         )
         self._entries[entry_id] = stored
         return entry_id
@@ -216,6 +241,11 @@ class InMemoryLiveFaqStore:
         keywords = fields.get("keywords", current.keywords)
         tags = fields.get("tags", current.tags)
         active = fields.get("active", current.active)
+        valid_until = (
+            _parse_valid_until(fields["valid_until"])
+            if "valid_until" in fields
+            else current.valid_until
+        )
         embedding = current.embedding
         if "question" in fields or "answer" in fields:
             embedding = await self._embedder.embed(
@@ -232,6 +262,7 @@ class InMemoryLiveFaqStore:
             embedding=embedding,
             active=active,
             updated_at=datetime.now(UTC).isoformat(),
+            valid_until=valid_until,
         )
 
     async def delete(self, entry_id: str) -> None:
@@ -241,7 +272,7 @@ class InMemoryLiveFaqStore:
         return list(self._entries.values())
 
     async def list_active(self) -> list[LiveFaqEntry]:
-        return [e for e in self._entries.values() if e.active]
+        return [e for e in self._entries.values() if e.active and not _is_expired(e.valid_until)]
 
     async def search(
         self, query_embedding: list[float], limit: int
@@ -286,6 +317,16 @@ class FirestoreLiveFaqStore:
 
     @staticmethod
     def _to_entry(doc_id: str, data: dict[str, Any]) -> LiveFaqEntry:
+        # One hand-edited bad date must not raise out of list_active/list_all
+        # (which swallow it and return []), hiding every FAQ. Per document:
+        # log once, treat as "no expiry".
+        try:
+            valid_until = _parse_valid_until(data.get("valid_until"))
+        except (ValueError, TypeError):
+            if doc_id not in _BAD_VALID_UNTIL_LOGGED:
+                _BAD_VALID_UNTIL_LOGGED.add(doc_id)
+                _log.warning("live_faq_bad_valid_until", entry_id=doc_id)
+            valid_until = None
         return LiveFaqEntry(
             id=doc_id,
             question=str(data.get("question", "")),
@@ -295,11 +336,13 @@ class FirestoreLiveFaqStore:
             embedding=[float(v) for v in (data.get("embedding") or [])],
             active=bool(data.get("active", True)),
             updated_at=str(data.get("updated_at", "")),
+            valid_until=valid_until,
         )
 
     async def create(self, entry: LiveFaqEntry) -> str:
         entry_id = entry.id or uuid.uuid4().hex
         embedding = await self._embedder.embed(_embed_text(entry))
+        vu = _parse_valid_until(entry.valid_until)
         doc_data = {
             "question": entry.question,
             "answer": entry.answer,
@@ -308,6 +351,7 @@ class FirestoreLiveFaqStore:
             "embedding": embedding,
             "active": entry.active,
             "updated_at": datetime.now(UTC).isoformat(),
+            "valid_until": vu.isoformat() if vu is not None else None,
         }
 
         def _write() -> None:
@@ -339,6 +383,9 @@ class FirestoreLiveFaqStore:
         for key in ("question", "answer", "keywords", "tags", "active"):
             if key in fields:
                 patch[key] = fields[key]
+        if "valid_until" in fields:
+            vu = _parse_valid_until(fields["valid_until"])
+            patch["valid_until"] = vu.isoformat() if vu is not None else None
         if "question" in fields or "answer" in fields:
             question = fields.get("question", current.get("question", ""))
             answer = fields.get("answer", current.get("answer", ""))
@@ -377,7 +424,9 @@ class FirestoreLiveFaqStore:
     async def list_active(self) -> list[LiveFaqEntry]:
         def _read() -> list[LiveFaqEntry]:
             docs = self._collection().where("active", "==", True).stream()
-            return [self._to_entry(doc.id, doc.to_dict() or {}) for doc in docs]
+            # Filter expired entries in Python so no Firestore composite index is required.
+            entries = [self._to_entry(doc.id, doc.to_dict() or {}) for doc in docs]
+            return [e for e in entries if not _is_expired(e.valid_until)]
 
         try:
             return await asyncio.to_thread(_read)

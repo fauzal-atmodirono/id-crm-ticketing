@@ -64,6 +64,9 @@ class InboxTimingBody(BaseModel):
     idle_close_grace_minutes: int | None = Field(default=None, ge=0, le=1440)
     idle_close_out_of_hours_grace_minutes: int | None = Field(default=None, ge=0, le=1440)
     confirm_grace_minutes: int | None = Field(default=None, ge=0, le=1440)
+    # Hand-back to the AI: resolve an agent-assigned chat idle this long
+    # (0 = never for this inbox; null = inherit the agent env default).
+    assigned_idle_resolve_minutes: int | None = Field(default=None, ge=0, le=1440)
     idle_warning_message: str | None = Field(default=None, max_length=2000)
     idle_close_message: str | None = Field(default=None, max_length=2000)
     resolution_prompt_message: str | None = Field(default=None, max_length=2000)
@@ -75,7 +78,7 @@ class InboxTimingBody(BaseModel):
 
 
 def _normalize_timing(stored: dict[str, Any] | None) -> dict[str, Any]:
-    """Return the four int keys plus the seven messages (str|None) and enabled (bool|None)."""
+    """Return the timing int keys plus the seven messages (str|None) and enabled (bool|None)."""
     stored = stored or {}
     out: dict[str, Any] = {k: stored.get(k) for k in TIMING_KEYS}
     for mk in MESSAGE_KEYS:
@@ -249,7 +252,7 @@ def build_kb_inboxes_router(
         inbox_id: int,
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Return the four lifecycle timing values for an inbox (null = unset)."""
+        """Return the lifecycle timing values for an inbox (null = unset)."""
         _authorize(x_api_key)
         return _normalize_timing(await timing_store.get(inbox_id))
 

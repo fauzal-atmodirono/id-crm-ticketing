@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from chatbot.features.chat.adapters.twilio_channel import (
     TwilioChannelAdapter,
     _chunk_whatsapp_body,
 )
+from chatbot.features.chat.whatsapp_templates import TemplateMessage
 
 # Twilio rejects a WhatsApp message whose Body exceeds 1600 chars (error 21617),
 # so every chunk the adapter emits must stay at or under that limit.
@@ -136,3 +141,57 @@ async def test_send_message_splits_long_reply_into_multiple_posts(
     assert len(posts) >= 2
     assert all(len(p["Body"]) <= _LIMIT for p in posts)
     assert all(p["To"] == "whatsapp:+60123" for p in posts)
+
+
+# -- send_template ----------------------------------------------------------
+
+
+def _patched_client(monkeypatch: pytest.MonkeyPatch, response: Any) -> MagicMock:
+
+    client = MagicMock()
+    client.post = AsyncMock(return_value=response)
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=client)
+    cm.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *_a, **_k: cm)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_send_template_posts_content_sid_and_variables_without_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
+    client = _patched_client(monkeypatch, MagicMock(status_code=201, raise_for_status=lambda: None))
+    await _adapter().send_template(
+        "whatsapp:+60123456789", TemplateMessage("HXabc", {"1": "42", "2": "apps"})
+    )
+    url = client.post.call_args.args[0]
+    assert url == "https://api.twilio.com/2010-04-01/Accounts/AC123/Messages.json"
+    sent = client.post.call_args.kwargs["data"]
+    assert sent["ContentSid"] == "HXabc"
+    assert json.loads(sent["ContentVariables"]) == {"1": "42", "2": "apps"}
+    assert sent["To"] == "whatsapp:+60123456789"
+    assert "Body" not in sent
+
+
+@pytest.mark.asyncio
+async def test_send_template_failure_logs_twilio_code_and_does_not_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
+    req = httpx.Request("POST", "https://api.twilio.com/x")
+    resp = httpx.Response(400, json={"code": 63016}, request=req)
+
+    def _raise() -> None:
+        raise httpx.HTTPStatusError("bad", request=req, response=resp)
+
+    client = _patched_client(monkeypatch, MagicMock(raise_for_status=_raise))
+    with capture_logs() as logs:
+        await _adapter().send_template(
+            "whatsapp:+60123456789", TemplateMessage("HXabc", {"1": "SECRETVAL"})
+        )
+    assert client.post.await_count == 1  # no retry, no free-text fallback
+    ev = next(e for e in logs if e["event"] == "twilio_whatsapp_template_failed")
+    assert ev["twilio_error_code"] == 63016
+    assert "SECRETVAL" not in str(logs)

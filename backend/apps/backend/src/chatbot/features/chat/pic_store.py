@@ -7,11 +7,15 @@ exactly: one document per key, asyncio.to_thread for I/O, fail-open.
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import structlog
 from google.cloud import firestore
+
+from chatbot.features.chat.phone_number import normalise_phone_number
+from chatbot.features.chat.whatsapp_numbers import split_numbers
 
 if TYPE_CHECKING:
     from chatbot.platform.config import Settings
@@ -21,6 +25,7 @@ _log = structlog.get_logger(__name__)
 _PIC_COLLECTION = "escalation_pics"
 _DEALER_COLLECTION = "escalation_dealers"
 _PRONET_COLLECTION = "escalation_pronet"
+_CUSTOMER_DEALER_COLLECTION = "escalation_customer_dealers"
 
 # The four dealer-side roles Proton's escalation matrix addresses, in the
 # order the ladder climbs them: steps 1-2 reach the CRE and the Sales/
@@ -39,13 +44,23 @@ class PicRecord:
     department: str
     pic_name: str
     pic_email: str
-    pic_whatsapp: str
+    # Raw operator-typed numbers. A legacy single string is coerced to a list
+    # in __post_init__ so every older construction site keeps working.
+    pic_whatsapp: list[str]
     cc_emails: list[str] = field(default_factory=list)
     # P2 task 7: who tier-2 wakes up when the first alert went unanswered.
     # Empty (every record written before P2) falls back to the PIC themselves
     # -- better the same people twice than nobody.
     escalation_manager_email: str = ""
     escalation_manager_whatsapp: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "pic_whatsapp", split_numbers(self.pic_whatsapp))
+
+    @property
+    def primary_whatsapp(self) -> str:
+        """The first number, or "" -- what single-number legacy paths use."""
+        return self.pic_whatsapp[0] if self.pic_whatsapp else ""
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, PicRecord):
@@ -54,13 +69,19 @@ class PicRecord:
             self.department == other.department
             and self.pic_name == other.pic_name
             and self.pic_email == other.pic_email
-            and self.pic_whatsapp == other.pic_whatsapp
+            and list(self.pic_whatsapp) == list(other.pic_whatsapp)
             and list(self.cc_emails) == list(other.cc_emails)
         )
 
     def __hash__(self) -> int:
         return hash(
-            (self.department, self.pic_name, self.pic_email, self.pic_whatsapp, tuple(self.cc_emails))
+            (
+                self.department,
+                self.pic_name,
+                self.pic_email,
+                tuple(self.pic_whatsapp),
+                tuple(self.cc_emails),
+            )
         )
 
 
@@ -80,6 +101,17 @@ class DealerRecord:
     # Which PRO-NET region CCs this dealer's escalations. Empty = no regional
     # CC, never a lookup failure.
     region: str = ""
+    # Role (DEALER_ROLES) -> raw WhatsApp numbers, for the ladder's WhatsApp
+    # rungs. Partial like ``contacts``.
+    whatsapp: dict[str, list[str]] = field(default_factory=dict)
+
+    def whatsapp_for(self, role: str) -> list[str]:
+        """The numbers for *role*, or [].
+
+        No fallback, unlike ``contact("cre")``: there is no group WhatsApp
+        number a legacy record could stand in with.
+        """
+        return list((self.whatsapp or {}).get(role, []))
 
     def contact(self, role: str) -> str:
         """The address for *role*, or "" when it is not configured.
@@ -108,6 +140,8 @@ class DealerRecord:
             and list(self.cc_emails) == list(other.cc_emails)
             and dict(self.contacts) == dict(other.contacts)
             and self.region == other.region
+            and {k: list(v) for k, v in self.whatsapp.items()}
+            == {k: list(v) for k, v in other.whatsapp.items()}
         )
 
     def __hash__(self) -> int:
@@ -118,6 +152,7 @@ class DealerRecord:
                 tuple(self.cc_emails),
                 tuple(sorted((self.contacts or {}).items())),
                 self.region,
+                tuple(sorted((role, tuple(nums)) for role, nums in (self.whatsapp or {}).items())),
             )
         )
 
@@ -160,13 +195,36 @@ def _dealer_record_from_dict(data: dict[str, Any], fallback_key: str) -> DealerR
         if isinstance(raw_contacts, dict)
         else {}
     )
+    raw_whatsapp = data.get("whatsapp")
+    whatsapp = (
+        {
+            role: nums
+            for role, value in raw_whatsapp.items()
+            if role in DEALER_ROLES and (nums := split_numbers(value))
+        }
+        if isinstance(raw_whatsapp, dict)
+        else {}
+    )
     return DealerRecord(
         dealer=str(data.get("dealer", fallback_key)),
         emails=members,
         cc_emails=cc,
         contacts=contacts,
         region=str(data.get("region", "") or ""),
+        whatsapp=whatsapp,
     )
+
+
+def _pic_numbers(data: dict[str, Any]) -> list[str]:
+    """A PIC document's numbers, whichever shape it was written in.
+
+    ``pic_whatsapp_numbers`` (list) is authoritative when present; older
+    documents only carry ``pic_whatsapp`` (a string, possibly comma-joined).
+    """
+    listed = data.get("pic_whatsapp_numbers")
+    if isinstance(listed, list):
+        return split_numbers(listed)
+    return split_numbers(data.get("pic_whatsapp"))
 
 
 class PicStore:
@@ -202,7 +260,7 @@ class PicStore:
                 department=str(data.get("department", department)),
                 pic_name=str(data.get("pic_name", "")),
                 pic_email=str(data.get("pic_email", "")),
-                pic_whatsapp=str(data.get("pic_whatsapp", "")),
+                pic_whatsapp=_pic_numbers(data),
                 cc_emails=list(data.get("cc_emails") or []),
                 escalation_manager_email=str(data.get("escalation_manager_email", "")),
                 escalation_manager_whatsapp=str(data.get("escalation_manager_whatsapp", "")),
@@ -216,11 +274,12 @@ class PicStore:
         department: str,
         pic_name: str,
         pic_email: str,
-        pic_whatsapp: str,
+        pic_whatsapp: str | list[str],
         cc_emails: list[str] | None = None,
         escalation_manager_email: str = "",
         escalation_manager_whatsapp: str = "",
     ) -> None:
+        numbers = split_numbers(pic_whatsapp)
         try:
             await asyncio.to_thread(
                 self._doc_ref(department).set,
@@ -228,7 +287,10 @@ class PicStore:
                     "department": department,
                     "pic_name": pic_name,
                     "pic_email": pic_email,
-                    "pic_whatsapp": pic_whatsapp,
+                    # First number under the old key: a rolled-back backend
+                    # still reads a plain string here.
+                    "pic_whatsapp": numbers[0] if numbers else "",
+                    "pic_whatsapp_numbers": numbers,
                     "cc_emails": cc_emails or [],
                     "escalation_manager_email": escalation_manager_email,
                     "escalation_manager_whatsapp": escalation_manager_whatsapp,
@@ -260,7 +322,7 @@ class PicStore:
                         department=str(department),
                         pic_name=str(data.get("pic_name", "")),
                         pic_email=str(data.get("pic_email", "")),
-                        pic_whatsapp=str(data.get("pic_whatsapp", "")),
+                        pic_whatsapp=_pic_numbers(data),
                         cc_emails=list(data.get("cc_emails") or []),
                         escalation_manager_email=str(
                             data.get("escalation_manager_email", "")
@@ -317,6 +379,7 @@ class DealerStore:
         cc_emails: list[str] | None = None,
         contacts: dict[str, str] | None = None,
         region: str = "",
+        whatsapp: dict[str, list[str]] | None = None,
     ) -> None:
         """Write a dealer record.
 
@@ -335,6 +398,12 @@ class DealerStore:
                 role: str(email)
                 for role, email in contacts.items()
                 if role in DEALER_ROLES and email
+            }
+        if whatsapp is not None:
+            body["whatsapp"] = {
+                role: nums
+                for role, value in whatsapp.items()
+                if role in DEALER_ROLES and (nums := split_numbers(value))
             }
         if region:
             body["region"] = region
@@ -458,3 +527,102 @@ class ProtonNetStore:
         except Exception as e:
             _log.error("pronet_store_list_failed", error=str(e))
             return []
+
+
+@dataclass
+class CustomerDealerRecord:
+    """One customer identifier (normalised phone or plate) -> dealer slug."""
+
+    key: str  # "phone:+60123456789" or "plate:DMO1101"
+    dealer: str
+
+
+def customer_phone_key(raw: str | None) -> str | None:
+    """Store key for a phone, via the CRM's Malaysian normaliser, or None."""
+    number = normalise_phone_number(raw)
+    return f"phone:{number}" if number else None
+
+
+def customer_plate_key(raw: str | None) -> str | None:
+    """Store key for a plate: upper-case, spaces/hyphens/punctuation removed
+    (Customer 360's ``_plate_key`` rule), or None when nothing is left."""
+    plate = re.sub(r"[^0-9A-Z]", "", (raw or "").upper())
+    return f"plate:{plate}" if plate else None
+
+
+class CustomerDealerStore:
+    """Customer phone / vehicle plate -> dealer slug (Proton's own records,
+    uploaded as CSV). Same one-document-per-key, to_thread, fail-open shape as
+    the stores above; a read failure means "no mapping", never an error."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    def _client(self) -> firestore.Client:
+        client = getattr(self, "_cached_client", None)
+        if client is None:
+            client = firestore.Client(
+                project=self._settings.firestore_project_id,
+                database=self._settings.firestore_database_id,
+            )
+            self._cached_client = client
+        return client
+
+    def _doc_ref(self, key: str) -> firestore.DocumentReference:
+        return self._client().collection(_CUSTOMER_DEALER_COLLECTION).document(key)
+
+    async def get(self, key: str) -> CustomerDealerRecord | None:
+        try:
+            snap = await asyncio.to_thread(self._doc_ref(key).get)
+            if not snap.exists:
+                return None
+            data = snap.to_dict() or {}
+            return CustomerDealerRecord(
+                key=str(data.get("key", key)), dealer=str(data.get("dealer", ""))
+            )
+        except Exception as e:
+            _log.error("customer_dealer_store_get_failed", error=str(e))
+            return None
+
+    async def set(self, key: str, dealer: str) -> None:
+        try:
+            await asyncio.to_thread(self._doc_ref(key).set, {"key": key, "dealer": dealer})
+        except Exception as e:
+            _log.error("customer_dealer_store_set_failed", error=str(e))
+
+    async def delete(self, key: str) -> None:
+        try:
+            await asyncio.to_thread(self._doc_ref(key).delete)
+        except Exception as e:
+            _log.error("customer_dealer_store_delete_failed", error=str(e))
+
+    async def list_all(self) -> list[CustomerDealerRecord]:
+        try:
+            client = self._client()
+            snaps = await asyncio.to_thread(
+                lambda: list(client.collection(_CUSTOMER_DEALER_COLLECTION).stream())
+            )
+            out: list[CustomerDealerRecord] = []
+            for snap in snaps:
+                data = snap.to_dict() or {}
+                if data.get("key"):
+                    out.append(
+                        CustomerDealerRecord(
+                            key=str(data["key"]), dealer=str(data.get("dealer", ""))
+                        )
+                    )
+            return out
+        except Exception as e:
+            _log.error("customer_dealer_store_list_failed", error=str(e))
+            return []
+
+    async def find_dealer(self, phone: str | None, plate: str | None) -> str | None:
+        """The mapped dealer slug: phone first, then plate; None when neither
+        is on file. Raw values are accepted; they are normalised here."""
+        for key in (customer_phone_key(phone), customer_plate_key(plate)):
+            if key is None:
+                continue
+            rec = await self.get(key)
+            if rec is not None and rec.dealer:
+                return rec.dealer
+        return None

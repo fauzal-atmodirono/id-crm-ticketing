@@ -1,0 +1,301 @@
+Subject: [PATCH] Embed Proton softphone status and call queue KPI strip in Calls page
+
+---
+diff --git a/app/javascript/dashboard/components-next/Calls/ProtonCallsHubBar.vue b/app/javascript/dashboard/components-next/Calls/ProtonCallsHubBar.vue
+new file mode 100644
+index 0000000..52802dc
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/Calls/ProtonCallsHubBar.vue
+@@ -0,0 +1,214 @@
++<script setup>
++// ProtonCallsHubBar.vue — OUR file (patch 0171).
++// Embedded Call Center control strip rendered at the top of /app/accounts/:id/calls:
++//   - Left: live Proton Softphone status + inline Accept/Reject/Mute/Hold/Hangup
++//     controls backed by the Sidebar's single Twilio Device (useProtonSoftphoneView).
++//   - Right: Call Queue KPI summary (last 7 days from /metrics/callcenter) +
++//     Refresh action for both KPIs and the Calls table.
++import { computed, onMounted, ref } from 'vue';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
++import {
++  useProtonSoftphoneView,
++  useProtonSoftphoneCallControls,
++} from 'dashboard/composables/useProtonSoftphone';
++import { getCallCentre } from 'dashboard/api/protonMetrics';
++
++const emit = defineEmits(['refresh']);
++
++const { hasPermission } = useProtonPermissions();
++const canAnswerVoice = computed(() => hasPermission('voice.answer'));
++
++const {
++  status,
++  incoming,
++  elapsed,
++  muted,
++  register,
++  accept,
++  reject,
++  hangup,
++  toggleMute,
++} = useProtonSoftphoneView();
++
++const { canHoldTransfer, held, busy: callBusy, hold, resume } =
++  useProtonSoftphoneCallControls();
++
++const elapsedLabel = computed(() => {
++  const m = String(Math.floor(elapsed.value / 60)).padStart(2, '0');
++  const s = String(elapsed.value % 60).padStart(2, '0');
++  return `${m}:${s}`;
++});
++
++const statusDotClass = computed(() => {
++  if (status.value === 'ready' || status.value === 'in-call') {
++    return 'bg-n-teal-9';
++  }
++  if (status.value === 'ringing') return 'bg-n-blue-9 animate-pulse';
++  if (status.value === 'registering') return 'bg-n-amber-9 animate-pulse';
++  if (status.value === 'error') return 'bg-n-ruby-9';
++  return 'bg-n-slate-8';
++});
++
++const statusText = computed(() => {
++  if (status.value === 'ready') return 'Softphone Ready';
++  if (status.value === 'registering') return 'Connecting softphone…';
++  if (status.value === 'ringing') {
++    return `Incoming: ${incoming.value?.from || 'Caller'}`;
++  }
++  if (status.value === 'in-call') return `On call · ${elapsedLabel.value}`;
++  if (status.value === 'error') return 'Softphone disconnected';
++  return 'Softphone offline';
++});
++
++const queue = ref(null);
++const queueLoading = ref(false);
++
++async function loadQueue() {
++  queueLoading.value = true;
++  try {
++    const result = await getCallCentre({ days: 7 });
++    queue.value = result?.queue?.ok === false ? null : result?.queue || null;
++  } catch (e) {
++    // Fail-open: hide KPIs if user lacks metrics.view or queue is disabled.
++    queue.value = null;
++  } finally {
++    queueLoading.value = false;
++  }
++}
++
++const kpis = computed(() => {
++  const rows = Array.isArray(queue.value?.daily) ? queue.value.daily : null;
++  if (!rows) return null;
++  const sum = key => rows.reduce((acc, r) => acc + (r[key] ?? 0), 0);
++  const offered = sum('offered');
++  const answered = sum('answered');
++  const withinTarget = sum('answered_within_target');
++  const abandoned = sum('abandoned');
++  const voicemail = sum('voicemail');
++  const waitedSec = rows.reduce(
++    (acc, r) => acc + (r.avg_queue_seconds ?? 0) * (r.answered ?? 0),
++    0
++  );
++  const avgWait = answered > 0 ? Math.round(waitedSec / answered) : null;
++  return {
++    offered,
++    slaPct: offered > 0 ? `${Math.round((withinTarget / offered) * 100)}%` : '—',
++    abandoned,
++    voicemail,
++    avgWait: avgWait === null ? '—' : `${avgWait}s`,
++  };
++});
++
++function refreshAll() {
++  loadQueue();
++  emit('refresh');
++}
++
++onMounted(loadQueue);
++</script>
++
++<template>
++  <div
++    data-proton-calls-hub-bar
++    class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 mx-6 mt-4 border rounded-xl border-n-weak bg-n-solid-2"
++  >
++    <div v-if="canAnswerVoice" class="flex flex-wrap items-center gap-2.5">
++      <span class="inline-flex items-center gap-2 text-sm font-medium text-n-slate-12">
++        <span class="w-2.5 h-2.5 rounded-full shrink-0" :class="statusDotClass" />
++        <span>{{ statusText }}</span>
++      </span>
++
++      <button
++        v-if="status === 'idle' || status === 'error'"
++        type="button"
++        data-test="proton-softphone-connect"
++        class="h-7 px-2.5 text-xs font-medium rounded-lg border border-n-weak bg-n-background text-n-slate-12 hover:bg-n-alpha-2"
++        @click="register"
++      >
++        Connect
++      </button>
++
++      <template v-if="status === 'ringing'">
++        <button
++          type="button"
++          class="h-7 px-2.5 text-xs font-medium text-white rounded-lg bg-n-brand hover:opacity-90"
++          @click="accept"
++        >
++          Accept
++        </button>
++        <button
++          type="button"
++          class="h-7 px-2.5 text-xs font-medium rounded-lg border border-n-weak bg-n-background text-n-ruby-11 hover:bg-n-alpha-2"
++          @click="reject"
++        >
++          Decline
++        </button>
++      </template>
++
++      <template v-if="status === 'in-call'">
++        <button
++          type="button"
++          class="h-7 px-2.5 text-xs font-medium rounded-lg border border-n-weak bg-n-background text-n-slate-12 hover:bg-n-alpha-2"
++          @click="toggleMute"
++        >
++          {{ muted ? 'Unmute' : 'Mute' }}
++        </button>
++        <button
++          v-if="canHoldTransfer"
++          type="button"
++          class="h-7 px-2.5 text-xs font-medium rounded-lg border border-n-weak bg-n-background text-n-slate-12 hover:bg-n-alpha-2 disabled:opacity-50"
++          :disabled="callBusy"
++          @click="held ? resume() : hold()"
++        >
++          {{ held ? 'Resume' : 'Hold' }}
++        </button>
++        <button
++          type="button"
++          class="h-7 px-2.5 text-xs font-medium text-white rounded-lg bg-n-ruby-9 hover:opacity-90"
++          @click="hangup"
++        >
++          Hang up
++        </button>
++      </template>
++    </div>
++
++    <div class="flex flex-wrap items-center gap-3 ms-auto">
++      <div
++        v-if="kpis"
++        data-test="proton-calls-queue-kpis"
++        class="flex flex-wrap items-center gap-3 text-xs text-n-slate-11"
++      >
++        <span>
++          7d Offered:
++          <strong class="text-n-slate-12 tabular-nums">{{ kpis.offered }}</strong>
++        </span>
++        <span>
++          ≤20s:
++          <strong class="text-n-slate-12 tabular-nums">{{ kpis.slaPct }}</strong>
++        </span>
++        <span>
++          Abandoned:
++          <strong class="text-n-slate-12 tabular-nums">{{ kpis.abandoned }}</strong>
++        </span>
++        <span>
++          Avg wait:
++          <strong class="text-n-slate-12 tabular-nums">{{ kpis.avgWait }}</strong>
++        </span>
++        <span>
++          Voicemail:
++          <strong class="text-n-slate-12 tabular-nums">{{ kpis.voicemail }}</strong>
++        </span>
++      </div>
++
++      <button
++        type="button"
++        data-test="proton-calls-refresh"
++        class="h-7 px-2.5 text-xs font-medium rounded-lg border border-n-weak bg-n-background text-n-slate-12 hover:bg-n-alpha-2 disabled:opacity-50"
++        :disabled="queueLoading"
++        @click="refreshAll"
++      >
++        Refresh
++      </button>
++    </div>
++  </div>
++</template>
+diff --git a/app/javascript/dashboard/composables/useProtonSoftphone.js b/app/javascript/dashboard/composables/useProtonSoftphone.js
+index 3fc0a31..b1cbdf5 100644
+--- a/app/javascript/dashboard/composables/useProtonSoftphone.js
++++ b/app/javascript/dashboard/composables/useProtonSoftphone.js
+@@ -84,6 +84,25 @@ export function useProtonSoftphoneCallControls() {
+   return callExtras;
+ }
+ 
++// 0171: read/control view onto the single tab-wide softphone owned by
++// ProtonSoftphonePanel in Sidebar.vue, so /calls can embed live status and
++// controls without creating a second Twilio Device or unmounting it on navigation.
++const softphoneShared = {
++  status: ref('idle'),
++  incoming: ref(null),
++  elapsed: ref(0),
++  muted: ref(false),
++  register: async () => {},
++  accept: () => {},
++  reject: () => {},
++  hangup: () => {},
++  toggleMute: () => {},
++};
++
++export function useProtonSoftphoneView() {
++  return softphoneShared;
++}
++
+ const HEARTBEAT_MS = 30000;
+ const MISDIAL_WINDOW_MS = 60000;
+ let misdialTimer = null;
+@@ -132,10 +151,10 @@ function fetchCallStateWithin(sid) {
+ }
+ 
+ export function useProtonSoftphone() {
+-  const status = ref('idle'); // idle | registering | ready | ringing | in-call | error
+-  const incoming = ref(null); // { conversationId, from, reason, summary }
+-  const elapsed = ref(0);
+-  const muted = ref(false);
++  const status = softphoneShared.status; // idle | registering | ready | ringing | in-call | error
++  const incoming = softphoneShared.incoming; // { conversationId, from, reason, summary }
++  const elapsed = softphoneShared.elapsed;
++  const muted = softphoneShared.muted;
+ 
+   let device = null;
+   let call = null;
+@@ -583,6 +602,12 @@ export function useProtonSoftphone() {
+     window.__PROTON_IDLE_HOLD__ = undefined;
+   });
+ 
++  softphoneShared.register = register;
++  softphoneShared.accept = accept;
++  softphoneShared.reject = reject;
++  softphoneShared.hangup = hangup;
++  softphoneShared.toggleMute = toggleMute;
++
+   return {
+     status,
+     incoming,
+diff --git a/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue b/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue
+index 5776c4f..e05cedf 100644
+--- a/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue
++++ b/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue
+@@ -14,6 +14,7 @@ import { useCallHistoryStore } from 'dashboard/stores/callHistory';
+ import CallListItem from 'dashboard/components-next/Calls/CallListItem.vue';
+ import CallsEmptyState from 'dashboard/components-next/Calls/CallsEmptyState.vue';
+ import CallsFilterBar from 'dashboard/components-next/Calls/CallsFilterBar.vue';
++import ProtonCallsHubBar from 'dashboard/components-next/Calls/ProtonCallsHubBar.vue';
+ import { CALL_ACTIVITY_PARAMS } from 'dashboard/components-next/Calls/constants';
+ import PaginationFooter from 'dashboard/components-next/pagination/PaginationFooter.vue';
+ import Spinner from 'dashboard/components-next/spinner/Spinner.vue';
+@@ -147,6 +148,7 @@ onMounted(async () => {
+           {{ t('CALLS_PAGE.HEADER') }}
+         </h1>
+       </div>
++      <ProtonCallsHubBar v-if="hasProtonVoice" @refresh="fetchCalls" />
+       <CallsFilterBar
+         v-model:activity="activity"
+         v-model:assignee-id="assigneeId"

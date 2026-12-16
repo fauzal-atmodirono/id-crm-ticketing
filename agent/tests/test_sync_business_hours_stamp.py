@@ -183,3 +183,22 @@ async def test_a_missing_conversation_id_is_skipped_without_raising(enabled):
     client = _Chatwoot()
     await _run(_payload(conversation={}), client)
     assert client.written == {}
+
+
+async def test_an_iso_string_created_at_is_parsed_not_dropped(enabled):
+    """Proton 9 Dec (conv 108, 300): Chatwoot's message_created webhook sent
+    created_at as "2026-12-09T07:42:22.004Z", float() raised, and the stamp was
+    never written. An out-of-hours ISO arrival must stamp False, proving the
+    string was read rather than replaced by "now"."""
+    client = _Chatwoot()
+    await _run(_payload(created_at="2026-07-03T14:00:00.000Z"), client)
+
+    assert client.written["received_in_business_hours"] is False
+    assert client.written["received_at_local"].startswith("2026-07-03T22:00")
+
+
+async def test_a_numeric_string_created_at_still_reads_as_epoch_seconds(enabled):
+    client = _Chatwoot()
+    await _run(_payload(created_at=str(int(OUT_OF_HOURS.timestamp()))), client)
+
+    assert client.written["received_in_business_hours"] is False

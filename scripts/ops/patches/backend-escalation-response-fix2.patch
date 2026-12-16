@@ -1,0 +1,150 @@
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/mapping.py b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+index 9a2b4297..6e60f346 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/mapping.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+@@ -699,8 +699,11 @@ def map_chatwoot_conversation_to_row(
+             json.dumps(raw_targets, sort_keys=True) if isinstance(raw_targets, dict) else None
+         ),
+         escalation_targets=esc_targets,
++        # An empty dict is kept ("{}"): the attribute's PRESENCE marks a post-fix
++        # case (the agent writes it on the first linked reply), see
++        # `_measure_escalation_targets`. Only a non-dict value reads as absent.
+         escalation_replied_targets=json.dumps(replied_targets, sort_keys=True)
+-        if replied_targets
++        if isinstance(raw_replied, dict)
+         else None,
+     )
+ 
+@@ -719,6 +722,9 @@ def _measure_escalation_targets(
+     * the target has its own reply stamp (`escalation_replied_targets`): on time
+       iff the working minutes from ITS notified time to ITS reply are <= 120. A
+       stamp from before the target was notified is ignored (None);
++    * the attribute `escalation_replied_targets` is PRESENT on the case (even
++      empty) -> post-fix: only per-target stamps and the window decide, never the
++      case-level stamp (a staff reply-all must not credit the dealer);
+     * no stamp and the 120 working minutes since it was notified have passed
+       (measured to sync time): a miss, False -- but only when the case has a
+       per-target record and reply tracking is on (the agent that stamps replies
+@@ -728,7 +734,7 @@ def _measure_escalation_targets(
+     * a case with no per-target record, whose targets are only its labels:
+       None (a label is not proof anyone was emailed);
+     * a case answered before per-target stamps existed (a case-level
+-      `escalation_replied_at`, no `escalation_replied_targets`): the stamp is
++      `escalation_replied_at`, the attribute ABSENT): the stamp is
+       credited only when exactly ONE target had been notified by then; with
+       several, nobody can be credited and all are None.
+     """
+@@ -739,7 +745,12 @@ def _measure_escalation_targets(
+         return list(row.escalation_targets)
+ 
+     sync_time = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
+-    per_target = _replied_targets(_loads(row.escalation_replied_targets))
++    loaded = _loads(row.escalation_replied_targets)
++    # The attribute present (even `{}`) means the agent that attributes replies
++    # handled this case: a missing stamp is then "did not answer", measured by
++    # window. Absent means the case was answered before that agent shipped.
++    post_fix = isinstance(loaded, dict)
++    per_target = _replied_targets(loaded)
+     case_stamp = row.escalation_replied_at
+     case_stamp_dt = datetime.fromisoformat(case_stamp) if case_stamp else None
+ 
+@@ -747,7 +758,7 @@ def _measure_escalation_targets(
+         return f"{_KEY_KIND[t['target_type']]}:{t['target']}"
+ 
+     legacy_pick: str | None = None
+-    if not per_target and case_stamp_dt is not None:
++    if not post_fix and case_stamp_dt is not None:
+         before = [
+             _key(t)
+             for t in row.escalation_targets
+@@ -779,7 +790,7 @@ def _measure_escalation_targets(
+                 }
+             )
+             continue
+-        if not per_target and case_stamp_dt is not None:
++        if not post_fix and case_stamp_dt is not None:
+             out.append(dict(t))  # legacy case with several candidates: unmeasurable
+             continue
+         waited = minutes(t["notified_at"], sync_time)
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+index c5274e00..1eeb33cf 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+@@ -949,8 +949,14 @@ class BigQueryMetricsQuery:
+             )
+             for (ttype, target), (n, measured, on_time, resolved, hours, timed) in sums.items()
+         ]
+-        # Rate descending, then volume descending; a null rate goes last.
+-        built.sort(key=lambda b: (b[0], b[4] is None, -(b[4] or 0.0), -b[2], b[1]))
++        # A row measured on fewer replies than the minimum sample is shown but
++        # ranked after every qualifying row of its type (a 1-of-1 must not beat
++        # a 38-of-40); within each group: rate descending, then volume
++        # descending, a null rate last.
++        floor = int(self._settings.escalation_ranking_min_measured)
++        built.sort(
++            key=lambda b: (b[0], b[8] < floor, b[4] is None, -(b[4] or 0.0), -b[2], b[1])
++        )
+         ranks: dict[str, int] = {}
+         out: list[EscalationResponseRow] = []
+         for ttype, target, n, on_time, rate, resolved, res_rate, avg_hours, measured in built:
+@@ -967,6 +973,7 @@ class BigQueryMetricsQuery:
+                     avg_hours,
+                     ranks[ttype],
+                     measured,
++                    measured < floor,
+                 )
+             )
+         metrics = EscalationResponseMetrics(rows=out)
+@@ -991,6 +998,14 @@ class BigQueryMetricsQuery:
+         its notified stamp and targets record, and every sync is a full reload,
+         so a re-armed case drops out of past periods on the next sync.
+ 
++        Known limits, all in the safe direction: a target re-escalated after it
++        was notified is not re-measured (its first notified time stands);
++        label-only targets (no targets record) count in `notified`, volume and
++        resolution, but never in the on-time rate; reply tracking is read from
++        today's `ESCALATION_REPLY_LINKING_ENABLED`, not per period: every sync
++        re-decides every case by the flag as it is now. Rows measured on fewer than `ESCALATION_RANKING_MIN_MEASURED`
++        replies rank after the qualifying rows and carry `low_sample: true`.
++
+         Ranking: `on_time_rate` descending, then `notified` descending, null
+         rates last; `rank` is 1-based within each `target_type` and ties are
+         broken by target name so the order is stable. `case_type` matches by
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_port.py b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+index f7f71511..a1775d7f 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_port.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+@@ -705,6 +705,9 @@ class EscalationResponseRow:
+     # row can read "notified 10, measured 4". Added last: every other key of
+     # the response is unchanged.
+     reply_measured: int = 0
++    # True when reply_measured is below ESCALATION_RANKING_MIN_MEASURED: the
++    # rate is shown but such a row is ranked after every qualifying row.
++    low_sample: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -1096,7 +1099,7 @@ class MockMetricsQuery:
+         metrics = EscalationResponseMetrics(
+             rows=[]
+             if self._degraded
+-            else [EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1)]
++            else [EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1, 4, True)]
+         )
+         metrics.attach_scopes({"rows": self._scope})
+         return metrics
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index b993288a..05ed87ff 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -105,6 +105,10 @@ class Settings(BaseSettings):
+     # whether a missing per-target reply stamp means "did not answer" (agent
+     # stamps replies) or "nobody is recording replies" (Task 28 fix 1).
+     escalation_reply_linking_enabled: bool = False
++    # Task 28: the response ranking shows a row measured on fewer replies than
++    # this, but ranks it after every qualifying row (and flags `low_sample`), so
++    # a 1-of-1 never outranks a 38-of-40. Same idea as csat_ranking_min_samples.
++    escalation_ranking_min_measured: int = 5
+     # Let an explicit ACKNOWLEDGED audit transition (recorded by the escalation
+     # reply linker via POST /escalation/acknowledge) satisfy the first-response
+     # SLA, so "acknowledge the customer" and "update the customer" are two

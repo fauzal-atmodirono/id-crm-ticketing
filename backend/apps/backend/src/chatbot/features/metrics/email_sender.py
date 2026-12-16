@@ -21,7 +21,7 @@ _log = structlog.get_logger(__name__)
 Attachment = tuple[str, bytes, str]  # (filename, content, mimetype)
 
 
-def _blocked(settings: Settings) -> set[str]:
+def blocked_recipients(settings: Settings) -> set[str]:
     """Addresses this service must never send to, whatever the config says.
 
     A last line of defence, deliberately enforced at the transport rather than
@@ -35,6 +35,9 @@ def _blocked(settings: Settings) -> set[str]:
     """
     raw = getattr(settings, "email_blocked_recipients", "") or ""
     return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+_blocked = blocked_recipients  # alias kept for existing internal callers
 
 
 class SmtpEmailSender:
@@ -63,8 +66,19 @@ class SmtpEmailSender:
         *,
         reply_to: str | None = None,
         in_reply_to: str | None = None,
-    ) -> None:
-        """Send an email synchronously. Swallows and logs all errors.
+        html: str | None = None,
+    ) -> bool:
+        """Send an email synchronously. Never raises; logs errors.
+
+        Returns True only when the SMTP server accepted the message, False when
+        there was nothing to send (no recipients, no host, all blocked), the
+        message could not be built (a header with CR/LF, a bad attachment --
+        this used to raise) or the send raised. Every escalation leg reads it
+        (escalation_notifier: a False is a failed leg); the SLA, presence and
+        report mailers ignore it.
+
+        ``html`` adds a text/html alternative next to the plain ``body``, so a
+        client that cannot render HTML still gets the same facts.
 
         ``reply_to`` carries the escalation correlation token (see
         escalation_notifier); omitted by default so existing callers produce
@@ -79,7 +93,7 @@ class SmtpEmailSender:
         unbracketed header is not a valid msg-id.
         """
         if not to or not self._s.smtp_host:
-            return
+            return False
 
         blocked = _blocked(self._s)
         if blocked:
@@ -89,39 +103,45 @@ class SmtpEmailSender:
                 # Every recipient was blocked: there is no mail to send, and
                 # promoting a CC into the To line would defeat the block.
                 _log.warning("email_send_blocked", subject=subject)
-                return
+                return False
 
-        msg = EmailMessage()
-        msg["From"] = self._s.smtp_from
-        msg["To"] = ", ".join(to)
-        if cc:
-            msg["Cc"] = ", ".join(cc)
-        if reply_to:
-            msg["Reply-To"] = reply_to
-        if in_reply_to:
-            token = in_reply_to.strip()
-            if not token.startswith("<"):
-                token = f"<{token}>"
-            msg["In-Reply-To"] = token
-            # Gmail and Outlook thread on References; In-Reply-To alone is
-            # honoured inconsistently. One id is a valid References chain.
-            msg["References"] = token
-        msg["Subject"] = subject
-        msg.set_content(body)
-        for filename, content, mimetype in attachments:
-            maintype, _, subtype = mimetype.partition("/")
-            msg.add_attachment(
-                content,
-                maintype=maintype or "application",
-                subtype=subtype or "octet-stream",
-                filename=filename,
-            )
+        # Construction is inside the guard: a header value with CR/LF (a contact
+        # name from Chatwoot, say) makes EmailMessage raise, and send() must not.
         try:
+            msg = EmailMessage()
+            msg["From"] = self._s.smtp_from
+            msg["To"] = ", ".join(to)
+            if cc:
+                msg["Cc"] = ", ".join(cc)
+            if reply_to:
+                msg["Reply-To"] = reply_to
+            if in_reply_to:
+                token = in_reply_to.strip()
+                if not token.startswith("<"):
+                    token = f"<{token}>"
+                msg["In-Reply-To"] = token
+                # Gmail and Outlook thread on References; In-Reply-To alone is
+                # honoured inconsistently. One id is a valid References chain.
+                msg["References"] = token
+            msg["Subject"] = subject
+            msg.set_content(body)
+            if html is not None:
+                msg.add_alternative(html, subtype="html")
+            for filename, content, mimetype in attachments:
+                maintype, _, subtype = mimetype.partition("/")
+                msg.add_attachment(
+                    content,
+                    maintype=maintype or "application",
+                    subtype=subtype or "octet-stream",
+                    filename=filename,
+                )
             with self._smtp(self._s.smtp_host, self._s.smtp_port) as smtp:
                 smtp.starttls()
                 if self._s.smtp_user:
                     smtp.login(self._s.smtp_user, self._s.smtp_password)
                 smtp.send_message(msg)
             _log.info("email_sent", to_count=len(to), cc_count=len(cc), subject=subject)
+            return True
         except Exception as exc:
             _log.warning("email_send_failed", subject=subject, error=str(exc))
+            return False

@@ -71,6 +71,20 @@ class _FakeClient:
 
 
 @pytest.mark.asyncio
+async def test_a_failed_case_aging_read_reports_an_unavailable_scope() -> None:
+    """The scorecard's WIP count must be no_data, not 0, when the view fails."""
+    from chatbot.features.metrics.period import PeriodRange
+
+    client = _FakeClient({}, fail_views=frozenset({"v_case_aging"}))
+    q = BigQueryMetricsQuery(Settings(bigquery_project_id="proj", bigquery_dataset="ds"), client=client)
+    period = PeriodRange(date(2026, 11, 1), date(2026, 11, 30), "month")
+    for p in (None, period):
+        result = await q.fetch_case_aging(p)
+        assert result.cases == []
+        assert result.scopes["cases"].status == "unavailable"
+
+
+@pytest.mark.asyncio
 async def test_adapter_maps_rows_into_dataclasses() -> None:
     client = _FakeClient(
         {

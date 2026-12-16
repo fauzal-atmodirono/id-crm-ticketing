@@ -1,0 +1,68 @@
+Subject: [PATCH] Pin opened-from-Cases conversation at top of left Conversations list
+
+When opening an unassigned or resolved case from Cases (`?from=cases`), the
+left Conversations pane stays filtered to Mine (patch 0166), so the opened
+conversation does not appear in the left list at all — nothing is highlighted
+as active, and misclicking another row makes it disappear.
+
+Pin any opened-from-Cases (or deep-linked outside-queue) conversation at the
+top of `conversationList` in `ChatList.vue` (deduplicated against the live
+queue, capped at 5 recent entries) so it renders highlighted as active and
+remains one click away if the agent misclicks another conversation.
+
+---
+diff --git a/app/javascript/dashboard/components/ChatList.vue b/app/javascript/dashboard/components/ChatList.vue
+index a8e9f82..09bd8b8 100644
+--- a/app/javascript/dashboard/components/ChatList.vue
++++ b/app/javascript/dashboard/components/ChatList.vue
+@@ -128,6 +128,27 @@ const currentAccountId = useMapGetter('getCurrentAccountId');
+ // We can't useFunctionGetter here since it needs to be called on setup?
+ const getTeamFn = useMapGetter('teams/getTeam');
+ const getConversationById = useMapGetter('getConversationById');
++const selectedChat = useMapGetter('getSelectedChat');
++
++// 0173: When a case is opened from Cases (or by direct URL) and falls outside
++// the current Mine/filtered queue, keep it pinned at the top of the left
++// Conversations list so it renders highlighted as active and stays clickable
++// if the user accidentally misclicks another conversation.
++const MAX_PINNED_CASE_CHATS = 5;
++const pinnedCaseChats = ref([]);
++
++watch(
++  selectedChat,
++  chat => {
++    if (!chat?.id) return;
++    const isFromCases = route.query?.from === 'cases';
++    const alreadyInList = chatLists.value.some(c => c.id === chat.id);
++    if (!isFromCases && alreadyInList) return;
++    const rest = pinnedCaseChats.value.filter(c => c.id !== chat.id);
++    pinnedCaseChats.value = [chat, ...rest].slice(0, MAX_PINNED_CASE_CHATS);
++  },
++  { immediate: true }
++);
+ 
+ const {
+   selectedConversations,
+@@ -365,6 +386,22 @@ const conversationList = computed(() => {
+     );
+   }
+ 
++  // 0173: Prepend pinned opened-from-Cases / deep-linked conversations that
++  // are not already in the filtered list so the active case is highlighted in
++  // the left pane and stays one click away if the user misclicks another row.
++  if (pinnedCaseChats.value.length) {
++    const existingIds = new Set(localConversationList.map(c => c.id));
++    const pinnedToPrepend = pinnedCaseChats.value
++      .map(c => {
++        const live = getConversationById.value(c.id);
++        return live && live.id ? live : c;
++      })
++      .filter(c => c?.id && !existingIds.has(c.id));
++    if (pinnedToPrepend.length) {
++      localConversationList = [...pinnedToPrepend, ...localConversationList];
++    }
++  }
++
+   return localConversationList;
+ });
+ 

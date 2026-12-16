@@ -175,6 +175,103 @@ async def test_seeding_unparseable_json_creates_nothing_and_does_not_raise():
         assert await _store(resolution_sla_targets_json="{not json").seed_from_settings() == 0
 
 
+_C1_SEED = (
+    '{"call_response": {"comparator": "lte", "value": 20, "unit": "seconds"},'
+    '"rsa_aht_pct": {"comparator": "gte", "value": 95, "unit": "percent"}}'
+)
+
+
+@pytest.mark.asyncio
+async def test_control_item_seed_creates_missing_keys():
+    with patch("chatbot.features.metrics.targets_store.firestore.Client", autospec=True) as C:
+        C.return_value = _FakeFirestoreClient()
+        store = _store(control_item_targets_json=_C1_SEED)
+        assert await store.seed_control_item_targets() == 2
+        assert (await store.resolve("call_response")).value == 20
+        assert (await store.resolve("rsa_aht_pct")).comparator == "gte"
+
+
+@pytest.mark.asyncio
+async def test_a_stored_control_item_target_beats_the_seed():
+    with patch("chatbot.features.metrics.targets_store.firestore.Client", autospec=True) as C:
+        C.return_value = _FakeFirestoreClient()
+        store = _store(control_item_targets_json=_C1_SEED)
+        await store.set(Target("call_response", "lte", 15, "seconds"))
+        assert await store.seed_control_item_targets() == 1  # only the missing one
+        assert (await store.resolve("call_response")).value == 15
+        assert await store.seed_control_item_targets() == 0  # idempotent
+
+
+@pytest.mark.asyncio
+async def test_an_empty_control_item_env_seeds_nothing_and_no_default_exists():
+    with patch("chatbot.features.metrics.targets_store.firestore.Client", autospec=True) as C:
+        C.return_value = _FakeFirestoreClient()
+        store = _store(control_item_targets_json="")
+        assert await store.seed_control_item_targets() == 0
+        # no tenant-agnostic Proton default leaks through resolve()
+        assert await store.resolve("aht") is None
+        assert await store.resolve("call_response") is None
+
+
+class _ReadFailsFor(_FakeFirestoreClient):
+    """A Firestore whose reads of one key raise (an outage mid-seed)."""
+
+    def __init__(self, bad_key: str) -> None:
+        super().__init__()
+        self._bad = bad_key
+
+    def collection(self, name: str):
+        col = super().collection(name)
+        real_document = col.document
+        bad = self._bad
+
+        def document(key: str):
+            doc = real_document(key)
+            if key == bad:
+                def boom():
+                    raise RuntimeError("firestore read failed")
+
+                doc.get = boom  # type: ignore[method-assign]
+            return doc
+
+        col.document = document  # type: ignore[method-assign]
+        return col
+
+
+@pytest.mark.asyncio
+async def test_a_read_failure_during_the_seed_leaves_that_key_unwritten():
+    """Unknown is not absent: a stored target might exist, so never write over it."""
+    client = _ReadFailsFor("call_response")
+    with patch("chatbot.features.metrics.targets_store.firestore.Client", autospec=True) as C:
+        C.return_value = client
+        store = _store(control_item_targets_json=_C1_SEED)
+        assert await store.seed_control_item_targets() == 1  # only rsa_aht_pct was written
+        assert "call_response" not in client._collections.get("report_targets", {})
+        assert "rsa_aht_pct" in client._collections["report_targets"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_is_not_counted_as_created():
+    with patch("chatbot.features.metrics.targets_store.firestore.Client", autospec=True) as C:
+        client = _FakeFirestoreClient()
+        C.return_value = client
+        store = _store(control_item_targets_json=_C1_SEED)
+
+        async def failing_set(target):  # a swallowed Firestore write failure
+            return False
+
+        store.set = failing_set  # type: ignore[method-assign]
+        assert await store.seed_control_item_targets() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_control_item_seed_creates_nothing_and_does_not_raise():
+    with patch("chatbot.features.metrics.targets_store.firestore.Client", autospec=True) as C:
+        C.return_value = _FakeFirestoreClient()
+        for bad in ("{nope", "[]", '{"k": {"comparator": "x", "value": 1, "unit": "seconds"}}'):
+            assert await _store(control_item_targets_json=bad).seed_control_item_targets() == 0
+
+
 @pytest.mark.asyncio
 async def test_a_store_outage_resolves_to_none_rather_than_raising():
     """Fail-open: a Firestore hiccup must not 500 the report."""

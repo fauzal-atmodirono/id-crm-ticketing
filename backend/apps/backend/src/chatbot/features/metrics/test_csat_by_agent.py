@@ -19,6 +19,7 @@ import inspect
 
 from chatbot.features.metrics import sync
 from chatbot.features.metrics.bigquery_schema import view_ddls
+from chatbot.features.metrics.mapping import map_chatwoot_conversation_to_row, map_ticket_to_row
 
 PROJECT, DATASET = "proj", "ds"
 
@@ -142,7 +143,7 @@ def test_the_flag_reaches_the_view_builder_from_settings() -> None:
     """A flag `ensure_views` never forwards is a flag with no effect -- and
     the DDL-builder unit test would pass either way. This asserts the call
     site forwards both."""
-    source = inspect.getsource(sync.ensure_views)
+    source = inspect.getsource(sync.view_ddls_for_settings)  # what ensure_views builds from
     assert "csat_by_agent_enabled=settings.csat_by_agent_enabled" in source
     assert "csat_ranking_min_samples=settings.csat_ranking_min_samples" in source
 
@@ -157,3 +158,102 @@ def test_the_view_honours_the_reporting_timezone() -> None:
     )
     assert "DATE(created_at, 'Asia/Kuala_Lumpur') AS day" in zoned["v_csat_by_agent"]
     assert "DATE(created_at)" not in zoned["v_csat_by_agent"]
+
+
+# ---------------------------------------------------------------------------
+# Task 31: a CSAT score is attributed to the agent stamped when it was taken
+# ---------------------------------------------------------------------------
+
+
+def _phone_conv(labels: list[str], assignee: int | None = 7) -> dict[str, object]:
+    meta: dict[str, object] = {"sender": {"identifier": "phone-CA1"}}
+    if assignee is not None:
+        meta["assignee"] = {"id": assignee}
+    return {
+        "id": 42,
+        "status": "open",
+        "labels": labels,
+        "created_at": 1_780_000_000,
+        "meta": meta,
+    }
+
+
+def test_a_csat_row_goes_to_the_agent_who_answered_not_the_assignee() -> None:
+    """The survey after a human-handled call stamps `csat_agent_<id>` (the
+    agent who ANSWERED); `v_csat_by_agent` groups by the row's `agent_id`, so
+    the row must carry that agent, not the conversation's assignee."""
+    row = map_chatwoot_conversation_to_row(_phone_conv(["csat_4", "csat_agent_29"]))
+    assert row is not None
+    assert row.csat_score == 4
+    assert row.agent_id == "29"
+
+
+def test_a_csat_row_without_the_tag_keeps_the_assignee() -> None:
+    row = map_chatwoot_conversation_to_row(_phone_conv(["csat_4"]))
+    assert row is not None
+    assert row.agent_id == "7"
+
+
+def test_the_tag_alone_does_not_move_a_row_with_no_rating() -> None:
+    row = map_chatwoot_conversation_to_row(_phone_conv(["csat_agent_29"]))
+    assert row is not None
+    assert row.csat_score is None
+    assert row.agent_id == "7"
+
+
+def test_an_unattributed_survey_score_is_never_credited_to_the_assignee() -> None:
+    """Fix round 1: the survey could not tell who answered (PSTN leg,
+    softphone off, lookup failed). The row has no agent, so the view shows it
+    as Unassigned -- the assignee (7) did not necessarily take the call."""
+    csat = map_chatwoot_conversation_to_row(_phone_conv(["csat_4", "csat_agent_unattributed"]))
+    nps = map_chatwoot_conversation_to_row(_phone_conv(["nps_9", "nps_agent_unattributed"]))
+    assert csat is not None and nps is not None
+    assert csat.csat_score == 4 and csat.agent_id is None
+    assert nps.nps_score == 9 and nps.agent_id is None
+
+
+def test_chat_csat_still_uses_the_assignee() -> None:
+    """No regression: a chat CSAT carries no attribution tag and stays with
+    the conversation's assignee."""
+    row = map_chatwoot_conversation_to_row(
+        {
+            "id": 43,
+            "status": "resolved",
+            "labels": ["csat_5"],
+            "created_at": 1_780_000_000,
+            "meta": {"sender": {"identifier": "whatsapp-+60123"}, "assignee": {"id": 7}},
+        }
+    )
+    assert row is not None
+    assert row.channel == "WhatsApp"
+    assert (row.csat_score, row.agent_id) == (5, "7")
+
+
+def test_the_zendesk_mapping_honours_the_unattributed_stamp() -> None:
+    row = map_ticket_to_row(
+        {
+            "id": 1,
+            "external_id": "phone-CA1",
+            "status": "solved",
+            "tags": ["csat_5", "csat_agent_unattributed"],
+            "assignee_id": 7,
+            "created_at": "2026-12-01T00:00:00Z",
+        }
+    )
+    assert row is not None
+    assert row.agent_id is None
+
+
+def test_the_zendesk_mapping_honours_the_tag_too() -> None:
+    row = map_ticket_to_row(
+        {
+            "id": 1,
+            "external_id": "phone-CA1",
+            "status": "solved",
+            "tags": ["csat_5", "csat_agent_29"],
+            "assignee_id": 7,
+            "created_at": "2026-12-01T00:00:00Z",
+        }
+    )
+    assert row is not None
+    assert row.agent_id == "29"

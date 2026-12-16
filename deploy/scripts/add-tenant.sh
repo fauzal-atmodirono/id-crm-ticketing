@@ -119,7 +119,7 @@ FIRESTORE_DB="${TENANT}-db"
 # remove are back, and none of the Knowledge / RBAC / SLA / Audit Log pages
 # this platform exists to provide are present. It looks like a working CRM,
 # which is exactly why it went unnoticed on the bahana tenant.
-CHATWOOT_IMAGE_PIN="${CHATWOOT_IMAGE_PIN:-asia-southeast1-docker.pkg.dev/lv-playground-genai/proton-images/proton-chatwoot:v4.15.1-custom-rc12}"
+CHATWOOT_IMAGE_PIN="${CHATWOOT_IMAGE_PIN:-asia-southeast2-docker.pkg.dev/nbs-presales/proton-images/proton-chatwoot:v4.20.3-custom-rc1}"
 
 # --- 1. Generate per-tenant secrets + env file ------------------------------
 # New tenants are industry-neutral. The backend's TERM_PROFILE default is
@@ -147,6 +147,9 @@ sed \
   -e "s|^HOST_PREFIX=.*|HOST_PREFIX=${HOST_PREFIX}|" \
   -e "s/^# TERM_PROFILE=generic$/TERM_PROFILE=generic/" \
   -e "s|^CHATWOOT_IMAGE=.*|CHATWOOT_IMAGE=${CHATWOOT_IMAGE_PIN}|" \
+  -e "s|^GOOGLE_GENAI_USE_VERTEXAI=.*|GOOGLE_GENAI_USE_VERTEXAI=true|" \
+  -e "s|^VERTEX_PROJECT_ID=.*|VERTEX_PROJECT_ID=${FIRESTORE_PROJECT_ID_VALUE}|" \
+  -e "s|^VERTEX_SEARCH_PROJECT_ID=.*|VERTEX_SEARCH_PROJECT_ID=${FIRESTORE_PROJECT_ID_VALUE}|" \
   -e "s|^FIRESTORE_PROJECT_ID=.*|FIRESTORE_PROJECT_ID=${FIRESTORE_PROJECT_ID_VALUE}|" \
   -e "s|^FIRESTORE_DATABASE_ID=.*|FIRESTORE_DATABASE_ID=${FIRESTORE_DB}|" \
   -e "s|^PROTON_BACKEND_PUBLIC_URL=.*|PROTON_BACKEND_PUBLIC_URL=${PROTON_BACKEND_PUBLIC_URL_VALUE}|" \
@@ -221,7 +224,16 @@ http://${HOST_PREFIX}crm.${PUBLIC_IP}.nip.io {
 	# happened to /alerts/* on 2026-08-11 -- patch 0057's preferences page was
 	# unreachable for that reason alone. Rule of thumb: if you add a router in
 	# main.py that the fork calls, add its prefix here in the same change.
-	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/* /voice/* /alerts/* /calls/*
+	#
+	# /escalation/dialog/* and /escalation/team-reply/* ONLY, never /escalation/*:
+	# both are gated on the caller's own Chatwoot session and cases.manage (the
+	# CRM's Escalate button, fork patch 0110, and Reply to dealer & team). The
+	# rest of /escalation/* (notify, contacts, acknowledge, departments,
+	# forward-reply) is service-to-service behind the shared API key and must
+	# stay unreachable from this public vhost. /case-links/* is the master and
+	# child cases API (fork patch 0138), also session + cases.manage; it is its
+	# own prefix so that the shared-secret /cases/* routes stay unrouted.
+	@proton_backend path /metrics/* /kb/* /assist/* /routing/* /authz/* /admin/* /rsa/* /voice/* /alerts/* /calls/* /escalation/dialog/* /escalation/team-reply/* /case-links/*
 	reverse_proxy @proton_backend ${TENANT}-backend:8080
 	reverse_proxy ${TENANT}-chatwoot-rails:3000
 }

@@ -36,7 +36,7 @@ _COLLECTION = "report_targets"
 # silently stored: a target in an unknown unit is a number the slide will
 # print with the wrong label, which is worse than a rejected edit.
 SUPPORTED_UNITS = frozenset(
-    {"minutes", "working_minutes", "hours", "working_hours", "days", "working_days",
+    {"seconds", "minutes", "working_minutes", "hours", "working_hours", "days", "working_days",
      "percent", "count", "score"}
 )
 
@@ -112,14 +112,17 @@ class TargetsStore:
                 return scoped
         return await self.get(key, "")
 
-    async def set(self, target: Target) -> None:
+    async def set(self, target: Target) -> bool:
+        """Store `target`. False when the write failed (logged, never raised)."""
         target.validate()
         try:
             await asyncio.to_thread(
                 self._doc(target.key, target.scope).set, asdict(target)
             )
+            return True
         except Exception as e:
             _log.error("targets_store_set_failed", key=target.key, error=str(e))
+            return False
 
     async def list_all(self) -> list[Target]:
         try:
@@ -181,6 +184,55 @@ class TargetsStore:
                 created += 1
             except (InvalidTarget, TypeError, ValueError):
                 _log.warning("targets_seed_skipped_entry", case_type=case_type)
+        return created
+
+    async def seed_control_item_targets(self) -> int:
+        """Seed Monthly Report scorecard targets from CONTROL_ITEM_TARGETS_JSON.
+
+        Shape: {"<target_key>": {"comparator": "lte", "value": 20, "unit": "seconds"}}.
+        Create-only, like `seed_from_settings`: a stored document (operator edit or
+        an earlier seed) always wins, so a restart never reverts an edit. Empty env
+        seeds nothing -- thresholds are per tenant, never baked into the code.
+        Returns how many targets were CREATED; never raises.
+        """
+        raw = (self._settings.control_item_targets_json or "").strip()
+        if not raw:
+            return 0
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            _log.warning("control_item_targets_seed_unparseable")
+            return 0
+        if not isinstance(data, dict):
+            return 0
+        created = 0
+        for key, spec in data.items():
+            if not isinstance(spec, dict):
+                continue
+            try:
+                # Read directly: `get` fails open to None, and a read failure
+                # here is "unknown", not "absent" -- writing would risk
+                # overwriting a stored target. Skip; the next boot retries.
+                snap = await asyncio.to_thread(self._doc(str(key), "").get)
+            except Exception as e:
+                _log.error("control_item_targets_seed_read_failed", key=str(key), error=str(e))
+                continue
+            if snap.exists:
+                continue  # stored document beats the seed
+            try:
+                target = Target(
+                    key=str(key),
+                    comparator=str(spec["comparator"]),
+                    value=float(spec["value"]),
+                    unit=str(spec["unit"]),
+                    attainment_pct=(
+                        float(spec["attainment_pct"]) if spec.get("attainment_pct") is not None else None
+                    ),
+                ).validate()
+                if await self.set(target):
+                    created += 1
+            except (InvalidTarget, KeyError, TypeError, ValueError):
+                _log.warning("control_item_targets_seed_skipped_entry", key=str(key))
         return created
 
 

@@ -64,12 +64,27 @@ def _slug(value: str) -> str:
     return value.strip().lower()
 
 
+# Canonical audit states (chat/case_state.py::CaseState). A value that spells
+# one of them in any case / with spaces or hyphens is stored canonically, so
+# the fork's "Temp close" action and a hand-typed "temp closed" report as one
+# series. Anything else stays free text (existing behaviour).
+_CASE_STATES = frozenset({"NEW", "OPEN", "WIP", "PENDING", "TEMP_CLOSED", "SOLVED"})
+
+
+def _case_state(value: str) -> str:
+    text = _text(value)
+    canonical = text.upper().replace("-", "_").replace(" ", "_")
+    return canonical if canonical in _CASE_STATES else text
+
+
 CASE_FIELDS: dict[str, FieldSpec] = {
     "case_detail": FieldSpec("case_detail", "string", _text),
-    "case_state": FieldSpec("case_state", "string", _text),
-    # `hq` is deliberately absent -- see validate().
+    "case_state": FieldSpec("case_state", "string", _case_state),
+    # Task 29: free-text reason recorded with a TEMP_CLOSED case_state.
+    "temp_close_reason": FieldSpec("temp_close_reason", "string", _text),
+    # `hq` = an internal department was notified and no dealer was (Task 29).
     "escalated_to": FieldSpec(
-        "escalated_to", "enum", _slug, choices=("dealer", "none")
+        "escalated_to", "enum", _slug, choices=("dealer", "hq", "none")
     ),
     "vehicle_plate": FieldSpec("vehicle_plate", "string", _upper_alnum),
     "vehicle_chassis": FieldSpec("vehicle_chassis", "string", _upper_alnum),
@@ -110,15 +125,6 @@ def validate(name: str, value: Any) -> str | None:
         )
 
     if spec.choices and normalised not in spec.choices:
-        if name == "escalated_to" and normalised == "hq":
-            # Deliberate and temporary. Nothing in this system can yet tell an
-            # HQ escalation from any other, so accepting the value would put a
-            # plausible wrong number on a client slide.
-            raise InvalidCaseField(
-                "escalated_to='hq' is not available yet: what counts as an HQ "
-                "escalation is client question Q5, still unanswered. Use "
-                "'dealer' or 'none'."
-            )
         raise InvalidCaseField(
             f"{name} must be one of {', '.join(spec.choices)}; got '{normalised}'."
         )

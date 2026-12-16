@@ -44,7 +44,7 @@ class Settings(BaseSettings):
     google_genai_use_vertexai: bool = True
     vertex_project_id: str = ""
     vertex_location: str = "us-central1"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-4-hydrogen"
     agent_mode: str = "suggest"
     # Demo-only. When true, a trailing `[slug]` in a customer message repoints
     # that contact at a different demo persona (app/services/demo_persona.py).
@@ -133,6 +133,10 @@ class Settings(BaseSettings):
     # `pending` is ours to sweep, and behavior is unchanged.
     lifecycle_skip_pending: bool = False
     lifecycle_survey_enabled: bool = True
+    # Meta only lets a page/IG account message a user within 24 h of the user's
+    # last message; 23 keeps an hour of margin. Past it the agent survey is
+    # skipped on Messenger/Instagram (Meta would reject the send).
+    lifecycle_social_window_hours: int = 23
     lifecycle_disclaimer_enabled: bool = True
     lifecycle_auto_categorize: bool = False
 
@@ -149,10 +153,34 @@ class Settings(BaseSettings):
     # recomputation answers a different question. Default off.
     business_hours_stamp_enabled: bool = False
 
+    # Readable case reference stamped as custom attribute `case_ref` on
+    # conversation_created, e.g. "PRT-{yy}{mm}-{seq:5}" -> PRT-2612-00042.
+    # Empty = off. See services/case_ref.py.
+    case_ref_pattern: str = ""
+    # Timezone that decides {dd}/{yy}/{mm} and the counter period of a case_ref.
+    case_ref_timezone: str = "Asia/Kuala_Lumpur"
+    # Counter reset scope: "period" (resets per {yyyy}{mm} or {yyyy}, default)
+    # or "all" (single all-time running total across days/months/years, e.g.
+    # PRONET's {dd}{mm}{yy}-PROEV-{seq:5}).
+    case_ref_sequence_scope: str = "period"
+    # Optional starting floor for the running sequence (e.g. 31728 after
+    # migrating historical CaseSmart cases so the next live case draws 31729).
+    case_ref_sequence_start: int = 0
+
     # Link an emailed reply (dealer/PIC/customer) back onto the conversation
     # it was escalated from. Requires the backend's
     # ESCALATION_REPLY_TO_TEMPLATE to be set, or no mail carries a token.
     escalation_reply_linking_enabled: bool = False
+    # Phase 2 reply modes (the backend reads the same two env vars): a dealer
+    # reply is posted as a marked note (services/case_notes.py) and EVERY
+    # internal reply is linked, not only the first. Default off = today's note.
+    team_reply_enabled: bool = False
+    # "first_line" (marker line) or "content_attributes".
+    case_note_marker: str = "first_line"
+    # Phase 2: ask the backend to forward a dealer reply that left people
+    # out (the backend reads the same env var). Inert without
+    # TEAM_REPLY_ENABLED. Default off.
+    team_reply_forward_enabled: bool = False
     # Post an AI-drafted customer reply as a second private note alongside a
     # linked internal reply. Never sends anything to the customer.
     escalation_reply_draft_enabled: bool = False
@@ -196,6 +224,26 @@ class Settings(BaseSettings):
     # so the reopen rate has been a chart of zeroes. Default off.
     reopen_tracking_enabled: bool = False
 
+    # Task 33 (RFP 4.56-4): when the AI itself hands a conversation to a human,
+    # stamp a short normalised `ai_handoff_reason` (+ `ai_handoff_at`) on it
+    # (app/services/ai_handoff_reason.py). First write wins, an operator value
+    # is never overwritten, a human escalation stamps nothing. The backend's
+    # metrics sync carries it into BigQuery. Default off: nothing written.
+    ai_handoff_reason_stamp_enabled: bool = False
+
+    # Task 33 (RFP 4.56-5): judge each suggest-mode AI draft (the private
+    # "Suggested reply" note) against the human's first public reply after it
+    # -- `as_is` / `edited` / `discarded` -- and stamp `ai_draft_outcome`,
+    # `ai_draft_similarity` and `ai_draft_message_id` on the conversation
+    # (app/services/ai_draft_outcome.py). A case resolved with no human reply
+    # after the draft is `discarded`. Reads messages, writes attributes, never
+    # posts anything. Default off: nothing read or written.
+    ai_draft_outcome_enabled: bool = False
+    # Word-level similarity (0-1) at or above which a changed reply counts as
+    # `edited` rather than `discarded`. 0.6 keeps a draft that lost its second
+    # half (0.67) or gained a greeting as edited.
+    ai_draft_edited_min_similarity: float = 0.6
+
     # Suggest-only AI escalation-department nudge (app/services/dept_suggestion.py):
     # on an incoming customer message to an Email-channel conversation with no
     # dept_* label yet, classify it against the departments that actually have
@@ -203,6 +251,14 @@ class Settings(BaseSettings):
     # note naming one. Never applies the label itself -- a human still has to
     # add dept_<slug> before escalate. Default off, byte-identical when unset.
     dept_suggestion_enabled: bool = False
+
+    # RFP 4.20 (app/services/media_notes.py): on an incoming WhatsApp message
+    # with attachments, post one private note per voice note / photo / video /
+    # PDF (transcript + English, or summary + likely issue + follow-up
+    # questions), written by the backend's POST /assist/describe-media. Needs
+    # PROTON_BACKEND_URL/KEY and the backend's ASSIST_MEDIA_DESCRIBE_ENABLED.
+    # Fail-open; default off, byte-identical when unset.
+    media_agent_notes_enabled: bool = False
 
     # FIX-46 / RFP 4.25 duplicate-case detection (app/services/duplicate_detection.py):
     # on conversation_created (and on conversation_updated once a vehicle
@@ -219,6 +275,26 @@ class Settings(BaseSettings):
     # customer's identity (contact/phone/email). Vehicle matches are always
     # kept. An AI error keeps the match. Default off.
     duplicate_detection_ai_judge_enabled: bool = False
+    # Which signals count, comma-separated from contact,phone,email,plate,chassis.
+    # Blank = all five (today's behaviour). Unknown words are ignored with a
+    # warning. Proton: "phone,plate" (MOM 10 Dec decision 4: phone and vehicle
+    # number, never name).
+    duplicate_detection_keys: str = "contact,phone,email,plate,chassis"
+
+    # Master and child cases (app/services/master_child.py; the links and
+    # the rules live in the backend's features/chat/master_child*.py). When a
+    # master case is resolved, each of its open children (custom attribute
+    # `master_case_id` = the master) is resolved too, with a private note
+    # "Closed with master case #N"; a child gets no resolution survey and its
+    # `escalate` label emails nobody (the master is escalated instead). A
+    # child its customer reopens is unlinked and becomes a normal case. One
+    # env line serves the backend and the agent. Default off.
+    master_child_cases_enabled: bool = False
+    # The proposal's option (b): when the master closes, each child's
+    # customer also gets ONE short public message, "Your request has been
+    # resolved under case #N." (never on a phone call). Inert without
+    # master_child_cases_enabled. Default off: notes only.
+    master_child_notify_customer_enabled: bool = False
 
     # SOP completion (B: categorization taxonomy; C1: email auto-ack).
     # Comma-separated category slugs the bot may assign on resolution (must

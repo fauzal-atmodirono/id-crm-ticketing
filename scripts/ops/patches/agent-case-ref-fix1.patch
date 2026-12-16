@@ -1,0 +1,95 @@
+diff --git a/agent/app/config.py b/agent/app/config.py
+index 2f317d24..70f61bce 100644
+--- a/agent/app/config.py
++++ b/agent/app/config.py
+@@ -157,6 +157,8 @@ class Settings(BaseSettings):
+     # conversation_created, e.g. "PRT-{yy}{mm}-{seq:5}" -> PRT-2612-00042.
+     # Empty = off. See services/case_ref.py.
+     case_ref_pattern: str = ""
++    # Timezone that decides {yy}/{mm} and the counter period of a case_ref.
++    case_ref_timezone: str = "Asia/Kuala_Lumpur"
+ 
+     # Link an emailed reply (dealer/PIC/customer) back onto the conversation
+     # it was escalated from. Requires the backend's
+diff --git a/agent/app/services/case_ref.py b/agent/app/services/case_ref.py
+index 5e3f1370..7a217b53 100644
+--- a/agent/app/services/case_ref.py
++++ b/agent/app/services/case_ref.py
+@@ -15,8 +15,10 @@ so two simultaneous conversations can never draw the same number. A number is
+ consumed even if the later Chatwoot write fails: gaps are acceptable,
+ duplicates are not.
+ 
+-Time: the period comes from the conversation's own `created_at` (UTC), not the
+-wall clock, so a delayed webhook still lands in the right month.
++Time: the period comes from the conversation's own `created_at` (epoch or
++ISO, read by `sync._arrival_time`), converted to `CASE_REF_TIMEZONE` (default
++Asia/Kuala_Lumpur, so staff see the month they live in), not the wall clock,
++so a delayed webhook still lands in the right month.
+ 
+ Like every background task here it never raises for expected "nothing to do"
+ cases; the "already has a case_ref" check also covers redelivery under a new
+@@ -27,11 +29,14 @@ import logging
+ import re
+ from datetime import datetime, timezone
+ 
++from zoneinfo import ZoneInfo
++
+ from sqlalchemy import text
+ 
+ from app.clients.deps import get_chatwoot_client
+ from app.config import get_settings
+ from app.db.session import async_session_maker
++from app.services.sync import _arrival_time
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -78,6 +83,17 @@ def format_case_ref(pattern: str, seq: int, now: datetime) -> str:
+     return _TOKEN.sub(_sub, pattern)
+ 
+ 
++def _zone() -> ZoneInfo | timezone:
++    name = get_settings().case_ref_timezone or "UTC"
++    try:
++        return ZoneInfo(name)
++    except Exception:
++        if name not in _warned_patterns:
++            _warned_patterns.add(name)
++            logger.warning("assign_case_ref: unknown case_ref_timezone %r, using UTC", name)
++        return timezone.utc
++
++
+ def _period_key(pattern: str, now: datetime) -> str:
+     if "{mm}" in pattern:
+         return f"{now.year:04d}{now.month:02d}"
+@@ -117,13 +133,16 @@ async def assign_case_ref(payload: dict) -> None:
+         if existing.get(_ATTR):
+             return  # never overwrite
+ 
+-        created = payload.get("created_at")
+-        try:
+-            now = datetime.fromtimestamp(int(created), tz=timezone.utc)
+-        except (TypeError, ValueError, OverflowError, OSError):
+-            now = datetime.now(timezone.utc)
++        now = _arrival_time(payload.get("created_at")).astimezone(_zone())
+ 
+         seq = await _next_seq(_period_key(pattern, now))
++
++        # Close the redelivery race: a second delivery may have stamped a ref
++        # while we drew our number. Re-read and keep theirs (our number
++        # becomes a harmless gap).
++        latest = await chatwoot.get_conversation(conversation_id)
++        if ((latest or {}).get("custom_attributes") or {}).get(_ATTR):
++            return
+         await chatwoot.set_custom_attributes(
+             conversation_id, {_ATTR: format_case_ref(pattern, seq, now)}
+         )
+diff --git a/deploy/tenants/example.env b/deploy/tenants/example.env
+index cb6b2d77..75a22c74 100644
+--- a/deploy/tenants/example.env
++++ b/deploy/tenants/example.env
+@@ -2047,3 +2047,5 @@ WHATSAPP_ALERTS_MOCK_ENABLED=false
+ # Example: CASE_REF_PATTERN=PRT-{yy}{mm}-{seq:5}  ->  PRT-2612-00042
+ # Empty = off. The `case_ref` attribute definition should exist in Chatwoot.
+ CASE_REF_PATTERN=
++# Timezone deciding {yy}/{mm} and the monthly counter reset (IANA name).
++CASE_REF_TIMEZONE=Asia/Kuala_Lumpur

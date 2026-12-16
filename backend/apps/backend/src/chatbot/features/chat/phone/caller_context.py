@@ -181,15 +181,28 @@ def normalise_mobile(raw: str | None) -> str | None:  # noqa: PLR0911 -- one ret
 def usable_caller_id(raw: str | None) -> str | None:
     """Twilio's ``From`` as E.164 when it is a real number, else None.
 
-    A browser/softphone call (``client:...``), a SIP URI and a withheld
-    number all mean "we do not know who this is" -- the assistant asks.
+    A browser/softphone call (``client:...``) and a withheld number mean "we
+    do not know who this is" -- the assistant asks. SIP trunking carriers send
+    ``From`` as a SIP URI (``sip:+60123456789@host;transport=tls``, optionally
+    in ``<>``): the user part is read when it is a phone number, and a
+    non-numeric user (``anonymous``, an extension name) stays unknown.
     """
     if not raw:
         return None
     text = str(raw).strip()
+    if text.startswith("<") and text.endswith(">"):
+        text = text[1:-1].strip()
     lowered = text.lower()
-    if lowered.startswith(("client:", "sip:")) or lowered in _WITHHELD:
+    if lowered.startswith("client:") or lowered in _WITHHELD:
         return None
+    if lowered.startswith(("sip:", "sips:")):
+        rest = text.split(":", 1)[1]
+        if "@" not in rest:
+            return None
+        user = rest.split("@", 1)[0].split(";", 1)[0].strip()
+        if not re.fullmatch(r"\+?[\d\s().-]+", user):
+            return None
+        return normalise_mobile(user)
     return normalise_mobile(text)
 
 
@@ -581,8 +594,15 @@ _SAVE = (
     "silent and instant, so do not mention it, and you may call it more than once. "
 )
 
+_DENY = (
+    "If the caller says they are NOT the person we recognised (e.g. 'this is not "
+    "<name>'), call deny_caller_identity FIRST, before save_caller_details, apologise "
+    "briefly, ask their name, and from then on treat them as a new caller: never use "
+    "the earlier name, car or dealer. "
+)
 
-def _known_instruction(ctx: CallerContext) -> str:
+
+def _known_instruction(ctx: CallerContext, *, single_car_model: bool = False) -> str:
     """Recognised (R47: personal from the first sentence) or shared number.
     Built from ``caller_view`` -- no open-case count (ruling 9 Nov: the model
     has no business telling a caller what is on file before an agent has
@@ -591,7 +611,9 @@ def _known_instruction(ctx: CallerContext) -> str:
     customers = view["customers"]
     if len(customers) > 1:
         return shared_paragraph([c["first_name"] for c in customers], channel="call")
-    return recognised_paragraph(customers[0], channel="call")
+    return recognised_paragraph(
+        customers[0], channel="call", single_car_model_line=single_car_model
+    )
 
 
 def is_recognised(ctx: CallerContext | None) -> bool:
@@ -600,8 +622,15 @@ def is_recognised(ctx: CallerContext | None) -> bool:
     return single is not None and bool(single.first_name)
 
 
-def build_caller_instruction(ctx: CallerContext | None, *, lookup_tool: bool) -> str:
-    """The call-flow paragraph appended to the phone system instruction."""
+def build_caller_instruction(
+    ctx: CallerContext | None,
+    *,
+    lookup_tool: bool,
+    single_car_model: bool = False,
+    denial_tool: bool = False,
+) -> str:
+    """The call-flow paragraph appended to the phone system instruction.
+    `single_car_model` is PHONE_KB_SINGLE_CAR_MODEL_ENABLED."""
     if ctx is None:
         if lookup_tool:
             who = (
@@ -615,12 +644,15 @@ def build_caller_instruction(ctx: CallerContext | None, *, lookup_tool: bool) ->
         else:
             who = _UNKNOWN
     elif ctx.candidates:
-        who = _known_instruction(ctx)
+        who = _known_instruction(ctx, single_car_model=single_car_model)
     else:
         who = _UNKNOWN
     # The privacy floor exactly once: a recognised paragraph carries it.
     privacy = "" if PRIVACY_FLOOR in who else PRIVACY_FLOOR
-    return _FLOW + privacy + who + _SAVE
+    # A told number (lookup_caller) can be matched later, so the text is also
+    # present whenever the lookup tool is.
+    deny = _DENY if denial_tool and (lookup_tool or (ctx is not None and ctx.candidates)) else ""
+    return _FLOW + privacy + who + _SAVE + deny
 
 
 _LANGUAGE_NAMES = {
@@ -946,6 +978,8 @@ class CallerContextService:
         details: CallerDetails,
         dealer_slug: str | None,
         contact_writes: bool = False,
+        identity_denied_name: str | None = None,
+        write_allowed: Callable[[], bool] | None = None,
     ) -> None:
         """Write what the caller said. Never raises; bounded by the caller.
 
@@ -962,6 +996,8 @@ class CallerContextService:
                 details=details,
                 dealer_slug=dealer_slug,
                 contact_writes=contact_writes,
+                identity_denied_name=identity_denied_name,
+                write_allowed=write_allowed,
             )
         except Exception as e:
             _log.warning(
@@ -977,8 +1013,12 @@ class CallerContextService:
         details: CallerDetails,
         dealer_slug: str | None,
         contact_writes: bool,
+        identity_denied_name: str | None = None,
+        write_allowed: Callable[[], bool] | None = None,
     ) -> None:
         attrs: dict[str, Any] = {}
+        if identity_denied_name:
+            attrs["caller_identity_denied"] = f"Caller said they are not {identity_denied_name}"
         if details.name:
             attrs["caller_name"] = details.name
         if details.plate:
@@ -1037,5 +1077,10 @@ class CallerContextService:
             custom["vehicle_model"] = details.model
         if custom:
             payload["custom_attributes"] = custom
+        if write_allowed is not None and not write_allowed():
+            # The caller denied being this contact while the lookup above was
+            # in flight: nothing reaches the contact.
+            _log.info("phone_caller_contact_write_skipped_identity_denied", phone=mask(phone))
+            return
         if payload:
             await self._chatwoot.update_contact(int(contact["id"]), payload)

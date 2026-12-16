@@ -50,6 +50,10 @@ _DEPT_LABEL = re.compile(r"^dept_(.+)$")
 # Once-per-conversation guard, mirroring sync.py's `_NOTIFIED_ATTR` /
 # `dealer_escalated_at` stamps.
 _SUGGESTED_ATTR = "dept_suggested_at"
+# The department key the AI chose (lowercase, no `dept_` prefix -- the same
+# key the Escalate dialog lists), so the dialog can show an "AI suggests" badge.
+# Written in the same call as the stamp, unconditionally.
+_SUGGESTED_DEPT_ATTR = "suggested_department"
 
 _SYSTEM_PROMPT = (
     "You are an escalation-routing assistant. Given a customer conversation "
@@ -169,8 +173,13 @@ async def maybe_suggest_department(payload: dict) -> None:
         # this event can still post the suggestion. Stamping first would
         # risk permanently losing it if the note post then failed.
         await chatwoot.create_message(conversation_id, _note_text(department), private=True)
+        dept_key = department.strip().lower().removeprefix("dept_")
         await chatwoot.set_custom_attributes(
-            conversation_id, {_SUGGESTED_ATTR: datetime.now(timezone.utc).isoformat()}
+            conversation_id,
+            {
+                _SUGGESTED_ATTR: datetime.now(timezone.utc).isoformat(),
+                _SUGGESTED_DEPT_ATTR: dept_key,
+            },
         )
     except Exception:
         logger.exception(

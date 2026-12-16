@@ -320,3 +320,24 @@ async def test_open_handoff_case_state_and_classification_both_survive() -> None
     assert final.get("case_category") == "sales"  # written by open_handoff, second
     assert final.get("case_type") == "Complaint"
     assert final.get("vehicle_model") == "e.MAS 7"
+
+
+async def test_legacy_send_wa_uses_first_number_only() -> None:
+    from chatbot.features.chat.pic_registry import PicEntry
+
+    s = _settings()
+    twilio = _FakeTwilio()
+    notifier = EscalationNotifier(
+        settings=s,
+        pic_registry=build_pic_registry(s),
+        email_sender=None,  # type: ignore[arg-type]
+        twilio_adapter=twilio,  # type: ignore[arg-type]
+        chatwoot_request=None,  # type: ignore[arg-type]
+    )
+    two = PicEntry("A", "a@x.my", ["+60111111111", "+60122222222"])  # type: ignore[arg-type]
+    await notifier._send_wa(two, conv_id="5", title="t")
+    assert [c[0] for c in twilio.sent] == ["whatsapp:+60111111111"]
+
+    twilio.sent.clear()
+    await notifier._send_wa(PicEntry("A", "a@x.my", ""), conv_id="5", title="t")  # type: ignore[arg-type]
+    assert [c[0] for c in twilio.sent] == ["whatsapp:"]

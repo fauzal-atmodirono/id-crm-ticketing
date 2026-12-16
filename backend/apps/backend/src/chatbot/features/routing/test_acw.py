@@ -112,6 +112,24 @@ class _FakeStatusStoreAndPresence:
         matches = [e for e in self.events if e.agent_id == agent_id]
         return matches[-1] if matches else None
 
+    async def recent(self, agent_id: int, limit: int) -> list[PresenceEvent]:
+        matches = [e for e in self.events if e.agent_id == agent_id]
+        return list(reversed(matches))[:limit]
+
+    def observe(self, agent_id: int, native: str, at: datetime) -> None:
+        """What the presence poller appends: a raw native value, source
+        `poll`, and NO native write (it only observed Chatwoot)."""
+        previous = [e for e in self.events if e.agent_id == agent_id]
+        self.events.append(
+            PresenceEvent(
+                agent_id=agent_id,
+                status=native,
+                at=at,
+                source="poll",
+                previous=previous[-1].status if previous else None,
+            )
+        )
+
 
 class _FakePresenceFetcher:
     def __init__(
@@ -304,6 +322,156 @@ async def test_sweep_exits_every_agent_past_the_timeout():
     assert exited == 2
     assert (await store.latest(1)).status == ACW_EXIT_STATUS_KEY  # type: ignore[union-attr]
     assert (await store.latest(2)).status == ACW_EXIT_STATUS_KEY  # type: ignore[union-attr]
+
+
+# --- FIX-77: an agent left on "Busy (On Call)" after a call ----------------
+#
+# Proton, 9 Dec 16:43 UTC (agent 9): ACW entered (native `busy`, event `acw`);
+# 21 s later the poller saw Chatwoot report `offline` (auto_offline: no
+# presence for 20 s once the browser closed) and appended a `poll` event. The
+# latest event was no longer `acw`, so the timeout never fired, Chatwoot's
+# stored availability stayed `busy`, and every later login showed the agent
+# as `busy` -- the catalogue's "Busy (On Call)" -- until they changed it.
+
+
+async def test_a_presence_blip_during_acw_does_not_strand_the_agent_on_busy():
+    store = _FakeStatusStoreAndPresence()
+    t0 = datetime(2026, 12, 9, 16, 43, 34, tzinfo=UTC)
+    await store.set_status(42, "available", now=t0 - timedelta(minutes=1))
+    controller = _controller(_FakeAssigner(42), store, _FakePresenceFetcher({42: "busy"}))
+    await controller.enter(42, now=t0)
+    store.observe(42, "offline", t0 + timedelta(seconds=21))  # browser closed
+    store.observe(42, "busy", t0 + timedelta(seconds=81))  # back: stored still busy
+
+    exited = await controller.expire_if_due(42, now=t0 + timedelta(seconds=200))
+
+    assert exited is True
+    assert store.native_writes[-1] == (42, "online")
+    assert store.events[-1].status == "available"
+    assert store.events[-1].source == "system"
+
+
+async def test_acw_exit_waits_while_chatwoot_reports_the_agent_offline():
+    """Chatwoot says `offline` both for "no browser for 20 s" and for an agent
+    who chose Offline in its own menu; the two cannot be told apart. Waiting
+    until the agent is seen again (as `busy`: the ACW write is still stored)
+    never overwrites a chosen Offline and still releases a stranded agent on
+    their next login."""
+    store = _FakeStatusStoreAndPresence()
+    t0 = datetime(2026, 12, 9, 16, 43, 34, tzinfo=UTC)
+    fetcher = _FakePresenceFetcher({42: "offline"})
+    controller = _controller(_FakeAssigner(42), store, fetcher)
+    await controller.enter(42, now=t0)
+    writes_before = list(store.native_writes)
+    store.observe(42, "offline", t0 + timedelta(seconds=21))
+
+    exited = await controller.expire_if_due(42, now=t0 + timedelta(seconds=200))
+
+    assert exited is False
+    assert store.native_writes == writes_before
+    assert store.events[-1].status == "offline"
+
+
+async def test_acw_exit_restores_the_status_from_before_the_call():
+    store = _FakeStatusStoreAndPresence()
+    t0 = datetime(2026, 12, 9, 16, 43, 34, tzinfo=UTC)
+    await store.set_status(42, "training", now=t0 - timedelta(minutes=5))
+    controller = _controller(_FakeAssigner(42), store, _FakePresenceFetcher())
+    await controller.enter(42, now=t0)
+
+    exited = await controller.expire_if_due(42, now=t0 + timedelta(seconds=121))
+
+    assert exited is True
+    assert store.events[-1].status == "training"
+    assert store.events[-1].source == "system"
+
+
+async def test_acw_exit_never_restores_a_system_managed_status():
+    """Before the call the log said `offline` (a poll), `online` (a poll) or
+    `acw` (a second call): the first is not a status to land in, the second
+    is the catalogue's `available`, the third would loop."""
+    for before, expected in (("offline", "available"), ("online", "available")):
+        store = _FakeStatusStoreAndPresence()
+        t0 = datetime(2026, 12, 9, 16, 43, 34, tzinfo=UTC)
+        store.observe(42, before, t0 - timedelta(minutes=5))
+        controller = _controller(_FakeAssigner(42), store, _FakePresenceFetcher())
+        await controller.enter(42, now=t0)
+        await controller.enter(42, now=t0 + timedelta(seconds=1))  # previous = acw
+
+        assert await controller.expire_if_due(42, now=t0 + timedelta(seconds=200)) is True
+        assert store.events[-1].status == expected
+
+
+async def test_a_status_the_agent_picks_during_acw_is_never_overwritten():
+    store = _FakeStatusStoreAndPresence()
+    t0 = datetime(2026, 12, 9, 16, 43, 34, tzinfo=UTC)
+    controller = _controller(_FakeAssigner(42), store, _FakePresenceFetcher({42: "busy"}))
+    await controller.enter(42, now=t0)
+    await store.set_status(42, "break", now=t0 + timedelta(seconds=30))
+    store.observe(42, "offline", t0 + timedelta(seconds=60))
+    store.observe(42, "busy", t0 + timedelta(seconds=90))
+    writes_before = list(store.native_writes)
+
+    exited = await controller.expire_if_due(42, now=t0 + timedelta(seconds=500))
+
+    assert exited is False
+    assert store.native_writes == writes_before
+
+
+async def test_a_native_online_change_during_acw_ends_it_without_a_write():
+    """Chatwoot reporting `online` after ACW stored `busy` means someone
+    changed the stored availability in Chatwoot itself: ACW is over."""
+    store = _FakeStatusStoreAndPresence()
+    t0 = datetime(2026, 12, 9, 16, 43, 34, tzinfo=UTC)
+    controller = _controller(_FakeAssigner(42), store, _FakePresenceFetcher({42: "busy"}))
+    await controller.enter(42, now=t0)
+    store.observe(42, "online", t0 + timedelta(seconds=30))
+    store.observe(42, "busy", t0 + timedelta(seconds=90))
+    writes_before = list(store.native_writes)
+
+    assert await controller.expire_if_due(42, now=t0 + timedelta(seconds=500)) is False
+    assert store.native_writes == writes_before
+
+
+async def test_the_sweep_releases_an_agent_whose_acw_a_poll_event_masked():
+    store = _FakeStatusStoreAndPresence()
+    t0 = datetime(2026, 12, 9, 16, 43, 34, tzinfo=UTC)
+    await store.set_status(9, "available", now=t0 - timedelta(minutes=1))
+    controller = _controller(_FakeAssigner(9), store, _FakePresenceFetcher())
+    await controller.enter(9, now=t0)
+    store.observe(9, "offline", t0 + timedelta(seconds=21))
+    store.observe(9, "busy", t0 + timedelta(seconds=81))
+    agents = [AgentRecord(id=9, name="Yuda", availability_status="busy")]
+    fetcher = _FakePresenceFetcher(agents=agents)
+    controller = _controller(_FakeAssigner(9), store, fetcher)
+
+    exited = await controller.sweep(now=t0 + timedelta(seconds=200))
+
+    assert exited == 1
+    assert (await store.latest(9)).status == "available"  # type: ignore[union-attr]
+    # The sweep already holds every agent's live status: no second lookup.
+    assert fetcher.availability_checks == []
+
+
+async def test_the_sweep_skips_the_history_read_for_an_ordinary_offline_agent():
+    """The deep read only happens for an agent Chatwoot reports `busy` whose
+    latest event is a poll -- not for the usual offline agent every tick."""
+    store = _FakeStatusStoreAndPresence()
+    t0 = datetime(2026, 12, 9, 16, 43, 34, tzinfo=UTC)
+    store.observe(7, "offline", t0)
+    reads: list[int] = []
+    original = store.recent
+
+    async def _counting_recent(agent_id: int, limit: int) -> list[PresenceEvent]:
+        reads.append(agent_id)
+        return await original(agent_id, limit)
+
+    store.recent = _counting_recent  # type: ignore[method-assign]
+    agents = [AgentRecord(id=7, name="Off", availability_status="offline")]
+    controller = _controller(_FakeAssigner(7), store, _FakePresenceFetcher(agents=agents))
+
+    assert await controller.sweep(now=t0 + timedelta(hours=1)) == 0
+    assert reads == []
 
 
 # --- the timeout sweeper's scheduler wiring (P6 task 11) ------------------

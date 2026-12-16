@@ -68,7 +68,8 @@ must keep its code path for this status; it is not hypothetical.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import dataclasses
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import structlog
@@ -80,11 +81,41 @@ from chatbot.features.authz.data_scope import (
     require_unrestricted,
     scope_predicates,
 )
+from chatbot.features.metrics.bigquery_schema import (
+    AI_DRAFT_ACCURACY_BASIS,
+    AI_DRAFT_ACCURACY_VIEW,
+    AI_DRAFT_OUTCOMES,
+    AI_HANDOFF_REASON_STAMPED_BASIS,
+    AI_HANDOFF_REASONS_VIEW,
+    COMPLAINT_PEAK_HOURS_VIEW,
+    COMPLAINT_RANKING_VIEW,
+    COMPLAINT_ROOT_CAUSE_VIEW,
+    CSAT_BY_AGENT_VIEW,
+    DATED_AGGREGATE_VIEWS,
+    KL_TIMEZONE,
+    RESPONSE_ATTAINMENT_BASIS,
+    RESPONSE_ATTAINMENT_VIEW,
+    EXTRA_DIMENSION_VIEWS,
+    EXTRA_FILTER_DIMENSIONS,
+    view_ddls_for_settings,
+    windowed_aggregate_sql,
+)
+from chatbot.features.metrics.filter_query import FILTER_COLUMNS
+from chatbot.features.metrics.kb_search_log import (
+    KB_SEARCH_GAPS_BASIS_TEMPLATE,
+    KB_SEARCH_GAPS_VIEW,
+)
 from chatbot.features.metrics.query_port import (
     AI_PERFORMANCE_VIEWS,
     AfterHoursFirstResponseRow,
     AfterHoursMetrics,
     AfterHoursVolumeRow,
+    AiDraftAccuracyBucket,
+    AiDraftAccuracyMetrics,
+    AiDraftAccuracyRow,
+    AiEscalationReasonBucket,
+    AiEscalationReasonRow,
+    AiEscalationReasonsMetrics,
     AiPerformanceMetrics,
     AnomalyRow,
     BlockScope,
@@ -93,8 +124,24 @@ from chatbot.features.metrics.query_port import (
     CaseAgingMetrics,
     CaseAgingRow,
     CaseLifecycleRow,
+    CaseStateTrendMetrics,
+    CaseStateTrendRow,
     CategoryByVehicleModelRow,
+    ComplaintPeakHourBucket,
+    ComplaintPeakHourRow,
+    ComplaintRankingBucket,
+    ComplaintRankingMetrics,
+    ComplaintRankingRow,
+    ConcernModelRow,
+    ConcernPivotMetrics,
+    ConcernPivotRow,
+    EscalationResponseBucket,
+    EscalationResponseMetrics,
+    EscalationResponseRow,
     ComplaintTypeRow,
+    CsatByAgentBucket,
+    CsatByAgentMetrics,
+    CsatByAgentRow,
     CsatRow,
     DashboardMetrics,
     DealerEscalationMetrics,
@@ -106,6 +153,9 @@ from chatbot.features.metrics.query_port import (
     FallbackRow,
     FirstResponseRow,
     HourlyAnomalyRow,
+    KbGapBucket,
+    KbGapRow,
+    KbGapsMetrics,
     LifecycleMetrics,
     MockMetricsQuery,
     NpsByAgentRow,
@@ -115,6 +165,9 @@ from chatbot.features.metrics.query_port import (
     ReopenRow,
     ResolutionRow,
     ResolutionTimeRow,
+    ResponseAttainmentBucket,
+    ResponseAttainmentMetrics,
+    ResponseAttainmentRow,
     SlaAchievementRow,
     SlaBucketMetrics,
     SlaBucketRow,
@@ -137,10 +190,23 @@ _log = structlog.get_logger(__name__)
 
 _T = TypeVar("_T")
 
+
 # BigQuery FORMAT_DATE elements, keyed by PeriodRange.granularity. Not a
 # query parameter -- these are a fixed, code-controlled allowlist (falls
 # back to "%Y-%m" for anything unrecognised), never interpolated user input;
 # only the range bounds themselves go in as named parameters.
+def _case_type_prefixes(case_type: str | None) -> tuple[str, ...] | str | None:
+    """Lower-cased `startswith` prefix(es) for a `case_type` filter, or None."""
+    if case_type is None or not case_type.strip():
+        return None
+    value = case_type.strip().lower()
+    if value.startswith(("inquir", "enquir")):
+        return ("inquir", "enquir")
+    if value.startswith("complain"):
+        return "complain"
+    return value
+
+
 _BUCKET_FORMAT = {
     "day": "%Y-%m-%d",
     "week": "%G-W%V",  # ISO year + ISO week, matches period.bucket_key
@@ -166,6 +232,98 @@ def _in_period(day: Any, period: PeriodRange) -> bool:
 
 
 _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
+# Task 35 C: an all-time (no-period) read that FAILED. `unfiltered` says "these
+# rows are all-time figures", which over an empty list from a BigQuery error is
+# a false statement; the period path already said `unavailable` here.
+_UNAVAILABLE_ALL_TIME_SCOPE = BlockScope(
+    status="unavailable", period=None, supported_granularity=None
+)
+
+
+def _all_time_scope(ok: bool) -> BlockScope:
+    return _UNFILTERED_SCOPE if ok else _UNAVAILABLE_ALL_TIME_SCOPE
+
+
+# BigQuery's DAYOFWEEK: 1 = Sunday ... 7 = Saturday.
+_DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+
+
+def _ranked_complaints(
+    buckets: list[ComplaintRankingBucket],
+) -> tuple[list[ComplaintRankingRow], int]:
+    """Concerns by cases, largest first; a tie shares its rank (1, 2, 2, 4)
+    and names break the order so it is stable. Returns (rows, total)."""
+    total = sum(int(b.cases or 0) for b in buckets)
+    ordered = sorted(
+        buckets,
+        key=lambda b: (
+            -int(b.cases or 0),
+            str(b.division or ""),
+            str(b.category or ""),
+            str(b.subcategory or ""),
+        ),
+    )
+    rows: list[ComplaintRankingRow] = []
+    for position, b in enumerate(ordered, start=1):
+        cases = int(b.cases or 0)
+        rank = rows[-1].rank if rows and rows[-1].cases == cases else position
+        rows.append(
+            ComplaintRankingRow(
+                rank=rank,
+                division=b.division,
+                category=b.category,
+                subcategory=b.subcategory,
+                cases=cases,
+                share_pct=cases / total if total else None,
+            )
+        )
+    return rows, total
+
+
+def _peak_hour_rows(buckets: list[ComplaintPeakHourBucket]) -> list[ComplaintPeakHourRow]:
+    """The busiest KL hour first, then by day of week and hour."""
+    rows = [
+        ComplaintPeakHourRow(
+            day_of_week=int(b.day_of_week),
+            day_name=_DAY_NAMES[(int(b.day_of_week) - 1) % 7],
+            hour_of_day=int(b.hour_of_day),
+            volume=int(b.volume or 0),
+        )
+        for b in buckets
+    ]
+    return sorted(rows, key=lambda r: (-r.volume, r.day_of_week, r.hour_of_day))
+
+
+def _attainment_row(b: ResponseAttainmentBucket) -> ResponseAttainmentRow:
+    """`met / (responded + overdue)` where the channel has a target and
+    something is due; otherwise None, never 0. An overdue case (no reply,
+    older than the target) is a miss; an in-flight one (open, inside it) is
+    not judged yet; a closed-unanswered one (closed with no reply inside it)
+    is never judged. The three splits come from the view, which tells open
+    from closed -- `unanswered - overdue` would count a closed case as in
+    flight. Without a target every target-derived count is None whatever the
+    row carries, so a stray 0 can never print as 0%."""
+    cases, responded = int(b.cases or 0), int(b.responded or 0)
+    targeted = b.target_minutes is not None
+
+    def _target_count(value: int | None) -> int | None:
+        return int(value) if targeted and value is not None else None
+
+    met = _target_count(b.met)
+    overdue = _target_count(b.overdue)
+    due = responded + overdue if overdue is not None else 0
+    return ResponseAttainmentRow(
+        channel=b.channel,
+        target_minutes=float(b.target_minutes) if b.target_minutes is not None else None,
+        cases=cases,
+        responded=responded,
+        unanswered=cases - responded,
+        overdue=overdue,
+        in_flight=_target_count(b.in_flight),
+        closed_unanswered=_target_count(b.closed_unanswered),
+        met=met,
+        attainment=met / due if met is not None and due else None,
+    )
 
 
 def _jsonable_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -192,6 +350,15 @@ class BigQueryMetricsQuery:
     def __init__(self, settings: Settings, *, client: Any | None = None) -> None:
         self._prefix = f"{settings.bigquery_project_id}.{settings.bigquery_dataset}"
         self._client = client or bigquery.Client(project=settings.bigquery_project_id)
+        self._settings = settings
+        self._ddls: dict[str, str] | None = None
+
+    def _view_ddl(self, view: str) -> str:
+        # Built on first use, from the same settings `ensure_views` builds the
+        # live views from, so a derived query is always the live view's own.
+        if self._ddls is None:
+            self._ddls = view_ddls_for_settings(self._settings)
+        return self._ddls[view]
 
     def _range_job_config(self, period: PeriodRange) -> bigquery.QueryJobConfig:
         return bigquery.QueryJobConfig(
@@ -206,8 +373,29 @@ class BigQueryMetricsQuery:
         view: str,
         row_type: Callable[..., _T],
         filters: Any | None = None,
+        *,
+        source: str | None = None,
+        bound: Sequence[bigquery.ScalarQueryParameter] = (),
+        rollup: str | None = None,
+        exclude: Sequence[str] = (),
     ) -> tuple[list[_T], bool]:
         """SELECT a view into `row_type` rows, unfiltered. Returns `(rows, ok)`.
+
+        `source` replaces the view as the relation read (a derived query with
+        the view's columns, see `_dated_aggregate_block`); `bound` carries the
+        parameters such a source already references (its `@start`/`@end`) --
+        this method never adds a date predicate of its own (finding M1);
+        `rollup` is a
+        template whose `{inner}` receives the filtered SELECT, for a block that
+        re-aggregates the view (`_monthly_rollup_block`). Filters and data scope
+        always apply to the view-shaped relation, before any rollup, because
+        their columns are the view's columns. With none of the three given the
+        SQL is exactly what it always was.
+
+        `exclude` names columns the relation carries only so a filter has
+        something to narrow on (Task 24b: `channel`, `agent_id`); they are
+        dropped from each row before `row_type` sees it, so a block's payload
+        is the same with and without them.
 
         `ok=False` only on a genuine query failure (drifted view, a column
         the live view doesn't have yet, a BigQuery outage) -- `rows == []`
@@ -235,7 +423,8 @@ class BigQueryMetricsQuery:
         a month-grain view by date, which is the point.
         """
         try:
-            sql = f"SELECT * FROM `{self._prefix}.{view}`"  # noqa: S608
+            relation = source if source is not None else f"`{self._prefix}.{view}`"
+            sql = f"SELECT * FROM {relation}"  # noqa: S608
             job_config = None
             fragments: list[str] = []
             params: dict[str, str] = {}
@@ -256,14 +445,22 @@ class BigQueryMetricsQuery:
                 params.update(scope_params)
             if fragments:
                 sql = f"{sql} WHERE {' AND '.join(fragments)}"
+            if rollup is not None:
+                sql = rollup.format(inner=sql)
+            if fragments or bound:
                 job_config = bigquery.QueryJobConfig(
-                    query_parameters=[
+                    query_parameters=list(bound)
+                    + [
                         bigquery.ScalarQueryParameter(name, "STRING", value)
                         for name, value in params.items()
                     ]
                 )
             job = self._client.query(sql, job_config=job_config)
-            return [row_type(**dict(r)) for r in job.result()], True
+            skip = frozenset(exclude)
+            return [
+                row_type(**{k: v for k, v in dict(r).items() if k not in skip})
+                for r in job.result()
+            ], True
         except HTTPException:
             raise
         except (
@@ -277,9 +474,11 @@ class BigQueryMetricsQuery:
         view: str,
         row_type: Callable[..., _T],
         filters: Any | None = None,
+        *,
+        exclude: Sequence[str] = (),
     ) -> list[_T]:
         """Rows only, for callers that don't need the ok/failed distinction."""
-        rows, _ok = self._query_block(view, row_type, filters)
+        rows, _ok = self._query_block(view, row_type, filters, exclude=exclude)
         return rows
 
     def _day_grain_block_for_period(
@@ -290,6 +489,7 @@ class BigQueryMetricsQuery:
         group_columns: tuple[str, ...],
         value_column: str,
         filters: Any | None = None,
+        extra_value_columns: tuple[str, ...] = (),
     ) -> tuple[list[_T], bool]:
         """Bucket a day-grain view (columns: `day`, *`group_columns`,
         `value_column`) at `period.granularity`, filtered by named
@@ -317,6 +517,11 @@ class BigQueryMetricsQuery:
         """
         bucket_format = _BUCKET_FORMAT.get(period.granularity, "%Y-%m")
         group_sql = ", ".join(group_columns)
+        # Task 28: a view with several additive measures (the response ranking)
+        # sums each one; every existing caller passes none and gets the same SQL.
+        value_sql = ", ".join(
+            f"SUM({col}) AS {col}" for col in (value_column, *extra_value_columns)
+        )
         # Filters narrow the same query the period already scopes -- one pass,
         # not a post-filter, so a filtered week costs no more than a plain one.
         filter_sql = ""
@@ -340,7 +545,7 @@ class BigQueryMetricsQuery:
 
         sql = (
             f"SELECT FORMAT_DATE('{bucket_format}', day) AS month, "  # noqa: S608
-            f"{group_sql}, SUM({value_column}) AS {value_column} "
+            f"{group_sql}, {value_sql} "
             f"FROM `{self._prefix}.{view}` "
             f"WHERE day BETWEEN @start AND @end{filter_sql} "
             f"GROUP BY month, {group_sql}"
@@ -448,16 +653,80 @@ class BigQueryMetricsQuery:
     async def fetch_hourly_anomalies(self) -> tuple[list[HourlyAnomalyRow], bool]:
         return await asyncio.to_thread(self._fetch_hourly_anomalies_sync)
 
+    def _dated_aggregate_block(self, view, row_type, period, filters=None):
+        """A day-keyed aggregate view (`DATED_AGGREGATE_VIEWS`), all-time or
+        for one period, one row per group -- the view's own aggregate without
+        its day grain (see `windowed_aggregate_sql`).
+
+        A period gives one row per group for the whole window, not one per
+        week/month bucket: these measures are rates, averages and quantiles,
+        which have no correct sum across buckets, and every consumer (the
+        weekly report, the scheduled email, the exports) wants the window's
+        figure.
+        """
+        # Task 24b: the four case-grain aggregates carry `channel`/`agent_id` as
+        # extra grouped columns. Keep only the ones this request filters on, so
+        # an unfiltered request reads exactly the pre-24b aggregate and a
+        # filtered one computes its averages/quantiles over the filtered cases.
+        strip: tuple[str, ...] = ()
+        kept: tuple[str, ...] = ()
+        if view in EXTRA_DIMENSION_VIEWS:
+            wanted = {
+                FILTER_COLUMNS[name] for name in (filters.active if filters is not None else {})
+            }
+            strip = tuple(d for d in EXTRA_FILTER_DIMENSIONS if d not in wanted)
+            kept = tuple(d for d in EXTRA_FILTER_DIMENSIONS if d in wanted)
+        derived = windowed_aggregate_sql(
+            self._view_ddl(view), window=period is not None, strip=strip
+        )
+        bound = self._range_job_config(period).query_parameters if period is not None else ()
+        rows, ok = self._query_block(
+            view,
+            row_type,
+            filters,
+            source=f"(/* {view} */ {derived})",
+            bound=bound,
+            exclude=kept,
+        )
+        if period is None:
+            return rows, _all_time_scope(ok)
+        return rows, BlockScope(
+            status="ok" if ok else "unavailable", period=period, supported_granularity=None
+        )
+
+    def _monthly_rollup_block(self, view, row_type, group_columns, value_column, filters=None):
+        """An additive day-keyed view summed to months: the all-time read of a
+        view whose row type is month-keyed (`month`, groups, a count).
+
+        Returns `(rows, ok)` like `_query_block`, so a caller can tell a
+        failed all-time read from an empty one (Task 35 C)."""
+        groups = ", ".join(group_columns)
+        # Column names are this module's own literals, never request input.
+        rollup = (
+            f"SELECT FORMAT_DATE('%Y-%m', day) AS month, {groups}, "  # noqa: S608
+            f"SUM({value_column}) AS {value_column} "
+            f"FROM ({{inner}}) GROUP BY month, {groups}"
+        )
+        return self._query_block(view, row_type, filters, rollup=rollup)
+
     def _dated_block(self, view, row_type, period, group_columns, value_column, filters=None):
         """One block of a now-dated view, filtered when a period is given.
 
         P4: these views gained a `day` column precisely so this is possible.
         Before that they could only answer all-time, which is why the
         endpoints 400'd rather than serve an all-time number under a week
-        header.
+        header. A `SELECT *` of them returns that `day` column (and one row
+        per day), which their row types cannot take -- so the aggregate views
+        go through `_dated_aggregate_block`, and an additive one is summed to
+        months when no period is given.
         """
+        if view in DATED_AGGREGATE_VIEWS:
+            return self._dated_aggregate_block(view, row_type, period, filters)
         if period is None:
-            return self._block(view, row_type, filters), _UNFILTERED_SCOPE
+            rows, ok = self._monthly_rollup_block(
+                view, row_type, group_columns, value_column, filters
+            )
+            return rows, _all_time_scope(ok)
         rows, ok = self._day_grain_block_for_period(
             view, row_type, period, group_columns, value_column, filters
         )
@@ -489,18 +758,29 @@ class BigQueryMetricsQuery:
         # v_category_by_vehicle_model has no day column (it is a taxonomy
         # breakdown, not a time series), so it stays unfiltered and SAYS so
         # rather than being quietly served inside a period-labelled response.
+        # The view is also split by `case_detail` (P3, for the concern pivot);
+        # `cases` is a count, so summing it away is exact.
+        category_rows, category_ok = self._query_block(
+            "v_category_by_vehicle_model",
+            CategoryByVehicleModelRow,
+            rollup=(
+                "SELECT category, subcategory, vehicle_model, case_type, "
+                "SUM(cases) AS cases FROM ({inner}) "
+                "GROUP BY category, subcategory, vehicle_model, case_type "
+                "ORDER BY cases DESC"
+            ),
+        )
         metrics = DepartmentsMetrics(
             dept_pic=dept_rows,
             reopen=reopen_rows,
-            category_by_vehicle_model=self._block(
-                "v_category_by_vehicle_model", CategoryByVehicleModelRow
-            ),
+            category_by_vehicle_model=category_rows,
         )
         metrics.attach_scopes(
             {
                 "dept_pic": dept_scope,
                 "reopen": reopen_scope,
-                "category_by_vehicle_model": _UNFILTERED_SCOPE,
+                # Task 35 C: unfiltered when read, unavailable when it failed.
+                "category_by_vehicle_model": _all_time_scope(category_ok),
             }
         )
         return metrics
@@ -513,59 +793,53 @@ class BigQueryMetricsQuery:
     def _fetch_callcenter_sync(
         self, period: PeriodRange | None = None, filters: Any | None = None
     ) -> CallCentreMetrics:
-        if period is not None:
-            return self._callcenter_for_period(period, filters)
-        return CallCentreMetrics(
-            sla=self._block("v_sla_achievement", SlaAchievementRow),
-            tasks_per_agent=self._block("v_tasks_per_agent", TasksPerAgentRow),
-            first_response=self._block("v_first_response_by_channel", FirstResponseRow),
-            resolution_time=self._block("v_resolution_time", ResolutionTimeRow),
-            complaint_types=self._block("v_complaint_type_ranking", ComplaintTypeRow),
-            peak_hours=self._block("v_peak_hours", PeakHourRow),
-            nps_by_agent=self._block("v_nps_by_agent", NpsByAgentRow),
-        )
-
-    def _callcenter_for_period(
-        self, period: PeriodRange, filters: Any | None = None
-    ) -> CallCentreMetrics:
-        """Every callcenter view gained a `day` column in P4, so all five
-        blocks are genuinely period-scoped rather than all-time figures under
-        a week header."""
-        blocks = {
-            "sla": ("v_sla_achievement", SlaAchievementRow, ("channel", "division"), "with_sla"),
-            "tasks_per_agent": (
-                "v_tasks_per_agent",
-                TasksPerAgentRow,
-                ("agent_id", "pic"),
-                "cases",
-            ),
-            "first_response": (
-                "v_first_response_by_channel",
-                FirstResponseRow,
-                ("channel",),
-                "with_first_response",
-            ),
-            "resolution_time": (
-                "v_resolution_time",
-                ResolutionTimeRow,
-                ("channel", "division"),
-                "resolved",
-            ),
-            "nps_by_agent": (
-                "v_nps_by_agent",
-                NpsByAgentRow,
-                ("agent_id", "channel"),
-                "respondents",
-            ),
+        """Every callcenter view but two gained a `day` column in P4, so those
+        five blocks are genuinely period-scoped rather than all-time figures
+        under a week header. `complaint_types` and `peak_hours` have no date
+        and say so (`unfiltered`) -- they used to be left out of the period
+        path altogether, which raised building CallCentreMetrics and 500'd
+        `/metrics/callcenter?from=...` and the weekly report's call-centre
+        section."""
+        dated = {
+            "sla": ("v_sla_achievement", SlaAchievementRow),
+            "tasks_per_agent": ("v_tasks_per_agent", TasksPerAgentRow),
+            "first_response": ("v_first_response_by_channel", FirstResponseRow),
+            "resolution_time": ("v_resolution_time", ResolutionTimeRow),
+            "nps_by_agent": ("v_nps_by_agent", NpsByAgentRow),
         }
         rows: dict[str, Any] = {}
         scopes: dict[str, BlockScope] = {}
-        for name, (view, row_type, group_columns, value_column) in blocks.items():
-            rows[name], scopes[name] = self._dated_block(
-                view, row_type, period, group_columns, value_column, filters
+        for name, (view, row_type) in dated.items():
+            rows[name], scopes[name] = self._dated_aggregate_block(view, row_type, period, filters)
+        complaint_types_scope = _UNFILTERED_SCOPE
+        if getattr(self._settings, "complaint_ranking_enabled", False):
+            # Task 32 (RFP 4.70): complaint cases only, from the day-grain
+            # complaint view summed over all time -- the same row shape and
+            # the same all-time reading the Departments page labels it with,
+            # so the page needs no change. Unfiltered like the block it
+            # replaces (this route is `unscoped_only`).
+            rows["complaint_types"], ok = self._query_block(
+                COMPLAINT_RANKING_VIEW,
+                ComplaintTypeRow,
+                rollup=(
+                    "SELECT category, subcategory, division, SUM(cases) AS cases, "
+                    "SAFE_DIVIDE(SUM(cases), SUM(SUM(cases)) OVER ()) AS share_pct "
+                    "FROM ({inner}) GROUP BY category, subcategory, division "
+                    "ORDER BY cases DESC"
+                ),
             )
+            if not ok:
+                complaint_types_scope = BlockScope(
+                    status="unavailable", period=None, supported_granularity=None
+                )
+        else:
+            rows["complaint_types"] = self._block("v_complaint_type_ranking", ComplaintTypeRow)
+        rows["peak_hours"] = self._block("v_peak_hours", PeakHourRow)
         metrics = CallCentreMetrics(**rows)
-        metrics.attach_scopes(scopes)
+        if period is not None:
+            scopes["complaint_types"] = complaint_types_scope
+            scopes["peak_hours"] = _UNFILTERED_SCOPE
+            metrics.attach_scopes(scopes)
         return metrics
 
     async def fetch_callcenter(
@@ -653,6 +927,351 @@ class BigQueryMetricsQuery:
     ) -> DealerEscalationMetrics:
         return await asyncio.to_thread(self._fetch_dealer_escalation_sync, period, filters)
 
+    def _fetch_concern_pivot_sync(
+        self,
+        period: PeriodRange | None = None,
+        filters: Any | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics:
+        group = ("case_type", "division", "category", "subcategory", "vehicle_model")
+        if period is None:
+            # All-time: the day-keyed view summed over every day.
+            rows, ok = self._query_block(
+                "v_concern_model_pivot",
+                ConcernModelRow,
+                filters,
+                rollup=(
+                    f"SELECT {', '.join(group)}, SUM(count) AS count "
+                    f"FROM ({{inner}}) GROUP BY {', '.join(group)}"
+                ),
+            )
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            rows, ok = self._day_grain_block_for_period(
+                "v_concern_model_pivot", ConcernModelRow, period, group, "count", filters
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        # One cell per (division, category, subcategory, vehicle_model): the
+        # period read returns one row per bucket (and per case type), so sum.
+        wanted = _case_type_prefixes(case_type)
+        cells: dict[tuple[Any, ...], int] = {}
+        for r in rows:
+            if wanted is not None and not (r.case_type or "").lower().startswith(wanted):
+                continue
+            key = (r.division, r.category, r.subcategory, r.vehicle_model)
+            cells[key] = cells.get(key, 0) + int(r.count)
+        metrics = ConcernPivotMetrics(rows=[ConcernPivotRow(*k, count=v) for k, v in cells.items()])
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_concern_pivot(
+        self,
+        period: PeriodRange | None = None,
+        filters: Any | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics:
+        """Case counts by division > category > subcategory x vehicle model.
+
+        `case_type` matches case-insensitively by prefix, because the taxonomy
+        emits "Inquiry", "Complaint" and "Compliment & Feedback" and the fork's
+        `isInquiryType` is tolerant of spelling: `inquir`/`enquir` is Inquiry,
+        `complain` is Complaint. An unrecognised value matches by its own
+        lower-cased prefix. `vehicle_model` is the conversation's
+        `vehicle_model` custom attribute (mapping.py).
+        """
+        return await asyncio.to_thread(self._fetch_concern_pivot_sync, period, filters, case_type)
+
+    def _fetch_case_state_trend_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> CaseStateTrendMetrics:
+        group = ("case_state", "escalated_to", "division")
+        if period is None:
+            # All-time: bucketed by calendar month from the day-grain view.
+            rows, ok = self._query_block(
+                "v_case_state_trend",
+                CaseStateTrendRow,
+                filters,
+                rollup=(
+                    f"SELECT FORMAT_DATE('%Y-%m', day) AS month, {', '.join(group)}, "
+                    f"SUM(cases) AS cases FROM ({{inner}}) "
+                    f"GROUP BY month, {', '.join(group)}"
+                ),
+            )
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            rows, ok = self._day_grain_block_for_period(
+                "v_case_state_trend", CaseStateTrendRow, period, group, "cases", filters
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        metrics = CaseStateTrendMetrics(rows=rows)
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_case_state_trend(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> CaseStateTrendMetrics:
+        """Cases per bucket by state (incl. `temp_closed`), escalated_to
+        (dealer | hq | none) and division. One row per (bucket, state,
+        escalated_to, division): every division is kept."""
+        return await asyncio.to_thread(self._fetch_case_state_trend_sync, period, filters)
+
+    def _fetch_escalation_response_sync(
+        self,
+        period: PeriodRange | None = None,
+        filters: Any | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics:
+        group = ("case_type", "target_type", "target")
+        measures = (
+            "notified",
+            "reply_measured",
+            "replied_on_time",
+            "resolved",
+            "resolution_hours_sum",
+            "resolution_timed",
+        )
+        if period is None:
+            # All-time: the day-keyed view summed over every day.
+            rows, ok = self._query_block(
+                "v_escalation_response",
+                EscalationResponseBucket,
+                filters,
+                rollup=(
+                    f"SELECT {', '.join(group)}, "  # noqa: S608
+                    + ", ".join(f"SUM({m}) AS {m}" for m in measures)
+                    + f" FROM ({{inner}}) GROUP BY {', '.join(group)}"
+                ),
+            )
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            rows, ok = self._day_grain_block_for_period(
+                "v_escalation_response",
+                EscalationResponseBucket,
+                period,
+                group,
+                measures[0],
+                filters,
+                extra_value_columns=measures[1:],
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        wanted = _case_type_prefixes(case_type)
+        sums: dict[tuple[str, str], list[float]] = {}
+        for r in rows:
+            if wanted is not None and not (r.case_type or "").lower().startswith(wanted):
+                continue
+            acc = sums.setdefault((r.target_type, r.target), [0, 0, 0, 0, 0.0, 0])
+            acc[0] += int(r.notified)
+            acc[1] += int(r.reply_measured)
+            acc[2] += int(r.replied_on_time)
+            acc[3] += int(r.resolved)
+            acc[4] += float(r.resolution_hours_sum or 0.0)
+            acc[5] += int(r.resolution_timed)
+
+        def _rate(num: float, den: float) -> float | None:
+            # Never 0 for "no denominator": 0 would read as "answered nobody".
+            return num / den if den else None
+
+        built = [
+            (
+                ttype,
+                target,
+                int(n),
+                int(on_time),
+                # The on-time rate is over the targets whose outcome is known.
+                _rate(on_time, measured),
+                int(resolved),
+                _rate(resolved, n),
+                _rate(hours, timed),
+                int(measured),
+            )
+            for (ttype, target), (n, measured, on_time, resolved, hours, timed) in sums.items()
+        ]
+        # A row measured on fewer replies than the minimum sample is shown but
+        # ranked after every qualifying row of its type (a 1-of-1 must not beat
+        # a 38-of-40); within each group: rate descending, then volume
+        # descending, a null rate last.
+        floor = int(self._settings.escalation_ranking_min_measured)
+        built.sort(
+            key=lambda b: (b[0], b[8] < floor, b[4] is None, -(b[4] or 0.0), -b[2], b[1])
+        )
+        ranks: dict[str, int] = {}
+        out: list[EscalationResponseRow] = []
+        for ttype, target, n, on_time, rate, resolved, res_rate, avg_hours, measured in built:
+            ranks[ttype] = ranks.get(ttype, 0) + 1
+            out.append(
+                EscalationResponseRow(
+                    ttype,
+                    target,
+                    n,
+                    on_time,
+                    rate,
+                    resolved,
+                    res_rate,
+                    avg_hours,
+                    ranks[ttype],
+                    measured,
+                    measured < floor,
+                )
+            )
+        metrics = EscalationResponseMetrics(rows=out)
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_escalation_response(
+        self,
+        period: PeriodRange | None = None,
+        filters: Any | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics:
+        """Dealers and departments ranked by how often they answered an
+        escalation within 2 working hours (RFP 4.59, C1-9/10).
+
+        `on_time_rate` is `replied_on_time / reply_measured`: only targets whose
+        outcome is known count (a window still open, a tenant with reply
+        tracking off and a label-only target are unmeasured, not misses). The
+        reply is attributed per target (`escalation_replied_targets`, stamped by
+        the agent when the verified sender belongs to exactly one notified
+        target). Re-arming an escalation (the `escalate` label removed) clears
+        its notified stamp and targets record, and every sync is a full reload,
+        so a re-armed case drops out of past periods on the next sync.
+
+        Known limits, all in the safe direction: a target re-escalated after it
+        was notified is not re-measured (its first notified time stands);
+        label-only targets (no targets record) count in `notified`, volume and
+        resolution, but never in the on-time rate; reply tracking is read from
+        today's `ESCALATION_REPLY_LINKING_ENABLED`, not per period: every sync
+        re-decides every case by the flag as it is now. Rows measured on fewer than `ESCALATION_RANKING_MIN_MEASURED`
+        replies rank after the qualifying rows and carry `low_sample: true`.
+
+        Ranking: `on_time_rate` descending, then `notified` descending, null
+        rates last; `rank` is 1-based within each `target_type` and ties are
+        broken by target name so the order is stable. `case_type` matches by
+        prefix like the concern pivot. The reply stamp is case-level (the first
+        real answer from any dealer/PIC), so on a multi-target case it counts
+        for every target notified before it.
+        """
+        return await asyncio.to_thread(
+            self._fetch_escalation_response_sync, period, filters, case_type
+        )
+
+    def _fetch_csat_by_agent_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> CsatByAgentMetrics:
+        view = CSAT_BY_AGENT_VIEW
+        # The view is one row per (day, agent, channel). Its additive counts
+        # sum across days; its daily average does not, so it is re-weighted by
+        # that day's respondents into a score sum. Its own per-day rank is
+        # meaningless for a window and is recomputed below.
+        rollup = (
+            "SELECT agent_id, channel, SUM(cases) AS cases, "
+            "SUM(respondents) AS respondents, SUM(satisfied) AS satisfied, "
+            "SUM(avg_score * respondents) AS score_sum "
+            "FROM ({inner}) GROUP BY agent_id, channel"
+        )
+        if period is None:
+            rows, ok = self._query_block(view, CsatByAgentBucket, filters, rollup=rollup)
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            rows, ok = self._query_block(
+                view,
+                CsatByAgentBucket,
+                filters,
+                source=(
+                    f"(SELECT * FROM `{self._prefix}.{view}` "  # noqa: S608
+                    "WHERE day BETWEEN @start AND @end)"
+                ),
+                bound=self._range_job_config(period).query_parameters,
+                rollup=rollup,
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        floor = int(self._settings.csat_ranking_min_samples)
+
+        def _rate(num: float | None, den: int) -> float | None:
+            # None, never 0, for "no ratings": 0 would read as the worst score.
+            return float(num) / den if den and num is not None else None
+
+        built = [
+            CsatByAgentRow(
+                agent_id=str(b.agent_id),
+                channel=str(b.channel),
+                cases=int(b.cases or 0),
+                responses=int(b.respondents or 0),
+                avg_score=_rate(b.score_sum, int(b.respondents or 0)),
+                satisfied=int(b.satisfied or 0),
+                satisfied_rate=_rate(b.satisfied, int(b.respondents or 0)),
+                is_rankable=int(b.respondents or 0) >= floor and int(b.respondents or 0) > 0,
+                rank_in_channel=None,
+            )
+            for b in rows
+        ]
+        # Per channel: the rankable rows first, then the unranked ones; within
+        # each group by average (best first), then by responses, then agent id.
+        # Only rankable rows get a rank, and ties on the average share it
+        # (like the view's RANK()).
+        built.sort(
+            key=lambda r: (
+                r.channel,
+                not r.is_rankable,
+                -(r.avg_score or 0.0),
+                -r.responses,
+                r.agent_id,
+            )
+        )
+        out: list[CsatByAgentRow] = []
+        position: dict[str, int] = {}
+        last: dict[str, tuple[float | None, int]] = {}
+        for r in built:
+            if not r.is_rankable:
+                out.append(r)
+                continue
+            position[r.channel] = position.get(r.channel, 0) + 1
+            prev = last.get(r.channel)
+            rank = prev[1] if prev is not None and prev[0] == r.avg_score else position[r.channel]
+            last[r.channel] = (r.avg_score, rank)
+            out.append(dataclasses.replace(r, rank_in_channel=rank))
+        metrics = CsatByAgentMetrics(rows=out, ranking_min_samples=floor)
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_csat_by_agent(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> CsatByAgentMetrics:
+        """Per-agent CSAT from `v_csat_by_agent` (flag `csat_by_agent_enabled`).
+
+        Every row carries its responses next to its average, and an agent below
+        `csat_ranking_min_samples` is listed but not ranked (`is_rankable`
+        false, `rank_in_channel` None) -- the same rule the view applies per
+        day, applied here over the whole window. `agent_id` is the agent the
+        score is attributed to (mapping.py: the `csat_agent_<id>` tag when the
+        survey stamped one, else the assignee). Filterable by agent and channel
+        only; the view has no dealer or department, so it cannot be scoped.
+        """
+        return await asyncio.to_thread(self._fetch_csat_by_agent_sync, period, filters)
+
     def _fetch_sla_buckets_sync(
         self, period: PeriodRange | None = None, filters: Any | None = None
     ) -> SlaBucketMetrics:
@@ -678,9 +1297,17 @@ class BigQueryMetricsQuery:
     ) -> CaseAgingMetrics:
         # Row-per-case, not an aggregate: filtered by date directly rather
         # than re-bucketed, since there is nothing to re-aggregate.
-        rows = self._block("v_case_aging", CaseAgingRow, filters)
+        # `channel`/`agent_id` ride on the view only for the filter bar (Task 24b);
+        # the payload keeps its pre-24b shape.
+        rows, ok = self._query_block(
+            "v_case_aging", CaseAgingRow, filters, exclude=tuple(EXTRA_FILTER_DIMENSIONS)
+        )
         scope = _UNFILTERED_SCOPE
-        if period is not None:
+        if not ok:
+            # A failed read is `unavailable`, not an empty block under an "ok"
+            # badge: the scorecard's WIP count must be no_data, never 0.
+            scope = BlockScope(status="unavailable", period=period, supported_granularity=None)
+        elif period is not None:
             rows = [r for r in rows if _in_period(getattr(r, "day", None), period)]
             scope = BlockScope(status="ok", period=period, supported_granularity=None)
         metrics = CaseAgingMetrics(cases=rows)
@@ -715,8 +1342,13 @@ class BigQueryMetricsQuery:
         response -- the failure this module's docstring exists to prevent.
         """
         if period is None:
-            volume_rows = self._block("v_volume_after_hours", AfterHoursVolumeRow)
-            volume_scope = _UNFILTERED_SCOPE
+            volume_rows, ok = self._monthly_rollup_block(
+                "v_volume_after_hours",
+                AfterHoursVolumeRow,
+                ("channel", "arrival_window"),
+                "volume",
+            )
+            volume_scope = _all_time_scope(ok)
         else:
             volume_rows, ok = self._day_grain_block_for_period(
                 "v_volume_after_hours",
@@ -789,7 +1421,16 @@ class BigQueryMetricsQuery:
         require_unrestricted(current_scope(), "The AI performance report")
         blocks: dict[str, list[dict]] = {}
         scopes: dict[str, BlockScope] = {}
-        for key, view in AI_PERFORMANCE_VIEWS.items():
+        views = dict(AI_PERFORMANCE_VIEWS)
+        if getattr(self._settings, "ai_handoff_reason_report_enabled", False):
+            # Task 33: the AI's own stamped reason, same row shape (plus
+            # channel and the raw code), replaces the subcategory proxy.
+            views["escalation_reasons"] = AI_HANDOFF_REASONS_VIEW
+        if getattr(self._settings, "complaint_root_cause_enabled", False):
+            # Task 32 (RFP 4.56-7): complaint cases only, same row shape plus
+            # the case_detail breakdown; still the week-overlap window below.
+            views["root_cause"] = COMPLAINT_ROOT_CAUSE_VIEW
+        for key, view in views.items():
             sql = f"SELECT * FROM `{self._prefix}.{view}`"  # noqa: S608
             config = None
             if period is not None:
@@ -802,7 +1443,10 @@ class BigQueryMetricsQuery:
                     sql += " WHERE day BETWEEN @start AND @end"
                 config = self._range_job_config(period)
             try:
-                rows = [_jsonable_row(dict(r)) for r in self._client.query(sql, job_config=config).result()]
+                rows = [
+                    _jsonable_row(dict(r))
+                    for r in self._client.query(sql, job_config=config).result()
+                ]
                 scopes[key] = (
                     _UNFILTERED_SCOPE
                     if period is None
@@ -821,10 +1465,286 @@ class BigQueryMetricsQuery:
         metrics.attach_scopes(scopes)
         return metrics
 
-    async def fetch_ai_performance(
-        self, period: PeriodRange | None = None
-    ) -> AiPerformanceMetrics:
+    async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
         return await asyncio.to_thread(self._fetch_ai_performance_sync, period)
+
+    def _windowed_block(
+        self,
+        view: str,
+        row_type: Callable[..., _T],
+        period: PeriodRange | None,
+        filters: Any | None,
+        rollup: str,
+    ) -> tuple[list[_T], BlockScope]:
+        """A day-grain view summed over the window by `rollup` -- the
+        csat-by-agent shape: filters and scope on the view's own columns, the
+        window as bound `@start`/`@end`, `unavailable` on a failed read."""
+        if period is None:
+            rows, ok = self._query_block(view, row_type, filters, rollup=rollup)
+            return rows, (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        rows, ok = self._query_block(
+            view,
+            row_type,
+            filters,
+            source=(
+                f"(SELECT * FROM `{self._prefix}.{view}` "  # noqa: S608
+                "WHERE day BETWEEN @start AND @end)"
+            ),
+            bound=self._range_job_config(period).query_parameters,
+            rollup=rollup,
+        )
+        return rows, BlockScope(
+            status="ok" if ok else "unavailable", period=period, supported_granularity=None
+        )
+
+    def _fetch_complaint_ranking_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> ComplaintRankingMetrics:
+        ranking, ranking_scope = self._windowed_block(
+            COMPLAINT_RANKING_VIEW,
+            ComplaintRankingBucket,
+            period,
+            filters,
+            "SELECT division, category, subcategory, SUM(cases) AS cases "
+            "FROM ({inner}) GROUP BY division, category, subcategory",
+        )
+        hours, hours_scope = self._windowed_block(
+            COMPLAINT_PEAK_HOURS_VIEW,
+            ComplaintPeakHourBucket,
+            period,
+            filters,
+            "SELECT day_of_week, hour_of_day, SUM(cases) AS volume "
+            "FROM ({inner}) GROUP BY day_of_week, hour_of_day",
+        )
+        rows, total = _ranked_complaints(ranking)
+        metrics = ComplaintRankingMetrics(
+            ranking=rows,
+            peak_hours=_peak_hour_rows(hours),
+            # A failed read counted nothing: None, never 0.
+            complaints=None if ranking_scope.status == "unavailable" else total,
+            timezone=KL_TIMEZONE,
+        )
+        metrics.attach_scopes({"ranking": ranking_scope, "peak_hours": hours_scope})
+        return metrics
+
+    async def fetch_complaint_ranking(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> ComplaintRankingMetrics:
+        """Task 32 (RFP 4.70): complaint cases only, ranked by concern
+        (division > category > subcategory), and complaint volume by Kuala
+        Lumpur day of week and hour, busiest first. Both blocks are summed over
+        the window from day-grain views (KL days), filterable by channel and
+        dealer, and read through the scope-aware helpers. A failed block is
+        `unavailable`, never an empty `ok`."""
+        return await asyncio.to_thread(self._fetch_complaint_ranking_sync, period, filters)
+
+    def _fetch_response_attainment_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> ResponseAttainmentMetrics:
+        buckets, scope = self._windowed_block(
+            RESPONSE_ATTAINMENT_VIEW,
+            ResponseAttainmentBucket,
+            period,
+            filters,
+            "SELECT channel, MAX(target_minutes) AS target_minutes, "
+            "SUM(cases) AS cases, SUM(responded) AS responded, SUM(met) AS met, "
+            "SUM(overdue) AS overdue, SUM(in_flight) AS in_flight, "
+            "SUM(closed_unanswered) AS closed_unanswered "
+            "FROM ({inner}) GROUP BY channel",
+        )
+        metrics = ResponseAttainmentMetrics(
+            rows=sorted((_attainment_row(b) for b in buckets), key=lambda r: str(r.channel)),
+            clock=(
+                "working"
+                if getattr(self._settings, "sla_working_hours_enabled", False)
+                else "calendar"
+            ),
+            timezone=KL_TIMEZONE,
+            basis=RESPONSE_ATTAINMENT_BASIS,
+        )
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_response_attainment(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> ResponseAttainmentMetrics:
+        """Task 32 (RFP 4.65, C1-S8): per channel, of the cases whose first
+        response is due (answered, or unanswered past the target), the share
+        answered within the channel's target. The targets are the SLA engine's
+        SLA_ACK_MINUTES_BY_CHANNEL_JSON, baked into the view when it is
+        created; a channel with none has `target_minutes`, `met`, `overdue`,
+        `in_flight`, `closed_unanswered` and `attainment` all None. The
+        target-gated sums over a target-less channel stay NULL in BigQuery, so
+        "no target" survives the rollup. See RESPONSE_ATTAINMENT_BASIS for the
+        wall-clock age."""
+        return await asyncio.to_thread(self._fetch_response_attainment_sync, period, filters)
+
+    def _fetch_ai_escalation_reasons_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> AiEscalationReasonsMetrics:
+        buckets, scope = self._windowed_block(
+            AI_HANDOFF_REASONS_VIEW,
+            AiEscalationReasonBucket,
+            period,
+            filters,
+            "SELECT handoff_reason_code, handoff_reason, SUM(cases) AS cases "
+            "FROM ({inner}) GROUP BY handoff_reason_code, handoff_reason",
+        )
+        total = sum(int(b.cases or 0) for b in buckets)
+        rows = sorted(
+            (
+                AiEscalationReasonRow(
+                    handoff_reason_code=str(b.handoff_reason_code),
+                    handoff_reason=str(b.handoff_reason),
+                    cases=int(b.cases or 0),
+                    share_of_handoffs=int(b.cases or 0) / total if total else None,
+                )
+                for b in buckets
+            ),
+            key=lambda r: (-r.cases, r.handoff_reason_code),
+        )
+        metrics = AiEscalationReasonsMetrics(
+            rows=rows, handoffs=total, basis=AI_HANDOFF_REASON_STAMPED_BASIS
+        )
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_ai_escalation_reasons(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> AiEscalationReasonsMetrics:
+        """AI handoffs by the AI's own stamped reason (Task 33, RFP 4.56-4),
+        from `v_ai_handoff_reasons` (flag `ai_handoff_reason_report_enabled`).
+        Filterable by channel only; the view has no dealer, department or
+        agent, so it cannot be scoped."""
+        return await asyncio.to_thread(self._fetch_ai_escalation_reasons_sync, period, filters)
+
+    def _fetch_ai_draft_accuracy_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> AiDraftAccuracyMetrics:
+        buckets, scope = self._windowed_block(
+            AI_DRAFT_ACCURACY_VIEW,
+            AiDraftAccuracyBucket,
+            period,
+            filters,
+            "SELECT draft_outcome, SUM(drafts) AS drafts, "
+            "SUM(not_reopened) AS not_reopened, SUM(reopened) AS reopened, "
+            "SUM(scored) AS scored, SUM(similarity_sum) AS similarity_sum "
+            "FROM ({inner}) GROUP BY draft_outcome",
+        )
+        if scope.status == "unavailable":
+            metrics = AiDraftAccuracyMetrics(rows=[], drafts=0, basis=AI_DRAFT_ACCURACY_BASIS)
+            metrics.attach_scopes({"rows": scope})
+            return metrics
+        by_outcome = {str(b.draft_outcome): b for b in buckets}
+        total = sum(int(b.drafts or 0) for b in buckets)
+
+        def _rate(num: float | None, den: int) -> float | None:
+            return float(num) / den if den and num is not None else None
+
+        rows = []
+        for outcome in AI_DRAFT_OUTCOMES:
+            b = by_outcome.get(outcome)
+            drafts = int(b.drafts or 0) if b else 0
+            rows.append(
+                AiDraftAccuracyRow(
+                    draft_outcome=outcome,
+                    drafts=drafts,
+                    share_of_drafts=_rate(drafts, total),
+                    not_reopened=int(b.not_reopened or 0) if b else 0,
+                    reopened=int(b.reopened or 0) if b else 0,
+                    not_reopened_rate=_rate(b.not_reopened, drafts) if b else None,
+                    avg_similarity=_rate(b.similarity_sum, int(b.scored or 0)) if b else None,
+                )
+            )
+        metrics = AiDraftAccuracyMetrics(rows=rows, drafts=total, basis=AI_DRAFT_ACCURACY_BASIS)
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_ai_draft_accuracy(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> AiDraftAccuracyMetrics:
+        """Suggest-mode draft acceptance (Task 33, RFP 4.56-5) from
+        `v_ai_draft_accuracy` (flag `ai_draft_accuracy_report_enabled`): one
+        row per outcome (as_is / edited / discarded), each with its share of
+        all drafts, how many of those cases were not reopened, and the average
+        similarity. Filterable by agent and channel; not scopable."""
+        return await asyncio.to_thread(self._fetch_ai_draft_accuracy_sync, period, filters)
+
+    def _fetch_ai_kb_gaps_sync(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> KbGapsMetrics:
+        min_agents = max(1, int(getattr(self._settings, "kb_gap_min_agents", 3)))
+        # The view is one row per (day, query, agent); DISTINCT agents are only
+        # countable over the window, so the gap rule is applied here, once,
+        # with the minimum bound -- and re-checked on the rows below so a
+        # drifted view can never widen what counts as a gap.
+        rollup = (
+            "SELECT query, COUNT(DISTINCT agent_id) AS agents, SUM(searches) AS searches, "
+            "SUM(faq_hits) AS faq_hits, SUM(faq_checked) AS faq_checked, "
+            "MAX(best_score) AS best_score FROM ({inner}) GROUP BY query "
+            "HAVING COUNT(DISTINCT agent_id) >= @min_agents AND SUM(faq_hits) = 0 "
+            "AND SUM(faq_checked) > 0 "
+            "ORDER BY agents DESC, searches DESC, query LIMIT 200"
+        )
+        floor_param = bigquery.ScalarQueryParameter("min_agents", "INT64", min_agents)
+        if period is None:
+            buckets, ok = self._query_block(
+                KB_SEARCH_GAPS_VIEW, KbGapBucket, filters, bound=[floor_param], rollup=rollup
+            )
+            scope = (
+                _UNFILTERED_SCOPE
+                if ok
+                else BlockScope(status="unavailable", period=None, supported_granularity=None)
+            )
+        else:
+            buckets, ok = self._query_block(
+                KB_SEARCH_GAPS_VIEW,
+                KbGapBucket,
+                filters,
+                source=(
+                    f"(SELECT * FROM `{self._prefix}.{KB_SEARCH_GAPS_VIEW}` "  # noqa: S608
+                    "WHERE day BETWEEN @start AND @end)"
+                ),
+                bound=[*self._range_job_config(period).query_parameters, floor_param],
+                rollup=rollup,
+            )
+            scope = BlockScope(
+                status="ok" if ok else "unavailable", period=period, supported_granularity=None
+            )
+        rows = [
+            KbGapRow(
+                query=str(b.query),
+                agents=int(b.agents or 0),
+                searches=int(b.searches or 0),
+                best_score=float(b.best_score) if b.best_score is not None else None,
+            )
+            for b in buckets
+            if int(b.agents or 0) >= min_agents
+            and int(b.faq_hits or 0) == 0
+            and int(b.faq_checked or 0) > 0
+        ]
+        rows.sort(key=lambda r: (-r.agents, -r.searches, r.query))
+        metrics = KbGapsMetrics(
+            rows=rows,
+            min_agents=min_agents,
+            basis=KB_SEARCH_GAPS_BASIS_TEMPLATE.format(min_agents=min_agents),
+        )
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_ai_kb_gaps(
+        self, period: PeriodRange | None = None, filters: Any | None = None
+    ) -> KbGapsMetrics:
+        """Agent KB searches no FAQ answers (Task 33, RFP 4.56-8), from
+        `v_kb_search_gaps` (flag `kb_search_log_enabled`): queries searched by
+        at least `kb_gap_min_agents` distinct agents in the window where no
+        search found a live FAQ above the floor. No filter applies (the log
+        has no channel, dealer or department) and it cannot be scoped."""
+        return await asyncio.to_thread(self._fetch_ai_kb_gaps_sync, period, filters)
 
 
 def build_metrics_query_port(settings: Settings) -> MetricsQueryPort:

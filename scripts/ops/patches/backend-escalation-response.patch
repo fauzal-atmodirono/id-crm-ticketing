@@ -1,0 +1,567 @@
+diff --git a/backend/apps/backend/src/chatbot/features/authz/data_scope.py b/backend/apps/backend/src/chatbot/features/authz/data_scope.py
+index 27a5ea32..25f23bef 100644
+--- a/backend/apps/backend/src/chatbot/features/authz/data_scope.py
++++ b/backend/apps/backend/src/chatbot/features/authz/data_scope.py
+@@ -345,6 +345,10 @@ SCOPABLE_VIEW_COLUMNS: dict[str, frozenset[str]] = {
+     # helpers; it has a dealer column (no department, so a department-scoped
+     # caller is refused with a 403).
+     "v_concern_model_pivot": frozenset({"dealer"}),
++    # Task 28: its only block (rows) is read through the scope-aware helpers and
++    # `dealer` is the dealer target's own slug (case dealer label on department
++    # rows). No department column -> a department-scoped caller gets a 403.
++    "v_escalation_response": frozenset({"dealer"}),
+ }
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+index 902e21fc..fc9bb673 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+@@ -72,6 +72,26 @@ CONVERSATIONS_SCHEMA: list[bigquery.SchemaField] = [
+     # a comma. Every dimension derived from labels (dept, dealer, category) is
+     # already its own column; this is the raw list for the tag breakdown.
+     bigquery.SchemaField("labels", "STRING", mode="REPEATED"),
++    # Task 28 (RFP 4.59): escalation response. All additive and NULLABLE/REPEATED
++    # -- every pre-28 row has none, and the sync reloads history on every run.
++    bigquery.SchemaField("escalation_notified_at", "TIMESTAMP", mode="NULLABLE"),
++    bigquery.SchemaField("escalation_replied_at", "TIMESTAMP", mode="NULLABLE"),
++    bigquery.SchemaField("escalation_notified_targets", "STRING", mode="NULLABLE"),
++    # One record per notified target; `replied_on_time` is decided in Python at
++    # mapping time against the inbox's working hours (BigQuery SQL cannot walk
++    # a per-inbox working-hours calendar).
++    bigquery.SchemaField(
++        "escalation_targets",
++        "RECORD",
++        mode="REPEATED",
++        fields=[
++            bigquery.SchemaField("target_type", "STRING"),
++            bigquery.SchemaField("target", "STRING"),
++            bigquery.SchemaField("notified_at", "TIMESTAMP"),
++            bigquery.SchemaField("reply_working_minutes", "INT64"),
++            bigquery.SchemaField("replied_on_time", "BOOLEAN"),
++        ],
++    ),
+ ]
+ 
+ 
+@@ -628,7 +648,8 @@ def view_ddls(
+         "v_dealer_escalation_slowest_cases": (
+             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_dealer_escalation_slowest_cases` AS "
+             f"SELECT conversation_id, COALESCE(dealer, 'Unknown') AS dealer, "
+-            f"TIMESTAMP_DIFF(resolved_at, dealer_escalated_at, HOUR) / 24.0 AS turnaround_days "
++            f"TIMESTAMP_DIFF(resolved_at, dealer_escalated_at, HOUR) / 24.0 AS turnaround_days, "
++            f"case_type, delay_reason "
+             f"FROM {fq} WHERE dealer_escalated_at IS NOT NULL AND resolved_at IS NOT NULL "
+             f"ORDER BY turnaround_days DESC LIMIT 50"
+         ),
+@@ -693,6 +714,34 @@ def view_ddls(
+             f"GROUP BY day, case_type, channel, dealer, division, category, subcategory, "
+             f"vehicle_model"
+         ),
++        # Task 28 (RFP 4.59, C1-9/10): response ranking per notified dealer or
++        # department, day grain (by the day the target was notified) so any
++        # week/month window sums from it. One row per escalation_targets entry.
++        # `replied_on_time` was decided at mapping time (2 working hours, the
++        # inbox calendar). Resolution time is calendar hours notified -> resolved,
++        # as v_dealer_escalation does. `dealer` is the target's own slug for a
++        # dealer row (so a dealer scope can never see another dealer's row), and
++        # the case's dealer label for a department row.
++        "v_escalation_response": (
++            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_escalation_response` AS "
++            f"SELECT day, case_type, channel, dealer, target_type, target, "
++            f"COUNT(*) AS notified, "
++            f"COUNTIF(on_time) AS replied_on_time, "
++            f"COUNTIF(resolved_at IS NOT NULL) AS resolved, "
++            f"COALESCE(SUM(IF(resolved_at >= notified_at, "
++            f"TIMESTAMP_DIFF(resolved_at, notified_at, MINUTE) / 60.0, NULL)), 0.0) "
++            f"AS resolution_hours_sum, "
++            f"COUNTIF(resolved_at >= notified_at) AS resolution_timed "
++            f"FROM (SELECT DATE(t.notified_at{_tz}) AS day, "
++            f"COALESCE(c.case_type, 'Unknown') AS case_type, c.channel AS channel, "
++            f"IF(t.target_type = 'dealer', t.target, c.dealer) AS dealer, "
++            f"t.target_type AS target_type, t.target AS target, "
++            f"t.replied_on_time AS on_time, c.resolved_at AS resolved_at, "
++            f"t.notified_at AS notified_at "
++            f"FROM {fq} AS c, UNNEST(c.escalation_targets) AS t "
++            f"WHERE t.notified_at IS NOT NULL) "
++            f"GROUP BY day, case_type, channel, dealer, target_type, target"
++        ),
+         "v_category_by_vehicle_model": (
+             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_category_by_vehicle_model` AS "
+             f"SELECT COALESCE(category, 'Unknown') AS category, "
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/filter_query.py b/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
+index b0bcf1e8..f671e38e 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
+@@ -71,6 +71,11 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
+     # `?case_type=` prefix match, not a filter. A column listed here with no
+     # request param that reaches it would be a dead registration.
+     "v_concern_model_pivot": frozenset({"channel", "dealer"}),
++    # Task 28: the response ranking carries the case channel and the dealer
++    # (the dealer target's own slug, or the case's dealer label for a
++    # department row). No agent_id: ranking dealers/departments by the case
++    # assignee would be a different question.
++    "v_escalation_response": frozenset({"channel", "dealer"}),
+ }
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+index 51b19998..ace2edfc 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+@@ -195,7 +195,9 @@ def build_metrics_insights_router(
+     # `_day_grain_block_for_period` on views listed in SCOPABLE_VIEW_COLUMNS:
+     # /metrics/dealer-escalation (v_dealer_escalation[_slowest_cases]) and
+     # /metrics/case-aging (v_case_aging) and (Task 24b) /metrics/concern-pivot
+-    # (v_concern_model_pivot, a single block). Everything else is `unscoped_only`:
++    # (v_concern_model_pivot, a single block) and (Task 28)
++    # /metrics/escalation-response (v_escalation_response, a single block).
++    # Everything else is `unscoped_only`:
+     # departments/callcenter/sla-buckets each read at least one view with no
+     # dealer/department column (and callcenter adds a Firestore abandon-rate
+     # block), and ai-cost reads token-usage tables through its own raw
+@@ -300,6 +302,18 @@ def build_metrics_insights_router(
+         metrics = await port.fetch_concern_pivot(period, filters, case_type)
+         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+ 
++    @router.get("/metrics/escalation-response", dependencies=scoped)
++    async def escalation_response(
++        period_query: PeriodQuery,
++        filters: MetricFiltersQuery,
++        case_type: str | None = None,
++        x_api_key: str | None = Header(default=None),
++    ) -> dict[str, Any]:
++        _require_key(x_api_key)
++        period = parse_period_or_400(period_query)
++        metrics = await port.fetch_escalation_response(period, filters, case_type)
++        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
++
+     @router.get("/metrics/sla-buckets", dependencies=unscoped_only)
+     async def sla_buckets(
+         period_query: PeriodQuery,
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/mapping.py b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+index 68fe3174..3b8de58f 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/mapping.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+@@ -7,9 +7,11 @@ uses after migrating off Zendesk to Chatwoot.
+ 
+ from __future__ import annotations
+ 
++import json
+ import re
+ from dataclasses import dataclass, field, replace
+ from datetime import UTC, datetime, timedelta
++from typing import Any
+ 
+ import structlog
+ 
+@@ -115,6 +117,20 @@ class ConversationRow:
+     # derived from labels already has its own column; this is the unreduced
+     # source.
+     labels: list[str] = field(default_factory=list)
++    # Task 28 (RFP 4.59): the escalation facts the response ranking reads. Raw
++    # conversation custom attributes written by the escalation flow
++    # (escalate_dialog_router / escalation_router stamp notified_at and the
++    # targets record; agent/app/services/escalation_replies.py stamps
++    # replied_at on the first real, non-auto-reply dealer/PIC answer). All
++    # absent for a case never escalated -- and absent stays absent.
++    escalation_notified_at: str | None = None
++    escalation_replied_at: str | None = None
++    # The raw targets record as JSON text ({"dealer:kl": "<iso>", ...}).
++    escalation_notified_targets: str | None = None
++    # One entry per notified target: target_type ("dealer"|"department"),
++    # target (slug), notified_at (ISO), and -- filled by apply_working_hours --
++    # reply_working_minutes and replied_on_time. Loaded as a REPEATED RECORD.
++    escalation_targets: list[dict[str, Any]] = field(default_factory=list)
+ 
+ 
+ def channel_from_external_id(external_id: str | None) -> str:
+@@ -457,6 +473,65 @@ def _chatwoot_reopen_count(conv: dict[str, object]) -> int | None:
+     return None
+ 
+ 
++# RFP 4.59: a dealer or department must answer an escalation within 2 working
++# hours. Measured with the same inbox working-hours calendar as the first
++# response / resolution working minutes (business_hours.working_minutes_between).
++ESCALATION_ON_TIME_WORKING_MINUTES = 120
++
++
++def _iso_attr(value: object) -> str | None:
++    """A normalised ISO-8601 UTC string, or None for anything unparseable."""
++    if not isinstance(value, str) or not value.strip():
++        return None
++    try:
++        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
++    except ValueError:
++        return None
++    if parsed.tzinfo is None:
++        parsed = parsed.replace(tzinfo=UTC)
++    return parsed.astimezone(UTC).isoformat()
++
++
++_TARGET_KINDS = {"dept": "department", "dealer": "dealer"}
++
++
++def _escalation_targets(
++    raw_targets: object, notified_at: str | None, labels: list[str]
++) -> list[dict[str, Any]]:
++    """The targets notified for a case, each with its own notified-at.
++
++    Source order: the `escalation_notified_targets` record; else, for a case
++    escalated before the record existed, its `dealer_`/`dept_` labels stamped
++    with the case-level `escalation_notified_at` (the same legacy rule
++    escalation_targets.notified_targets applies). A case with neither has no
++    targets -- nothing is invented.
++    """
++    found: dict[tuple[str, str], str | None] = {}
++    if isinstance(raw_targets, dict):
++        for key, stamp in raw_targets.items():
++            kind, _, slug = str(key).partition(":")
++            slug = slug.strip().lower()
++            if kind in _TARGET_KINDS and slug:
++                found[(_TARGET_KINDS[kind], slug)] = _iso_attr(stamp) or notified_at
++    elif notified_at:
++        for label in labels:
++            for prefix, kind in (("dealer_", "dealer"), ("dept_", "department")):
++                slug = label[len(prefix) :].strip().lower() if label.startswith(prefix) else ""
++                if slug:
++                    found[(kind, slug)] = notified_at
++    return [
++        {
++            "target_type": kind,
++            "target": slug,
++            "notified_at": stamp,
++            "reply_working_minutes": None,
++            "replied_on_time": None,
++        }
++        for (kind, slug), stamp in sorted(found.items())
++        if stamp
++    ]
++
++
+ def map_chatwoot_conversation_to_row(
+     conv: dict[str, object], inbox: dict[str, object] | None = None
+ ) -> ConversationRow | None:
+@@ -512,6 +587,10 @@ def map_chatwoot_conversation_to_row(
+     dealer = _first_tag(labels, _DEALER_TAG)
+     dealer_escalated_at = custom_attrs.get("dealer_escalated_at")
+     reopen_count = _chatwoot_reopen_count(conv)
++    esc_notified = _iso_attr(custom_attrs.get("escalation_notified_at"))
++    esc_replied = _iso_attr(custom_attrs.get("escalation_replied_at"))
++    raw_targets = custom_attrs.get("escalation_notified_targets")
++    esc_targets = _escalation_targets(raw_targets, esc_notified, labels)
+ 
+     # Timings we can derive from the Chatwoot conversation itself:
+     #  - resolved_at  ← last_activity_at when the conversation is resolved
+@@ -566,6 +645,12 @@ def map_chatwoot_conversation_to_row(
+         wip_action_taken=_case_field(custom_attrs, "wip_action_taken"),
+         wip_next_action=_case_field(custom_attrs, "wip_next_action"),
+         labels=list(labels),
++        escalation_notified_at=esc_notified,
++        escalation_replied_at=esc_replied,
++        escalation_notified_targets=(
++            json.dumps(raw_targets, sort_keys=True) if isinstance(raw_targets, dict) else None
++        ),
++        escalation_targets=esc_targets,
+     )
+ 
+ 
+@@ -585,8 +670,28 @@ def apply_working_hours(row: ConversationRow, inbox: dict[str, object] | None) -
+             return max(0, int((end - start).total_seconds() // 60))
+         return working_minutes_between(start, end, inbox)
+ 
++    # Task 28: the reply clock runs from when THAT target was notified. The
++    # reply stamp is case-level (the first real answer from any dealer/PIC), so
++    # it counts for a target only if it came after the target was notified.
++    targets: list[dict[str, Any]] = []
++    for target in row.escalation_targets:
++        minutes: int | None = None
++        if row.escalation_replied_at and datetime.fromisoformat(
++            row.escalation_replied_at
++        ) >= datetime.fromisoformat(target["notified_at"]):
++            minutes = _minutes(target["notified_at"], row.escalation_replied_at)
++        targets.append(
++            {
++                **target,
++                "reply_working_minutes": minutes,
++                "replied_on_time": minutes is not None
++                and minutes <= ESCALATION_ON_TIME_WORKING_MINUTES,
++            }
++        )
++
+     return replace(
+         row,
+         first_response_working_minutes=_minutes(row.created_at, row.first_response_at),
+         resolution_working_minutes=_minutes(row.created_at, row.resolved_at),
++        escalation_targets=targets,
+     )
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+index 30646ee9..429ae550 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+@@ -105,6 +105,9 @@ from chatbot.features.metrics.query_port import (
+     ConcernModelRow,
+     ConcernPivotMetrics,
+     ConcernPivotRow,
++    EscalationResponseBucket,
++    EscalationResponseMetrics,
++    EscalationResponseRow,
+     ComplaintTypeRow,
+     CsatRow,
+     DashboardMetrics,
+@@ -355,6 +358,7 @@ class BigQueryMetricsQuery:
+         group_columns: tuple[str, ...],
+         value_column: str,
+         filters: Any | None = None,
++        extra_value_columns: tuple[str, ...] = (),
+     ) -> tuple[list[_T], bool]:
+         """Bucket a day-grain view (columns: `day`, *`group_columns`,
+         `value_column`) at `period.granularity`, filtered by named
+@@ -382,6 +386,11 @@ class BigQueryMetricsQuery:
+         """
+         bucket_format = _BUCKET_FORMAT.get(period.granularity, "%Y-%m")
+         group_sql = ", ".join(group_columns)
++        # Task 28: a view with several additive measures (the response ranking)
++        # sums each one; every existing caller passes none and gets the same SQL.
++        value_sql = ", ".join(
++            f"SUM({col}) AS {col}" for col in (value_column, *extra_value_columns)
++        )
+         # Filters narrow the same query the period already scopes -- one pass,
+         # not a post-filter, so a filtered week costs no more than a plain one.
+         filter_sql = ""
+@@ -405,7 +414,7 @@ class BigQueryMetricsQuery:
+ 
+         sql = (
+             f"SELECT FORMAT_DATE('{bucket_format}', day) AS month, "  # noqa: S608
+-            f"{group_sql}, SUM({value_column}) AS {value_column} "
++            f"{group_sql}, {value_sql} "
+             f"FROM `{self._prefix}.{view}` "
+             f"WHERE day BETWEEN @start AND @end{filter_sql} "
+             f"GROUP BY month, {group_sql}"
+@@ -821,6 +830,114 @@ class BigQueryMetricsQuery:
+         """
+         return await asyncio.to_thread(self._fetch_concern_pivot_sync, period, filters, case_type)
+ 
++    def _fetch_escalation_response_sync(
++        self,
++        period: PeriodRange | None = None,
++        filters: Any | None = None,
++        case_type: str | None = None,
++    ) -> EscalationResponseMetrics:
++        group = ("case_type", "target_type", "target")
++        measures = (
++            "notified",
++            "replied_on_time",
++            "resolved",
++            "resolution_hours_sum",
++            "resolution_timed",
++        )
++        if period is None:
++            # All-time: the day-keyed view summed over every day.
++            rows, ok = self._query_block(
++                "v_escalation_response",
++                EscalationResponseBucket,
++                filters,
++                rollup=(
++                    f"SELECT {', '.join(group)}, "  # noqa: S608
++                    + ", ".join(f"SUM({m}) AS {m}" for m in measures)
++                    + f" FROM ({{inner}}) GROUP BY {', '.join(group)}"
++                ),
++            )
++            scope = (
++                _UNFILTERED_SCOPE
++                if ok
++                else BlockScope(status="unavailable", period=None, supported_granularity=None)
++            )
++        else:
++            rows, ok = self._day_grain_block_for_period(
++                "v_escalation_response",
++                EscalationResponseBucket,
++                period,
++                group,
++                measures[0],
++                filters,
++                extra_value_columns=measures[1:],
++            )
++            scope = BlockScope(
++                status="ok" if ok else "unavailable", period=period, supported_granularity=None
++            )
++        wanted = _case_type_prefixes(case_type)
++        sums: dict[tuple[str, str], list[float]] = {}
++        for r in rows:
++            if wanted is not None and not (r.case_type or "").lower().startswith(wanted):
++                continue
++            acc = sums.setdefault((r.target_type, r.target), [0, 0, 0, 0.0, 0])
++            acc[0] += int(r.notified)
++            acc[1] += int(r.replied_on_time)
++            acc[2] += int(r.resolved)
++            acc[3] += float(r.resolution_hours_sum or 0.0)
++            acc[4] += int(r.resolution_timed)
++
++        def _rate(num: float, den: float) -> float | None:
++            # Never 0 for "no denominator": 0 would read as "answered nobody".
++            return num / den if den else None
++
++        built = [
++            (
++                ttype,
++                target,
++                int(n),
++                int(on_time),
++                _rate(on_time, n),
++                int(resolved),
++                _rate(resolved, n),
++                _rate(hours, timed),
++            )
++            for (ttype, target), (n, on_time, resolved, hours, timed) in sums.items()
++        ]
++        # Rate descending, then volume descending; a null rate goes last.
++        built.sort(key=lambda b: (b[0], b[4] is None, -(b[4] or 0.0), -b[2], b[1]))
++        ranks: dict[str, int] = {}
++        out: list[EscalationResponseRow] = []
++        for ttype, target, n, on_time, rate, resolved, res_rate, avg_hours in built:
++            ranks[ttype] = ranks.get(ttype, 0) + 1
++            out.append(
++                EscalationResponseRow(
++                    ttype, target, n, on_time, rate, resolved, res_rate, avg_hours, ranks[ttype]
++                )
++            )
++        metrics = EscalationResponseMetrics(rows=out)
++        metrics.attach_scopes({"rows": scope})
++        return metrics
++
++    async def fetch_escalation_response(
++        self,
++        period: PeriodRange | None = None,
++        filters: Any | None = None,
++        case_type: str | None = None,
++    ) -> EscalationResponseMetrics:
++        """Dealers and departments ranked by how often they answered an
++        escalation within 2 working hours (RFP 4.59, C1-9/10).
++
++        Ranking: `on_time_rate` descending, then `notified` descending, null
++        rates last; `rank` is 1-based within each `target_type` and ties are
++        broken by target name so the order is stable. `case_type` matches by
++        prefix like the concern pivot. The reply stamp is case-level (the first
++        real answer from any dealer/PIC), so on a multi-target case it counts
++        for every target notified before it.
++        """
++        return await asyncio.to_thread(
++            self._fetch_escalation_response_sync, period, filters, case_type
++        )
++
+     def _fetch_sla_buckets_sync(
+         self, period: PeriodRange | None = None, filters: Any | None = None
+     ) -> SlaBucketMetrics:
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_port.py b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+index 65666189..795f215e 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_port.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+@@ -426,6 +426,9 @@ class DealerSlowCaseRow:
+     conversation_id: str
+     dealer: str
+     turnaround_days: float | None
++    # Task 28: additive, so a view that predates them still builds the row.
++    case_type: str | None = None
++    delay_reason: str | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -642,6 +645,44 @@ class ConcernPivotMetrics(_ScopedMetrics):
+     rows: list[ConcernPivotRow]
+ 
+ 
++@dataclass(frozen=True)
++class EscalationResponseBucket:
++    """One bucket of `v_escalation_response` as read from BigQuery; the
++    adapter sums these into `EscalationResponseRow`s."""
++
++    case_type: str
++    target_type: str
++    target: str
++    notified: int
++    replied_on_time: int
++    resolved: int
++    resolution_hours_sum: float
++    resolution_timed: int
++    month: str | None = None
++    bucket: str | None = field(default=None, metadata={"period_only": True})
++
++
++@dataclass(frozen=True)
++class EscalationResponseRow:
++    """One ranked dealer or department (Task 28, RFP 4.59). Rates are None when
++    their denominator is 0, never 0."""
++
++    target_type: str
++    target: str
++    notified: int
++    replied_on_time: int
++    on_time_rate: float | None
++    resolved: int
++    resolution_rate: float | None
++    avg_resolution_hours: float | None
++    rank: int
++
++
++@dataclass(frozen=True)
++class EscalationResponseMetrics(_ScopedMetrics):
++    rows: list[EscalationResponseRow]
++
++
+ @dataclass(frozen=True)
+ class DepartmentsMetrics(_ScopedMetrics):
+     dept_pic: list[DeptPicRow]
+@@ -694,6 +735,12 @@ class MetricsQueryPort(Protocol):
+         filters: object | None = None,
+         case_type: str | None = None,
+     ) -> ConcernPivotMetrics: ...
++    async def fetch_escalation_response(
++        self,
++        period: PeriodRange | None = None,
++        filters: object | None = None,
++        case_type: str | None = None,
++    ) -> EscalationResponseMetrics: ...
+     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics: ...
+     async def fetch_by_tag(
+         self, period: PeriodRange | None = None, tag: str | None = None
+@@ -995,6 +1042,21 @@ class MockMetricsQuery:
+         metrics.attach_scopes({"rows": self._scope})
+         return metrics
+ 
++    async def fetch_escalation_response(
++        self,
++        period: PeriodRange | None = None,
++        filters: object | None = None,
++        case_type: str | None = None,
++    ) -> EscalationResponseMetrics:
++        del period, filters, case_type
++        metrics = EscalationResponseMetrics(
++            rows=[]
++            if self._degraded
++            else [EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1)]
++        )
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
+     async def fetch_by_tag(
+         self, period: PeriodRange | None = None, tag: str | None = None
+     ) -> TagVolumeMetrics:
+@@ -1178,6 +1240,17 @@ class EmptyMetricsQuery:
+         metrics.attach_scopes({"rows": self._scope})
+         return metrics
+ 
++    async def fetch_escalation_response(
++        self,
++        period: PeriodRange | None = None,
++        filters: object | None = None,
++        case_type: str | None = None,
++    ) -> EscalationResponseMetrics:
++        del period, filters, case_type
++        metrics = EscalationResponseMetrics(rows=[])
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
+     async def fetch_by_tag(
+         self, period: PeriodRange | None = None, tag: str | None = None
+     ) -> TagVolumeMetrics:

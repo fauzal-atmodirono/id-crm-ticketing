@@ -124,6 +124,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import structlog
 from apscheduler.schedulers.background import BackgroundScheduler
 
+from chatbot.features.chat import whatsapp_templates
 from chatbot.features.metrics.sync import fetch_conversations
 from chatbot.features.routing.custom_status import build_custom_status_store
 from chatbot.features.routing.presence import PresenceFetcher
@@ -310,7 +311,11 @@ def _build_threshold_alert(
         if want_admin_wa:
             try:
                 assert twilio_adapter is not None  # want_admin_wa implies this  # noqa: S101
-                await twilio_adapter.send_message(conversation_id=wa_to, text=text)
+                tmpl = whatsapp_templates.agent_unavailable_alert(settings, text=text)
+                if tmpl is not None:
+                    await twilio_adapter.send_template(wa_to, tmpl)
+                else:
+                    await twilio_adapter.send_message(conversation_id=wa_to, text=text)
             except Exception as e:
                 _log.warning("presence_alert_admin_wa_failed", agent_id=agent.id, error=str(e))
 

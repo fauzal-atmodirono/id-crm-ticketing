@@ -308,8 +308,20 @@ def fetch_current_rows(cur: Any, account_id: int, display_ids: list[int]) -> lis
     return [{"display_id": row[0], "custom_attributes": row[1]} for row in cur.fetchall()]
 
 
+# Custom-attribute keys `backdate_conversation` may use as its write guard.
+# A whitelist (never caller-supplied text) because the key is interpolated into
+# the SQL; the value is always a bound parameter. `imported_case_id` is the
+# historical-case importer's marker (deploy/scripts/import_cases).
+GUARD_ATTRIBUTES = ("demo_seed", "imported_case_id")
+
+
 def backdate_conversation(
-    cur: Any, account_id: int, display_id: int, new_created_at: datetime, batch_id: str
+    cur: Any,
+    account_id: int,
+    display_id: int,
+    new_created_at: datetime,
+    batch_id: str,
+    guard_attribute: str = "demo_seed",
 ) -> tuple[int, datetime] | None:
     """Shift one conversation's own timestamps by a single delta
     (`new_created_at - <the row's current created_at>`), so `created_at`
@@ -349,6 +361,8 @@ def backdate_conversation(
     delta. Returns `None` if the guard didn't match anything (0 rows
     updated) -- the row was gone, or its marker no longer matched.
     """
+    if guard_attribute not in GUARD_ATTRIBUTES:
+        raise ValueError(f"guard_attribute must be one of {GUARD_ATTRIBUTES}, got {guard_attribute!r}")
     new_created_at = _to_naive_utc(new_created_at)
     cur.execute(
         """
@@ -356,7 +370,7 @@ def backdate_conversation(
             SELECT id, created_at FROM conversations
             WHERE account_id = %(account_id)s
               AND display_id = %(display_id)s
-              AND custom_attributes->>'demo_seed' = %(batch_id)s
+              AND custom_attributes->>'__GUARD__' = %(batch_id)s
         )
         UPDATE conversations c
         SET created_at = %(new_created_at)s,
@@ -381,9 +395,9 @@ def backdate_conversation(
                 )
             END
         FROM old
-        WHERE c.id = old.id AND c.custom_attributes->>'demo_seed' = %(batch_id)s
+        WHERE c.id = old.id AND c.custom_attributes->>'__GUARD__' = %(batch_id)s
         RETURNING old.id, old.created_at
-        """,
+        """.replace("__GUARD__", guard_attribute),
         {
             "account_id": account_id,
             "display_id": display_id,
@@ -430,3 +444,35 @@ def backdate_messages(cur: Any, conversation_pk: int, new_created_at: datetime, 
         {"id": conversation_pk, "new_created_at": new_created_at, "old_created_at": old_created_at},
     )
     return cur.rowcount
+
+
+def set_message_timestamps(
+    cur: Any, conversation_pk: int, stamps: list[tuple[int, datetime]], last_activity_at: datetime
+) -> int:
+    """Pin each message to its own exact timestamp (message id -> original
+    time) and move the conversation's `updated_at`/`last_activity_at` to
+    `last_activity_at`. `backdate_messages` shifts a whole thread by one
+    delta, which keeps gaps but cannot reproduce a real thread's irregular
+    timing; the historical importer knows every message's true time, so it
+    sets them directly.
+
+    Each UPDATE is also keyed on `conversation_id`, so a message id that does
+    not belong to `conversation_pk` (a bug upstream) changes nothing instead of
+    rewriting someone else's message. Returns the number of message rows
+    updated.
+    """
+    updated = 0
+    for message_id, at in stamps:
+        cur.execute(
+            """
+            UPDATE messages SET created_at = %(at)s, updated_at = %(at)s
+            WHERE id = %(id)s AND conversation_id = %(conversation_id)s
+            """,
+            {"at": _to_naive_utc(at), "id": message_id, "conversation_id": conversation_pk},
+        )
+        updated += cur.rowcount
+    cur.execute(
+        "UPDATE conversations SET updated_at = %(at)s, last_activity_at = %(at)s WHERE id = %(id)s",
+        {"at": _to_naive_utc(last_activity_at), "id": conversation_pk},
+    )
+    return updated

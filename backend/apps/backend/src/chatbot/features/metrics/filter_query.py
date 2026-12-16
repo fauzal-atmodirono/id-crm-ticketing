@@ -24,6 +24,16 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Query
 
+from chatbot.features.metrics.bigquery_schema import (
+    AI_DRAFT_ACCURACY_VIEW,
+    AI_HANDOFF_REASONS_VIEW,
+    COMPLAINT_PEAK_HOURS_VIEW,
+    COMPLAINT_RANKING_VIEW,
+    CSAT_BY_AGENT_VIEW,
+    RESPONSE_ATTAINMENT_VIEW,
+)
+from chatbot.features.metrics.kb_search_log import KB_SEARCH_GAPS_VIEW
+
 # Which dimension each filter maps to, and which views actually carry it.
 # Derived from the view definitions in bigquery_schema.py -- a filter is only
 # offered where the column genuinely exists, so "supported" never means
@@ -37,10 +47,17 @@ FILTER_COLUMNS: dict[str, str] = {
 }
 
 VIEW_COLUMNS: dict[str, frozenset[str]] = {
-    "v_dept_pic_performance": frozenset({"department", "pic"}),
-    "v_dealer_escalation": frozenset({"dealer"}),
-    "v_resolution_sla_buckets": frozenset({"case_type"}),
-    "v_case_aging": frozenset({"case_type", "division", "dealer", "pic", "status"}),
+    # Task 24b (RFP 4.51): `channel` and `agent_id` (the assignee) were added to
+    # the four case-grain aggregates and the row-per-case aging view, because
+    # the base `conversations` rows carry both. Not added to `v_case_lifecycle`
+    # or the state-trend views: the lifecycle endpoint takes no filters and
+    # its month-grain state trend cannot take a dimension without a grain change.
+    "v_dept_pic_performance": frozenset({"department", "pic", "channel", "agent_id"}),
+    "v_dealer_escalation": frozenset({"dealer", "channel", "agent_id"}),
+    "v_resolution_sla_buckets": frozenset({"case_type", "channel", "agent_id"}),
+    "v_case_aging": frozenset(
+        {"case_type", "division", "dealer", "pic", "status", "channel", "agent_id"}
+    ),
     "v_sla_achievement": frozenset({"channel", "division"}),
     "v_tasks_per_agent": frozenset({"agent_id", "pic"}),
     "v_first_response_by_channel": frozenset({"channel"}),
@@ -48,7 +65,7 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     "v_nps_by_agent": frozenset({"agent_id", "channel"}),
     "v_first_response_by_dealer": frozenset({"dealer"}),
     "v_volume_by_tag": frozenset({"tag", "channel"}),
-    "v_reopen_rate": frozenset({"dealer", "department", "pic"}),
+    "v_reopen_rate": frozenset({"dealer", "department", "pic", "channel", "agent_id"}),
     # P8 task 4: the cost views are dimensioned by service/surface/model and
     # carry NONE of the case dimensions -- a Gemini call knows which product
     # surface made it, not which agent or dealer the conversation belonged to.
@@ -56,6 +73,41 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
     # five standard filters a loud 400 here instead of a filter placeholder
     # against a column the view does not have.
     "v_ai_cost": frozenset(),
+    # Task 27: the concern x vehicle-model pivot is filterable by channel and
+    # dealer only. It also has `division` and `case_type` columns, but neither
+    # is registered: `FILTER_COLUMNS` has no `division` request param (the
+    # report bar sends `department` only, which maps to the `department`
+    # column this view does not have), and `case_type` is a separate
+    # `?case_type=` prefix match, not a filter. A column listed here with no
+    # request param that reaches it would be a dead registration.
+    "v_concern_model_pivot": frozenset({"channel", "dealer"}),
+    # Task 28: the response ranking carries the case channel and the dealer
+    # (the dealer target's own slug, or the case's dealer label for a
+    # department row). No agent_id: ranking dealers/departments by the case
+    # assignee would be a different question.
+    "v_escalation_response": frozenset({"channel", "dealer"}),
+    # Task 29: the case-state trend carries channel and dealer (and division,
+    # which is a series dimension in the payload, not a filter).
+    "v_case_state_trend": frozenset({"channel", "dealer"}),
+    # Task 31: per-agent CSAT is grouped by day, agent and channel only. No
+    # dealer or department column, so those filters are a 400 here (and the
+    # endpoint refuses a dealer/department-scoped caller outright).
+    CSAT_BY_AGENT_VIEW: frozenset({"agent_id", "channel"}),
+    # Task 33: AI handoffs by stamped reason are grouped by day and channel
+    # only -- an AI handoff has no assignee yet at handoff time, so agent_id is
+    # not offered. Draft accuracy carries the case assignee as well.
+    AI_HANDOFF_REASONS_VIEW: frozenset({"channel"}),
+    AI_DRAFT_ACCURACY_VIEW: frozenset({"agent_id", "channel"}),
+    # The KB search log has no channel, dealer or department, and a gap is
+    # "many different agents" -- an agent filter would defeat it. No filters.
+    KB_SEARCH_GAPS_VIEW: frozenset(),
+    # Task 32: the complaint ranking, its peak hours and the first-response
+    # attainment carry the case channel and dealer only. No agent_id (ranking
+    # complaints or a channel's target by assignee is a different question)
+    # and no department column.
+    COMPLAINT_RANKING_VIEW: frozenset({"channel", "dealer"}),
+    COMPLAINT_PEAK_HOURS_VIEW: frozenset({"channel", "dealer"}),
+    RESPONSE_ATTAINMENT_VIEW: frozenset({"channel", "dealer"}),
 }
 
 

@@ -20,7 +20,7 @@
 #     only artifact our patches change.
 # -------------------------------------------------------------------
 
-ARG UPSTREAM_VERSION=v4.15.1
+ARG UPSTREAM_VERSION=v4.20.3
 # The id-crm-ticketing repo's own git commit that produced this image (short
 # SHA, passed by the caller — see README's "Build & push" sections). Chatwoot
 # reads a static `.git_sha` file baked into the upstream base image to render
@@ -30,6 +30,10 @@ ARG UPSTREAM_VERSION=v4.15.1
 # overwrites that file with this value so the on-screen build id actually
 # reflects what's deployed.
 ARG PROTON_BUILD_SHA=unknown
+
+# ── Stage 0: pnpm@10.2.0 toolchain (upstream v4.20.3 strips npm/corepack from runtime) ─
+FROM node:24.22.1-alpine AS pnpm-tools
+RUN npm install -g pnpm@10.2.0
 
 # ── Stage 1: patch + rebuild frontend ───────────────────────────────
 FROM chatwoot/chatwoot:${UPSTREAM_VERSION} AS builder
@@ -41,14 +45,11 @@ ARG PROTON_BUILD_SHA
 USER root
 WORKDIR /app
 
-# Activate pnpm via the bundled corepack, then drop a shim on PATH.
-# `corepack enable` fails in this image (it looks for a `corepack` binary on
-# PATH to symlink and there isn't one), so we `prepare` the pinned version and
-# invoke pnpm through corepack directly via a tiny wrapper.
-ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-RUN node /usr/local/lib/node_modules/corepack/dist/corepack.js prepare pnpm@10.2.0 --activate \
- && printf '#!/bin/sh\nexec node /usr/local/lib/node_modules/corepack/dist/corepack.js pnpm "$@"\n' > /usr/local/bin/pnpm \
- && chmod +x /usr/local/bin/pnpm \
+# Upstream v4.20.3 production image removes /usr/local/lib/node_modules (npm/corepack).
+# Bring pnpm@10.2.0 in from the matching node:24.22.1-alpine stage, and ensure git is present.
+COPY --from=pnpm-tools /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm \
+ && (command -v git >/dev/null 2>&1 || apk add --no-cache git) \
  && pnpm --version
 
 # Initialise a throwaway git repo so git-apply works against the working tree.
@@ -68,14 +69,14 @@ RUN for p in /tmp/proton-patches/*.patch; do \
 
 # Install frontend deps and rebuild the Vite bundle with the patched source.
 # NODE_OPTIONS prevents OOM on machines with ≤4 GB free; bump if build stalls.
-ENV NODE_OPTIONS="--max-old-space-size=3072"
+ENV NODE_OPTIONS="--max-old-space-size=6144"
 RUN pnpm install --frozen-lockfile
 # Patch 0069's softphone needs Twilio's Voice JS SDK, which upstream does not
 # depend on. Added AFTER the frozen install so upstream's dependency graph
 # stays byte-reproducible and exactly one dependency is added, explicitly and
 # pinned. Editing package.json in the patch instead would break
 # --frozen-lockfile, since we cannot regenerate pnpm-lock.yaml here.
-RUN pnpm add @twilio/voice-sdk@2.18.3
+RUN pnpm add @twilio/voice-sdk@2.18.3 chart.js@4.4.4 vue-chartjs@5.3.1
 RUN pnpm exec vite build
 
 # Overwrite the baked-in upstream .git_sha with our own build identifier —
@@ -117,6 +118,21 @@ COPY --from=builder /app/app/views/platform/api/v1/models/_user.json.jbuilder /a
 # tests/test_dockerfile_runtime_copies.py fails if any server-side patched
 # file is left out of this stage.
 COPY --from=builder /app/app/services/filter_service.rb /app/app/services/filter_service.rb
+
+# Patch 0123 (case number in customer emails) edits the reply mailer and its
+# email_reply view; the mail is built in sidekiq, which runs this same image.
+COPY --from=builder /app/app/mailers/conversation_reply_mailer.rb /app/app/mailers/conversation_reply_mailer.rb
+COPY --from=builder /app/app/views/mailers/conversation_reply_mailer/email_reply.html.erb /app/app/views/mailers/conversation_reply_mailer/email_reply.html.erb
+
+# Patch 0169 (Proton Twilio voice sync into Chatwoot native /calls) edits
+# routes, CallsController, Call model/concern, CallFinder, and the call JSON
+# partial — all server-side files that must be copied into the runtime stage.
+COPY --from=builder /app/config/routes.rb /app/config/routes.rb
+COPY --from=builder /app/enterprise/app/controllers/api/v1/accounts/calls_controller.rb /app/enterprise/app/controllers/api/v1/accounts/calls_controller.rb
+COPY --from=builder /app/enterprise/app/models/call.rb /app/enterprise/app/models/call.rb
+COPY --from=builder /app/enterprise/app/models/concerns/call_assignment_hold.rb /app/enterprise/app/models/concerns/call_assignment_hold.rb
+COPY --from=builder /app/enterprise/app/finders/call_finder.rb /app/enterprise/app/finders/call_finder.rb
+COPY --from=builder /app/enterprise/app/views/api/v1/models/_call.json.jbuilder /app/enterprise/app/views/api/v1/models/_call.json.jbuilder
 
 # Overwrite the baked-in upstream .git_sha so the in-app "Build <sha>" display
 # (and GET /api) reflects OUR commit, not upstream's frozen v4.15.1 release

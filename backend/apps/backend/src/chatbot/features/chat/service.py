@@ -22,6 +22,11 @@ from chatbot.features.chat.adapters.noop_conversation_log import NoOpConversatio
 from chatbot.features.chat.agents import build_ai_agent, build_summarizer_agent
 from chatbot.features.chat.chat_persona import compose_chat_agent_instruction
 from chatbot.features.chat.csat import record_csat_on_ticket
+from chatbot.features.chat.dealer_ask import (
+    ASK_DEALER_RULE,
+    SUGGESTED_DEALER_WRITTEN_KEY,
+    write_suggested_dealer,
+)
 from chatbot.features.chat.detection import should_open_ticket
 from chatbot.features.chat.handoff_bridge import HandoffBridge
 from chatbot.features.chat.inbox_resolver import effective_assignment
@@ -51,8 +56,9 @@ from chatbot.features.chat.ports import (
     TicketingPort,
 )
 from chatbot.features.chat.prompts import AGENT_INSTRUCTION, build_agent_instruction
-from chatbot.features.contact_context.personal import BOOKING_LINE, has_facts
-from chatbot.features.contact_context.router import contact_view, instruction_for
+from chatbot.features.chat.voice_locale import resolve_voice_locale
+from chatbot.features.contact_context.personal import BOOKING_LINE
+from chatbot.features.contact_context.router import instruction_for
 from chatbot.features.metrics.events import build_turn_event
 from chatbot.features.metrics.mapping import CATEGORY_TO_DIVISION
 from chatbot.platform.metered_genai import (
@@ -234,8 +240,20 @@ class OrchestratorService:
         tenant_settings_store: Any | None = None,
         handoff_note_service: Any | None = None,
         caller_context_lookup: CallerLookup | None = None,
+        dealer_source: Any | None = None,
+        crm_chatwoot: Any | None = None,
     ) -> None:
         self._settings = settings
+        # MOM #20 (features/chat/dealer_ask.py, ai_ask_dealer_enabled):
+        # ``dealer_source`` feeds record_dealer_tool the configured dealers;
+        # ``crm_chatwoot`` (a ChatwootAdapter, duck-typed) receives the
+        # ``suggested_dealer`` attribute on a crm- handoff. Both None (flag
+        # off, no Chatwoot) = nothing is asked of either.
+        self._crm_chatwoot = crm_chatwoot
+        # session_id -> slug already handed over; mirrors the persisted
+        # SUGGESTED_DEALER_WRITTEN_KEY for stores that hand back copies
+        # (in-memory ADK), like _handoff_note_seq below.
+        self._suggested_dealer_written: dict[str, str] = {}
         # Brief 6 (R47): who the /chat/turn or /voice/turn customer is.
         # ``caller_context_lookup`` is CallerContextService.lookup bound to a
         # source (main.py; None without the flag or Chatwoot). Resolved ONCE
@@ -288,6 +306,7 @@ class OrchestratorService:
             ticketing_port,
             knowledge_port,
             instruction_provider=self._chat_instruction_provider,
+            dealer_source=dealer_source,
         )
         self._summarizer_agent = build_summarizer_agent(settings)
 
@@ -371,6 +390,11 @@ class OrchestratorService:
                 error=str(e),
             )
             composed = registered
+        # MOM #20: the "ask which dealer" rule. Static text, appended after
+        # the persona/tone/media sections; flag off = not one byte changes.
+        # getattr: the provider must never raise (see below).
+        if getattr(getattr(self, "_settings", None), "ai_ask_dealer_enabled", False) is True:
+            composed = f"{composed}\n\n{ASK_DEALER_RULE}"
         # Brief 6: the customer paragraph, when one was resolved for this
         # session. None resolved (flag off, anonymous, failure) -> unchanged.
         # getattr: the provider must never raise, even on a partly-built
@@ -582,10 +606,11 @@ class OrchestratorService:
             try:
                 ctx = await asyncio.wait_for(self._caller_context_lookup(phone), timeout=timeout)
                 paragraph = instruction_for(ctx)
-                view = contact_view(ctx)
-                if paragraph and view["match"] == "single" and has_facts(view["customers"][0]):
+                if paragraph:
                     # Every phone reaching here is trusted (signed webhook or
-                    # allowlisted persona -- _turn_caller_phone).
+                    # allowlisted persona -- _turn_caller_phone), whether or not
+                    # it matches a record: a new WhatsApp customer is writing
+                    # FROM that number, so asking for it is wasted (16 Nov).
                     trusted = phone
                     paragraph += " " + BOOKING_LINE
             except Exception as e:  # includes TimeoutError
@@ -973,6 +998,7 @@ class OrchestratorService:
             if not self._settings.handoff_return_ai_reply:
                 reply_text = None
             await self._post_crm_handoff_note(session_id, final_session)
+            await self._suggest_crm_dealer(session_id, final_session)
         elif reply_text:
             # 6. Append assistant message to history (skip when handing off).
             updated_session = await self._adk_sessions.get_session(
@@ -1362,6 +1388,36 @@ class OrchestratorService:
         except Exception as e:
             _log.warning("crm_handoff_note_failed", session_id=session_id, error=str(e))
 
+    async def _suggest_crm_dealer(self, session_id: str, session: Any) -> None:
+        """MOM #20: hand the dealer the customer named (``record_dealer_tool``
+        -> ``state["dealer_slug"]``) to the agent as the Chatwoot conversation
+        attribute ``suggested_dealer`` on a crm- handoff. First write wins
+        (``write_suggested_dealer``). Marked in state once handed over, so
+        the later turns a crm- session keeps ``handoff_triggered`` set for
+        never re-read the conversation; a failed read/write stays unmarked
+        and is retried on the next turn. Never raises."""
+        if not self._settings.ai_ask_dealer_enabled or session is None:
+            return
+        chatwoot = getattr(self, "_crm_chatwoot", None)
+        if chatwoot is None:
+            return
+        state = session.state
+        slug = str(state.get("dealer_slug") or "").strip().lower()
+        written = getattr(self, "_suggested_dealer_written", {})
+        if not slug or slug in (state.get(SUGGESTED_DEALER_WRITTEN_KEY), written.get(session_id)):
+            return
+        try:
+            # Inline in the customer's turn: bounded like the handoff note.
+            if await asyncio.wait_for(
+                write_suggested_dealer(chatwoot, session_id.removeprefix("crm-"), slug),
+                timeout=self._settings.handoff_note_timeout_seconds,
+            ):
+                state[SUGGESTED_DEALER_WRITTEN_KEY] = slug
+                written[session_id] = slug
+                await self._persist_session_state(session)
+        except Exception as e:
+            _log.warning("crm_suggested_dealer_failed", session_id=session_id, error=str(e))
+
     async def _persist_session_state(self, session: Any) -> None:
         """Write back mutations to ``session.state``.
 
@@ -1562,7 +1618,16 @@ class OrchestratorService:
                     reply_text = _EMPTY_REPLY_FALLBACK
         except Exception as e:
             _log.exception("adk_voice_execution_failed", session_id=session_id, error=str(e))
-            fallback_text = "Maaf, terjadi kendala teknis. Mohon coba beberapa saat lagi."
+            locale = resolve_voice_locale(
+                self._settings.voice_locale_profile,
+                tts_style_override=self._settings.gemini_tts_style_prompt,
+                phone_accent_override=self._settings.phone_accent_instruction,
+            )
+            fallback_text = (
+                locale.voice_error_fallback
+                if locale is not None and locale.voice_error_fallback
+                else "Maaf, terjadi kendala teknis. Mohon coba beberapa saat lagi."
+            )
             err_audio = await self._tts_port.synthesize(
                 text=fallback_text, language_code=language_code
             )

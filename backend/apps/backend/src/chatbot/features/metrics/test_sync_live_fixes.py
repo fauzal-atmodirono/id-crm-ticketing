@@ -245,6 +245,12 @@ def _run_ensure_views(settings: Settings, fail_on: str | None = None) -> list[st
             ran.append(ddl)
             return _Job()
 
+        def create_table(self, table: Any, exists_ok: bool = False) -> None:
+            if fail_on and fail_on in table.table_id:
+                raise RuntimeError("403 no permission")
+            assert exists_ok, "ensure_views must never fail on a table that already exists"
+            ran.append(f"TABLE {table.project}.{table.dataset_id}.{table.table_id}")
+
     with mock.patch.object(sync.bigquery, "Client", _Client):
         sync.ensure_views(settings)
     return ran
@@ -264,3 +270,30 @@ def test_ensure_views_skips_ai_cost_views_when_disabled() -> None:
 def test_ai_cost_view_failure_does_not_abort_ensure_views() -> None:
     ran = _run_ensure_views(_view_settings(), fail_on="v_ai_token_usage")
     assert any("v_csat" in d for d in ran)  # conversation views still created
+
+
+# --- FIX-82: the quality views and feedback tables are actually created -----
+# On proton `v_quality` 404'd on every Reports load (the Quality block) and
+# FAQ ratings could not be stored: `qa_labels`/`v_quality`/`v_call_qa` were only
+# created by the QA adapter (QA_PROVIDER=bigquery, noop on proton) and nothing
+# created `faq_feedback` at all.
+
+
+def test_ensure_views_creates_quality_views_and_feedback_tables() -> None:
+    ran = _run_ensure_views(_view_settings())
+    assert "TABLE proj.ds.qa_labels" in ran
+    assert "TABLE proj.ds.faq_feedback" in ran
+    assert any("`proj.ds.v_quality`" in d for d in ran)
+    assert any("`proj.ds.v_call_qa`" in d for d in ran)
+
+
+def test_quality_views_are_built_after_their_table() -> None:
+    ran = _run_ensure_views(_view_settings())
+    table = ran.index("TABLE proj.ds.qa_labels")
+    assert all(ran.index(d) > table for d in ran if "v_quality`" in d or "v_call_qa`" in d)
+
+
+def test_quality_table_failure_never_aborts_ensure_views() -> None:
+    ran = _run_ensure_views(_view_settings(), fail_on="qa_labels")
+    assert any("v_csat" in d for d in ran)
+    assert "TABLE proj.ds.faq_feedback" in ran  # the other table is still tried

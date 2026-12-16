@@ -24,8 +24,10 @@ structurally, exactly as P4/P5/P8 did.
 from __future__ import annotations
 
 import inspect
+from collections.abc import Iterator
 from datetime import date
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -41,6 +43,7 @@ from chatbot.features.metrics.anomaly import (
 )
 from chatbot.features.metrics.anomaly_router import build_metrics_anomaly_router
 from chatbot.features.metrics.bigquery_schema import HOURLY_BASELINE_DAYS, view_ddls
+from chatbot.features.metrics.freshness import reset_sync_clock
 from chatbot.features.metrics.query_port import (
     AnomalyRow,
     HourlyAnomalyRow,
@@ -49,6 +52,19 @@ from chatbot.features.metrics.query_port import (
 from chatbot.platform.config import Settings
 
 PROJECT, DATASET = "proj", "ds"
+
+
+@pytest.fixture(autouse=True)
+def _no_inherited_sync_clock() -> Iterator[None]:
+    """Task 35 B: the hourly endpoint now compares the reference hour against
+    the process-local last-sync time, so a sync another test recorded (an old
+    fixed date, or "now" just before an hour boundary) would turn these
+    verdicts into `not_synced`. Unknown sync time = the verdicts stand, which
+    is what every test here is about."""
+    reset_sync_clock()
+    yield
+    reset_sync_clock()
+
 
 # The hourly defaults from config.py. Named here so a test that means "the
 # configured floor" is not indistinguishable from one that means "5".
@@ -349,7 +365,7 @@ def test_the_view_does_not_exist_unless_the_flag_is_on() -> None:
 
 def test_the_flag_and_both_tunables_reach_the_view_builder_from_settings() -> None:
     """A tunable `ensure_views` never forwards does nothing at any value."""
-    source = inspect.getsource(sync.ensure_views)
+    source = inspect.getsource(sync.view_ddls_for_settings)  # what ensure_views builds from
     assert "anomaly_hourly_enabled=settings.anomaly_hourly_enabled" in source
     assert "anomaly_hourly_zscore_k=settings.anomaly_hourly_zscore_k" in source
     assert "anomaly_hourly_min_baseline=settings.anomaly_hourly_min_baseline" in source

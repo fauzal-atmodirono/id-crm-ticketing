@@ -100,3 +100,19 @@ async def test_create_message_omits_message_type_by_default():
     await client.create_message(42, "hi")
     assert "message_type" not in route.calls.last.request.read().decode()
     await client.aclose()
+
+
+@respx.mock
+async def test_forward_reply_client_never_raises():
+    client = ProtonConfigClient(PROTON, "k")
+    kw = dict(message_id=1, sender="a@test", to=[], cc=[], subject="s", text="t")
+    route = respx.post(f"{PROTON}/escalation/forward-reply/42")
+    route.mock(return_value=httpx.Response(500))
+    assert await client.forward_reply(42, **kw) is None
+    route.mock(side_effect=httpx.ConnectError("x"))
+    assert await client.forward_reply(42, **kw) is None
+    route.mock(return_value=httpx.Response(200, json=[1]))
+    assert await client.forward_reply(42, **kw) is None
+    route.mock(return_value=httpx.Response(200, json={"forwarded": ["b@test"], "sent": True}))
+    assert await client.forward_reply(42, **kw) == {"forwarded": ["b@test"], "sent": True}
+    await client.aclose()

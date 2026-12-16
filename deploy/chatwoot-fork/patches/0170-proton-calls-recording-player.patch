@@ -1,0 +1,202 @@
+Subject: [PATCH] Add lazy RBAC-gated GCS recording and transcript player to Calls list rows
+
+---
+diff --git a/app/javascript/dashboard/components-next/Calls/CallListItem.vue b/app/javascript/dashboard/components-next/Calls/CallListItem.vue
+index f73b186..98f3c9c 100644
+--- a/app/javascript/dashboard/components-next/Calls/CallListItem.vue
++++ b/app/javascript/dashboard/components-next/Calls/CallListItem.vue
+@@ -13,6 +13,7 @@ import {
+   VOICE_CALL_STATUS,
+ } from 'dashboard/components-next/message/constants';
+ import CallStatusBadge from './CallStatusBadge.vue';
++import ProtonCallRowPlayer from './ProtonCallRowPlayer.vue';
+ import { CALL_KIND, getCallKind } from './constants';
+ 
+ const props = defineProps({
+@@ -135,7 +136,7 @@ const conversationRoute = computed(() => ({
+         {{ call.inbox.name }}
+       </span>
+       <span
+-        v-if="!call.recordingUrl"
++        v-if="!call.recordingUrl && !call.hasProtonRecording"
+         v-tooltip.top="{
+           content: createdAtTooltip,
+           delay: { show: 500, hide: 0 },
+@@ -146,14 +147,21 @@ const conversationRoute = computed(() => ({
+       </span>
+     </div>
+     <div
+-      v-if="call.recordingUrl"
++      v-if="call.recordingUrl || call.hasProtonRecording"
+       class="flex items-center gap-2 min-w-0 justify-between"
+     >
+       <AudioPlayer
++        v-if="call.recordingUrl"
+         :src="call.recordingUrl"
+         :fallback-duration="call.durationSeconds || 0"
+         class="flex-1 sm:flex-[0.7] min-w-0"
+       />
++      <ProtonCallRowPlayer
++        v-else-if="call.hasProtonRecording"
++        :conversation-display-id="call.conversation.displayId"
++        :duration-seconds="call.durationSeconds || 0"
++        class="flex-1 min-w-0"
++      />
+       <span
+         v-tooltip.top="{
+           content: createdAtTooltip,
+@@ -228,6 +236,12 @@ const conversationRoute = computed(() => ({
+         :fallback-duration="call.durationSeconds || 0"
+         class="w-auto min-w-44 shrink mx-auto"
+       />
++      <ProtonCallRowPlayer
++        v-else-if="call.hasProtonRecording"
++        :conversation-display-id="call.conversation.displayId"
++        :duration-seconds="call.durationSeconds || 0"
++        class="w-auto min-w-44 shrink mx-auto"
++      />
+     </div>
+     <div
+       v-tooltip.top="{
+diff --git a/app/javascript/dashboard/components-next/Calls/ProtonCallRowPlayer.vue b/app/javascript/dashboard/components-next/Calls/ProtonCallRowPlayer.vue
+new file mode 100644
+index 0000000..22551bc
+--- /dev/null
++++ b/app/javascript/dashboard/components-next/Calls/ProtonCallRowPlayer.vue
+@@ -0,0 +1,136 @@
++<script setup>
++// ProtonCallRowPlayer.vue — OUR file (patch 0170).
++// Compact lazy RBAC-gated GCS recording & transcript player embedded inside
++// Chatwoot's CallListItem rows on /app/accounts/:id/calls. Makes zero requests
++// until the agent clicks Play, keeping the Calls list fast and preserving
++// `call_recording.listen` permission enforcement and audit logging.
++import { computed, nextTick } from 'vue';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
++import { useProtonCallRecording } from 'dashboard/components/proton/useProtonCallRecording.js';
++
++const props = defineProps({
++  conversationDisplayId: {
++    type: [Number, String],
++    required: true,
++  },
++  durationSeconds: {
++    type: Number,
++    default: 0,
++  },
++});
++
++const { hasPermission } = useProtonPermissions();
++const permitted = computed(() => hasPermission('call_recording.listen'));
++
++const {
++  state,
++  playUrl,
++  transcriptUrl,
++  transcriptText,
++  transcriptOpen,
++  canRetranscribe,
++  message,
++  busy,
++  audioEl,
++  load,
++  onPlay,
++  onError,
++  toggleTranscript,
++  retranscribe,
++} = useProtonCallRecording({
++  conversationId: () => props.conversationDisplayId,
++});
++
++const durationLabel = computed(() => {
++  const total = Number(props.durationSeconds || 0);
++  if (!total || Number.isNaN(total) || total <= 0) return '';
++  const mins = Math.floor(total / 60);
++  const secs = String(Math.floor(total % 60)).padStart(2, '0');
++  return `${mins}:${secs}`;
++});
++
++async function activate() {
++  await load();
++  await nextTick();
++  if (state.value === 'available' && audioEl.value) {
++    audioEl.value.play().catch(() => {});
++  }
++}
++</script>
++
++<template>
++  <div
++    v-if="permitted && state !== 'unavailable'"
++    data-proton-call-row-player
++    class="flex flex-col gap-1.5 min-w-0"
++  >
++    <div v-if="state === 'idle'" class="flex items-center gap-2">
++      <button
++        type="button"
++        data-test="proton-play-recording"
++        class="inline-flex items-center gap-1.5 h-7 px-2.5 text-xs font-medium rounded-lg border border-n-weak bg-n-alpha-1 text-n-slate-12 hover:bg-n-alpha-2 disabled:opacity-50"
++        :disabled="busy"
++        @click="activate"
++      >
++        <span>▶ Play recording</span>
++        <span v-if="durationLabel" class="text-n-slate-10 tabular-nums">
++          {{ durationLabel }}
++        </span>
++      </button>
++    </div>
++
++    <div v-else-if="state === 'deleted'" class="text-xs text-n-slate-10">
++      Recording deleted under retention policy
++    </div>
++
++    <div v-else-if="state === 'error'" class="flex items-center gap-2 text-xs">
++      <span class="text-n-ruby-11">{{ message || 'Could not load recording.' }}</span>
++      <button
++        type="button"
++        class="text-n-brand hover:underline"
++        @click="activate"
++      >
++        Retry
++      </button>
++    </div>
++
++    <div v-else-if="state === 'available'" class="flex flex-col gap-1.5">
++      <div class="flex flex-wrap items-center gap-2">
++        <audio
++          ref="audioEl"
++          controls
++          preload="none"
++          controlslist="nodownload"
++          class="h-8 max-w-xs"
++          :src="playUrl"
++          @play="onPlay"
++          @error="onError"
++        />
++        <button
++          v-if="transcriptUrl"
++          type="button"
++          data-test="proton-toggle-transcript"
++          class="text-xs font-medium text-n-brand hover:underline whitespace-nowrap"
++          @click="toggleTranscript"
++        >
++          {{ transcriptOpen ? 'Hide transcript' : 'Transcript' }}
++        </button>
++        <button
++          v-if="canRetranscribe"
++          type="button"
++          class="text-xs text-n-slate-11 hover:underline disabled:opacity-50 whitespace-nowrap"
++          :disabled="busy"
++          @click="retranscribe"
++        >
++          Re-transcribe
++        </button>
++      </div>
++      <p v-if="message" class="text-xs text-n-slate-11">{{ message }}</p>
++      <pre
++        v-if="transcriptOpen && transcriptText"
++        data-test="proton-call-transcript"
++        class="p-2.5 text-xs whitespace-pre-wrap rounded-lg border border-n-weak bg-n-background text-n-slate-12 max-h-48 overflow-y-auto"
++      >{{ transcriptText }}</pre>
++    </div>
++  </div>
++</template>

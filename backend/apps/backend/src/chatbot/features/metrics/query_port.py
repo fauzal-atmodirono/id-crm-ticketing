@@ -55,6 +55,11 @@ class _ScopedMetrics:
     to today". Rebinding `_scopes` via `object.__setattr__` keeps that promise
     while still working on a frozen dataclass.
 
+    Routes that must tell a failed read from an empty one add the scopes
+    explicitly, as an extra top-level `scopes` key next to the unchanged
+    blocks (`insights_router._with_scopes`, used by dealer-escalation and
+    callcenter); the rest still serialise a bare `asdict(...)`.
+
     Extracted in P4 task 2 rather than copied a fifth time: four more metric
     shapes needed exactly this, and the reasoning above is the part worth
     having in one place.
@@ -421,6 +426,9 @@ class DealerSlowCaseRow:
     conversation_id: str
     dealer: str
     turnaround_days: float | None
+    # Task 28: additive, so a view that predates them still builds the row.
+    case_type: str | None = None
+    delay_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -452,6 +460,11 @@ class CaseAgingRow:
     created_at: datetime | None
     age_days: float | None
     bucket_label: str
+    # Both on the live view (P3 added case_state, P4 day) but missing here,
+    # so every row failed to build and Case Aging rendered empty; `day` is
+    # also what a period filters this row-per-case view on.
+    case_state: str = "unknown"
+    day: date | None = None
 
 
 @dataclass(frozen=True)
@@ -600,6 +613,355 @@ class CategoryByVehicleModelRow:
 
 
 @dataclass(frozen=True)
+class ConcernModelRow:
+    """One bucket of `v_concern_model_pivot` as read from BigQuery. The
+    adapter sums these across buckets into `ConcernPivotRow`s."""
+
+    case_type: str
+    division: str | None
+    category: str | None
+    subcategory: str | None
+    vehicle_model: str | None
+    count: int
+    # The period read selects the bucket key as `month` (see
+    # `_day_grain_block_for_period`); the pivot sums buckets away.
+    month: str | None = None
+    bucket: str | None = field(default=None, metadata={"period_only": True})
+
+
+@dataclass(frozen=True)
+class ConcernPivotRow:
+    """One cell of the concern x vehicle-model pivot over the whole period."""
+
+    division: str | None
+    category: str | None
+    subcategory: str | None
+    vehicle_model: str | None
+    count: int
+
+
+@dataclass(frozen=True)
+class ConcernPivotMetrics(_ScopedMetrics):
+    rows: list[ConcernPivotRow]
+
+
+@dataclass(frozen=True)
+class CaseStateTrendRow:
+    """One (bucket, state, escalated_to, division) cell of `v_case_state_trend`.
+
+    `month` is the bucket key the read selects (an ISO week for a week period,
+    "YYYY-MM" otherwise); `bucket` repeats it for period consumers. Several rows
+    share a bucket and state -- one per division and escalated_to -- and a
+    consumer must SUM them, not overwrite.
+    """
+
+    month: str
+    case_state: str
+    escalated_to: str
+    division: str
+    cases: int
+    bucket: str | None = None
+
+
+@dataclass(frozen=True)
+class CaseStateTrendMetrics(_ScopedMetrics):
+    rows: list[CaseStateTrendRow]
+
+
+@dataclass(frozen=True)
+class EscalationResponseBucket:
+    """One bucket of `v_escalation_response` as read from BigQuery; the
+    adapter sums these into `EscalationResponseRow`s."""
+
+    case_type: str
+    target_type: str
+    target: str
+    notified: int
+    reply_measured: int
+    replied_on_time: int
+    resolved: int
+    resolution_hours_sum: float
+    resolution_timed: int
+    month: str | None = None
+    bucket: str | None = field(default=None, metadata={"period_only": True})
+
+
+@dataclass(frozen=True)
+class EscalationResponseRow:
+    """One ranked dealer or department (Task 28, RFP 4.59). Rates are None when
+    their denominator is 0, never 0."""
+
+    target_type: str
+    target: str
+    notified: int
+    replied_on_time: int
+    on_time_rate: float | None
+    resolved: int
+    resolution_rate: float | None
+    avg_resolution_hours: float | None
+    rank: int
+    # Targets whose reply outcome is KNOWN (not a window still open, not a case
+    # with reply tracking off). `on_time_rate` is replied_on_time / this, so a
+    # row can read "notified 10, measured 4". Added last: every other key of
+    # the response is unchanged.
+    reply_measured: int = 0
+    # True when reply_measured is below ESCALATION_RANKING_MIN_MEASURED: the
+    # rate is shown but such a row is ranked after every qualifying row.
+    low_sample: bool = False
+
+
+@dataclass(frozen=True)
+class EscalationResponseMetrics(_ScopedMetrics):
+    rows: list[EscalationResponseRow]
+
+
+@dataclass(frozen=True)
+class CsatByAgentBucket:
+    """`v_csat_by_agent` re-aggregated over the requested window, as read from
+    BigQuery. `score_sum` is SUM(daily avg_score x daily respondents): the
+    daily averages are re-weighted, never averaged."""
+
+    agent_id: str
+    channel: str
+    cases: int
+    respondents: int
+    satisfied: int
+    score_sum: float | None
+
+
+@dataclass(frozen=True)
+class CsatByAgentRow:
+    """One agent on one channel over the window (Task 31, RFP 4.63/4.72).
+
+    `responses` always travels with `avg_score`: a per-agent score without
+    its sample size is not shown. `avg_score`/`satisfied_rate` are None with
+    no ratings, never 0. `rank_in_channel` is None for an agent below the
+    ranking minimum (`is_rankable` false) -- suppressed from the ranking,
+    never from the listing. The view has no agent name and no NPS
+    (`v_nps_by_agent` is its own view), so neither is here."""
+
+    agent_id: str
+    channel: str
+    cases: int
+    responses: int
+    avg_score: float | None
+    satisfied: int
+    satisfied_rate: float | None
+    is_rankable: bool
+    rank_in_channel: int | None
+
+
+@dataclass(frozen=True)
+class CsatByAgentMetrics(_ScopedMetrics):
+    rows: list[CsatByAgentRow]
+    ranking_min_samples: int
+
+
+@dataclass(frozen=True)
+class AiEscalationReasonBucket:
+    """`v_ai_handoff_reasons` summed over the window, as read from BigQuery."""
+
+    handoff_reason_code: str
+    handoff_reason: str
+    cases: int
+
+
+@dataclass(frozen=True)
+class AiEscalationReasonRow:
+    """One AI handoff reason over the window (Task 33, RFP 4.56-4).
+
+    `cases` always travels with its share; `share_of_handoffs` is of every AI
+    handoff in the window (and filter), None when there were none."""
+
+    handoff_reason_code: str
+    handoff_reason: str
+    cases: int
+    share_of_handoffs: float | None
+
+
+@dataclass(frozen=True)
+class AiEscalationReasonsMetrics(_ScopedMetrics):
+    rows: list[AiEscalationReasonRow]
+    handoffs: int
+    basis: str
+
+
+@dataclass(frozen=True)
+class AiDraftAccuracyBucket:
+    """`v_ai_draft_accuracy` summed over the window, as read from BigQuery.
+    `similarity_sum`/`scored` re-average the similarity: never an average of
+    daily averages."""
+
+    draft_outcome: str
+    drafts: int
+    not_reopened: int
+    reopened: int
+    scored: int
+    similarity_sum: float | None
+
+
+@dataclass(frozen=True)
+class AiDraftAccuracyRow:
+    """One draft outcome over the window (Task 33, RFP 4.56-5). Always one row
+    per outcome, as_is / edited / discarded, zero when none. Rates are None,
+    never 0, when their denominator is 0."""
+
+    draft_outcome: str
+    drafts: int
+    share_of_drafts: float | None
+    not_reopened: int
+    reopened: int
+    not_reopened_rate: float | None
+    avg_similarity: float | None
+
+
+@dataclass(frozen=True)
+class AiDraftAccuracyMetrics(_ScopedMetrics):
+    rows: list[AiDraftAccuracyRow]
+    drafts: int
+    basis: str
+
+
+@dataclass(frozen=True)
+class KbGapBucket:
+    """`v_kb_search_gaps` rolled up per query over the window, as read."""
+
+    query: str
+    agents: int
+    searches: int
+    faq_hits: int
+    faq_checked: int
+    best_score: float | None
+
+
+@dataclass(frozen=True)
+class KbGapRow:
+    """One KB gap (Task 33, RFP 4.56-8): a masked, normalised agent search made
+    by `agents` different agents in the window with no live FAQ above the
+    floor. `best_score` is the closest FAQ match seen (below the floor), None
+    when only non-FAQ sources answered."""
+
+    query: str
+    agents: int
+    searches: int
+    best_score: float | None
+
+
+@dataclass(frozen=True)
+class KbGapsMetrics(_ScopedMetrics):
+    rows: list[KbGapRow]
+    min_agents: int
+    basis: str
+
+
+@dataclass(frozen=True)
+class ComplaintRankingBucket:
+    """`v_complaint_ranking` summed over the window, as read from BigQuery."""
+
+    division: str
+    category: str
+    subcategory: str
+    cases: int
+
+
+@dataclass(frozen=True)
+class ComplaintRankingRow:
+    """One concern in the complaint ranking (Task 32, RFP 4.70): complaint
+    cases only. `rank` is 1-based by cases, ties sharing a rank (1, 2, 2, 4);
+    `share_pct` is of every complaint in the window (and filter), 0-1."""
+
+    rank: int
+    division: str
+    category: str
+    subcategory: str
+    cases: int
+    share_pct: float | None
+
+
+@dataclass(frozen=True)
+class ComplaintPeakHourBucket:
+    """`v_complaint_peak_hours` summed over the window, as read."""
+
+    day_of_week: int
+    hour_of_day: int
+    volume: int
+
+
+@dataclass(frozen=True)
+class ComplaintPeakHourRow:
+    """Complaint volume in one Kuala Lumpur hour of one day of the week.
+    `day_of_week` is BigQuery's DAYOFWEEK (1 = Sunday ... 7 = Saturday), named
+    in `day_name` so no client has to know that."""
+
+    day_of_week: int
+    day_name: str
+    hour_of_day: int
+    volume: int
+
+
+@dataclass(frozen=True)
+class ComplaintRankingMetrics(_ScopedMetrics):
+    """Blocks `ranking` and `peak_hours`. `complaints` is the ranking's total,
+    None (never 0) when the ranking could not be read."""
+
+    ranking: list[ComplaintRankingRow]
+    peak_hours: list[ComplaintPeakHourRow]
+    complaints: int | None
+    timezone: str
+
+
+@dataclass(frozen=True)
+class ResponseAttainmentBucket:
+    """`v_response_attainment` summed over the window, as read."""
+
+    channel: str
+    target_minutes: float | None
+    cases: int
+    responded: int
+    met: int | None
+    overdue: int | None
+    in_flight: int | None
+    closed_unanswered: int | None
+
+
+@dataclass(frozen=True)
+class ResponseAttainmentRow:
+    """First-response attainment for one channel (Task 32, RFP 4.65/C1-S8).
+
+    `attainment` is `met / (responded + overdue)`, 0-1: of the cases whose
+    first response is due, the share answered within the target. The
+    unanswered cases split three ways: `overdue`, older than the target
+    (still open, or closed without a reply) -- misses; `in_flight`, still
+    open inside it, not judged yet; `closed_unanswered`, closed with no
+    reply inside it, never judged and outside the denominator. On a target
+    row `unanswered == overdue + in_flight + closed_unanswered`. With no
+    target (`target_minutes` None) `met`, the three splits and `attainment`
+    are all None, never 0; `attainment` is also None when nothing is due."""
+
+    channel: str
+    target_minutes: float | None
+    cases: int
+    responded: int
+    unanswered: int
+    overdue: int | None
+    in_flight: int | None
+    closed_unanswered: int | None
+    met: int | None
+    attainment: float | None
+
+
+@dataclass(frozen=True)
+class ResponseAttainmentMetrics(_ScopedMetrics):
+    """Block `rows`. `clock` is "working" or "calendar" (the SLA engine's
+    SLA_WORKING_HOURS_ENABLED); `basis` says what is and is not measured."""
+
+    rows: list[ResponseAttainmentRow]
+    clock: str
+    timezone: str
+    basis: str
+
+
+@dataclass(frozen=True)
 class DepartmentsMetrics(_ScopedMetrics):
     dept_pic: list[DeptPicRow]
     reopen: list[ReopenRow]
@@ -645,6 +1007,24 @@ class MetricsQueryPort(Protocol):
     async def fetch_volume_by_type_division(
         self, period: PeriodRange | None = None
     ) -> VolumeByTypeDivisionMetrics: ...
+    async def fetch_concern_pivot(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics: ...
+    async def fetch_case_state_trend(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CaseStateTrendMetrics: ...
+    async def fetch_escalation_response(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics: ...
+    async def fetch_csat_by_agent(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CsatByAgentMetrics: ...
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics: ...
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
@@ -652,6 +1032,25 @@ class MetricsQueryPort(Protocol):
     async def fetch_ai_performance(
         self, period: PeriodRange | None = None
     ) -> AiPerformanceMetrics: ...
+    # Task 33. Flag-gated views (`v_ai_handoff_reasons`, `v_ai_draft_accuracy`)
+    # with no dealer/department column: unscoped callers only.
+    async def fetch_ai_escalation_reasons(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiEscalationReasonsMetrics: ...
+    async def fetch_ai_draft_accuracy(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiDraftAccuracyMetrics: ...
+    async def fetch_ai_kb_gaps(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> KbGapsMetrics: ...
+    # Task 32. Flag-gated day-grain views carrying `dealer`: dealer-scoped
+    # callers are narrowed, department-scoped ones refused (403).
+    async def fetch_complaint_ranking(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ComplaintRankingMetrics: ...
+    async def fetch_response_attainment(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ResponseAttainmentMetrics: ...
 
 
 _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
@@ -933,6 +1332,59 @@ class MockMetricsQuery:
         metrics.attach_scopes({"volume": self._scope})
         return metrics
 
+    async def fetch_concern_pivot(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics:
+        del period, filters, case_type
+        metrics = ConcernPivotMetrics(
+            rows=[] if self._degraded else [ConcernPivotRow("Sales", "Pricing", "Quote", "X70", 5)]
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_case_state_trend(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CaseStateTrendMetrics:
+        del period, filters
+        metrics = CaseStateTrendMetrics(
+            rows=[]
+            if self._degraded
+            else [CaseStateTrendRow("2026-11", "temp_closed", "hq", "Sales", 2, "2026-11")]
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_escalation_response(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics:
+        del period, filters, case_type
+        metrics = EscalationResponseMetrics(
+            rows=[]
+            if self._degraded
+            else [EscalationResponseRow("dealer", "kl", 4, 3, 0.75, 2, 0.5, 12.5, 1, 4, True)]
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_csat_by_agent(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CsatByAgentMetrics:
+        del period, filters
+        metrics = CsatByAgentMetrics(
+            rows=[]
+            if self._degraded
+            else [CsatByAgentRow("29", "Phone", 20, 12, 4.5, 10, 10 / 12, True, 1)],
+            ranking_min_samples=10,
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
     ) -> TagVolumeMetrics:
@@ -947,9 +1399,7 @@ class MockMetricsQuery:
         metrics.attach_scopes({"by_tag": self._scope})
         return metrics
 
-    async def fetch_ai_performance(
-        self, period: PeriodRange | None = None
-    ) -> AiPerformanceMetrics:
+    async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
         del period
         blocks: dict[str, list[dict]] = {key: [] for key in AI_PERFORMANCE_VIEWS}
         if not self._degraded:
@@ -966,6 +1416,100 @@ class MockMetricsQuery:
             ]
         metrics = AiPerformanceMetrics(blocks=blocks)
         metrics.attach_scopes({key: self._scope for key in AI_PERFORMANCE_VIEWS})
+        return metrics
+
+    async def fetch_ai_escalation_reasons(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiEscalationReasonsMetrics:
+        del period, filters
+        rows = (
+            []
+            if self._degraded
+            else [
+                AiEscalationReasonRow("help_request", "Customer asked for a human", 6, 0.75),
+                AiEscalationReasonRow("negative_sentiment", "Negative sentiment", 2, 0.25),
+            ]
+        )
+        metrics = AiEscalationReasonsMetrics(
+            rows=rows, handoffs=sum(r.cases for r in rows), basis="canned dev fixture"
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_ai_draft_accuracy(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiDraftAccuracyMetrics:
+        del period, filters
+        rows = (
+            []
+            if self._degraded
+            else [
+                AiDraftAccuracyRow("as_is", 5, 0.5, 5, 0, 1.0, 1.0),
+                AiDraftAccuracyRow("edited", 3, 0.3, 2, 1, 2 / 3, 0.8),
+                AiDraftAccuracyRow("discarded", 2, 0.2, 1, 1, 0.5, 0.2),
+            ]
+        )
+        metrics = AiDraftAccuracyMetrics(
+            rows=rows, drafts=sum(r.drafts for r in rows), basis="canned dev fixture"
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_ai_kb_gaps(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> KbGapsMetrics:
+        del period, filters
+        metrics = KbGapsMetrics(
+            rows=[]
+            if self._degraded
+            else [KbGapRow("towing cost outside klang valley", 4, 9, 0.41)],
+            min_agents=3,
+            basis="canned dev fixture",
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_complaint_ranking(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ComplaintRankingMetrics:
+        del period, filters
+        canned = not self._degraded
+        metrics = ComplaintRankingMetrics(
+            ranking=[
+                ComplaintRankingRow(1, "After Sales", "Service", "Workmanship", 6, 0.6),
+                ComplaintRankingRow(2, "After Sales", "Parts", "Availability", 3, 0.3),
+                ComplaintRankingRow(3, "Sales", "Delivery", "Delay", 1, 0.1),
+            ]
+            if canned
+            else [],
+            peak_hours=[
+                ComplaintPeakHourRow(2, "Monday", 10, 4),
+                ComplaintPeakHourRow(3, "Tuesday", 14, 3),
+            ]
+            if canned
+            else [],
+            complaints=10 if canned else None,
+            timezone="Asia/Kuala_Lumpur",
+        )
+        metrics.attach_scopes({"ranking": self._scope, "peak_hours": self._scope})
+        return metrics
+
+    async def fetch_response_attainment(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ResponseAttainmentMetrics:
+        del period, filters
+        metrics = ResponseAttainmentMetrics(
+            rows=[]
+            if self._degraded
+            else [
+                ResponseAttainmentRow("WhatsApp", 2.0, 40, 38, 2, 1, 1, 0, 30, 30 / 39),
+                ResponseAttainmentRow("Web", None, 12, 12, 0, None, None, None, None, None),
+            ],
+            clock="calendar",
+            timezone="Asia/Kuala_Lumpur",
+            basis="canned dev fixture",
+        )
+        metrics.attach_scopes({"rows": self._scope})
         return metrics
 
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:
@@ -1107,6 +1651,44 @@ class EmptyMetricsQuery:
         metrics.attach_scopes({"volume": self._scope})
         return metrics
 
+    async def fetch_concern_pivot(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> ConcernPivotMetrics:
+        del period, filters, case_type
+        metrics = ConcernPivotMetrics(rows=[])
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_case_state_trend(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CaseStateTrendMetrics:
+        del period, filters
+        metrics = CaseStateTrendMetrics(rows=[])
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_escalation_response(
+        self,
+        period: PeriodRange | None = None,
+        filters: object | None = None,
+        case_type: str | None = None,
+    ) -> EscalationResponseMetrics:
+        del period, filters, case_type
+        metrics = EscalationResponseMetrics(rows=[])
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_csat_by_agent(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> CsatByAgentMetrics:
+        del period, filters
+        metrics = CsatByAgentMetrics(rows=[], ranking_min_samples=0)
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_by_tag(
         self, period: PeriodRange | None = None, tag: str | None = None
     ) -> TagVolumeMetrics:
@@ -1115,12 +1697,54 @@ class EmptyMetricsQuery:
         metrics.attach_scopes({"by_tag": self._scope})
         return metrics
 
-    async def fetch_ai_performance(
-        self, period: PeriodRange | None = None
-    ) -> AiPerformanceMetrics:
+    async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
         del period
         metrics = AiPerformanceMetrics(blocks={key: [] for key in AI_PERFORMANCE_VIEWS})
         metrics.attach_scopes({key: self._scope for key in AI_PERFORMANCE_VIEWS})
+        return metrics
+
+    async def fetch_ai_escalation_reasons(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiEscalationReasonsMetrics:
+        del period, filters
+        metrics = AiEscalationReasonsMetrics(rows=[], handoffs=0, basis="")
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_ai_draft_accuracy(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> AiDraftAccuracyMetrics:
+        del period, filters
+        metrics = AiDraftAccuracyMetrics(rows=[], drafts=0, basis="")
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_ai_kb_gaps(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> KbGapsMetrics:
+        del period, filters
+        metrics = KbGapsMetrics(rows=[], min_agents=0, basis="")
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_complaint_ranking(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ComplaintRankingMetrics:
+        del period, filters
+        metrics = ComplaintRankingMetrics(
+            ranking=[], peak_hours=[], complaints=0, timezone="Asia/Kuala_Lumpur"
+        )
+        metrics.attach_scopes({"ranking": self._scope, "peak_hours": self._scope})
+        return metrics
+
+    async def fetch_response_attainment(
+        self, period: PeriodRange | None = None, filters: object | None = None
+    ) -> ResponseAttainmentMetrics:
+        del period, filters
+        metrics = ResponseAttainmentMetrics(
+            rows=[], clock="calendar", timezone="Asia/Kuala_Lumpur", basis=""
+        )
+        metrics.attach_scopes({"rows": self._scope})
         return metrics
 
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:

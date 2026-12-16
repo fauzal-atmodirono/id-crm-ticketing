@@ -99,7 +99,7 @@ async def test_scanner_skips_phone_call_conversations(monkeypatch):
     client = AsyncMock()
     now = datetime(2026, 11, 9, 12, 0, tzinfo=timezone.utc)
     idle_since = int(now.timestamp()) - 60 * 60
-    client.list_conversations.side_effect = lambda status=None, assignee_type=None: (
+    client.list_conversations.side_effect = lambda status=None, assignee_type=None, page=1: {"data": {"payload": []}} if page > 1 else (
         {"data": {"payload": [
             {"id": 95, "inbox_id": 1, "last_activity_at": idle_since, "meta": {"assignee": None},
              "additional_attributes": {"session_id": "phone-CA5"}},

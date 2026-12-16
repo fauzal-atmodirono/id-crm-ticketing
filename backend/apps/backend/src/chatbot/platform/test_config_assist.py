@@ -6,7 +6,7 @@ from chatbot.platform.config import Settings
 def test_assist_settings_defaults() -> None:
     s = Settings()
     assert s.proton_backend_key == ""
-    assert s.assist_gemini_model == "gemini-2.5-flash"
+    assert s.assist_gemini_model == "gemini-4-hydrogen"
     assert isinstance(s.assist_cors_origins, list)
 
 

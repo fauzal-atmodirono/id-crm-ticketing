@@ -1,0 +1,30 @@
+Subject: [PATCH] Add Created Date column to compact Cases table
+
+---
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index 6a6a2bb..cf1b30e 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -581,6 +581,9 @@ export default {
+           >
+             <th class="px-3 py-2 font-medium whitespace-nowrap">Case</th>
+             <th class="px-3 py-2 font-medium whitespace-nowrap">Customer</th>
++            <th class="px-3 py-2 font-medium whitespace-nowrap">
++              Created Date
++            </th>
+             <th class="px-3 py-2 font-medium whitespace-nowrap">Concern</th>
+             <th class="px-3 py-2 font-medium whitespace-nowrap">
+               Escalated to
+@@ -643,6 +646,12 @@ export default {
+                 {{ row.carPlate ?? '—' }}
+               </div>
+             </td>
++            <td
++              data-test="created-date"
++              class="px-3 py-2 whitespace-nowrap tabular-nums text-n-slate-11"
++            >
++              {{ formatCreated(row.createdAt) }}
++            </td>
+             <td class="px-3 py-2">{{ row.concern ?? '—' }}</td>
+             <td class="px-3 py-2 whitespace-nowrap">
+               {{ row.escalatedTo ?? '—' }}

@@ -60,3 +60,15 @@ def test_labels_are_honest_and_definitions_shown():
 def test_period_dates_use_local_calendar_not_utc():
     assert "toISOString" not in ADDED
     assert "d.getFullYear()" in ADDED and "d.getDate()" in ADDED
+
+
+# Patch 0103 (Task 6): a failed view used to read as real zeros on three cards.
+PATCH_0103 = Path(__file__).resolve().parent.parent / "patches" / "0103-ai-performance-unavailable-caption.patch"
+
+
+def test_0103_three_cards_caption_an_unavailable_block():
+    added = "\n".join(
+        line[1:] for line in PATCH_0103.read_text().split("\n") if line.startswith("+") and not line.startswith("+++")
+    )
+    for key in ("ai_vs_human", "csat", "escalation_reasons"):
+        assert f"unavailable('{key}')" in added, key

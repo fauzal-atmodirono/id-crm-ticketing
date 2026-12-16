@@ -169,6 +169,11 @@ class HandoffNote:
     vehicle_model: str = ""
     vehicle_plate: str = ""
     dealer: DealerLine = DealerLine()
+    # MOM #20 (dealer_ask.py): the dealer the AI matched from the customer's
+    # answer to "which dealer do you use?". A suggestion only -- it is never
+    # stored as caller_dealer, so it never drives a dealer forward. Empty
+    # (flag off, not asked) = no line.
+    dealer_said: str = ""
     case_type: str = ""
     category: str = ""
     subcategory: str = ""
@@ -213,8 +218,15 @@ def format_handoff_note(n: HandoffNote) -> str:
         f"Summary: {(n.summary or 'not given')[:_MAX_SUMMARY]}",
         f"Who: {who}",
         f"Vehicle: {vehicle}",
-        _dealer_line(n.dealer),
     ]
+    said_line = f"Dealer (customer said): {n.dealer_said}" if n.dealer_said else ""
+    if said_line and n.dealer == DealerLine():
+        # Nothing else known: the customer's answer replaces "not given".
+        lines.append(said_line)
+    else:
+        lines.append(_dealer_line(n.dealer))
+        if said_line:
+            lines.append(said_line)
     # The subcategory already carries its category ("Aftersales: Breakdown").
     case = " · ".join(x for x in (n.case_type, n.subcategory or n.category) if x)
     if case:
@@ -420,6 +432,11 @@ class HandoffNoteService:
             or _s(contact_attrs.get("vehicle_model")),
             vehicle_plate=_s(attrs.get("vehicle_plate")) or _s(contact_attrs.get("vehicle_no")),
             dealer=dealer,
+            dealer_said=(
+                _s(state.get("dealer_name")) or dealer_display(_s(state.get("dealer_slug")))
+                if self._settings.ai_ask_dealer_enabled
+                else ""
+            ),
             case_type=_s(state.get("case_type")),
             category=_s(state.get("category")),
             subcategory=_s(state.get("subcategory")),

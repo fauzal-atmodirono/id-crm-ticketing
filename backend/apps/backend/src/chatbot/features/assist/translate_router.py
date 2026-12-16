@@ -134,6 +134,25 @@ def _parse_translation(raw: str) -> dict[str, str]:
     return {"translation": translation, "detected_source_language": detected.strip().lower()}
 
 
+async def translate_text(
+    genai_client: Any, model: str, text: str, target_language: str
+) -> dict[str, str]:
+    """Detect the source language and translate `text` into `target_language`.
+
+    The single translation call behind POST /assist/translate, module-level so
+    scripts/translation_ta_eval.py can run exactly the same prompt and parser
+    in-process. It applies NO flag gate: gating is the router's job.
+    """
+    target_name = _LANGUAGE_NAMES.get(target_language, target_language)
+    system = _TRANSLATE_SYSTEM.format(target_name=target_name)
+    response = await genai_client.aio.models.generate_content(
+        model=model,
+        contents=text,
+        config={"system_instruction": system, "response_mime_type": "application/json"},
+    )
+    return _parse_translation(response.text or "")
+
+
 def build_translate_router(
     settings: Settings,
     genai_client: Any,
@@ -159,14 +178,9 @@ def build_translate_router(
     )
 
     async def _translate(text: str, target_language: str) -> dict[str, str]:
-        target_name = _LANGUAGE_NAMES.get(target_language, target_language)
-        system = _TRANSLATE_SYSTEM.format(target_name=target_name)
-        response = await genai_client.aio.models.generate_content(
-            model=settings.assist_gemini_model,
-            contents=text,
-            config={"system_instruction": system, "response_mime_type": "application/json"},
+        return await translate_text(
+            genai_client, settings.assist_gemini_model, text, target_language
         )
-        return _parse_translation(response.text or "")
 
     @router.post("/translate", dependencies=[Depends(can_translate)])
     async def translate(req: TranslateRequest) -> dict[str, Any]:

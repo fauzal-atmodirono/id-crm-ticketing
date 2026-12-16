@@ -14,11 +14,15 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from app.config import get_settings
 from app.security import verify_chatwoot_signature
 from app.services import (
+    ai_draft_outcome,
     bounce_handler,
+    case_ref,
     dept_suggestion,
     duplicate_detection,
     escalation_replies,
     lifecycle,
+    master_child,
+    media_notes,
     orchestrator,
     sync,
 )
@@ -30,6 +34,33 @@ router = APIRouter()
 
 _CONTACT_EVENTS = {"contact_created", "contact_updated"}
 _STATUS_ONLY_EVENTS = {"conversation_status_changed", "conversation_resolved"}
+
+
+def _is_imported_conversation_payload(payload: dict) -> bool:
+    """True when a Chatwoot webhook payload belongs to a historical import
+    (`imported_case_id` custom attribute or `source_id` starting with `import-`).
+    Historical imports carry their own original case_ref, taxonomy, timestamps,
+    and messages, so automated webhooks must not mutate or spam them.
+    """
+    if not isinstance(payload, dict):
+        return False
+    conv = payload.get("conversation")
+    targets = [payload] + ([conv] if isinstance(conv, dict) else [])
+    for obj in targets:
+        attrs = obj.get("custom_attributes")
+        if isinstance(attrs, dict) and attrs.get("imported_case_id"):
+            return True
+        contact_inbox = obj.get("contact_inbox")
+        if isinstance(contact_inbox, dict):
+            src = contact_inbox.get("source_id")
+            if isinstance(src, str) and src.startswith("import-"):
+                return True
+        meta = obj.get("meta")
+        if isinstance(meta, dict):
+            src = meta.get("source_id")
+            if isinstance(src, str) and src.startswith("import-"):
+                return True
+    return False
 
 
 @router.post("/webhooks/chatwoot")
@@ -56,6 +87,13 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
         logger.warning("chatwoot_webhook: could not parse JSON body, skipping")
         return {"ok": True}
 
+    if _is_imported_conversation_payload(payload):
+        logger.info(
+            "chatwoot_webhook: skipping automated tasks for imported case event=%r",
+            payload.get("event"),
+        )
+        return {"ok": True}
+
     settings_flags = get_settings()
     event = payload.get("event")
     if event in _CONTACT_EVENTS:
@@ -78,7 +116,16 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
             background_tasks.add_task(
                 duplicate_detection.maybe_detect_duplicates_on_update, payload
             )
+        # Master and child cases: a reopened child is unlinked. Checked on both
+        # status events; the task itself makes the second one a no-op.
+        if settings_flags.master_child_cases_enabled and payload.get("status") in (
+            "open",
+            "pending",
+        ):
+            background_tasks.add_task(master_child.maybe_unlink_reopened_child, payload)
     elif event == "conversation_created":
+        # Readable case reference; the task is a no-op while the pattern is empty.
+        background_tasks.add_task(case_ref.assign_case_ref, payload)
         if settings_flags.lifecycle_enabled:
             background_tasks.add_task(lifecycle.on_conversation_created, payload)
         if settings_flags.duplicate_detection_enabled:
@@ -101,10 +148,33 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
         # arrived. The DSN lands in this same Email inbox, so it is read here
         # rather than needing a dedicated bounce mailbox.
         background_tasks.add_task(bounce_handler.maybe_handle_bounce, payload)
+        # Task 33 (RFP 4.56-5): a human's first public reply after an AI
+        # suggest-mode draft decides that draft's outcome. Reads only.
+        if settings_flags.ai_draft_outcome_enabled:
+            background_tasks.add_task(ai_draft_outcome.maybe_record_draft_outcome, payload)
+        # RFP 4.20: private notes that transcribe voice notes and read
+        # photos/videos/PDFs. Queued LAST (final review M4): Starlette runs a
+        # request's background tasks one after another, and this one makes
+        # backend/Gemini calls, so the cheap stamps above must not wait behind
+        # it. The bot reply is a different webhook (/webhooks/chatwoot/bot)
+        # and never waits on it.
+        background_tasks.add_task(media_notes.maybe_post_media_notes, payload)
     elif event in _STATUS_ONLY_EVENTS:
         background_tasks.add_task(sync.record_conversation_status, payload)
+        # Master and child cases: resolving a master resolves its children,
+        # and a child that reopens is unlinked.
+        if settings_flags.master_child_cases_enabled and payload.get("status") == "resolved":
+            background_tasks.add_task(master_child.maybe_close_children, payload)
+        if settings_flags.master_child_cases_enabled and payload.get("status") in (
+            "open",
+            "pending",
+        ):
+            background_tasks.add_task(master_child.maybe_unlink_reopened_child, payload)
         if settings_flags.lifecycle_enabled and payload.get("status") == "resolved":
             background_tasks.add_task(lifecycle.on_human_resolved, payload)
+        # Task 33: a draft nobody replied with by resolve time was discarded.
+        if settings_flags.ai_draft_outcome_enabled and payload.get("status") == "resolved":
+            background_tasks.add_task(ai_draft_outcome.maybe_record_discarded_draft, payload)
     else:
         logger.info("chatwoot_webhook: unhandled event %r, ignoring", event)
 

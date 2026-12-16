@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chatbot.features.chat.whatsapp_numbers import split_numbers
+
 if TYPE_CHECKING:
     from chatbot.features.chat.pic_store import PicStore
     from chatbot.platform.config import Settings
@@ -24,7 +26,8 @@ _log = structlog.get_logger(__name__)
 class PicEntry:
     pic_name: str
     pic_email: str
-    pic_whatsapp: str
+    # Raw numbers; a legacy single string is coerced to a list in __post_init__.
+    pic_whatsapp: list[str]
     chatwoot_team_id: int | None = None
     # Extra "relevant personnel" CC'd on the escalation email (e.g. a manager or a
     # team distribution list). Empty = To-the-PIC only. Gated by escalation_cc_pic.
@@ -32,6 +35,14 @@ class PicEntry:
     # P2 task 7: who tier-2 wakes up. Empty falls back to the PIC.
     escalation_manager_email: str = ""
     escalation_manager_whatsapp: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "pic_whatsapp", split_numbers(self.pic_whatsapp))
+
+    @property
+    def primary_whatsapp(self) -> str:
+        """The first number, or "" -- what single-number legacy paths use."""
+        return self.pic_whatsapp[0] if self.pic_whatsapp else ""
 
 
 @dataclass(frozen=True)
@@ -192,7 +203,7 @@ def build_pic_registry(settings: Settings, store: PicStore | None = None) -> Pic
             table[key.lower()] = PicEntry(
                 pic_name=str(val["pic_name"]),
                 pic_email=str(val["pic_email"]),
-                pic_whatsapp=str(val["pic_whatsapp"]),
+                pic_whatsapp=split_numbers(val["pic_whatsapp"]),
                 chatwoot_team_id=int(val["chatwoot_team_id"])
                 if val.get("chatwoot_team_id") is not None
                 else None,

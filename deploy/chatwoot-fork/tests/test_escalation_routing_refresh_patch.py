@@ -65,7 +65,10 @@ def _post_chain(path: str, tmp: Path) -> str:
 def test_shell_keeps_name_tabs_in_the_url_and_every_endpoint(tmp_path):
     page = _post_chain(PAGE, tmp_path)
     assert "name: 'ProtonEscalationRoutingPage'," in page
-    assert "const TABS = ['overview', 'departments', 'dealers', 'ladder'];" in page
+    # 0131 replaced the fixed TABS list with the `tabs` computed (the SLA tab
+    # is gated); the four tabs 0101 introduced are all still there.
+    for tab_id in ("overview", "departments", "dealers", "ladder"):
+        assert f"{{ id: '{tab_id}'" in page
     assert "this.$route?.query?.tab" in page and "this.$router.replace({ query:" in page
     assert "listPics(), listDealers()" in page
     assert "adminRequest(LADDER_PATH)" in page and "adminRequest(`${LADDER_PATH}/in-flight`)" in page

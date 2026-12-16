@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from google.adk.agents import Agent
@@ -9,6 +11,7 @@ from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 
 from chatbot.features.chat.case_taxonomy import build_case_taxonomy
+from chatbot.features.chat.dealer_ask import resolve_dealer
 from chatbot.features.chat.option_lists import build_option_list
 from chatbot.features.chat.product_cleanup import clean_description, clean_title, dedupe_cards
 from chatbot.features.chat.prompts import AGENT_INSTRUCTION, SUMMARIZER_INSTRUCTION
@@ -19,12 +22,19 @@ if TYPE_CHECKING:
 
 _log = structlog.get_logger(__name__)
 
+# record_dealer_tool runs inside the customer's turn: a slow dealer store
+# must cost the match (NO_MATCH), not the reply.
+_DEALER_LOOKUP_TIMEOUT_SECONDS = 2.0
+
+DealerSource = Callable[[], Awaitable[Iterable[Any]]]
+
 
 def build_ai_agent(  # noqa: PLR0915 — one builder, many tool closures
     settings: Settings,
     _ticketing_port: TicketingPort,
     knowledge_port: KnowledgePort,
     instruction_provider=None,
+    dealer_source: DealerSource | None = None,
 ) -> Agent:
     """Builds the main conversational Support Agent with registered tools.
 
@@ -33,6 +43,11 @@ def build_ai_agent(  # noqa: PLR0915 — one builder, many tool closures
     instruction (e.g. a per-session persona string); when omitted the module-
     level AGENT_INSTRUCTION constant is used unchanged, preserving existing
     behaviour byte-for-byte.
+
+    dealer_source: optional async callable returning the configured dealers
+    (``DealerRecord``-shaped objects or plain slugs). Read only by
+    ``record_dealer_tool``, which exists only with ``ai_ask_dealer_enabled``
+    (MOM #20, features/chat/dealer_ask.py).
     """
     case_taxonomy = build_case_taxonomy(settings)
     case_type_options = build_option_list(settings.case_type_options_json)
@@ -352,6 +367,51 @@ def build_ai_agent(  # noqa: PLR0915 — one builder, many tool closures
         tool_context.state["ticket_reason"] = reason
         return f"[internal] conversation flagged for ticket (Reason: {reason})."
 
+    tools: list[Any] = [
+        search_kb_tool,
+        emit_handoff_tool,
+        flag_for_ticket_tool,
+        show_models_tool,
+        classify_ticket_tool,
+        book_test_drive_tool,
+    ]
+
+    if settings.ai_ask_dealer_enabled:
+        # MOM #20 (features/chat/dealer_ask.py): offered only with the flag,
+        # so the flag-off tool list is exactly the six above. Fail-open: a
+        # store error or timeout reads as NO_MATCH and the AI moves on.
+        async def record_dealer_tool(tool_context: ToolContext, dealer: str) -> str:
+            """Record which Proton dealer or service centre the customer uses.
+
+            Call this with the customer's answer when you asked which dealer
+            they use (or they named one). Returns a confirmation when it
+            matched one dealer; "AMBIGUOUS: <names>" when several match (ask
+            which one, once); "NO_MATCH" when none does (accept the answer and
+            continue -- never block a handoff on this).
+
+            Args:
+                tool_context: Context injected by the ADK runner.
+                dealer: The dealer, service centre or area exactly as the
+                    customer said it.
+            """
+            records: Iterable[Any] = []
+            if dealer_source is not None:
+                try:
+                    records = await asyncio.wait_for(
+                        dealer_source(), timeout=_DEALER_LOOKUP_TIMEOUT_SECONDS
+                    )
+                except Exception as e:
+                    _log.warning("record_dealer_lookup_failed", error_type=type(e).__name__)
+                    records = []
+            outcome, match = resolve_dealer(dealer, records)
+            if match is None:
+                return outcome
+            tool_context.state["dealer_slug"] = match.slug
+            tool_context.state["dealer_name"] = match.name
+            return f"[internal] dealer recorded: {match.name}."
+
+        tools.append(record_dealer_tool)
+
     return Agent(
         name="support_agent",
         model=settings.gemini_model,
@@ -359,14 +419,7 @@ def build_ai_agent(  # noqa: PLR0915 — one builder, many tool closures
         generate_content_config=types.GenerateContentConfig(
             temperature=0.3,
         ),
-        tools=[
-            search_kb_tool,
-            emit_handoff_tool,
-            flag_for_ticket_tool,
-            show_models_tool,
-            classify_ticket_tool,
-            book_test_drive_tool,
-        ],
+        tools=tools,
     )
 
 

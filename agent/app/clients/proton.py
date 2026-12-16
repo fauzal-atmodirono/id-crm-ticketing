@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -25,11 +26,36 @@ logger = logging.getLogger(__name__)
 
 MAX_DEBOUNCE_SECONDS = 300.0
 
+
+@dataclass(frozen=True)
+class EscalationNotifyResult:
+    """What POST /escalation/notify answered.
+
+    ``accepted``: the backend took the request (a 2xx). ``recorded``: its
+    label path also wrote this round's targets and the
+    ``escalation_notified_at`` stamp itself and read them back (ruling R30),
+    so the caller must not write the stamp again -- that write reads every
+    custom attribute and posts them all back, outside the backend's round
+    lock, and could put back a record a dialog round wrote in between. False
+    whenever the backend did not say so: an older backend, the flag off,
+    today's path, nothing sent, or a write it could not confirm.
+
+    Truthy exactly when accepted, so ``if not result`` still reads as "the
+    call failed"."""
+
+    accepted: bool
+    recorded: bool = False
+
+    def __bool__(self) -> bool:
+        return self.accepted
+
 _LIFECYCLE_TIMING_KEYS = (
     "idle_warn_minutes",
     "idle_close_grace_minutes",
     "idle_close_out_of_hours_grace_minutes",
     "confirm_grace_minutes",
+    # Hand-back: resolve an assigned conversation idle this long (0 = never).
+    "assigned_idle_resolve_minutes",
 )
 
 _LIFECYCLE_MESSAGE_KEYS = (
@@ -280,7 +306,7 @@ class ProtonConfigClient:
     ) -> dict[str, Any] | None:
         """Per-inbox lifecycle timing overrides, or None. Fail-open.
 
-        Reads the four timing keys from the row for *inbox_id* in the cached
+        Reads the timing keys from the row for *inbox_id* in the cached
         GET /kb/inboxes response (shares the same fetch/TTL as the mode + message
         resolvers, so no extra HTTP round-trip). Each value is an int when set,
         else None (inherit the agent's env default). Returns None when no row
@@ -483,6 +509,73 @@ class ProtonConfigClient:
             logger.debug("proton_config: get_escalation_contacts failed", exc_info=True)
             return None
 
+    async def get_escalation_contact_targets(self) -> dict[str, list[str]] | None:
+        """Lower-cased email -> the escalation targets that address belongs to
+        (`dealer:<slug>` / `dept:<slug>`, the key format of the
+        `escalation_notified_targets` record). CRM staff map to []. An address
+        the backend gave no `target`/`targets` for (an older backend) is left
+        OUT, so the caller can tell "belongs to no target" ([]) from "cannot
+        attribute" (absent). None on any failure; never raises.
+        """
+        try:
+            response = await self._client.get("/escalation/contacts")
+            response.raise_for_status()
+            data = response.json()
+            contacts = (data or {}).get("contacts") if isinstance(data, dict) else None
+            if not isinstance(contacts, list):
+                return None
+            out: dict[str, list[str]] = {}
+            for entry in contacts:
+                if not isinstance(entry, dict):
+                    continue
+                email = str(entry.get("email") or "").strip().lower()
+                if not email:
+                    continue
+                raw = entry.get("targets")
+                if not isinstance(raw, list):
+                    if "target" not in entry:
+                        continue  # an older backend: cannot attribute
+                    raw = [entry.get("target")] if entry.get("target") else []
+                out[email] = [str(t).strip().lower() for t in raw if t]
+            return out
+        except Exception:
+            logger.debug("proton_config: get_escalation_contact_targets failed", exc_info=True)
+            return None
+
+    async def forward_reply(
+        self,
+        conversation_id: int,
+        *,
+        message_id: int,
+        sender: str,
+        to: list[str],
+        cc: list[str],
+        subject: str,
+        text: str,
+    ) -> dict | None:
+        """Ask the backend to forward a reply to the people it left out
+        (POST /escalation/forward-reply/{id}). The backend decides who; this
+        only reports the reply. None on any failure -- never raises."""
+        try:
+            response = await self._client.post(
+                f"/escalation/forward-reply/{conversation_id}",
+                json={
+                    "message_id": message_id,
+                    "sender": sender,
+                    "to": to,
+                    "cc": cc,
+                    "subject": subject,
+                    "text": text,
+                },
+                timeout=self._slow_timeout,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except Exception:
+            logger.debug("proton_config: forward_reply failed", exc_info=True)
+            return None
+        return data if isinstance(data, dict) else None
+
     async def get_escalation_departments(self) -> list[str] | None:
         """Department keys that currently have a PIC configured (GET
         /escalation/departments), for the AI-suggested-department
@@ -528,6 +621,34 @@ class ProtonConfigClient:
         text = str(draft or "").strip()
         return text or None
 
+    async def describe_media(
+        self, conversation_id: int | str, message_id: int | str
+    ) -> list[dict] | None:
+        """Notes for one message's attachments (POST /assist/describe-media).
+
+        The backend fetches the attachments itself from the Chatwoot API; only
+        ids are sent. None on any failure (including a 404 when the backend
+        flag is off) -- the caller posts nothing. Never logs the response.
+        """
+        try:
+            response = await self._client.post(
+                "/assist/describe-media",
+                json={
+                    "conversation_id": str(conversation_id),
+                    "message_id": str(message_id),
+                },
+                # Downloads + a Gemini call per attachment (video is slow).
+                timeout=self._slow_timeout,
+            )
+            response.raise_for_status()
+            notes = response.json()
+        except Exception as exc:
+            logger.debug("proton_config: describe_media failed: %s", type(exc).__name__)
+            return None
+        if not isinstance(notes, list):
+            return None
+        return [n for n in notes if isinstance(n, dict)]
+
     async def record_acknowledgement(
         self, conversation_id: int | str, actor: str, remark: str = ""
     ) -> bool:
@@ -568,30 +689,47 @@ class ProtonConfigClient:
         actor_name: str | None = None,
         actor_user_id: int | None = None,
         sla_status: str | None = None,
-    ) -> bool:
+        departments: list[str] | None = None,
+        dealers: list[str] | None = None,
+    ) -> EscalationNotifyResult:
         """Ask the backend to send the EM-7 two-thread email escalation for a
         natively-escalated Email-channel conversation (POST
         /escalation/notify). Never raises: any error is logged and swallowed,
         matching assign_agent's pattern.
 
-        Returns True only when the backend accepted the request. The caller
-        (`sync._maybe_notify_escalation`) stamps its once-per-escalation
-        guard on that answer, so a send that never happened does not leave a
-        stamp behind that permanently suppresses the escalation -- which is
-        why this reports success rather than being purely fire-and-forget.
+        The result is accepted (and truthy) only when the backend accepted
+        the request. The caller (`sync._maybe_notify_escalation`) stamps its
+        once-per-escalation guard on that answer, so a send that never
+        happened does not leave a stamp behind that permanently suppresses
+        the escalation -- which is why this reports success rather than
+        being purely fire-and-forget. ``recorded`` (ruling R30) tells it the
+        backend already wrote the stamp with the round's record, so it
+        writes nothing (see ``EscalationNotifyResult``).
 
         ``actor_name`` / ``actor_user_id`` / ``sla_status`` (FIX-17) name who
         escalated and where the SLA stood, for the backend's audit trail. All
         optional and omitted from the request when unknown, so an older backend
         (or a caller that does not know) is unaffected; the backend derives
         them itself when absent.
+
+        ``departments`` / ``dealers`` (Task 8) are the department and dealer
+        labels to escalate to -- every one on a first escalation; on a case
+        whose ``escalation_notified_targets`` record exists, only the labels
+        ADDED in the triggering event that the record does not hold (ruling
+        R27) -- where ``department`` / ``dealer`` carry only the first of
+        each. With ESCALATE_DIALOG_ENABLED the backend emails only the ones
+        not yet notified and records them; with it off the backend ignores
+        them. Omitted from the request when None, so a caller that passes
+        none sends today's body.
         """
-        audit_fields = {
+        optional_fields = {
             k: v
             for k, v in (
                 ("actor_name", actor_name),
                 ("actor_user_id", actor_user_id),
                 ("sla_status", sla_status),
+                ("departments", departments),
+                ("dealers", dealers),
             )
             if v is not None
         }
@@ -599,7 +737,7 @@ class ProtonConfigClient:
             response = await self._client.post(
                 "/escalation/notify",
                 json={
-                    **audit_fields,
+                    **optional_fields,
                     "conversation_id": str(conversation_id),
                     "title": title,
                     "body": body,
@@ -618,7 +756,13 @@ class ProtonConfigClient:
                 },
             )
             response.raise_for_status()
-            return True
         except Exception:
             logger.debug("proton_config: notify_email_escalation failed", exc_info=True)
-            return False
+            return EscalationNotifyResult(accepted=False)
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        # Only a literal true: anything else keeps today's stamp write.
+        recorded = isinstance(data, dict) and data.get("recorded") is True
+        return EscalationNotifyResult(accepted=True, recorded=recorded)

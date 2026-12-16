@@ -56,7 +56,7 @@ def _msg(created_at: int, *attachments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _att(url: str, name: str, mimetype: str, size: int | None = None) -> dict[str, Any]:
-    out: dict[str, Any] = {"data_url": url, "file_name": name, "file_type": mimetype}
+    out: dict[str, Any] = {"data_url": url, "file_name": name, "content_type": mimetype}
     if size is not None:
         out["file_size"] = size
     return out
@@ -289,3 +289,40 @@ async def test_the_flag_off_makes_no_http_call_at_all():
 
     assert fetcher.list_calls == 0
     assert sender.by_to("pic@test")["attachments"] == []
+
+
+def _fetcher_with(attachments: list[dict[str, Any]], blob: bytes = b"") -> _Fetcher:
+    """One message carrying ``attachments``; every download returns ``blob``."""
+    urls = {a["data_url"]: blob for a in attachments if a.get("data_url")}
+    return _Fetcher(messages=[_msg(1, *attachments)], blobs=urls)
+
+
+async def test_real_chatwoot_image_is_attached_with_its_content_type():
+    att = {
+        "file_type": "image",
+        "content_type": "image/jpeg",
+        "extension": "jpg",
+        "data_url": "https://crm.example/rails/active_storage/blobs/abc/dashboard.jpg",
+        "file_size": 1200,
+    }
+    files, skipped = await collect(_fetcher_with([att], blob=b"x" * 1200), "335", budget_bytes=10_000)
+    assert files == [("dashboard.jpg", b"x" * 1200, "image/jpeg")]
+    assert skipped == []
+
+
+async def test_name_falls_back_to_extension_when_url_has_none():
+    att = {
+        "file_type": "file",
+        "content_type": "application/pdf",
+        "extension": "pdf",
+        "data_url": "https://crm.example/blobs/abc",
+        "file_size": 10,
+    }
+    files, _ = await collect(_fetcher_with([att], blob=b"%PDF"), "335", budget_bytes=10_000)
+    assert files[0][0] == "attachment-1.pdf"
+
+
+async def test_category_only_file_type_is_not_mistaken_for_a_mime_type():
+    att = {"file_type": "image", "data_url": "https://crm.example/x.jpg", "file_size": 10}
+    files, skipped = await collect(_fetcher_with([att], blob=b"x"), "335", budget_bytes=10_000)
+    assert files == [] and skipped == ["x.jpg (unsupported type unknown)"]

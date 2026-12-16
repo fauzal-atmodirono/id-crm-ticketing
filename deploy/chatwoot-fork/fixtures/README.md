@@ -33,6 +33,7 @@ Nothing in this directory is copied into the image — the Dockerfile only
 | File | What it is |
 |---|---|
 | `ReplyTopPanel.post-0054.vue` | `app/javascript/dashboard/components/widgets/WootWriter/ReplyTopPanel.vue` as it exists after patches `0001`–`0054` apply to `chatwoot/chatwoot:v4.15.1`. The pre-image for `0055`, and (via `0055`) for `0056`. |
+| `WeeklyAvailability.post-0023.vue` | `app/javascript/dashboard/routes/dashboard/settings/inbox/components/WeeklyAvailability.vue` after patch `0023` (the only earlier patch that touches it) applies to the upstream file. Upstream copy read from the running `v4.15.1-custom-rc26` image (the image keeps unpatched sources; blob `0849c2e7…`, md5), then `0023` applied with `git apply --whitespace=fix`. The pre-image for `0107`. |
 
 ## Refreshing a fixture
 

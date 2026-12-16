@@ -171,7 +171,7 @@ def test_the_missing_faq_entries_loader_is_stated_not_implied() -> None:
 
 
 def test_the_score_floor_reaches_the_view_builder_from_settings() -> None:
-    source = inspect.getsource(sync.ensure_views)
+    source = inspect.getsource(sync.view_ddls_for_settings)  # what ensure_views builds from
     assert "kb_score_floor=settings.kb_score_floor" in source
 
 

@@ -29,7 +29,11 @@ _log = structlog.get_logger(__name__)
 # with case_type deliberately absent. The store cannot express that: every node
 # above level 1 requires a parent. Divisions therefore hang off a neutral root
 # that claims nothing, rather than off whichever case type happens to sort first.
-_DIVISIONS_ROOT_KEY = "type_case_divisions"
+#
+# Public because the Chatwoot picker sync (chatwoot_sync.py) must leave this
+# root out of the case_type options: it is structure, not a case type.
+DIVISIONS_ROOT_KEY = "type_case_divisions"
+_DIVISIONS_ROOT_KEY = DIVISIONS_ROOT_KEY
 _DIVISIONS_ROOT_LABEL = "Case divisions"
 
 

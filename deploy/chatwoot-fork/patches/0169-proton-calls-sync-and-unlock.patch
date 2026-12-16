@@ -1,0 +1,274 @@
+Subject: [PATCH] Sync Proton Twilio voice calls into Chatwoot native Calls table and unlock /calls
+
+---
+diff --git a/app/javascript/dashboard/components-next/Calls/CallListItem.vue b/app/javascript/dashboard/components-next/Calls/CallListItem.vue
+index 8c82ab2..f73b186 100644
+--- a/app/javascript/dashboard/components-next/Calls/CallListItem.vue
++++ b/app/javascript/dashboard/components-next/Calls/CallListItem.vue
+@@ -62,6 +62,7 @@ const resultLabel = computed(() => {
+       ? t('CALLS_PAGE.ROW.RINGING')
+       : t('CALLS_PAGE.ROW.IN_PROGRESS');
+   }
++  if (props.call.handledBy === 'ai') return 'AI Voice Bot';
+   return t('CALLS_PAGE.ROW.ANSWERED');
+ });
+ 
+@@ -81,7 +82,7 @@ const conversationRoute = computed(() => ({
+     accountId: route.params.accountId,
+     conversation_id: props.call.conversation.displayId,
+   },
+-  query: { messageId: props.call.messageId },
++  query: props.call.messageId ? { messageId: props.call.messageId } : {},
+ }));
+ </script>
+ 
+diff --git a/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue b/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue
+index f7b4993..5776c4f 100644
+--- a/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue
++++ b/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue
+@@ -6,7 +6,8 @@ import { useRoute, useRouter } from 'vue-router';
+ import { useMapGetter, useStore } from 'dashboard/composables/store';
+ import { useAlert } from 'dashboard/composables';
+ import { useAdmin } from 'dashboard/composables/useAdmin';
+-import { isVoiceCallEnabled } from 'dashboard/helper/inbox';
++import { INBOX_TYPES, isVoiceCallEnabled } from 'dashboard/helper/inbox';
++import { useProtonConfig } from 'dashboard/composables/useProtonConfig';
+ import { FEATURE_FLAGS } from 'dashboard/featureFlags';
+ import { useCallHistoryStore } from 'dashboard/stores/callHistory';
+ 
+@@ -37,14 +38,25 @@ const isFeatureEnabledonAccount = useMapGetter(
+ // filter is only meaningful for admins; everyone else defaults to themselves.
+ const { isAdmin } = useAdmin();
+ 
+-const voiceInboxes = computed(() => inboxes.value.filter(isVoiceCallEnabled));
++const { backendUrl } = useProtonConfig();
++const hasProtonVoice = computed(() => Boolean(backendUrl));
++
++const voiceInboxes = computed(() => {
++  const native = inboxes.value.filter(isVoiceCallEnabled);
++  if (native.length > 0 || !hasProtonVoice.value) return native;
++  return inboxes.value.filter(
++    inbox => (inbox.channel_type || inbox.channelType) === INBOX_TYPES.API
++  );
++});
+ 
+ const isVoiceEnabled = computed(
+   () =>
+-    isFeatureEnabledonAccount.value(
++    hasProtonVoice.value ||
++    (isFeatureEnabledonAccount.value(
+       accountId.value,
+       FEATURE_FLAGS.CHANNEL_VOICE
+-    ) && voiceInboxes.value.length > 0
++    ) &&
++      voiceInboxes.value.length > 0)
+ );
+ 
+ const calls = computed(() => callHistoryStore.records);
+diff --git a/config/routes.rb b/config/routes.rb
+index 0baad83..21c04b0 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -335,7 +335,11 @@ Rails.application.routes.draw do
+           resources :reporting_events, only: [:index] if ChatwootApp.enterprise?
+ 
+           if ChatwootApp.enterprise?
+-            resources :calls, only: [:index]
++            resources :calls, only: [:index] do
++              collection do
++                post :sync
++              end
++            end
+             resources :whatsapp_calls, only: [:show] do
+               member do
+                 post :accept
+diff --git a/enterprise/app/controllers/api/v1/accounts/calls_controller.rb b/enterprise/app/controllers/api/v1/accounts/calls_controller.rb
+index 71772e4..b5069f9 100644
+--- a/enterprise/app/controllers/api/v1/accounts/calls_controller.rb
++++ b/enterprise/app/controllers/api/v1/accounts/calls_controller.rb
+@@ -1,7 +1,106 @@
+ class Api::V1::Accounts::CallsController < Api::V1::Accounts::EnterpriseAccountsController
++  TERMINAL_STATUSES = Call::TERMINAL_STATUSES
++
+   def index
+     result = CallFinder.new(Current.user, Current.account, params).perform
+     @calls = result[:calls]
+     @calls_count = result[:count]
+   end
++
++  # Proton (0169): idempotent upsert of Twilio Voice calls orchestrated by
++  # proton-backend (/voice/phone/incoming) into Chatwoot's native calls table
++  # so /app/accounts/:id/calls works alongside the AI Voice Bot & SOP IVR.
++  def sync
++    return head :forbidden unless Current.account_user&.administrator?
++
++    call_sid = params[:call_sid].to_s.strip
++    return render json: { error: 'call_sid_required' }, status: :unprocessable_entity if call_sid.blank?
++
++    conversation = find_sync_conversation
++    return render json: { error: 'conversation_not_found' }, status: :not_found if conversation.nil?
++
++    direction = normalize_sync_direction(params[:direction])
++    status = normalize_sync_status(params[:status])
++    call = Current.account.calls.find_or_initialize_by(provider: :twilio, provider_call_id: call_sid)
++
++    call.conversation = conversation
++    call.inbox_id = conversation.inbox_id
++    call.contact_id = conversation.contact_id
++    call.direction = direction if call.new_record? || params[:direction].present?
++    call.status = status unless call.persisted? && TERMINAL_STATUSES.include?(call.status) && !TERMINAL_STATUSES.include?(status)
++
++    assign_optional_sync_fields(call, conversation)
++    call.meta = build_sync_meta(call.meta)
++    call.save!
++
++    render json: {
++      id: call.id,
++      call_id: call.provider_call_id,
++      conversation_id: call.conversation_id,
++      conversation_display_id: conversation.display_id,
++      status: call.display_status
++    }, status: :ok
++  end
++
++  private
++
++  def find_sync_conversation
++    if params[:conversation_display_id].present?
++      Current.account.conversations.find_by(display_id: params[:conversation_display_id].to_i)
++    elsif params[:conversation_id].present?
++      Current.account.conversations.find_by(id: params[:conversation_id].to_i) ||
++        Current.account.conversations.find_by(display_id: params[:conversation_id].to_i)
++    end
++  end
++
++  def normalize_sync_direction(raw)
++    mapped = Call.direction_from_label(raw.to_s.strip.presence || 'incoming')
++    Call.directions.key?(mapped) ? mapped : 'incoming'
++  end
++
++  def normalize_sync_status(raw)
++    mapped = Call.status_from_display(raw.to_s.strip.presence || 'completed')
++    Call::STATUSES.include?(mapped) ? mapped : 'completed'
++  end
++
++  def assign_optional_sync_fields(call, conversation)
++    if params[:duration_seconds].present?
++      dur = params[:duration_seconds].to_i
++      call.duration_seconds = dur if dur >= 0
++    end
++    call.end_reason = params[:end_reason].to_s.strip if params[:end_reason].present?
++    call.transcript = params[:transcript].to_s if params[:transcript].present?
++
++    if params[:accepted_by_agent_id].present?
++      agent_id = params[:accepted_by_agent_id].to_i
++      call.accepted_by_agent_id = agent_id if agent_id.positive? && Current.account.users.exists?(id: agent_id)
++    elsif call.accepted_by_agent_id.nil? && conversation.assignee_id.present?
++      call.accepted_by_agent_id = conversation.assignee_id
++    end
++
++    started = parse_sync_time(params[:started_at])
++    call.started_at = started if started.present? && (call.started_at.nil? || params[:started_at].present?)
++    created = parse_sync_time(params[:created_at])
++    call.created_at = created if created.present? && call.new_record?
++  end
++
++  def parse_sync_time(value)
++    return nil if value.blank?
++    return Time.zone.at(value.to_i) if value.to_s.match?(/\A\d+(?:\.\d+)?\z/)
++
++    Time.zone.parse(value.to_s)
++  rescue ArgumentError
++    nil
++  end
++
++  def build_sync_meta(existing)
++    merged = (existing || {}).dup
++    merged['source'] = 'proton_voice_bridge'
++    incoming_meta = params[:meta].respond_to?(:to_unsafe_h) ? params[:meta].to_unsafe_h : {}
++    %w[recording_sid call_recording_object call_recording_transcript_object to_number handled_by].each do |key|
++      val = params[key].presence || incoming_meta[key].presence
++      merged[key] = val.to_s if val.present?
++    end
++    merged
++  end
+ end
+diff --git a/enterprise/app/finders/call_finder.rb b/enterprise/app/finders/call_finder.rb
+index 750d53c..922c76a 100644
+--- a/enterprise/app/finders/call_finder.rb
++++ b/enterprise/app/finders/call_finder.rb
+@@ -22,7 +22,9 @@ class CallFinder
+   private
+ 
+   def filter_by_visibility
++    assigned_conv_ids = permitted_conversations.where(assignee_id: @current_user.id).select(:id)
+     own = @calls.where(accepted_by_agent_id: @current_user.id, conversation_id: accessible_conversations)
++                .or(@calls.where(conversation_id: assigned_conv_ids))
+     if ringing_requested?
+       @calls = own.or(ringing_for_current_user)
+     elsif !account_wide_access?
+@@ -75,7 +77,11 @@ class CallFinder
+   end
+ 
+   def filter_by_agent
+-    @calls = @calls.where(accepted_by_agent_id: @params[:agent_id]) if @params[:agent_id].present?
++    return if @params[:agent_id].blank?
++
++    agent_id = @params[:agent_id].to_i
++    assigned_conv_ids = @current_account.conversations.where(assignee_id: agent_id).select(:id)
++    @calls = @calls.where(accepted_by_agent_id: agent_id).or(@calls.where(conversation_id: assigned_conv_ids))
+   end
+ 
+   # since/until are unix timestamps, matching DateRangeHelper conventions.
+diff --git a/enterprise/app/models/call.rb b/enterprise/app/models/call.rb
+index 597c614..b655939 100644
+--- a/enterprise/app/models/call.rb
++++ b/enterprise/app/models/call.rb
+@@ -226,11 +226,11 @@ class Call < ApplicationRecord
+   end
+ 
+   def from_number
+-    incoming? ? contact&.phone_number : inbox.channel&.phone_number
++    incoming? ? contact&.phone_number : (inbox.channel.try(:phone_number) || meta&.dig('to_number'))
+   end
+ 
+   def to_number
+-    incoming? ? inbox.channel&.phone_number : contact&.phone_number
++    incoming? ? (inbox.channel.try(:phone_number) || meta&.dig('to_number')) : contact&.phone_number
+   end
+ 
+   def recording_url
+diff --git a/enterprise/app/models/concerns/call_assignment_hold.rb b/enterprise/app/models/concerns/call_assignment_hold.rb
+index 50bd3b7..32c0ff8 100644
+--- a/enterprise/app/models/concerns/call_assignment_hold.rb
++++ b/enterprise/app/models/concerns/call_assignment_hold.rb
+@@ -10,6 +10,9 @@ module Concerns::CallAssignmentHold
+     }
+ 
+     after_update_commit -> { conversation.auto_assign_after_call },
+-                        if: -> { incoming? && terminal? && status_before_last_save == 'ringing' }
++                        if: lambda {
++                          incoming? && terminal? && status_before_last_save == 'ringing' &&
++                            meta&.dig('source') != 'proton_voice_bridge'
++                        }
+   end
+ end
+diff --git a/enterprise/app/views/api/v1/models/_call.json.jbuilder b/enterprise/app/views/api/v1/models/_call.json.jbuilder
+index 3391eb1..1fe0148 100644
+--- a/enterprise/app/views/api/v1/models/_call.json.jbuilder
++++ b/enterprise/app/views/api/v1/models/_call.json.jbuilder
+@@ -10,6 +10,14 @@ json.created_at call.created_at.to_i
+ json.message_id call.message_id
+ json.recording_url call.recording_url
+ json.transcript call.transcript
++conv_attrs = call.conversation&.custom_attributes || {}
++json.has_proton_recording(
++  call.meta&.dig('call_recording_object').present? ||
++  call.meta&.dig('recording_sid').present? ||
++  conv_attrs['call_recording_object'].present? ||
++  conv_attrs['recording_sid'].present?
++)
++json.handled_by call.meta&.dig('handled_by')
+ 
+ json.conversation do
+   json.id call.conversation_id

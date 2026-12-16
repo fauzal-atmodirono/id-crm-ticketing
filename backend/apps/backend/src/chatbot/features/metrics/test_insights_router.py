@@ -493,3 +493,53 @@ def test_an_unknown_query_param_is_ignored_rather_than_400ing():
         headers={"x-api-key": "secret"},
     )
     assert res.status_code == 200
+
+
+class _FailedDealerPort(MockMetricsQuery):
+    """The dealer view read failed: an empty block flagged `unavailable`, as
+    the real adapter reports it."""
+
+    async def fetch_dealer_escalation(self, period=None, filters=None):
+        from chatbot.features.metrics.query_port import DealerEscalationMetrics
+
+        metrics = DealerEscalationMetrics(by_dealer=[], slowest_cases=[])
+        metrics.attach_scopes(
+            {
+                "by_dealer": BlockScope(
+                    status="unavailable", period=period, supported_granularity=None
+                ),
+                "slowest_cases": _UNFILTERED,
+            }
+        )
+        return metrics
+
+
+def test_a_failed_dealer_read_reports_an_unavailable_scope_not_an_empty_ok_block():
+    r = _client(port=_FailedDealerPort()).get(
+        "/metrics/dealer-escalation", headers={"x-api-key": "secret"}, params=_week_params()
+    )
+    body = r.json()
+    assert body["by_dealer"] == []
+    assert body["scopes"]["by_dealer"]["status"] == "unavailable"
+    assert body["scopes"]["slowest_cases"]["status"] == "unfiltered"
+    # existing keys are untouched
+    assert {"by_dealer", "slowest_cases"} <= set(body)
+
+
+class _FailedCallcentrePort(MockMetricsQuery):
+    async def fetch_callcenter(self, period=None, filters=None):
+        metrics = await super().fetch_callcenter(period, filters)
+        metrics.attach_scopes(
+            {"daily": BlockScope(status="unavailable", period=period, supported_granularity=None)}
+        )
+        return metrics
+
+
+def test_callcenter_serialises_its_block_scopes_too():
+    r = _client(port=_FailedCallcentrePort()).get(
+        "/metrics/callcenter", headers={"x-api-key": "secret"}
+    )
+    assert r.json()["scopes"]["daily"]["status"] == "unavailable"
+    # a port that attaches no scopes adds no key (existing payload unchanged)
+    plain = _client().get("/metrics/callcenter", headers={"x-api-key": "secret"})
+    assert "scopes" not in plain.json()

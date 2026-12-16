@@ -1,0 +1,214 @@
+diff --git a/agent/app/config.py b/agent/app/config.py
+index fae3dbe3..2f317d24 100644
+--- a/agent/app/config.py
++++ b/agent/app/config.py
+@@ -153,6 +153,11 @@ class Settings(BaseSettings):
+     # recomputation answers a different question. Default off.
+     business_hours_stamp_enabled: bool = False
+ 
++    # Readable case reference stamped as custom attribute `case_ref` on
++    # conversation_created, e.g. "PRT-{yy}{mm}-{seq:5}" -> PRT-2612-00042.
++    # Empty = off. See services/case_ref.py.
++    case_ref_pattern: str = ""
++
+     # Link an emailed reply (dealer/PIC/customer) back onto the conversation
+     # it was escalated from. Requires the backend's
+     # ESCALATION_REPLY_TO_TEMPLATE to be set, or no mail carries a token.
+diff --git a/agent/app/db/models.py b/agent/app/db/models.py
+index 1a9e4139..ef62ced1 100644
+--- a/agent/app/db/models.py
++++ b/agent/app/db/models.py
+@@ -60,6 +60,20 @@ class AiAction(Base):
+     )
+ 
+ 
++class CaseRefCounter(Base):
++    """Per-period sequence for the readable case reference (`PRT-2612-00042`).
++
++    One row per period key (`202612`, or `2026` for yearly patterns). The
++    increment is a single atomic insert-or-update RETURNING statement in
++    `services/case_ref.py`, so concurrent conversations never share a number.
++    """
++
++    __tablename__ = "case_ref_counters"
++
++    period: Mapped[str] = mapped_column(Text, primary_key=True)
++    last: Mapped[int] = mapped_column(Integer, nullable=False)
++
++
+ class ConversationLifecycle(Base):
+     """Per-conversation lifecycle state for the auto-close / survey flow.
+ 
+diff --git a/agent/app/routers/chatwoot.py b/agent/app/routers/chatwoot.py
+index dee424d5..d79c8ddd 100644
+--- a/agent/app/routers/chatwoot.py
++++ b/agent/app/routers/chatwoot.py
+@@ -15,6 +15,7 @@ from app.config import get_settings
+ from app.security import verify_chatwoot_signature
+ from app.services import (
+     bounce_handler,
++    case_ref,
+     dept_suggestion,
+     duplicate_detection,
+     escalation_replies,
+@@ -88,6 +89,8 @@ async def chatwoot_webhook(request: Request, background_tasks: BackgroundTasks):
+         ):
+             background_tasks.add_task(master_child.maybe_unlink_reopened_child, payload)
+     elif event == "conversation_created":
++        # Readable case reference; the task is a no-op while the pattern is empty.
++        background_tasks.add_task(case_ref.assign_case_ref, payload)
+         if settings_flags.lifecycle_enabled:
+             background_tasks.add_task(lifecycle.on_conversation_created, payload)
+         if settings_flags.duplicate_detection_enabled:
+diff --git a/agent/app/services/case_ref.py b/agent/app/services/case_ref.py
+new file mode 100644
+index 00000000..5e3f1370
+--- /dev/null
++++ b/agent/app/services/case_ref.py
+@@ -0,0 +1,131 @@
++"""Readable case reference (`PRT-2612-00042`) stamped on new conversations.
++
++On `conversation_created` the CRM assigns a human-readable reference and
++stores it as the conversation custom attribute `case_ref`; the fork UI shows
++it beside `#id`. Off unless `CASE_REF_PATTERN` is set.
++
++Pattern tokens: `{yyyy}`, `{yy}`, `{mm}`, `{seq:N}` (zero-padded to N).
++The sequence resets per period: `{yyyy}{mm}` when the pattern contains
++`{mm}`, else `{yyyy}`.
++
++Concurrency: the sequence number comes from one atomic
++`INSERT ... ON CONFLICT (period) DO UPDATE SET last = last + 1 RETURNING last`
++(a single statement, hence a single transaction, on both postgres and sqlite),
++so two simultaneous conversations can never draw the same number. A number is
++consumed even if the later Chatwoot write fails: gaps are acceptable,
++duplicates are not.
++
++Time: the period comes from the conversation's own `created_at` (UTC), not the
++wall clock, so a delayed webhook still lands in the right month.
++
++Like every background task here it never raises for expected "nothing to do"
++cases; the "already has a case_ref" check also covers redelivery under a new
++delivery id.
++"""
++
++import logging
++import re
++from datetime import datetime, timezone
++
++from sqlalchemy import text
++
++from app.clients.deps import get_chatwoot_client
++from app.config import get_settings
++from app.db.session import async_session_maker
++
++logger = logging.getLogger(__name__)
++
++_ATTR = "case_ref"
++_TOKEN = re.compile(r"\{([^{}]*)\}")
++_SEQ = re.compile(r"seq:(\d+)")
++_SIMPLE_TOKENS = {"yyyy", "yy", "mm"}
++
++# Patterns already warned about, so a bad config logs once, not per webhook.
++_warned_patterns: set[str] = set()
++
++_INCREMENT_SQL = text(
++    "INSERT INTO case_ref_counters (period, last) VALUES (:period, 1) "
++    "ON CONFLICT (period) DO UPDATE SET last = case_ref_counters.last + 1 "
++    "RETURNING last"
++)
++
++
++def _pattern_is_valid(pattern: str) -> bool:
++    """Exactly one `{seq:N}` and no unknown tokens."""
++    seq_count = 0
++    for token in _TOKEN.findall(pattern):
++        if _SEQ.fullmatch(token):
++            seq_count += 1
++        elif token not in _SIMPLE_TOKENS:
++            return False
++    return seq_count == 1
++
++
++def format_case_ref(pattern: str, seq: int, now: datetime) -> str:
++    def _sub(match: re.Match) -> str:
++        token = match.group(1)
++        if token == "yyyy":
++            return f"{now.year:04d}"
++        if token == "yy":
++            return f"{now.year % 100:02d}"
++        if token == "mm":
++            return f"{now.month:02d}"
++        seq_match = _SEQ.fullmatch(token)
++        if seq_match:
++            return str(seq).zfill(int(seq_match.group(1)))
++        return match.group(0)
++
++    return _TOKEN.sub(_sub, pattern)
++
++
++def _period_key(pattern: str, now: datetime) -> str:
++    if "{mm}" in pattern:
++        return f"{now.year:04d}{now.month:02d}"
++    return f"{now.year:04d}"
++
++
++async def _next_seq(period: str) -> int:
++    async with async_session_maker() as session:
++        result = await session.execute(_INCREMENT_SQL, {"period": period})
++        value = result.scalar_one()
++        await session.commit()
++    return int(value)
++
++
++async def assign_case_ref(payload: dict) -> None:
++    pattern = (get_settings().case_ref_pattern or "").strip()
++    if not pattern:
++        return
++    if not _pattern_is_valid(pattern):
++        if pattern not in _warned_patterns:
++            _warned_patterns.add(pattern)
++            logger.warning(
++                "assign_case_ref: invalid case_ref_pattern %r (needs exactly one "
++                "{seq:N} and only {yyyy}/{yy}/{mm} besides); assigning nothing",
++                pattern,
++            )
++        return
++
++    conversation_id = payload.get("id")
++    if conversation_id is None:
++        return
++
++    try:
++        chatwoot = get_chatwoot_client()
++        conversation = await chatwoot.get_conversation(conversation_id)
++        existing = (conversation or {}).get("custom_attributes") or {}
++        if existing.get(_ATTR):
++            return  # never overwrite
++
++        created = payload.get("created_at")
++        try:
++            now = datetime.fromtimestamp(int(created), tz=timezone.utc)
++        except (TypeError, ValueError, OverflowError, OSError):
++            now = datetime.now(timezone.utc)
++
++        seq = await _next_seq(_period_key(pattern, now))
++        await chatwoot.set_custom_attributes(
++            conversation_id, {_ATTR: format_case_ref(pattern, seq, now)}
++        )
++    except Exception:
++        logger.exception("assign_case_ref: failed for conversation %s", conversation_id)
+diff --git a/deploy/tenants/example.env b/deploy/tenants/example.env
+index 132aa6e6..cb6b2d77 100644
+--- a/deploy/tenants/example.env
++++ b/deploy/tenants/example.env
+@@ -2040,3 +2040,10 @@ PASSWORD_MAX_AGE_DAYS=0
+ # Use until Proton's own Meta Business account is connected and templates approved.
+ # Customer-facing WhatsApp is never affected. Off = alerts go out as today.
+ WHATSAPP_ALERTS_MOCK_ENABLED=false
++
++# Readable case reference stamped as the conversation custom attribute
++# `case_ref` when a conversation is created. Tokens: {yyyy} {yy} {mm} {seq:N}.
++# The sequence resets per month when {mm} is present, else per year.
++# Example: CASE_REF_PATTERN=PRT-{yy}{mm}-{seq:5}  ->  PRT-2612-00042
++# Empty = off. The `case_ref` attribute definition should exist in Chatwoot.
++CASE_REF_PATTERN=

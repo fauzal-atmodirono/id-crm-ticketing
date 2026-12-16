@@ -18,16 +18,20 @@ import httpx
 import structlog
 from google.cloud import bigquery
 
+from chatbot.features.chat.master_child import is_child_case
 from chatbot.features.metrics.bigquery_schema import (
     CONVERSATIONS_SCHEMA,
     ai_cost_view_ddls,
-    view_ddls,
+    view_ddls_for_settings,
 )
+from chatbot.features.metrics.faq_schema import FAQ_FEEDBACK_SCHEMA
+from chatbot.features.metrics.kb_search_log import ensure_kb_search_log
 from chatbot.features.metrics.mapping import (
     ConversationRow,
     apply_working_hours,
     map_chatwoot_conversation_to_row,
 )
+from chatbot.features.metrics.qa_schema import QA_LABELS_SCHEMA, qa_view_ddls
 
 if TYPE_CHECKING:
     from chatbot.platform.config import Settings
@@ -305,30 +309,17 @@ def ensure_views(settings: Settings) -> None:
     an operator a configuration they do not have.
     """
     client = bigquery.Client(project=settings.bigquery_project_id)
-    for ddl in view_ddls(
-        settings.bigquery_project_id,
-        settings.bigquery_dataset,
-        settings.bigquery_conversations_table,
-        settings.resolution_sla_targets_json,
-        # P4: UTC unless the tenant deliberately changed it. Note this
-        # RE-CREATES every view -- switching the zone re-buckets all history
-        # on the next ensure_views() run, which is why it is an operator
-        # decision, not a deploy-time default.
-        settings.reporting_timezone,
-        # `first_response_target_minutes` is skipped deliberately: there is no
-        # setting for it (checked -- `config.py` has no such field), so it
-        # keeps its 120-minute default rather than being invented here.
-        csat_by_agent_enabled=settings.csat_by_agent_enabled,
-        csat_ranking_min_samples=settings.csat_ranking_min_samples,
-        # P8 task 9: `v_kb_coverage` prints the floor that was in force in its
-        # `coverage_basis` column, so a coverage trend cannot be read across a
-        # floor change without noticing.
-        kb_score_floor=settings.kb_score_floor,
-        anomaly_hourly_enabled=settings.anomaly_hourly_enabled,
-        anomaly_hourly_zscore_k=settings.anomaly_hourly_zscore_k,
-        anomaly_hourly_min_baseline=settings.anomaly_hourly_min_baseline,
-    ).values():
-        client.query(ddl).result()
+    failed_views: list[str] = []
+    for name, ddl in view_ddls_for_settings(settings).items():
+        # One invalid view must not stop every view after it: on proton a bad
+        # v_ai_vs_human DDL once left the later AI views uncreated, and they
+        # read as empty blocks on the Bot report. Log, keep going, and report
+        # the failures at the end so the scheduler still sees the run failed.
+        try:
+            client.query(ddl).result()
+        except Exception as e:
+            _log.error("ensure_view_failed", view=name, error=str(e))
+            failed_views.append(name)
 
     # The three AI-cost views behind `/metrics/ai-cost`. `ai_cost_view_ddls`
     # existed but nothing called it, so on proton `v_ai_token_usage` was never
@@ -347,6 +338,52 @@ def ensure_views(settings: Settings) -> None:
                 client.query(ddl).result()
         except Exception as e:
             _log.warning("ai_cost_views_failed", error=str(e))
+    _ensure_quality_and_feedback(client, settings)
+    # Task 33: the agent KB search log and its gap view (KB_SEARCH_LOG_ENABLED
+    # only; best-effort, never fails the sync job).
+    ensure_kb_search_log(client, settings)
+    if failed_views:
+        raise RuntimeError(
+            f"ensure_views: {len(failed_views)} view(s) failed: {', '.join(failed_views)}"
+        )
+
+
+def _ensure_quality_and_feedback(client: Any, settings: Settings) -> None:
+    """FIX-82: the tables behind manual QA labels and FAQ ratings, and the two
+    QA views the Reports Quality block reads.
+
+    Until 10 Dec nothing on a QA_PROVIDER=noop tenant created them: the QA
+    adapter only builds `qa_labels`/`v_quality`/`v_call_qa` when it is the
+    active provider, and no code path created `faq_feedback` at all. On proton
+    that meant a 404 on `v_quality` on every Reports load and every FAQ rating
+    dropped at insert time. Creating them here, empty, is harmless when the
+    provider stays off: the Quality block reads an empty view instead of an
+    error.
+
+    Best-effort like the AI-cost views: a failure is logged and never fails the
+    sync job, and each view is only attempted after its table exists.
+    """
+    project, dataset = settings.bigquery_project_id, settings.bigquery_dataset
+    qa_table = getattr(settings, "bigquery_qa_labels_table", "qa_labels")
+    faq_table = getattr(settings, "bigquery_faq_feedback_table", "faq_feedback")
+    for table, schema in ((qa_table, QA_LABELS_SCHEMA), (faq_table, FAQ_FEEDBACK_SCHEMA)):
+        try:
+            client.create_table(
+                bigquery.Table(f"{project}.{dataset}.{table}", schema=schema), exists_ok=True
+            )
+        except Exception as e:
+            _log.warning("ensure_table_failed", table=table, error=str(e))
+            if table == qa_table:
+                qa_table = ""
+    if not qa_table:
+        return
+    for name, ddl in qa_view_ddls(
+        project, dataset, qa_table, settings.bigquery_conversations_table
+    ).items():
+        try:
+            client.query(ddl).result()
+        except Exception as e:
+            _log.warning("ensure_view_failed", view=name, error=str(e))
 
 
 def run_sync(
@@ -359,6 +396,10 @@ def run_sync(
 ) -> dict[str, int]:
     """Fetch conversations, map to rows, augment with business-hours timing,
     load. Returns counts. Injectable for tests.
+
+    With ``settings.master_child_cases_enabled`` on, a child case (one that
+    carries ``master_case_id``) is dropped the same way: reports count the
+    master only.
 
     When ``settings.metrics_exclude_demo_seed`` is True, conversations
     carrying the ``demo_seed`` custom-attribute marker (stamped by
@@ -382,6 +423,13 @@ def run_sync(
     conversations = (fetch or fetch_metrics_conversations)(settings)
     if settings.metrics_exclude_demo_seed:
         conversations = [c for c in conversations if not _is_demo_seed(c)]
+    # Master and child cases (proposal default 1): one issue counts once, so a
+    # child case never reaches the warehouse and every view (volume, SLA,
+    # resolution, CSAT/NPS) counts the master only. Dropped here rather than
+    # in each view: the views are derived from one DDL (`windowed_aggregate_
+    # sql` parses it), and a row that is not loaded cannot be miscounted by a
+    # view someone adds later. Flag off: never a child, nothing dropped.
+    conversations = [c for c in conversations if not is_child_case(c, settings)]
     fetch_inbox_fn = fetch_inbox or fetch_inbox_hours
     inbox_cache: dict[int, dict[str, Any] | None] = {}
 
@@ -409,7 +457,15 @@ def run_sync(
         native = csat_ratings.get(conv["id"]) if isinstance(conv.get("id"), int) else None
         if row.csat_score is None and native is not None:
             row = replace(row, csat_score=native)
-        rows.append(apply_working_hours(row, inbox))
+        rows.append(
+            apply_working_hours(
+                row,
+                inbox,
+                reply_tracking=bool(
+                    getattr(settings, "escalation_reply_linking_enabled", False)
+                ),
+            )
+        )
 
     (load or load_conversations)(settings, rows)
     _log.info("metrics_sync_done", conversations=len(conversations), rows=len(rows))

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import dataclasses
+import re
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable
@@ -22,9 +24,17 @@ from chatbot.features.chat.handoff_note import (
     handoff_priority,
 )
 from chatbot.features.chat.nps import record_nps_agent_attribution, record_nps_on_ticket
+from chatbot.features.chat.phone.after_hours import ai_path_after_hours_twiml
 from chatbot.features.chat.phone.agent_client_resolver import AgentClientResolver, ChainedResolver
-from chatbot.features.chat.phone.audio_codec import mulaw8k_to_pcm16k, pcm24k_to_mulaw8k
+from chatbot.features.chat.phone.audio_codec import (
+    mulaw8k_to_pcm16k,
+    pcm8k_to_mulaw8k,
+    pcm24k_to_mulaw8k,
+    pcm24k_to_pcm8k,
+)
 from chatbot.features.chat.phone.call_control import CallControl
+from chatbot.features.chat.phone.call_end_note import CALL_ENDED_NOTE
+from chatbot.features.chat.phone.call_sync import sync_call_to_chatwoot
 from chatbot.features.chat.phone.caller_context import (
     NO_MATCH_GUIDANCE,
     SOURCE_CALLER_ID,
@@ -32,6 +42,7 @@ from chatbot.features.chat.phone.caller_context import (
     CallerContext,
     CallerDetails,
     dealer_display,
+    language_name,
     mask,
     match_dealer,
     names_contradict,
@@ -42,7 +53,14 @@ from chatbot.features.chat.phone.caller_context import (
     spoken_match_vehicles,
 )
 from chatbot.features.chat.phone.handoff_csat_tools import parse_csat_score, parse_nps_score
-from chatbot.features.chat.phone.handoff_target import HandoffTargetResolver, dial_twiml
+from chatbot.features.chat.phone.handoff_target import (
+    HandoffTargetResolver,
+    dial_twiml,
+    queue_hold_twiml,
+    within_business_hours,
+)
+from chatbot.features.chat.phone.human_survey import AI_SURVEYED_TAG
+from chatbot.features.chat.phone.ivr_router import ivr_base_url
 from chatbot.features.chat.phone.kb_tool import dispatch_kb_search
 from chatbot.features.chat.phone.live_events import (
     AudioOut,
@@ -52,11 +70,13 @@ from chatbot.features.chat.phone.live_events import (
     ToolCall,
     TurnComplete,
 )
+from chatbot.features.chat.phone.recording_glossary import PROTON_MODEL_NAMES
 from chatbot.features.chat.phone.transcript_classifier import classify
 from chatbot.features.chat.phone.transcript_sink import TranscriptSink
 from chatbot.features.chat.ports import ConversationLogResult
 
 if TYPE_CHECKING:
+    from chatbot.features.chat.phone.audio_ambience import RoomAmbienceProcessor
     from chatbot.features.chat.phone.caller_context import CallerContextService
     from chatbot.features.chat.phone.gemini_live import LiveSession
     from chatbot.features.chat.phone.softphone_registry import SoftphoneRegistry
@@ -64,6 +84,19 @@ if TYPE_CHECKING:
     from chatbot.platform.config import Settings
 
 _log = structlog.get_logger(__name__)
+
+# Any Proton model name, as a whole token and case-blind ("x50", "S70",
+# "e.MAS 7"): a kb_search query that already has one is about THAT model.
+_PROTON_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(re.escape(n) for n in sorted(PROTON_MODEL_NAMES, key=len, reverse=True))
+    + r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _names_a_proton_model(query: str) -> bool:
+    return _PROTON_MODEL_RE.search(query) is not None
 
 # Cap on the two things finalize() awaits on the websocket teardown path: the
 # in-flight call-start ticket-create task, and the flush-worker drain. Both
@@ -105,6 +138,14 @@ _FINALIZE_TAIL_TIMEOUT_SECONDS = 60.0
 # characters plus the true length is enough to identify and triage the
 # call without dumping the whole conversation into log storage.
 _LOG_TRANSCRIPT_MAX_CHARS = 400
+
+# FIX-78: finalize()'s short closing comment when the stream ended because
+# the caller was redirected to a human (a dial or the call queue), not
+# because they hung up. The call goes on -- answered, held, transferred --
+# so "[Call ended]" here (proton conv 336, written before the agent even
+# answered) told agents a live call was over. "[Call ended]" itself is now
+# written when the caller's call really ends: see `call_end_note.py`.
+HANDED_OVER_NOTE = "[AI handed the call over — the caller is still on the line]"
 
 # Review fix (Important 1): unlike the ticket-create/recording-start tasks
 # above (both detached, precisely so a slow Chatwoot/Twilio call never
@@ -155,6 +196,8 @@ _HANDOFF_TICKET_WAIT_SECONDS = 2.0
 # How many numbers one call may look up through lookup_caller -- enough for
 # a misheard number or two, not enough to walk the customer base.
 _MAX_CALLER_LOOKUPS = 3
+# deny_caller_identity waits at most this long for a caller write already running.
+_DENY_WRITE_WAIT_SECONDS = 2.0
 
 
 # Barge-in (2026-11-09): after the Live API reports an interruption, audio and
@@ -230,6 +273,7 @@ class PhoneBridge:
         handoff_resolver: HandoffTargetResolver | None = None,
         softphone_registry: SoftphoneRegistry | None = None,
         presence_fetcher: Any | None = None,
+        call_queue: Any | None = None,
         caller_service: CallerContextService | None = None,
         caller_context: CallerContext | None = None,
         dealer_slugs: list[str] | None = None,
@@ -239,9 +283,11 @@ class PhoneBridge:
         timing: dict[str, Any] | None = None,
         stream_started_at: float | None = None,
         greeting_prompt: str | None = None,
+        outbound_ambience: RoomAmbienceProcessor | None = None,
     ) -> None:
         self._live = live
         self._now = clock or time.monotonic
+        self._outbound_ambience = outbound_ambience
         # 2026-11-09 turn-taking. `announcement_mark` is set when router.py
         # played the PDPA recording notice over the stream itself (fast
         # start) and asked Twilio to echo this mark once it has played:
@@ -325,6 +371,10 @@ class PhoneBridge:
         # (R38) this call has already used -- per NUMBER, so re-telling the
         # same number buys no second guess.
         self._spoken_pending: CallerContext | None = None
+        # PHONE_CALLER_ID_DENIAL_ENABLED: the matched contact's name once the
+        # caller said they are not that person (None = never denied).
+        self._identity_denied_name: str | None = None
+        self._contact_writes_blocked = False
         self._spoken_tried: set[str] = set()
         # Set once the caller is confirmed (or no longer worth waiting for); a
         # call with no confirmed number defers its conversation create until
@@ -360,6 +410,18 @@ class PhoneBridge:
         # Lets the resolver fan out when a conversation has no assignee -- the
         # normal case for an inbound phone call.
         self._presence_fetcher = presence_fetcher
+        # B-IVR-08 / FIX-60: the call queue store (router.py passes it only
+        # when PHONE_QUEUE_ENABLED is on and a store is wired). None = the
+        # no-target branch of _attempt_transfer behaves exactly as before.
+        self._call_queue = call_queue
+        # Final review C1/M1: the queue visit + status callback are opened in
+        # their own task once a redirect has succeeded, shielded from pump()'s
+        # cancellation (the redirect tears the stream down at once);
+        # finalize() settles it, like every other detached task here.
+        self._queue_visit_task: asyncio.Task[None] | None = None
+        # Final review I6: the caller was sent to the after-hours message +
+        # voicemail; finalize() leaves the `[Handoff unanswered]` marker.
+        self._after_hours_redirected = False
         self._rebuild_handoff_resolver(handoff_resolver)
         # Review fix (Important 2): once a redirect has actually been
         # accepted by Twilio, the call is mid-<Dial> -- a SECOND
@@ -575,6 +637,8 @@ class PhoneBridge:
         reason = handoff.get("reason", "")
         summary = handoff.get("summary", "")
         model, plate = self._caller_vehicle()
+        if self._identity_denied_name:
+            summary = f"{summary} (Caller said they are not {self._identity_denied_name}.)".strip()
         return HandoffNote(
             channel="Phone call",
             reason=reason,
@@ -582,7 +646,8 @@ class PhoneBridge:
             priority=handoff_priority(texts=[reason, summary]),
             name=self._caller_name(),
             mobile=self._caller_phone or "",
-            mobile_unverified=bool(self._caller_phone) and self._caller_source != SOURCE_CALLER_ID,
+            mobile_unverified=bool(self._caller_phone)
+            and (self._caller_source != SOURCE_CALLER_ID or bool(self._identity_denied_name)),
             vehicle_model=model,
             vehicle_plate=plate,
             dealer=self._note_dealer(),
@@ -709,6 +774,48 @@ class PhoneBridge:
                 timeout=self._settings.phone_caller_number_wait_seconds,
             )
         await self._create_ticket_at_start(call_sid)
+
+    async def _handle_deny_caller_identity(self) -> dict[str, Any]:
+        """The caller says they are not the matched contact. Mirrors
+        `_unconfirm_spoken` but for ANY confirmed match (caller ID too): the
+        identity, name prefix and contact writes stop for the rest of the
+        call. The phone number and its source stay on the case, no contact
+        data is touched, and the denial is recorded on the case. A conversation
+        that already exists stays on the contact it was created on (Chatwoot
+        cannot move it)."""
+        if (
+            self._caller_service is None
+            or not self._settings.phone_caller_id_denial_enabled
+        ):
+            return {"error": "unknown tool: deny_caller_identity"}
+        ctx = self._caller_ctx
+        if not self._caller_confirmed or ctx is None or not ctx.candidates:
+            return {"status": "nothing_to_clear"}
+        single = ctx.single
+        # First name only: the case belongs to the new caller now.
+        denied = (single.first_name or single.name) if single is not None else ""
+        self._identity_denied_name = denied or "the registered contact"
+        # Blocks any write still queued behind a save_caller_details that came
+        # before this call, then waits (bounded) for one already running.
+        self._contact_writes_blocked = True
+        task = self._caller_write_task
+        if task is not None and not task.done():
+            await asyncio.wait({task}, timeout=_DENY_WRITE_WAIT_SECONDS)
+        if self.caller_details.name and names_match(self.caller_details.name, denied):
+            self.caller_details = dataclasses.replace(self.caller_details, name="")
+        self._caller_ctx = None
+        self._caller_confirmed = False
+        self._confirmed_phone = None
+        if self.ticket_id is None:
+            self._caller_known.clear()
+        _log.info("phone_caller_identity_denied", call_sid=self.call_sid)
+        self._schedule_caller_write()
+        return {
+            "status": "cleared",
+            "guidance": "Apologise briefly, ask the caller's name, and treat them as a new "
+            "caller. Never use the earlier name, car or dealer; call save_caller_details "
+            "with what they tell you.",
+        }
 
     async def _handle_lookup_caller(self, args: dict[str, object]) -> dict[str, Any]:  # noqa: PLR0911 -- one return per tool outcome
         if self._caller_service is None:
@@ -842,6 +949,19 @@ class PhoneBridge:
                 self._caller_confirmed
                 and self._caller_phone is not None
                 and self._caller_phone == self._confirmed_phone
+            ),
+            # Passed only with the denial flag on so every other save is unchanged.
+            **(
+                {
+                    "write_allowed": lambda: not self._contact_writes_blocked,
+                    **(
+                        {"identity_denied_name": self._identity_denied_name}
+                        if self._identity_denied_name
+                        else {}
+                    ),
+                }
+                if self._settings.phone_caller_id_denial_enabled
+                else {}
             ),
         )
         # No dealer_<slug> label here, not even on a handoff (controller
@@ -1076,7 +1196,11 @@ class PhoneBridge:
             )
             self._last_caller_at = None
         self._assistant_speaking = True
-        mulaw = pcm24k_to_mulaw8k(event.pcm)
+        if self._outbound_ambience is not None:
+            pcm8k = pcm24k_to_pcm8k(event.pcm)
+            mulaw = pcm8k_to_mulaw8k(self._outbound_ambience.process_pcm16(pcm8k))
+        else:
+            mulaw = pcm24k_to_mulaw8k(event.pcm)
         frame: dict[str, object] = {
             "event": "media",
             "streamSid": self.stream_sid,
@@ -1099,6 +1223,8 @@ class PhoneBridge:
         line (Twilio "clear") and drop what is still in flight of it. During
         the PDPA notice nothing is cleared -- only the held model audio is
         dropped, the notice keeps playing."""
+        if self._outbound_ambience is not None:
+            self._outbound_ambience.reset()
         self._drop_until = self._now() + self._interrupt_drop_seconds
         self._assistant_turn_ended = True
         if self._announcement_pending:
@@ -1210,6 +1336,18 @@ class PhoneBridge:
                 _log.info("phone_ticket_create_skipped_chatwoot_disabled", session_id=session_id)
             return
         self.ticket_id = ticket_id
+        await sync_call_to_chatwoot(
+            self._log_port,
+            call_sid=call_sid,
+            ticket_id=ticket_id,
+            direction="incoming",
+            status="in_progress",
+            started_at=int(time.time()),
+            meta={
+                "to_number": self._settings.twilio_phone_number,
+                "handled_by": "ai",
+            },
+        )
 
     def _recording_status_callback_url(self) -> str:
         base = self._settings.twilio_webhook_base_url
@@ -1399,12 +1537,46 @@ class PhoneBridge:
                 outcome=outcome,
             )
 
+    def _kb_query_with_car_model(self, query: str) -> str:
+        """PHONE_KB_SINGLE_CAR_MODEL_ENABLED: prefix the caller's only car's
+        model onto a kb_search query so a bare "warranty" retrieves that car's.
+
+        Left alone (the query is returned unchanged) when:
+        * the flag is off;
+        * the caller is not CONFIRMED -- a caller-ID match cannot be cleared
+          mid-call, so "this is not Ahmad" is only honoured for told numbers
+          (`_unconfirm_spoken`); skipping whenever the identity is unconfirmed
+          is the safe reading of that;
+        * the caller does not have exactly one known car;
+        * the query already names ANY Proton model ("S70 price" from an X50
+          owner must stay about the S70), or that car's own model.
+        """
+        if not self._settings.phone_kb_single_car_model_enabled or not self._caller_confirmed:
+            return query
+        single = self._single_candidate()
+        if single is None:
+            return query
+        known = [v for v in single.vehicles if v.model or v.plate]
+        if len(known) != 1:
+            return query
+        model = (known[0].model or "").strip()
+        if not model or not query or model.casefold() in query.casefold():
+            return query
+        if _names_a_proton_model(query):
+            return query
+        return f"{model} {query}"
+
     async def _dispatch_tool_call(self, event: ToolCall) -> str:
         """Run the tool and answer it; returns the phone_tool_timing outcome
         ("ok", or kb_search's "timeout"/"error" status)."""
         if event.name == "kb_search":
+            args = event.args
+            query = str(args.get("query") or "").strip()
+            prefixed = self._kb_query_with_car_model(query)
+            if prefixed != query:
+                args = {**args, "query": prefixed}
             result = await dispatch_kb_search(
-                event.args,
+                args,
                 self._knowledge,
                 timeout_seconds=self._settings.phone_kb_search_timeout_seconds,
             )
@@ -1424,6 +1596,10 @@ class PhoneBridge:
         elif event.name == "save_caller_details" and self._caller_service is not None:
             await self._live.send_tool_response(
                 event.id, event.name, self._handle_save_caller_details(event.args)
+            )
+        elif event.name == "deny_caller_identity" and self._caller_service is not None:
+            await self._live.send_tool_response(
+                event.id, event.name, await self._handle_deny_caller_identity()
             )
         elif event.name == "lookup_caller" and self._caller_service is not None:
             result = await self._handle_lookup_caller(event.args)
@@ -1530,7 +1706,7 @@ class PhoneBridge:
             _log.error("phone_handoff_resolve_failed", call_sid=self.call_sid, error=str(e))
             return "ticket_created"
         if target is None:
-            return "ticket_created"
+            return await self._redirect_into_queue()
         # An immediate fan-out IS stage 2: its outcome must be final (apology +
         # unanswered tag), not handed to the stage-2 handler, which would ring
         # the same agents a second time.
@@ -1564,7 +1740,231 @@ class PhoneBridge:
         if not ok:
             return "ticket_created"
         self._transfer_dialed = True
+        if self._queue_active():
+            # Final review C1: the handoff's FIRST ring starts now, so the
+            # queue visit opens now (entered_at = ring start) -- a call
+            # answered on this ring is then offered + answered with its real
+            # wait. Only after the redirect succeeded (M1).
+            await self._open_queue_visit_after_redirect(self.call_sid, self._handoff_urgent())
         return "transferring"
+
+    def _queue_active(self) -> bool:
+        """The call queue is on and usable from here (flag, store, handoff
+        route for its rings to report to, and a callback base)."""
+        settings = self._settings
+        return bool(
+            settings.phone_queue_enabled
+            and settings.phone_handoff_enabled
+            and self._call_queue is not None
+            and settings.twilio_webhook_base_url
+        )
+
+    def _handoff_urgent(self) -> bool:
+        """Breakdown/safety handoff (`handoff_priority`, the same rule the
+        handoff note uses to raise the conversation's priority)."""
+        handoff = self.handoff or {}
+        return handoff_priority(texts=[handoff.get("reason"), handoff.get("summary")]) == "urgent"
+
+    async def _open_queue_visit_after_redirect(self, call_sid: str, urgent: bool) -> None:
+        """Open the visit and point the caller leg's status callback at
+        `/webhooks/phone/queue/status`, in their own task. Callers run this
+        only after `redirect()` succeeded (M1: a failed redirect leaves no
+        visit and no callback behind). The redirect tears the media stream
+        down, which cancels pump() -- the task is shielded, so it still
+        completes, and finalize() settles it. Never raises (beyond the
+        caller's own cancellation)."""
+        self._queue_visit_task = asyncio.create_task(self._open_queue_visit(call_sid, urgent))
+        await asyncio.shield(self._queue_visit_task)
+
+    async def _open_queue_visit(self, call_sid: str, urgent: bool) -> None:
+        root = self._settings.twilio_webhook_base_url.rstrip("/")
+        try:
+            # Task 30: working hours at entry, the same check the handoff
+            # resolver and the router's queue entry use (fail-open = in hours).
+            # `is_rsa` is stamped later from the dial-status `To` (the bridge
+            # does not know the called number).
+            try:
+                in_hours = await asyncio.wait_for(
+                    within_business_hours(self._settings, self._log_port),
+                    timeout=_HANDOFF_RESOLVE_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                in_hours = True
+            await asyncio.wait_for(
+                asyncio.gather(
+                    self._call_queue.enter(  # type: ignore[union-attr]
+                        call_sid, urgent=urgent, in_working_hours=bool(in_hours)
+                    ),
+                    self._call_control.set_status_callback(
+                        call_sid, f"{root}/webhooks/phone/queue/status"
+                    ),
+                ),
+                timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            # Fail open: the retry route enters a missing visit itself.
+            _log.warning("phone_queue_enter_failed", call_sid=call_sid, error=str(e))
+            return
+        _log.info("phone_queue_visit_opened_from_bridge", call_sid=call_sid, urgent=urgent)
+
+    async def _settle_queue_visit_task(self) -> None:
+        """Await the C1 visit-open task (bounded inside by the redirect cap)
+        so it is not left detached past teardown."""
+        if self._queue_visit_task is None:
+            return
+        try:
+            await asyncio.wait_for(
+                self._queue_visit_task, timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS + 1.0
+            )
+        except Exception as e:
+            _log.error("phone_finalize_queue_visit_task_failed", call_sid=self.call_sid, error=str(e))
+
+    async def _redirect_into_queue(self) -> str:
+        """B-IVR-08 / FIX-60: nobody to dial right now -- with the call queue
+        on and within business hours, hold the caller (busy prompt + hold
+        media) and let `/webhooks/phone/queue/retry` keep ringing, instead of
+        today's "ticket_created". Anything else returns "ticket_created"
+        exactly as before: queue off or no store, handoff off (no dial-status
+        route for the retry ring to report to), no callback base, out of
+        hours, or any failure.
+
+        Task 4: out of hours with the AI-path after-hours flags on
+        (`phone_after_hours_enabled` + `phone_voicemail_ingest_enabled`), a
+        non-urgent caller (or an urgent one with `phone_rsa_after_hours_bypass`
+        off) is redirected to the after-hours message + voicemail instead
+        (`_redirect_after_hours`), in the caller's known language; no visit is
+        created. An URGENT caller with the bypass on enters the queue as an
+        urgent visit exactly as within hours (same status callback, same hold
+        redirect), so the queue's max-wait ending dials the RSA line -- the
+        same rule as the router's dial-status branch. With those flags off,
+        out of hours is "ticket_created" as before. The hours read is the
+        same one; it fails open (in hours).
+
+        Runs inline in pump() like the rest of _attempt_transfer, so every
+        await is bounded by the same caps (the hours read by the resolve cap,
+        the redirect, then -- only once it succeeded, M1 -- the visit +
+        status callback by the redirect cap, in a shielded task). The visit
+        is urgent when the handoff reads as a breakdown/
+        safety call (`handoff_priority`, the same rule the handoff note uses),
+        so its timeout dials the RSA line.
+        """
+        settings = self._settings
+        base = settings.twilio_webhook_base_url
+        if not self._queue_active() or self.call_sid is None:
+            return "ticket_created"
+        call_sid = self.call_sid
+        try:
+            in_hours = await asyncio.wait_for(
+                within_business_hours(settings, self._log_port),
+                timeout=_HANDOFF_RESOLVE_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            # Same fail-open answer within_business_hours gives on its own errors.
+            _log.warning("phone_queue_hours_check_failed", call_sid=call_sid, error=str(e))
+            in_hours = True
+        urgent = self._handoff_urgent()
+        if not in_hours:
+            after_hours = ai_path_after_hours_twiml(
+                settings, ivr_base_url(settings), self._after_hours_language(), urgent
+            )
+            if after_hours is not None:
+                return await self._redirect_after_hours(call_sid, after_hours)
+            if not (
+                urgent
+                and settings.phone_after_hours_enabled
+                and settings.phone_voicemail_ingest_enabled
+                and settings.phone_rsa_after_hours_bypass
+            ):
+                # Flags off (or nothing to say): today's out-of-hours answer.
+                return "ticket_created"
+            # §8.1.6 RSA 24/7: urgent + bypass -> the normal queue below,
+            # urgent visit, so its max-wait ending dials the RSA line.
+            _log.info("phone_queue_urgent_after_hours_from_bridge", call_sid=call_sid)
+        root = base.rstrip("/")
+        twiml = queue_hold_twiml(settings, f"{root}/webhooks/phone/queue/retry")
+        try:
+            ok = await asyncio.wait_for(
+                self._call_control.redirect(call_sid, twiml),
+                timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            _log.error("phone_queue_redirect_failed", call_sid=call_sid, error=str(e))
+            return "ticket_created"
+        if not ok:
+            return "ticket_created"
+        _log.info("phone_queue_entered_from_bridge", call_sid=call_sid, urgent=urgent)
+        self._transfer_dialed = True
+        # Final review M1: the visit and the status callback only once the
+        # redirect succeeded -- a failed redirect keeps the caller with the
+        # AI, and a callback left pointing at the queue would later close a
+        # visit for a call that was never queued.
+        await self._open_queue_visit_after_redirect(call_sid, urgent)
+        return "transferring"
+
+    def _after_hours_language(self) -> str:
+        """"ms" when the caller's known start language (caller context: web
+        call-as persona or the contact's stored language) is Bahasa Melayu,
+        else "en". In-memory only: no lookup on the live path."""
+        known = self._caller_ctx.start_language if self._caller_ctx is not None else ""
+        return "ms" if known and language_name(known) == language_name("ms") else "en"
+
+    async def _redirect_after_hours(self, call_sid: str, twiml: str) -> str:
+        """Task 4: redirect the caller to the after-hours message + voicemail.
+        Only once the redirect has succeeded is a queue visit that already
+        exists for the call closed as `voicemail` (no-op without one; a failed
+        redirect leaves the caller -- and any visit -- as they were). Never
+        creates a visit. Every await is bounded by the redirect cap and fails
+        open like the queue path."""
+        try:
+            ok = await asyncio.wait_for(
+                self._call_control.redirect(call_sid, twiml),
+                timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            _log.error("phone_after_hours_redirect_failed", call_sid=call_sid, error=str(e))
+            return "ticket_created"
+        if not ok:
+            return "ticket_created"
+        if self._call_queue is not None:
+            try:
+                await asyncio.wait_for(
+                    self._call_queue.close(call_sid, "voicemail"),
+                    timeout=_HANDOFF_REDIRECT_TIMEOUT_SECONDS,
+                )
+            except Exception as e:
+                _log.warning("phone_queue_close_failed", call_sid=call_sid, error=str(e))
+        _log.info("phone_after_hours_voicemail_from_bridge", call_sid=call_sid)
+        self._transfer_dialed = True
+        # Final review I6: a caller who hangs up here without leaving a
+        # voicemail must still be owed a callback -- finalize() (which runs
+        # as soon as this redirect ends the stream) adds the marker.
+        self._after_hours_redirected = True
+        return "transferring"
+
+    async def _mark_after_hours_unanswered(self, ticket_id: str) -> None:
+        """I6: the same `[Handoff unanswered]` note + `unanswered_handoff` tag
+        the router's dial-status branch writes, reason `after_hours`. Gated
+        on the tag (already handled -> no second note). Never raises."""
+        try:
+            already = await self._log_port.has_ticket_tag(ticket_id, "unanswered_handoff")
+        except Exception as e:
+            _log.error("phone_after_hours_tag_check_failed", call_sid=self.call_sid, error=str(e))
+            already = False
+        try:
+            if not already:
+                await self._log_port.append_conversation_comment(
+                    ticket_id, "[Handoff unanswered -- after_hours]", status="open"
+                )
+            await self._log_port.add_ticket_tag(ticket_id, "unanswered_handoff")
+        except Exception as e:
+            _log.error("phone_after_hours_mark_failed", call_sid=self.call_sid, error=str(e))
+
+    def _on_turn_complete(self) -> None:
+        self._assistant_speaking = False
+        self._drop_until = None
+        self._assistant_turn_ended = True
+        if self._outbound_ambience is not None:
+            self._outbound_ambience.reset()
 
     async def pump(self) -> None:
         async for event in self._live.events():
@@ -1574,9 +1974,7 @@ class PhoneBridge:
                 self._assistant_speaking = False
                 await self._on_interrupted()
             elif isinstance(event, TurnComplete):
-                self._assistant_speaking = False
-                self._drop_until = None
-                self._assistant_turn_ended = True
+                self._on_turn_complete()
             elif isinstance(event, InputTranscript):
                 # Any caller transcript means the caller's new turn: the
                 # cancelled answer's tail is behind us.
@@ -1809,7 +2207,10 @@ class PhoneBridge:
         if client is None:
             return {}
         try:
-            return await asyncio.wait_for(classify(body, client), timeout=_CLASSIFY_TIMEOUT_SECONDS)
+            return await asyncio.wait_for(
+                classify(body, client, self._settings.gemini_model),
+                timeout=_CLASSIFY_TIMEOUT_SECONDS,
+            )
         except Exception as e:
             _log.error(
                 "phone_transcript_classify_bounded_call_failed",
@@ -1893,6 +2294,29 @@ class PhoneBridge:
             ticket_id, "[Call ended — no conversation]", status="solved"
         )
         await self._log_port.set_ticket_external_id(ticket_id, session_id)
+        if self.call_sid:
+            await sync_call_to_chatwoot(
+                self._log_port,
+                call_sid=self.call_sid,
+                ticket_id=ticket_id,
+                direction="incoming",
+                status="no_answer",
+                end_reason="abandoned",
+                meta={
+                    "to_number": self._settings.twilio_phone_number,
+                    "handled_by": "ai",
+                },
+            )
+
+    def _closing_marker(self) -> str:
+        """FIX-78: the short closing comment. `_transfer_dialed` = we moved
+        the caller to a human (dial or queue): the call is still live, and
+        its real end gets its own "[Call ended]" later. The after-hours
+        voicemail redirect keeps today's marker -- nothing writes a later
+        one on that path."""
+        if self._transfer_dialed and not self._after_hours_redirected:
+            return HANDED_OVER_NOTE
+        return CALL_ENDED_NOTE
 
     async def finalize(self) -> None:
         """Teardown: settle the detached call-start tasks, drain whatever
@@ -1914,6 +2338,7 @@ class PhoneBridge:
         self._log_timing(None)
         await self._settle_ticket_create_task()
         await self._settle_recording_task()
+        await self._settle_queue_visit_task()
         await self._settle_handoff_prefetch_task()
         await self._settle_caller_write_task()
         await self._settle_handoff_note_task()
@@ -1963,6 +2388,22 @@ class PhoneBridge:
             if ticket_id is None:
                 return
 
+            if (
+                self.handoff is not None
+                and self._settings.phone_human_survey_enabled
+                and (self.nps_score is not None or self.csat_score is not None)
+            ):
+                # Task 31: the AI took a rating and THEN handed off. The score
+                # stays unrecorded (as before), but the caller was asked: the
+                # survey after the human leg must not ask them again. Written
+                # FIRST (fix 1) -- the human leg is already ringing while this
+                # finalize runs, so every write ahead of it widens the window
+                # for a second survey. Its own failure stops nothing else.
+                try:
+                    await self._log_port.add_ticket_tag(ticket_id, AI_SURVEYED_TAG)
+                except Exception as e:
+                    _log.error("phone_ai_surveyed_marker_failed", ticket_id=ticket_id, error=str(e))
+
             if self._settings.phone_transcript_classification_enabled:
                 status = await self._classify_and_apply(ticket_id, body, status)
 
@@ -1985,12 +2426,16 @@ class PhoneBridge:
                 )
                 if self._caller_service is not None:
                     who, vehicle, dealer = self._caller_summary()
+                    if self._identity_denied_name:
+                        note += f"\nCaller said they are not {self._identity_denied_name}."
                     note += (
                         f"\nCaller: {who or 'not identified'}"
                         f"\nVehicle: {vehicle or 'not given'}"
                         f"\nDealer: {dealer or 'not given'}"
                     )
                 await self._log_port.append_conversation_comment(ticket_id, note, status="open")
+            if self._after_hours_redirected:
+                await self._mark_after_hours_unanswered(ticket_id)
             # With live streaming on, at least one block already
             # successfully posted (during pump() or the forced flush just
             # above), AND none of them failed, the ticket already holds the
@@ -2010,11 +2455,25 @@ class PhoneBridge:
                 and not self._live_blocks_failed
             ):
                 await self._log_port.append_conversation_comment(
-                    ticket_id, "[Call ended]", status=status
+                    ticket_id, self._closing_marker(), status=status
                 )
             else:
                 await self._log_port.append_conversation_comment(ticket_id, body, status=status)
             await self._log_port.set_ticket_external_id(ticket_id, session_id)
+            if self.call_sid:
+                transferred_live = self._transfer_dialed and not self._after_hours_redirected
+                await sync_call_to_chatwoot(
+                    self._log_port,
+                    call_sid=self.call_sid,
+                    ticket_id=ticket_id,
+                    direction="incoming",
+                    status="in_progress" if transferred_live else "completed",
+                    transcript=body or None,
+                    meta={
+                        "to_number": self._settings.twilio_phone_number,
+                        "handled_by": "human" if self._transfer_dialed else "ai",
+                    },
+                )
             if self.handoff is None and self.nps_score is not None:
                 # P8 task 5: attribute to whoever is assigned AT THIS MOMENT
                 # (call finalize is the survey-answer instant for phone --

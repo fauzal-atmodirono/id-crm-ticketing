@@ -7,14 +7,19 @@ uses after migrating off Zendesk to Chatwoot.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import structlog
 
 from chatbot.features.chat.case_fields import InvalidCaseField
 from chatbot.features.chat.case_fields import validate as validate_case_field
+from chatbot.features.chat.csat import UNATTRIBUTED_AGENT
+from chatbot.features.chat.escalation_targets import notified_targets, parse_targets
+from chatbot.features.metrics.bigquery_schema import AI_DRAFT_OUTCOMES
 from chatbot.features.metrics.business_hours import working_minutes_between
 
 _log = structlog.get_logger(__name__)
@@ -38,6 +43,12 @@ _NPS_TAG = re.compile(r"^nps_(10|[0-9])$")
 # nps.py's module docstring), so a row never needs to choose between the
 # two attributions.
 _NPS_AGENT_TAG = re.compile(r"^nps_agent_(.+)$")
+# Task 31: the CSAT sibling, `csat.record_csat_agent_attribution`. The survey
+# after a human-handled phone call stamps the agent who ANSWERED the call, who
+# need not be the assignee; a CSAT-bearing row is attributed to it the same
+# way. Nothing else writes it, so every other row is unchanged. Both agent
+# tags may carry `csat.UNATTRIBUTED_AGENT` (see `_rated_agent`).
+_CSAT_AGENT_TAG = re.compile(r"^csat_agent_(.+)$")
 
 CATEGORY_TO_DIVISION = {
     "apps": "Apps",
@@ -111,10 +122,41 @@ class ConversationRow:
     wip_issue: str | None = None
     wip_action_taken: str | None = None
     wip_next_action: str | None = None
+    temp_close_reason: str | None = None
     # P4 task 8: the raw label list, for the tag breakdown. Every dimension
     # derived from labels already has its own column; this is the unreduced
     # source.
     labels: list[str] = field(default_factory=list)
+    # Task 28 (RFP 4.59): the escalation facts the response ranking reads. Raw
+    # conversation custom attributes written by the escalation flow
+    # (escalate_dialog_router / escalation_router stamp notified_at and the
+    # targets record; agent/app/services/escalation_replies.py stamps
+    # replied_at on the first real, non-auto-reply dealer/PIC answer). All
+    # absent for a case never escalated -- and absent stays absent.
+    escalation_notified_at: str | None = None
+    escalation_replied_at: str | None = None
+    # The raw targets record as JSON text ({"dealer:kl": "<iso>", ...}).
+    escalation_notified_targets: str | None = None
+    # One entry per notified target: target_type ("dealer"|"department"),
+    # target (slug), notified_at (ISO), and -- filled by apply_working_hours --
+    # reply_working_minutes and replied_on_time. Loaded as a REPEATED RECORD.
+    escalation_targets: list[dict[str, Any]] = field(default_factory=list)
+    # Task 28 fix 1: which notified target answered, as JSON text
+    # ({"dealer:kl": "<iso>"}), written by agent/app/services/escalation_replies.py
+    # on every real reply from a sender who belongs to exactly one notified
+    # target. Absent on a case nobody has answered since that agent shipped.
+    escalation_replied_targets: str | None = None
+    # Task 33 (RFP 4.56-4): the AI's own handoff, stamped once by the agent
+    # service (agent/app/services/ai_handoff_reason.py) as a short code. None
+    # on a case the AI never handed off -- including every human escalation.
+    ai_handoff_reason: str | None = None
+    ai_handoff_at: str | None = None
+    # Task 33 (RFP 4.56-5): what happened to the latest suggest-mode AI draft
+    # (agent/app/services/ai_draft_outcome.py): as_is / edited / discarded,
+    # and the word-level similarity of the human reply (None for a draft
+    # discarded at resolve). None on a case with no judged draft.
+    ai_draft_outcome: str | None = None
+    ai_draft_similarity: float | None = None
 
 
 def channel_from_external_id(external_id: str | None) -> str:
@@ -150,6 +192,18 @@ def _first_tag(tags: list[str], pattern: re.Pattern[str]) -> str | None:
         if m:
             return m.group(1)
     return None
+
+
+def _rated_agent(tags: list[str], pattern: re.Pattern[str], assignee: str | None) -> str | None:
+    """The agent a rating is attributed to: its attribution tag when there is
+    one, else the assignee. Task 31 fix 1: the `unattributed` stamp means the
+    survey could not tell who answered, so the row gets NO agent (Unassigned
+    in the views) rather than falling back to an assignee who need not have
+    taken the call."""
+    tagged = _first_tag(tags, pattern)
+    if tagged is None:
+        return assignee
+    return None if tagged == UNATTRIBUTED_AGENT else tagged
 
 
 def _sla_deadline(created_at: str | None, sla_minutes: int | None) -> str | None:
@@ -219,7 +273,9 @@ def map_ticket_to_row(ticket: dict[str, object]) -> ConversationRow | None:
     # SURVEY-ANSWER TIME (the nps_agent_<id> tag), not the ticket's current
     # assignee -- see _NPS_AGENT_TAG's comment above.
     if nps is not None:
-        agent_id = _first_tag(tags, _NPS_AGENT_TAG) or agent_id
+        agent_id = _rated_agent(tags, _NPS_AGENT_TAG, agent_id)
+    elif csat is not None:
+        agent_id = _rated_agent(tags, _CSAT_AGENT_TAG, agent_id)
     division = CATEGORY_TO_DIVISION.get(category.lower()) if category else None
 
     resolved_at, first_response_at, reopen_count = _timing_from_metric_set(
@@ -434,22 +490,155 @@ def _optional_bool(value: object) -> bool | None:
 
 
 def _chatwoot_reopen_count(conv: dict[str, object]) -> int | None:
-    """Read reopen_count from Chatwoot additional_attributes (written by an
-    external write-back integration, when one is configured).
+    """Read reopen_count from the Chatwoot conversation.
 
-    Returns None when the key is absent, the dict is missing, or the value is
-    not a valid integer — never raises.
+    The agent service writes it to ``custom_attributes`` (``sync.py``
+    ``record_conversation_status``), so that is preferred. Older rows, and any
+    external write-back integration, used ``additional_attributes``; that stays
+    as a fallback so past counts are not lost.
+
+    Returns None when neither holds a valid integer -- never raises.
     """
-    add = conv.get("additional_attributes")
-    if not isinstance(add, dict):
-        return None
-    raw = add.get("reopen_count")
-    if raw is None:
+    for key in ("custom_attributes", "additional_attributes"):
+        attrs = conv.get(key)
+        if not isinstance(attrs, dict):
+            continue
+        raw = attrs.get("reopen_count")
+        if raw is None:
+            continue
+        try:
+            return int(raw)
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+# RFP 4.59: a dealer or department must answer an escalation within 2 working
+# hours. Measured with the same inbox working-hours calendar as the first
+# response / resolution working minutes (business_hours.working_minutes_between).
+ESCALATION_ON_TIME_WORKING_MINUTES = 120
+
+
+def _iso_attr(value: object) -> str | None:
+    """A normalised ISO-8601 UTC string, or None for anything unparseable."""
+    if not isinstance(value, str) or not value.strip():
         return None
     try:
-        return int(raw)
-    except (ValueError, TypeError):
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
         return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
+
+
+_TARGET_KINDS = {"dept": "department", "dealer": "dealer"}
+_KEY_KIND = {"department": "dept", "dealer": "dealer"}
+
+
+def _loads(raw: object) -> object:
+    if not isinstance(raw, str):
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def _replied_targets(raw: object) -> dict[str, str]:
+    """`escalation_replied_targets` as {key: normalised ISO}; malformed -> {}."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, stamp in raw.items():
+        kind, _, slug = str(key).strip().lower().partition(":")
+        iso = _iso_attr(stamp)
+        if kind in _TARGET_KINDS and slug.strip() and iso:
+            out[f"{kind}:{slug.strip()}"] = iso
+    return out
+
+
+def _escalation_targets(
+    attrs: dict[str, Any], notified_at: str | None, labels: list[str]
+) -> list[dict[str, Any]]:
+    """The targets notified for a case, each with its own notified-at.
+
+    Reuses `escalation_targets.notified_targets` (the one definition of "who
+    counts as notified": the per-target record, else the `dept_`/`dealer_`
+    labels of a case that carries the stamp or the `escalate` label), so the
+    keys are normalised and an empty `{}` record reads exactly as it does in the
+    escalation flow. A target without any notified time is dropped: nothing is
+    invented. Whether a target came from the record or only from a label is not
+    kept here -- `apply_working_hours` re-derives it from the raw record, and a
+    label-only target is never measured.
+    """
+    out: list[dict[str, Any]] = []
+    for key, stamp in sorted(notified_targets(attrs, labels).items()):
+        kind, _, slug = key.partition(":")
+        notified = _iso_attr(stamp) or notified_at
+        if kind in _TARGET_KINDS and slug and notified:
+            out.append(
+                {
+                    "target_type": _TARGET_KINDS[kind],
+                    "target": slug,
+                    "notified_at": notified,
+                    "replied_at": None,
+                    "reply_working_minutes": None,
+                    "replied_on_time": None,
+                }
+            )
+    return out
+
+
+def _escalated_to(dealer: str | None, targets: list[dict[str, Any]]) -> str:
+    """`dealer` when a dealer was involved, `hq` when only an internal
+    department was notified (Task 29), else `none`.
+
+    A bare `dept_` label is NOT an escalation (routing stamps it too); only a
+    notified department target -- the escalation record, or labels plus the
+    case-level notified-at stamp -- counts.
+
+    Intended widening (Task 29): a dealer TARGET with no `dealer_` label now
+    also counts as `dealer` (before, only the label did), so a case notified
+    to a dealer through the record alone is not reported as `hq`.
+    """
+    if dealer or any(t["target_type"] == "dealer" for t in targets):
+        return "dealer"
+    if any(t["target_type"] == "department" for t in targets):
+        return "hq"
+    return "none"
+
+
+_AI_REASON_CODE = re.compile(r"[^a-z0-9]+")
+
+
+def _ai_handoff_reason(value: object) -> str | None:
+    """The stamped AI handoff reason as a short snake_case code (<= 64 chars).
+
+    The agent service writes one of a closed set of codes; an operator who
+    edits the attribute by hand may not. Normalising here keeps a hand-written
+    value groupable instead of one row per spelling. Empty reads as absent.
+    """
+    if value is None or isinstance(value, (dict, list)):
+        return None
+    code = _AI_REASON_CODE.sub("_", str(value).strip().lower()).strip("_")[:64]
+    return code or None
+
+
+def _ai_draft_outcome(value: object) -> str | None:
+    code = str(value or "").strip().lower()
+    return code if code in AI_DRAFT_OUTCOMES else None
+
+
+def _ai_draft_similarity(value: object) -> float | None:
+    """A 0..1 similarity, or None: anything else is a bad write, not a score."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        score = float(str(value).strip())
+    except ValueError:
+        return None
+    return round(score, 4) if 0.0 <= score <= 1.0 else None
 
 
 def map_chatwoot_conversation_to_row(
@@ -503,10 +692,18 @@ def map_chatwoot_conversation_to_row(
     # SURVEY-ANSWER TIME (the nps_agent_<id> label), not the conversation's
     # current assignee -- see _NPS_AGENT_TAG's comment above.
     if nps is not None:
-        agent_id = _first_tag(labels, _NPS_AGENT_TAG) or agent_id
+        agent_id = _rated_agent(labels, _NPS_AGENT_TAG, agent_id)
+    elif csat is not None:
+        agent_id = _rated_agent(labels, _CSAT_AGENT_TAG, agent_id)
     dealer = _first_tag(labels, _DEALER_TAG)
     dealer_escalated_at = custom_attrs.get("dealer_escalated_at")
     reopen_count = _chatwoot_reopen_count(conv)
+    esc_notified = _iso_attr(custom_attrs.get("escalation_notified_at"))
+    esc_replied = _iso_attr(custom_attrs.get("escalation_replied_at"))
+    raw_targets = custom_attrs.get("escalation_notified_targets")
+    raw_replied = custom_attrs.get("escalation_replied_targets")
+    esc_targets = _escalation_targets(custom_attrs, esc_notified, labels)
+    replied_targets = _replied_targets(raw_replied)
 
     # Timings we can derive from the Chatwoot conversation itself:
     #  - resolved_at  ← last_activity_at when the conversation is resolved
@@ -549,10 +746,11 @@ def map_chatwoot_conversation_to_row(
         ),
         case_detail=_case_field(custom_attrs, "case_detail"),
         case_state=_case_field(custom_attrs, "case_state"),
-        # Derived from the label, not read from an attribute: the dealer label
-        # is what actually routed the escalation, so it cannot disagree with
-        # itself. "hq" is unreachable by construction until Q5 is answered.
-        escalated_to="dealer" if dealer else "none",
+        # Derived from the escalation record, never read from the attribute:
+        # what was actually notified cannot disagree with itself, and a
+        # hand-set `escalated_to` (the fields PATCH accepts `hq`) is ignored.
+        # `hq` = a department target and no dealer (see _escalated_to).
+        escalated_to=_escalated_to(dealer, esc_targets),
         vehicle_plate=_case_field(custom_attrs, "vehicle_plate"),
         vehicle_chassis=_case_field(custom_attrs, "vehicle_chassis"),
         purchased_from_dealer=_case_field(custom_attrs, "purchased_from_dealer"),
@@ -560,11 +758,125 @@ def map_chatwoot_conversation_to_row(
         wip_issue=_case_field(custom_attrs, "wip_issue"),
         wip_action_taken=_case_field(custom_attrs, "wip_action_taken"),
         wip_next_action=_case_field(custom_attrs, "wip_next_action"),
+        temp_close_reason=_case_field(custom_attrs, "temp_close_reason"),
         labels=list(labels),
+        escalation_notified_at=esc_notified,
+        escalation_replied_at=esc_replied,
+        escalation_notified_targets=(
+            json.dumps(raw_targets, sort_keys=True) if isinstance(raw_targets, dict) else None
+        ),
+        escalation_targets=esc_targets,
+        # An empty dict is kept ("{}"): the attribute's PRESENCE marks a post-fix
+        # case (the agent writes it on the first linked reply), see
+        # `_measure_escalation_targets`. Only a non-dict value reads as absent.
+        escalation_replied_targets=json.dumps(replied_targets, sort_keys=True)
+        if isinstance(raw_replied, dict)
+        else None,
+        ai_handoff_reason=_ai_handoff_reason(custom_attrs.get("ai_handoff_reason")),
+        ai_handoff_at=_iso_attr(custom_attrs.get("ai_handoff_at")),
+        ai_draft_outcome=_ai_draft_outcome(custom_attrs.get("ai_draft_outcome")),
+        ai_draft_similarity=_ai_draft_similarity(custom_attrs.get("ai_draft_similarity")),
     )
 
 
-def apply_working_hours(row: ConversationRow, inbox: dict[str, object] | None) -> ConversationRow:
+def _measure_escalation_targets(
+    row: ConversationRow,
+    minutes: Any,
+    reply_tracking: bool,
+    now: datetime | None,
+) -> list[dict[str, Any]]:
+    """Decide `replied_on_time` per notified target (Task 28, RFP 4.59).
+
+    True/False only when the outcome is KNOWN; otherwise None, and None is not
+    counted in the ranking's denominator (`reply_measured`):
+
+    * the target has its own reply stamp (`escalation_replied_targets`): on time
+      iff the working minutes from ITS notified time to ITS reply are <= 120. A
+      stamp from before the target was notified is ignored (None);
+    * the attribute `escalation_replied_targets` is PRESENT on the case (even
+      empty) -> post-fix: only per-target stamps and the window decide, never the
+      case-level stamp (a staff reply-all must not credit the dealer);
+    * no stamp and the 120 working minutes since it was notified have passed
+      (measured to sync time): a miss, False -- but only when the case has a
+      per-target record and reply tracking is on (the agent that stamps replies
+      is enabled by ESCALATION_REPLY_LINKING_ENABLED, so without it a missing
+      stamp says nothing);
+    * no stamp and the window is still open: None, not a miss;
+    * a case with no per-target record, whose targets are only its labels:
+      None (a label is not proof anyone was emailed);
+    * a case answered before per-target stamps existed (a case-level
+      `escalation_replied_at`, the attribute ABSENT): the stamp is
+      credited only when exactly ONE target had been notified by then; with
+      several, nobody can be credited and all are None.
+    """
+    if not row.escalation_targets:
+        return []
+    record = parse_targets(_loads(row.escalation_notified_targets))
+    if not reply_tracking or not record:
+        return list(row.escalation_targets)
+
+    sync_time = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
+    loaded = _loads(row.escalation_replied_targets)
+    # The attribute present (even `{}`) means the agent that attributes replies
+    # handled this case: a missing stamp is then "did not answer", measured by
+    # window. Absent means the case was answered before that agent shipped.
+    post_fix = isinstance(loaded, dict)
+    per_target = _replied_targets(loaded)
+    case_stamp = row.escalation_replied_at
+    case_stamp_dt = datetime.fromisoformat(case_stamp) if case_stamp else None
+
+    def _key(t: dict[str, Any]) -> str:
+        return f"{_KEY_KIND[t['target_type']]}:{t['target']}"
+
+    legacy_pick: str | None = None
+    if not post_fix and case_stamp_dt is not None:
+        before = [
+            _key(t)
+            for t in row.escalation_targets
+            if datetime.fromisoformat(t["notified_at"]) <= case_stamp_dt
+        ]
+        legacy_pick = before[0] if len(before) == 1 else None
+
+    out: list[dict[str, Any]] = []
+    for t in row.escalation_targets:
+        key = _key(t)
+        notified_dt = datetime.fromisoformat(t["notified_at"])
+        replied_at: str | None = None
+        if key in per_target:
+            replied_at = per_target[key]
+        elif legacy_pick == key:
+            replied_at = case_stamp
+        if replied_at is not None:
+            if datetime.fromisoformat(replied_at) < notified_dt:
+                out.append(dict(t))  # a stamp from before it was notified: unmeasurable
+                continue
+            mins = minutes(t["notified_at"], replied_at)
+            out.append(
+                {
+                    **t,
+                    "replied_at": replied_at,
+                    "reply_working_minutes": mins,
+                    "replied_on_time": mins is not None
+                    and mins <= ESCALATION_ON_TIME_WORKING_MINUTES,
+                }
+            )
+            continue
+        if not post_fix and case_stamp_dt is not None:
+            out.append(dict(t))  # legacy case with several candidates: unmeasurable
+            continue
+        waited = minutes(t["notified_at"], sync_time)
+        closed = waited is not None and waited >= ESCALATION_ON_TIME_WORKING_MINUTES
+        out.append({**t, "replied_on_time": False if closed else None})
+    return out
+
+
+def apply_working_hours(
+    row: ConversationRow,
+    inbox: dict[str, object] | None,
+    *,
+    reply_tracking: bool = False,
+    now: datetime | None = None,
+) -> ConversationRow:
     """Return a copy of row with first_response_working_minutes/
     resolution_working_minutes computed. inbox=None (hours fetch failed or
     inbox has no hours configured) -> plain calendar-time minutes, per this
@@ -580,8 +892,11 @@ def apply_working_hours(row: ConversationRow, inbox: dict[str, object] | None) -
             return max(0, int((end - start).total_seconds() // 60))
         return working_minutes_between(start, end, inbox)
 
+    targets = _measure_escalation_targets(row, _minutes, reply_tracking, now)
+
     return replace(
         row,
         first_response_working_minutes=_minutes(row.created_at, row.first_response_at),
         resolution_working_minutes=_minutes(row.created_at, row.resolved_at),
+        escalation_targets=targets,
     )

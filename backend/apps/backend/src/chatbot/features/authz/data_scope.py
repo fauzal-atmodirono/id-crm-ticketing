@@ -77,6 +77,12 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from fastapi import Depends, Header, HTTPException, Request
 
+from chatbot.features.metrics.bigquery_schema import (
+    COMPLAINT_PEAK_HOURS_VIEW,
+    COMPLAINT_RANKING_VIEW,
+    RESPONSE_ATTAINMENT_VIEW,
+)
+
 if TYPE_CHECKING:
     from chatbot.features.authz.identity import TokenValidator
     from chatbot.features.authz.repository import AuthzRepository
@@ -341,6 +347,24 @@ SCOPABLE_VIEW_COLUMNS: dict[str, frozenset[str]] = {
     "v_dealer_escalation_slowest_cases": frozenset({"dealer"}),
     "v_case_aging": frozenset({"dealer"}),
     "v_first_response_by_dealer": frozenset({"dealer"}),
+    # Task 24b: the concern pivot's only block is read through the scope-aware
+    # helpers; it has a dealer column (no department, so a department-scoped
+    # caller is refused with a 403).
+    "v_concern_model_pivot": frozenset({"dealer"}),
+    # Task 28: its only block (rows) is read through the scope-aware helpers and
+    # `dealer` is the dealer target's own slug (case dealer label on department
+    # rows). No department column -> a department-scoped caller gets a 403.
+    "v_escalation_response": frozenset({"dealer"}),
+    # Task 29: its only block (rows) is read through the scope-aware helpers
+    # and the view carries `dealer`; a department-scoped caller gets a 403.
+    "v_case_state_trend": frozenset({"dealer"}),
+    # Task 32: /metrics/complaint-ranking's two blocks and
+    # /metrics/response-attainment's one block are read through the
+    # scope-aware helpers; each view carries `dealer` and no department, so a
+    # department-scoped caller gets a 403.
+    COMPLAINT_RANKING_VIEW: frozenset({"dealer"}),
+    COMPLAINT_PEAK_HOURS_VIEW: frozenset({"dealer"}),
+    RESPONSE_ATTAINMENT_VIEW: frozenset({"dealer"}),
 }
 
 

@@ -2,7 +2,9 @@ import audioop
 
 from chatbot.features.chat.phone.audio_codec import (
     mulaw8k_to_pcm16k,
+    pcm8k_to_mulaw8k,
     pcm24k_to_mulaw8k,
+    pcm24k_to_pcm8k,
 )
 
 
@@ -56,3 +58,13 @@ def test_wav_to_mulaw8k_rejects_non_wav() -> None:
 
     with pytest.raises(ValueError):
         wav_to_mulaw8k(b"ID3 not a wav")
+
+
+def test_pcm24k_to_pcm8k_and_pcm8k_to_mulaw8k_compose_to_pcm24k_to_mulaw8k() -> None:
+    # 480 samples @ 24 kHz (20 ms, 960 bytes) -> 160 samples @ 8 kHz (320 bytes PCM16, 160 bytes μ-law).
+    pcm24k = b"\x20\x10\xe0\xef" * 240
+    pcm8k = pcm24k_to_pcm8k(pcm24k)
+    assert len(pcm8k) == 320
+    mulaw = pcm8k_to_mulaw8k(pcm8k)
+    assert len(mulaw) == 160
+    assert mulaw == pcm24k_to_mulaw8k(pcm24k)

@@ -30,6 +30,10 @@ from app.config import get_settings
 logger = logging.getLogger(__name__)
 
 _HANDOFF_NO_ACTION_REASON = "model returned no action"
+# Gemini could not be reached (every attempt raised). Kept distinct from
+# "no action" so the handoff-reason report can tell an outage from a model that
+# answered without choosing a tool (app/services/ai_handoff_reason.py).
+_HANDOFF_UNAVAILABLE_REASON = "model unavailable"
 _MAX_ATTEMPTS = 2  # one try + one retry
 
 
@@ -168,7 +172,7 @@ async def decide(
             logger.warning("gemini.decide: attempt %s/%s failed: %s", attempt, _MAX_ATTEMPTS, exc)
 
     logger.error("gemini.decide: giving up after %s attempts, handing off: %s", _MAX_ATTEMPTS, last_error)
-    return _handoff_fallback()
+    return _handoff_fallback(reason=_HANDOFF_UNAVAILABLE_REASON)
 
 
 async def generate(

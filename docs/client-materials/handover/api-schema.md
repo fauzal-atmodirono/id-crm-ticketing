@@ -310,6 +310,7 @@ state rather than coercing it to `0`.
 | `GET /authz/check` · `GET /authz/permissions` | x-api-key | **GATED**: `RBAC_ENABLED` + `RBAC_DATABASE_URL` |
 | `GET /authz/permission-registry` | `roles.manage` | same |
 | `GET,POST /authz/roles` | `roles.manage` | same |
+| `PATCH,DELETE /authz/roles/{role_id}` (rename / delete; built-in `administrator`/`agent` and a role with members → 409) | `roles.manage` | same |
 | `GET,POST /authz/roles/{role_id}/permissions` · `DELETE /authz/roles/{role_id}/permissions/{permission_key}` | `roles.manage` | same |
 | `POST,DELETE /authz/roles/{role_id}/assign` · `GET /authz/roles/{role_id}/users` | `roles.manage` | same |
 | `GET /admin/audit` | `audit.view` | same |

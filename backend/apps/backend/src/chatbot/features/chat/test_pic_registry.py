@@ -29,7 +29,7 @@ async def test_lookup_returns_matching_entry() -> None:
     assert entry is not None
     assert entry.pic_name == "Alice Tan"
     assert entry.pic_email == "alice@proton.my"
-    assert entry.pic_whatsapp == "+60123456789"
+    assert entry.pic_whatsapp == ["+60123456789"]
     assert entry.chatwoot_team_id == 3
 
 
@@ -171,7 +171,7 @@ async def test_lookup_returns_store_record_when_present() -> None:
     assert entry is not None
     assert entry.pic_name == "Store Person"
     assert entry.pic_email == "store@proton.my"
-    assert entry.pic_whatsapp == "+60111111111"
+    assert entry.pic_whatsapp == ["+60111111111"]
     assert entry.cc_emails == ["cc@proton.my"]
     store.get.assert_awaited_once_with("apps")
 
@@ -220,3 +220,40 @@ async def test_lookup_works_without_a_store_configured() -> None:
 
     assert entry is not None
     assert entry.pic_name == "Legacy Person"
+
+
+# ---------------------------------------------------------------------------
+# WhatsApp numbers as a list (E1, task 1)
+# ---------------------------------------------------------------------------
+
+
+async def test_pic_map_json_accepts_string_or_list() -> None:
+    base = {"pic_name": "A", "pic_email": "a@x.my"}
+    reg = build_pic_registry(
+        _settings(
+            {
+                "one": {**base, "pic_whatsapp": "+601"},
+                "two": {**base, "pic_whatsapp": ["+601", "+602"]},
+            }
+        )
+    )
+    one = await reg.lookup("one")
+    two = await reg.lookup("two")
+    assert one is not None and one.pic_whatsapp == ["+601"]
+    assert two is not None and two.pic_whatsapp == ["+601", "+602"]
+
+
+def test_pic_entry_coerces_legacy_string() -> None:
+    e = PicEntry(pic_name="a", pic_email="a@x.my", pic_whatsapp="+601")  # type: ignore[arg-type]
+    assert e.pic_whatsapp == ["+601"]
+    assert e.primary_whatsapp == "+601"
+    empty = PicEntry(pic_name="a", pic_email="a@x.my", pic_whatsapp="")  # type: ignore[arg-type]
+    assert empty.pic_whatsapp == [] and empty.primary_whatsapp == ""
+
+
+async def test_store_record_numbers_reach_the_entry() -> None:
+    store = AsyncMock()
+    store.get.return_value = PicRecord("apps", "A", "a@x.my", ["+601", "+602"])
+    entry = await PicRegistry({}, store=store).lookup("apps")
+    assert entry is not None
+    assert entry.pic_whatsapp == ["+601", "+602"]

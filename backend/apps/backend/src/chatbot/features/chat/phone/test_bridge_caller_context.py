@@ -676,3 +676,103 @@ async def test_a_caller_id_number_is_not_marked_unverified() -> None:
     await bridge.pump()
     await bridge.finalize()
     assert "(unverified)" not in _handoff_notes(log)[0]
+
+
+# --- P3: single-car model in kb_search (MOM 10 Dec #32) ----------------------
+# Behind PHONE_KB_SINGLE_CAR_MODEL_ENABLED (default off).
+
+
+class _RecordingKnowledge(_FakeKnowledge):
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    async def search_kb(self, query: str, limit: int = 3) -> list[Any]:
+        self.queries.append(query)
+        return []
+
+
+async def _kb_queries(queries: list[str], *, source: str = "caller_id", **flags: Any) -> list[str]:
+    ctx = CallerContext.from_candidates(PHONE, source, [AHMAD])
+    kb = _RecordingKnowledge()
+    live = _FakeLive(
+        [ToolCall(id=f"k{n}", name="kb_search", args={"query": q}) for n, q in enumerate(queries)]
+    )
+
+    async def send(_: dict[str, object]) -> None:
+        return None
+
+    bridge = PhoneBridge(
+        live,
+        kb,
+        _Log(),
+        send,
+        _settings(**flags),
+        caller_service=_Service(ctx),  # type: ignore[arg-type]
+        caller_context=ctx,
+    )
+    await bridge.handle_twilio(_start())
+    await bridge.pump()
+    await bridge.finalize()
+    return kb.queries
+
+
+async def test_single_car_model_added_to_query() -> None:
+    got = await _kb_queries(["service interval"], phone_kb_single_car_model_enabled=True)
+    assert got == ["Proton X50 service interval"]
+
+
+async def test_single_car_flag_off_leaves_query_unchanged() -> None:
+    assert await _kb_queries(["service interval"]) == ["service interval"]
+
+
+async def test_query_naming_another_model_is_unchanged() -> None:
+    got = await _kb_queries(["S70 price", "proton e.mas 7 range"], phone_kb_single_car_model_enabled=True)
+    assert got == ["S70 price", "proton e.mas 7 range"]
+
+
+async def test_query_naming_the_same_model_in_short_form_has_no_duplicate_token() -> None:
+    got = await _kb_queries(
+        ["X50 warranty", "x50"], phone_kb_single_car_model_enabled=True
+    )
+    assert got == ["X50 warranty", "x50"]
+
+
+async def test_unconfirmed_identity_query_unchanged() -> None:
+    """A told (spoken) number whose name was never matched is a stranger's."""
+    got = await _kb_queries(
+        ["warranty"], source="spoken", phone_kb_single_car_model_enabled=True
+    )
+    assert got == ["warranty"]
+
+
+async def test_two_cars_query_unchanged() -> None:
+    two_cars = {
+        "contact_id": 12,
+        "name": "Lim",
+        "vehicles": [
+            {"plate": "DMO1103", "model": "Proton X70"},
+            {"plate": "DMO1104", "model": "Proton Persona"},
+        ],
+        "last_dealer": "",
+        "open_cases": 0,
+    }
+    ctx = CallerContext.from_candidates(PHONE, "caller_id", [two_cars])
+    kb = _RecordingKnowledge()
+    live = _FakeLive([ToolCall(id="k1", name="kb_search", args={"query": "service interval"})])
+
+    async def send(_: dict[str, object]) -> None:
+        return None
+
+    bridge = PhoneBridge(
+        live,
+        kb,
+        _Log(),
+        send,
+        _settings(),
+        caller_service=_Service(ctx),  # type: ignore[arg-type]
+        caller_context=ctx,
+    )
+    await bridge.handle_twilio(_start())
+    await bridge.pump()
+    await bridge.finalize()
+    assert kb.queries == ["service interval"]

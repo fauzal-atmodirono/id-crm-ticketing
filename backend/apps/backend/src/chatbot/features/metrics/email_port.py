@@ -53,6 +53,13 @@ def build_email_report_port(settings: Settings) -> EmailReportPort:
     return MockEmailReport()
 
 
+def build_monthly_email_port(settings: Settings) -> EmailReportPort:
+    """Port for the monthly report: same SMTP host/credentials; mock unless enabled."""
+    if settings.monthly_report_email_enabled and settings.smtp_host:
+        return SmtpEmailReport(settings)
+    return MockEmailReport()
+
+
 def build_weekly_email_port(settings: Settings) -> EmailReportPort:
     """Port for the weekly report: same SMTP host/credentials, optional From override."""
     if settings.weekly_report_email_enabled and settings.smtp_host:

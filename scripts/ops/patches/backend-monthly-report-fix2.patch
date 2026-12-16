@@ -1,0 +1,176 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py b/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py
+index 573a36ba..ba9c893b 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/call_queue.py
+@@ -57,12 +57,13 @@ QueueOutcome = Literal["answered", "abandoned", "voicemail", "timeout"]
+ 
+ # Twilio redelivers a callback within seconds; a real retry round is >= the
+ # hold length (default 20 s), so 5 s cleanly separates the two.
+-# C1 slide 48 row 12: an RSA call counts as on target under 10 minutes handling.
+-_RSA_AHT_LIMIT_SECONDS = 600
+ _ATTEMPT_DEBOUNCE_SECONDS = 5
+ # Grace past the max wait before an open visit is treated as abandoned.
+ _STALE_GRACE_SECONDS = 120
+ 
++# C1 slide 48 row 12: an RSA call counts as on target under 10 minutes handling.
++_RSA_AHT_LIMIT_SECONDS = 600
++
+ 
+ class Base(DeclarativeBase):
+     pass
+@@ -499,7 +500,7 @@ class CallQueueStore:
+             care_waits = [v.answered_after_seconds or 0.0 for v, o in care if o == "answered"]
+             row["careline_offered"] = len(care)
+             row["careline_answered"] = len(care_waits)
+-            row["careline_answered_within_20s"] = sum(1 for w in care_waits if w <= self._target)
++            row["careline_answered_within_target"] = sum(1 for w in care_waits if w <= self._target)
+             row["careline_abandoned"] = sum(1 for _v, o in care if o == "abandoned")
+             row["careline_avg_queue_seconds"] = (
+                 round(sum(care_waits) / len(care_waits), 1) if care_waits else 0.0
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/control_items.py b/backend/apps/backend/src/chatbot/features/metrics/control_items.py
+index 53707e37..03e43d06 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/control_items.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/control_items.py
+@@ -67,8 +67,8 @@ CONTROL_ITEMS: list[ControlItemSpec] = [
+     ),
+     _gap(
+         6, "Response time (WhatsApp)",
+-        "The human first reply on WhatsApp is not separated from the bot's reply yet, "
+-        "so it is not measured; Task 32 (per-channel response attainment) will supply it.",
++        "The human first reply on WhatsApp is not separated from the bot's reply yet; "
++        "capturing the first human reply is not built yet, so this is not measured.",
+     ),
+     ControlItemSpec(
+         7, "Complaint Resolution Time / (No. of Cases)", "v_resolution_sla_buckets", "cases", None,
+@@ -79,7 +79,7 @@ CONTROL_ITEMS: list[ControlItemSpec] = [
+         "so it is not measured; Task 32 (percentages from data we hold) will supply it.",
+     ),
+     ControlItemSpec(
+-        9, "Number of WIP cases (Cut off date: end of period)", "v_case_aging", "cases", None,
++        9, "Number of WIP cases (as of report date)", "v_case_aging", "cases", None,
+     ),
+     ControlItemSpec(
+         10, "Abandon call during working hour", "daily_stats", "careline_abandoned",
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/control_items_actuals.py b/backend/apps/backend/src/chatbot/features/metrics/control_items_actuals.py
+index 97224cf3..7439b2cc 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/control_items_actuals.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/control_items_actuals.py
+@@ -70,7 +70,8 @@ def _scope_ok(metrics: Any, block: str) -> bool:
+ def _sum_by(rows: list[Any], key: str, value: str) -> dict[str, float]:
+     out: dict[str, float] = {}
+     for r in rows:
+-        label = str(getattr(r, key))
++        raw = getattr(r, key)
++        label = "Unspecified" if raw is None else str(raw)
+         out[label] = out.get(label, 0.0) + float(getattr(r, value))
+     return out
+ 
+@@ -96,6 +97,9 @@ def build_actuals_provider(port: Any, queue_getter: Callable[[], Any]) -> Any:
+                 by_channel = _sum_by(vol.volume, "channel", "volume")
+                 out[1] = out[2] = float(sum(by_channel.values()))
+                 out["breakdown:2"] = by_channel
++                # The deck lists an HQ channel; nothing here models it. Say so
++                # rather than leaving it silently out of the breakdown.
++                out["breakdown_unmeasured:2"] = ["HQ"]
+         except Exception as exc:
+             _log.warning("scorecard_volume_failed", error=str(exc))
+         try:
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/monthly_report.py b/backend/apps/backend/src/chatbot/features/metrics/monthly_report.py
+index 3210a03c..d714411a 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/monthly_report.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/monthly_report.py
+@@ -76,6 +76,12 @@ def render_monthly_xlsx(report: MonthlyReport, *, tz_name: str = "UTC") -> bytes
+                 spreadsheet_safe(r.get("blocking_reason")),
+             ]
+         )
++        # One sub-line per channel / bucket (rows 2 and 7), month then YTD.
++        ytd_detail = ytd.get("breakdown") or {}
++        for key, value in (r.get("breakdown") or {}).items():
++            ws.append(["", f"  {spreadsheet_safe(key)}", "", "", value, "", "", "", ytd_detail.get(key)])
++        for key in r.get("breakdown_unmeasured") or []:
++            ws.append(["", f"  {spreadsheet_safe(key)}", "", "not measured"])
+     out = io.BytesIO()
+     wb.save(out)
+     return out.getvalue()
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/scorecard.py b/backend/apps/backend/src/chatbot/features/metrics/scorecard.py
+index bf4c07cd..db518f56 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/scorecard.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/scorecard.py
+@@ -66,5 +66,7 @@ async def build_scorecard(
+         if (detail := month.get(f"breakdown:{item.number}")) is not None:
+             row["breakdown"] = detail
+             row["ytd"]["breakdown"] = ytd.get(f"breakdown:{item.number}")
++        if (gap := month.get(f"breakdown_unmeasured:{item.number}")) is not None:
++            row["breakdown_unmeasured"] = gap
+         rows.append(row)
+     return rows
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/targets_store.py b/backend/apps/backend/src/chatbot/features/metrics/targets_store.py
+index 4e867df4..53f182ad 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/targets_store.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/targets_store.py
+@@ -112,14 +112,17 @@ class TargetsStore:
+                 return scoped
+         return await self.get(key, "")
+ 
+-    async def set(self, target: Target) -> None:
++    async def set(self, target: Target) -> bool:
++        """Store `target`. False when the write failed (logged, never raised)."""
+         target.validate()
+         try:
+             await asyncio.to_thread(
+                 self._doc(target.key, target.scope).set, asdict(target)
+             )
++            return True
+         except Exception as e:
+             _log.error("targets_store_set_failed", key=target.key, error=str(e))
++            return False
+ 
+     async def list_all(self) -> list[Target]:
+         try:
+@@ -207,8 +210,16 @@ class TargetsStore:
+             if not isinstance(spec, dict):
+                 continue
+             try:
+-                if await self.get(str(key), "") is not None:
+-                    continue  # stored document beats the seed
++                # Read directly: `get` fails open to None, and a read failure
++                # here is "unknown", not "absent" -- writing would risk
++                # overwriting a stored target. Skip; the next boot retries.
++                snap = await asyncio.to_thread(self._doc(str(key), "").get)
++            except Exception as e:
++                _log.error("control_item_targets_seed_read_failed", key=str(key), error=str(e))
++                continue
++            if snap.exists:
++                continue  # stored document beats the seed
++            try:
+                 target = Target(
+                     key=str(key),
+                     comparator=str(spec["comparator"]),
+@@ -218,8 +229,8 @@ class TargetsStore:
+                         float(spec["attainment_pct"]) if spec.get("attainment_pct") is not None else None
+                     ),
+                 ).validate()
+-                await self.set(target)
+-                created += 1
++                if await self.set(target):
++                    created += 1
+             except (InvalidTarget, KeyError, TypeError, ValueError):
+                 _log.warning("control_item_targets_seed_skipped_entry", key=str(key))
+         return created
+diff --git a/backend/apps/backend/src/chatbot/main.py b/backend/apps/backend/src/chatbot/main.py
+index 98c6fe34..0d49362f 100644
+--- a/backend/apps/backend/src/chatbot/main.py
++++ b/backend/apps/backend/src/chatbot/main.py
+@@ -452,10 +452,10 @@ def _wire_metrics_features(app: FastAPI, settings: Settings) -> None:
+         # Create-only and fail-open: an empty env does nothing, and a Firestore
+         # hiccup must never stop the backend booting.
+         try:
++            import structlog as _sl
++
+             created = await targets_store.seed_control_item_targets()
+             if created:
+-                import structlog as _sl
+-
+                 _sl.get_logger(__name__).info("control_item_targets_seeded", created=created)
+         except Exception as exc:
+             import structlog as _sl

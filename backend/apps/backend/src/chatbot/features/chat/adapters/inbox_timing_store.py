@@ -1,8 +1,10 @@
 """Per-inbox conversation-lifecycle timing store.
 
-Maps each Chatwoot inbox_id to a subset of the four lifecycle timing values
+Maps each Chatwoot inbox_id to a subset of the lifecycle timing values
 (`idle_warn_minutes`, `idle_close_grace_minutes`,
-`idle_close_out_of_hours_grace_minutes`, `confirm_grace_minutes`). Only the
+`idle_close_out_of_hours_grace_minutes`, `confirm_grace_minutes`, and
+`assigned_idle_resolve_minutes` -- how long an agent-assigned chat may sit idle
+before the agent resolves it, handing the customer back to the AI). Only the
 keys an operator explicitly sets are stored; an absent key means "inherit the
 agent's global env default" (resolved in the agent, not here). An explicit 0 is
 a valid, stored value.
@@ -34,6 +36,7 @@ TIMING_KEYS: tuple[str, ...] = (
     "idle_close_grace_minutes",
     "idle_close_out_of_hours_grace_minutes",
     "confirm_grace_minutes",
+    "assigned_idle_resolve_minutes",
 )
 
 MESSAGE_KEYS: tuple[str, ...] = (
@@ -51,7 +54,7 @@ ENABLED_KEY = "inactivity_enabled"
 
 
 def _clean_timing(data: dict[str, Any]) -> dict[str, Any]:
-    """Keep only recognised keys with the right type: the four ints (0..1440
+    """Keep only recognised keys with the right type: the timing ints (0..1440
     not enforced here — the router validates), the seven str messages, a bool enabled."""
     out: dict[str, Any] = {}
     for k in TIMING_KEYS:

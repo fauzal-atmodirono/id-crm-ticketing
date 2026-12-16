@@ -1,0 +1,298 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py b/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py
+index f538d152..8a90f353 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import asyncio
+ import base64
+ import contextlib
++import dataclasses
+ import re
+ import time
+ import unicodedata
+@@ -187,6 +188,8 @@ _HANDOFF_TICKET_WAIT_SECONDS = 2.0
+ # How many numbers one call may look up through lookup_caller -- enough for
+ # a misheard number or two, not enough to walk the customer base.
+ _MAX_CALLER_LOOKUPS = 3
++# deny_caller_identity waits at most this long for a caller write already running.
++_DENY_WRITE_WAIT_SECONDS = 2.0
+ 
+ 
+ # Barge-in (2026-11-09): after the Live API reports an interruption, audio and
+@@ -358,6 +361,10 @@ class PhoneBridge:
+         # (R38) this call has already used -- per NUMBER, so re-telling the
+         # same number buys no second guess.
+         self._spoken_pending: CallerContext | None = None
++        # PHONE_CALLER_ID_DENIAL_ENABLED: the matched contact's name once the
++        # caller said they are not that person (None = never denied).
++        self._identity_denied_name: str | None = None
++        self._contact_writes_blocked = False
+         self._spoken_tried: set[str] = set()
+         # Set once the caller is confirmed (or no longer worth waiting for); a
+         # call with no confirmed number defers its conversation create until
+@@ -620,6 +627,8 @@ class PhoneBridge:
+         reason = handoff.get("reason", "")
+         summary = handoff.get("summary", "")
+         model, plate = self._caller_vehicle()
++        if self._identity_denied_name:
++            summary = f"{summary} (Caller said they are not {self._identity_denied_name}.)".strip()
+         return HandoffNote(
+             channel="Phone call",
+             reason=reason,
+@@ -627,7 +636,8 @@ class PhoneBridge:
+             priority=handoff_priority(texts=[reason, summary]),
+             name=self._caller_name(),
+             mobile=self._caller_phone or "",
+-            mobile_unverified=bool(self._caller_phone) and self._caller_source != SOURCE_CALLER_ID,
++            mobile_unverified=bool(self._caller_phone)
++            and (self._caller_source != SOURCE_CALLER_ID or bool(self._identity_denied_name)),
+             vehicle_model=model,
+             vehicle_plate=plate,
+             dealer=self._note_dealer(),
+@@ -755,6 +765,48 @@ class PhoneBridge:
+             )
+         await self._create_ticket_at_start(call_sid)
+ 
++    async def _handle_deny_caller_identity(self) -> dict[str, Any]:
++        """The caller says they are not the matched contact. Mirrors
++        `_unconfirm_spoken` but for ANY confirmed match (caller ID too): the
++        identity, name prefix and contact writes stop for the rest of the
++        call. The phone number and its source stay on the case, no contact
++        data is touched, and the denial is recorded on the case. A conversation
++        that already exists stays on the contact it was created on (Chatwoot
++        cannot move it)."""
++        if (
++            self._caller_service is None
++            or not self._settings.phone_caller_id_denial_enabled
++        ):
++            return {"error": "unknown tool: deny_caller_identity"}
++        ctx = self._caller_ctx
++        if not self._caller_confirmed or ctx is None or not ctx.candidates:
++            return {"status": "nothing_to_clear"}
++        single = ctx.single
++        # First name only: the case belongs to the new caller now.
++        denied = (single.first_name or single.name) if single is not None else ""
++        self._identity_denied_name = denied or "the registered contact"
++        # Blocks any write still queued behind a save_caller_details that came
++        # before this call, then waits (bounded) for one already running.
++        self._contact_writes_blocked = True
++        task = self._caller_write_task
++        if task is not None and not task.done():
++            await asyncio.wait({task}, timeout=_DENY_WRITE_WAIT_SECONDS)
++        if self.caller_details.name and names_match(self.caller_details.name, denied):
++            self.caller_details = dataclasses.replace(self.caller_details, name="")
++        self._caller_ctx = None
++        self._caller_confirmed = False
++        self._confirmed_phone = None
++        if self.ticket_id is None:
++            self._caller_known.clear()
++        _log.info("phone_caller_identity_denied", call_sid=self.call_sid)
++        self._schedule_caller_write()
++        return {
++            "status": "cleared",
++            "guidance": "Apologise briefly, ask the caller's name, and treat them as a new "
++            "caller. Never use the earlier name, car or dealer; call save_caller_details "
++            "with what they tell you.",
++        }
++
+     async def _handle_lookup_caller(self, args: dict[str, object]) -> dict[str, Any]:  # noqa: PLR0911 -- one return per tool outcome
+         if self._caller_service is None:
+             return {"error": "unknown tool: lookup_caller"}
+@@ -888,6 +940,19 @@ class PhoneBridge:
+                 and self._caller_phone is not None
+                 and self._caller_phone == self._confirmed_phone
+             ),
++            # Passed only with the denial flag on so every other save is unchanged.
++            **(
++                {
++                    "write_allowed": lambda: not self._contact_writes_blocked,
++                    **(
++                        {"identity_denied_name": self._identity_denied_name}
++                        if self._identity_denied_name
++                        else {}
++                    ),
++                }
++                if self._settings.phone_caller_id_denial_enabled
++                else {}
++            ),
+         )
+         # No dealer_<slug> label here, not even on a handoff (controller
+         # ruling 9 Nov 2026): reports count that label as "escalated to
+@@ -1504,6 +1569,10 @@ class PhoneBridge:
+             await self._live.send_tool_response(
+                 event.id, event.name, self._handle_save_caller_details(event.args)
+             )
++        elif event.name == "deny_caller_identity" and self._caller_service is not None:
++            await self._live.send_tool_response(
++                event.id, event.name, await self._handle_deny_caller_identity()
++            )
+         elif event.name == "lookup_caller" and self._caller_service is not None:
+             result = await self._handle_lookup_caller(event.args)
+             await self._live.send_tool_response(event.id, event.name, result)
+@@ -2282,6 +2351,8 @@ class PhoneBridge:
+                 )
+                 if self._caller_service is not None:
+                     who, vehicle, dealer = self._caller_summary()
++                    if self._identity_denied_name:
++                        note += f"\nCaller said they are not {self._identity_denied_name}."
+                     note += (
+                         f"\nCaller: {who or 'not identified'}"
+                         f"\nVehicle: {vehicle or 'not given'}"
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/caller_context.py b/backend/apps/backend/src/chatbot/features/chat/phone/caller_context.py
+index 3bf7cf46..9b004946 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/caller_context.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/caller_context.py
+@@ -594,6 +594,13 @@ _SAVE = (
+     "silent and instant, so do not mention it, and you may call it more than once. "
+ )
+ 
++_DENY = (
++    "If the caller says they are NOT the person we recognised (e.g. 'this is not "
++    "<name>'), call deny_caller_identity FIRST, before save_caller_details, apologise "
++    "briefly, ask their name, and from then on treat them as a new caller: never use "
++    "the earlier name, car or dealer. "
++)
++
+ 
+ def _known_instruction(ctx: CallerContext, *, single_car_model: bool = False) -> str:
+     """Recognised (R47: personal from the first sentence) or shared number.
+@@ -616,7 +623,11 @@ def is_recognised(ctx: CallerContext | None) -> bool:
+ 
+ 
+ def build_caller_instruction(
+-    ctx: CallerContext | None, *, lookup_tool: bool, single_car_model: bool = False
++    ctx: CallerContext | None,
++    *,
++    lookup_tool: bool,
++    single_car_model: bool = False,
++    denial_tool: bool = False,
+ ) -> str:
+     """The call-flow paragraph appended to the phone system instruction.
+     `single_car_model` is PHONE_KB_SINGLE_CAR_MODEL_ENABLED."""
+@@ -638,7 +649,10 @@ def build_caller_instruction(
+         who = _UNKNOWN
+     # The privacy floor exactly once: a recognised paragraph carries it.
+     privacy = "" if PRIVACY_FLOOR in who else PRIVACY_FLOOR
+-    return _FLOW + privacy + who + _SAVE
++    # A told number (lookup_caller) can be matched later, so the text is also
++    # present whenever the lookup tool is.
++    deny = _DENY if denial_tool and (lookup_tool or (ctx is not None and ctx.candidates)) else ""
++    return _FLOW + privacy + who + _SAVE + deny
+ 
+ 
+ _LANGUAGE_NAMES = {
+@@ -964,6 +978,8 @@ class CallerContextService:
+         details: CallerDetails,
+         dealer_slug: str | None,
+         contact_writes: bool = False,
++        identity_denied_name: str | None = None,
++        write_allowed: Callable[[], bool] | None = None,
+     ) -> None:
+         """Write what the caller said. Never raises; bounded by the caller.
+ 
+@@ -980,6 +996,8 @@ class CallerContextService:
+                 details=details,
+                 dealer_slug=dealer_slug,
+                 contact_writes=contact_writes,
++                identity_denied_name=identity_denied_name,
++                write_allowed=write_allowed,
+             )
+         except Exception as e:
+             _log.warning(
+@@ -995,8 +1013,12 @@ class CallerContextService:
+         details: CallerDetails,
+         dealer_slug: str | None,
+         contact_writes: bool,
++        identity_denied_name: str | None = None,
++        write_allowed: Callable[[], bool] | None = None,
+     ) -> None:
+         attrs: dict[str, Any] = {}
++        if identity_denied_name:
++            attrs["caller_identity_denied"] = f"Caller said they are not {identity_denied_name}"
+         if details.name:
+             attrs["caller_name"] = details.name
+         if details.plate:
+@@ -1055,5 +1077,10 @@ class CallerContextService:
+             custom["vehicle_model"] = details.model
+         if custom:
+             payload["custom_attributes"] = custom
++        if write_allowed is not None and not write_allowed():
++            # The caller denied being this contact while the lookup above was
++            # in flight: nothing reaches the contact.
++            _log.info("phone_caller_contact_write_skipped_identity_denied", phone=mask(phone))
++            return
+         if payload:
+             await self._chatwoot.update_contact(int(contact["id"]), payload)
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/caller_tools.py b/backend/apps/backend/src/chatbot/features/chat/phone/caller_tools.py
+index 3fc88e56..06963a05 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/caller_tools.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/caller_tools.py
+@@ -66,3 +66,18 @@ LOOKUP_CALLER_TOOL = types.Tool(
+         )
+     ]
+ )
++
++DENY_CALLER_IDENTITY_TOOL = types.Tool(
++    function_declarations=[
++        types.FunctionDeclaration(
++            name="deny_caller_identity",
++            description=(
++                "Call this when the caller says they are NOT the person you greeted (for "
++                "example 'this is not Ahmad', 'I am his wife'). It drops the recognised "
++                "identity for the rest of the call. Call it BEFORE save_caller_details when the "
++                "caller gives a different name. Follow its `guidance`."
++            ),
++            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
++        )
++    ]
++)
+diff --git a/backend/apps/backend/src/chatbot/features/chat/router.py b/backend/apps/backend/src/chatbot/features/chat/router.py
+index 1277143f..6b48ed9b 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/router.py
+@@ -60,7 +60,11 @@ from chatbot.features.chat.phone.call_start_cache import (
+     CallerPrefetch,
+     PrefetchEntry,
+ )
+-from chatbot.features.chat.phone.caller_tools import LOOKUP_CALLER_TOOL, SAVE_CALLER_DETAILS_TOOL
++from chatbot.features.chat.phone.caller_tools import (
++    DENY_CALLER_IDENTITY_TOOL,
++    LOOKUP_CALLER_TOOL,
++    SAVE_CALLER_DETAILS_TOOL,
++)
+ from chatbot.features.chat.phone.gemini_live import LiveSession, connect_live
+ from chatbot.features.chat.phone.handoff_csat_tools import (
+     REQUEST_HANDOFF_TOOL,
+@@ -2246,10 +2250,15 @@ class ChatRouter:
+                     caller_ctx,
+                     lookup_tool=caller_ctx is None,
+                     single_car_model=settings.phone_kb_single_car_model_enabled,
++                    denial_tool=settings.phone_caller_id_denial_enabled,
+                 )
+                 caller_tools = [SAVE_CALLER_DETAILS_TOOL]
+                 if caller_ctx is None:
+                     caller_tools.append(LOOKUP_CALLER_TOOL)
++                if settings.phone_caller_id_denial_enabled:
++                    # Also with no caller ID: a number the caller tells and
++                    # lookup_caller matches can be denied too.
++                    caller_tools.append(DENY_CALLER_IDENTITY_TOOL)
+             lookup_ms = _ms(time.monotonic() - lookup_started)
+             # 2026-11-09 language: start in the caller's known language (web
+             # call-as persona / stored contact language / the tenant's Live
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index ba6b84ef..0ad771f3 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -561,6 +561,12 @@ class Settings(BaseSettings):
+     # name no Proton model, and the prompt says "my car" means that model.
+     # Default False = query and prompt unchanged on every channel.
+     phone_kb_single_car_model_enabled: bool = False
++    # Phone only: offers the model a deny_caller_identity tool for when the
++    # caller says "this is not <name>" after a caller-ID / told-number match.
++    # It clears the matched contact for the rest of the call (prefix and
++    # identity stop, the number link stays, the case records the denial).
++    # Default False = tool and prompt text not offered, call unchanged.
++    phone_caller_id_denial_enabled: bool = False
+     # The phone AI says a short "let me check" before a kb_search lookup
+     # instead of going silent. False = today's system instruction, unchanged.
+     phone_kb_filler_enabled: bool = False

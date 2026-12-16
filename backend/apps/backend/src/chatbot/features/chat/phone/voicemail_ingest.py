@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from chatbot.features.chat.phone.call_sync import parse_duration_seconds, sync_call_to_chatwoot
 from chatbot.features.metrics.business_hours import next_working_instant
 
 if TYPE_CHECKING:
@@ -184,13 +185,30 @@ async def ingest_voicemail(
         # the account has public media URLs on; it is the same URL the
         # recording-status path stores in the call-recording attributes.
         listen_url = recording_url if recording_url.endswith(".mp3") else f"{recording_url}.mp3"
+        # Task 17: with Twilio's copy deleted once archived, the CRM player is
+        # where to listen. The Twilio link stays as the fallback until then --
+        # and for good if archiving fails, when Twilio's copy is kept (review
+        # fix, Important 2). Deletion needs the archive, so the archive flag
+        # gates the wording too. Either flag off: byte-identical to before.
+        if (
+            settings.phone_recording_twilio_delete_enabled
+            and settings.phone_recording_archive_enabled
+        ):
+            recording_line = (
+                "Recording: play it from the call recording on this conversation. "
+                f"Until it is archived: {listen_url} (needs a Twilio console login)"
+            )
+        else:
+            recording_line = (
+                f"Recording: {listen_url} (playing the recording needs a Twilio console login)"
+            )
         note = (
             f"[Voicemail] {why}\n"
             f"Menu choice: {cat}\n"
             f"Language: {_LANGUAGE_LABEL.get(language, language)}\n"
             f"Caller: {from_number or 'unknown'}\n"
             f"Duration: {payload.get('RecordingDuration') or '?'} s\n"
-            f"Recording: {listen_url} (playing the recording needs a Twilio console login)\n"
+            f"{recording_line}\n"
             f"Attend after: {conv['attend_after']}"
         )
         await log_port.append_conversation_comment(ticket_id, note, "open")
@@ -201,6 +219,20 @@ async def ingest_voicemail(
             recording_url=recording_url,
         )
         await log_port.add_ticket_tag(ticket_id, VOICEMAIL_TAG)
+        await sync_call_to_chatwoot(
+            log_port,
+            call_sid=call_sid or f"vm-{payload['RecordingSid']}",
+            ticket_id=ticket_id,
+            direction="incoming",
+            status="no_answer",
+            duration_seconds=parse_duration_seconds(payload.get("RecordingDuration")),
+            end_reason="voicemail",
+            meta={
+                "recording_sid": str(payload.get("RecordingSid", "")),
+                "to_number": settings.twilio_phone_number,
+                "handled_by": "voicemail",
+            },
+        )
         _log.info("voicemail_conversation_written", ticket_id=ticket_id, category=category, reason=reason)
         return str(ticket_id)
     except Exception as e:

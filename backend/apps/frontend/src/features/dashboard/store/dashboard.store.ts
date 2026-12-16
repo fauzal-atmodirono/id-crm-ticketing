@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
-import { fetchDashboard } from '@/features/dashboard/api/dashboard.api';
+import { DashboardUnavailableError, fetchDashboard } from '@/features/dashboard/api/dashboard.api';
 import type { DashboardMetrics } from '@/features/dashboard/types';
 
 const EMPTY: DashboardMetrics = {
@@ -12,6 +12,8 @@ export const useDashboardStore = defineStore('dashboard', () => {
   const metrics = ref<DashboardMetrics>(EMPTY);
   const loading = ref(false);
   const error = ref<string | null>(null);
+  // Data-scoped tenants: the reports exist but only a CRM login may read them.
+  const crmOnly = ref(false);
   const selectedChannel = ref<string>('all');
 
   // Union of channels across blocks, for the filter dropdown.
@@ -42,14 +44,16 @@ export const useDashboardStore = defineStore('dashboard', () => {
   async function load(): Promise<void> {
     loading.value = true;
     error.value = null;
+    crmOnly.value = false;
     try {
       metrics.value = await fetchDashboard();
     } catch (e) {
       error.value = e instanceof Error ? e.message : 'Failed to load metrics';
+      crmOnly.value = e instanceof DashboardUnavailableError && e.crmOnly;
     } finally {
       loading.value = false;
     }
   }
 
-  return { metrics, loading, error, selectedChannel, channels, filtered, load };
+  return { metrics, loading, error, crmOnly, selectedChannel, channels, filtered, load };
 });

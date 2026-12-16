@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol
 
@@ -97,6 +98,7 @@ class LiveFaqEntry:
     embedding: list[float] = field(default_factory=list)
     active: bool = True
     updated_at: str = ""
+    valid_until: datetime | None = None
 
 
 class LiveFaqPort(Protocol):

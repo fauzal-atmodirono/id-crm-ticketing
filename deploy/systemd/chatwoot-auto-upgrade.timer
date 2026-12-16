@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll Artifact Registry every 30m for new custom Chatwoot builds
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+RandomizedDelaySec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

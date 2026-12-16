@@ -237,6 +237,15 @@ _NATIVE_TO_KEY: dict[str, str] = {
 # Chatwoot's own availability control. Consumed by `status_router.py`.
 SYSTEM_MANAGED_KEYS: frozenset[str] = frozenset({"acw", "offline"})
 
+
+def catalogue_key_for(observed: str) -> str:
+    """The catalogue key an observed presence-log value means: a native
+    Chatwoot value mapped through `_NATIVE_TO_KEY` (`online` -> `available`),
+    anything else (already a catalogue key) unchanged. No catalogue read --
+    for callers that only need the key, e.g. ACW deciding what to restore."""
+    return _NATIVE_TO_KEY.get(observed, observed)
+
+
 # Lookup form of SEED_STATUSES, for `get()`'s "the seed never ran here"
 # fallback. Derived, never hand-maintained, so it cannot drift.
 _SEED_BY_KEY: dict[str, CustomStatus] = {status.key: status for status in SEED_STATUSES}

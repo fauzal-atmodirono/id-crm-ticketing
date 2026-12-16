@@ -24,6 +24,7 @@ _ALL_NULL = {
     "idle_close_grace_minutes": None,
     "idle_close_out_of_hours_grace_minutes": None,
     "confirm_grace_minutes": None,
+    "assigned_idle_resolve_minutes": None,
     "idle_warning_message": None,
     "idle_close_message": None,
     "resolution_prompt_message": None,
@@ -75,8 +76,8 @@ def test_put_then_get_roundtrip():
             "idle_close_out_of_hours_grace_minutes": 0, "confirm_grace_minutes": 8}
     r = client.put("/kb/inboxes/5/timing", json=body, headers=_H)
     assert r.status_code == 200
-    assert r.json() == {**body, "idle_warning_message": None, "idle_close_message": None, "resolution_prompt_message": None, "assign_agent_message": None, "survey_ai_message": None, "survey_agent_message": None, "thanks_message": None, "inactivity_enabled": None}
-    assert client.get("/kb/inboxes/5/timing", headers=_H).json() == {**body, "idle_warning_message": None, "idle_close_message": None, "resolution_prompt_message": None, "assign_agent_message": None, "survey_ai_message": None, "survey_agent_message": None, "thanks_message": None, "inactivity_enabled": None}
+    assert r.json() == {**body, "assigned_idle_resolve_minutes": None, "idle_warning_message": None, "idle_close_message": None, "resolution_prompt_message": None, "assign_agent_message": None, "survey_ai_message": None, "survey_agent_message": None, "thanks_message": None, "inactivity_enabled": None}
+    assert client.get("/kb/inboxes/5/timing", headers=_H).json() == {**body, "assigned_idle_resolve_minutes": None, "idle_warning_message": None, "idle_close_message": None, "resolution_prompt_message": None, "assign_agent_message": None, "survey_ai_message": None, "survey_agent_message": None, "thanks_message": None, "inactivity_enabled": None}
 
 
 def test_put_null_field_is_unset():
@@ -170,3 +171,24 @@ def test_message_field_max_length_422():
     client, _ = _client()
     r = client.put("/kb/inboxes/5/timing", json={"thanks_message": "x" * 2001}, headers=_H)
     assert r.status_code == 422
+
+
+def test_assigned_idle_resolve_minutes_roundtrip_and_zero_is_kept():
+    # The hand-back-to-AI SLA for assigned chats; 0 = never for this inbox,
+    # which must be stored (not treated as unset).
+    client, _ = _client()
+    r = client.put("/kb/inboxes/3/timing", json={"assigned_idle_resolve_minutes": 45}, headers=_H)
+    assert r.status_code == 200
+    assert r.json() == {**_ALL_NULL, "assigned_idle_resolve_minutes": 45}
+    client.put("/kb/inboxes/3/timing", json={"assigned_idle_resolve_minutes": 0}, headers=_H)
+    got = client.get("/kb/inboxes/3/timing", headers=_H).json()
+    assert got == {**_ALL_NULL, "assigned_idle_resolve_minutes": 0}
+
+
+def test_assigned_idle_resolve_minutes_out_of_range_is_422():
+    client, _ = _client()
+    for bad in (-1, 1441):
+        r = client.put(
+            "/kb/inboxes/3/timing", json={"assigned_idle_resolve_minutes": bad}, headers=_H
+        )
+        assert r.status_code == 422

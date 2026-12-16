@@ -1,17 +1,21 @@
-"""The fourteen rows of PRO-NET's control-item page (C1 p48).
+"""The fourteen scorecard rows of the Monthly Report (Appendix C1, slide 48).
 
-This is the slide the client reads first, so what it does with a metric it
-cannot measure matters more than what it does with one it can.
+Order and labels are the client deck's ("MONTHLY REPORTING FOR Proton e.MAS",
+slide 48), because the report is read row by row against the printed original.
 
-**Nine rows have a source. Five do not.** The five report `no_data` with a
-client-facing reason, never `0`, and never `missed`. The abandon-rate row is
-the specific case worth stating: there is no call queue instrumented, so there
-is nothing to abandon and nothing to count. Rendering `0%` would claim we
-abandon no calls -- excellent performance, and false. `no_data` says "not
-measured", which is what is true.
+**Eight rows have a source. Six do not.** A row with no source carries a
+client-facing reason and reports `no_data` (an actual of None, and a status of
+`no_data` when it has a target or `no_target` when it has none) -- never `0`,
+and never `missed`. Rendering `0` for "Response time (WhatsApp)" would claim we
+respond instantly -- excellent performance, and false. Not measured is what is
+true.
 
-Each spec names its source view and target key, or -- where absent -- the
-reason, in the sentence the client should read rather than a code reference.
+A reason names a task only when that task's listed scope really supplies the
+row; otherwise it says the row is not built yet.
+
+Each row is reported for the month AND year-to-date, with the same target
+(`scorecard.py`). Targets are per tenant (`CONTROL_ITEM_TARGETS_JSON`), so a
+spec only names the target KEY.
 """
 
 from __future__ import annotations
@@ -29,79 +33,75 @@ class ControlItemSpec:
     target_key: str | None
     # Client-facing. Required whenever source_view is None.
     blocking_reason: str | None = None
+    # Forced display unit for rows that are percentages ("%").
+    unit: str | None = None
 
     @property
     def measurable(self) -> bool:
         return self.source_view is not None
 
 
-# Order is the client's, not ours -- the slide is read row by row against the
-# printed original.
+def _gap(number: int, label: str, reason: str) -> ControlItemSpec:
+    return ControlItemSpec(number, label, None, None, None, blocking_reason=reason)
+
+
+# `daily_stats` is the call-queue visit store (Task 30); the "v_" names are
+# BigQuery views. A target key on a row with no source is deliberately absent:
+# there is nothing to compare yet.
 CONTROL_ITEMS: list[ControlItemSpec] = [
-    ControlItemSpec(1, "Total cases received", "v_volume_by_month_channel", "volume", None),
-    ControlItemSpec(2, "Cases resolved", "v_resolution_split", "total", None),
+    ControlItemSpec(1, "Total incoming contact", "v_volume_by_type_division", "volume", None),
     ControlItemSpec(
-        3, "First response within target", "v_first_response_by_channel",
-        "avg_first_response_min", "first_response",
+        2, "Total incoming cases from each channel", "v_volume_by_type_division", "volume", None
+    ),
+    _gap(
+        3, "QA performance (Calls)",
+        "QA scoring form — not built yet; call quality is not scored anywhere, "
+        "so this is not a zero result.",
     ),
     ControlItemSpec(
-        4, "Resolution within target", "v_resolution_sla_buckets", "cases", "resolution",
+        4, "Response time (call) - (Exclude misdial data)", "daily_stats",
+        "careline_avg_queue_seconds", "call_response",
     ),
     ControlItemSpec(
-        5, "Reopen rate", "v_reopen_rate", "reopen_rate", "reopen_rate",
+        5, "AHT call (Exclude misdial data)", "daily_stats", "careline_aht_seconds", "aht",
+    ),
+    _gap(
+        6, "Response time (WhatsApp)",
+        "The human first reply on WhatsApp is not separated from the bot's reply yet; "
+        "capturing the first human reply is not built yet, so this is not measured.",
     ),
     ControlItemSpec(
-        6, "CSAT", "v_csat", "avg_score", "csat",
+        7, "Complaint Resolution Time / (No. of Cases)", "v_resolution_sla_buckets", "cases", None,
+    ),
+    _gap(
+        8, "Case Resolution",
+        "The percentage of cases resolved within target is not computed yet, "
+        "so it is not measured; Task 32 (percentages from data we hold) will supply it.",
     ),
     ControlItemSpec(
-        7, "Complaint resolution attainment", "v_resolution_sla_buckets", "cases",
-        "resolution_complaint",
+        9, "Number of WIP cases (as of report date)", "v_case_aging", "cases", None,
     ),
     ControlItemSpec(
-        8, "Inquiry resolution attainment", "v_resolution_sla_buckets", "cases",
-        "resolution_inquiry",
+        10, "Abandon call during working hour", "daily_stats", "careline_abandoned",
+        "abandon_rate_wh", unit="%",
+    ),
+    _gap(
+        11, "RSA arrival time <60 min",
+        "RSA arrival timestamps are captured but nothing computes the arrival time "
+        "yet; this is not built yet and is not a zero result.",
     ),
     ControlItemSpec(
-        9, "Dealer escalation turnaround", "v_dealer_escalation",
-        "avg_turnaround_days", "dealer_turnaround",
+        12, "RSA AHT call <10mins", "daily_stats", "rsa.within_10min", "rsa_aht_pct", unit="%",
     ),
-    # --- the five with no source -------------------------------------------
-    ControlItemSpec(
-        10, "Call abandon rate", None, None, "abandon_rate",
-        blocking_reason=(
-            "No call queue is instrumented, so there is no queue to abandon and "
-            "nothing to count. This is not a zero-abandon result; it is not "
-            "measured (gap R9)."
-        ),
+    _gap(
+        13, "Social Media response time <2WH",
+        "Per-channel response attainment is not built yet, so social media response "
+        "time is not measured; Task 32 will supply it.",
     ),
-    ControlItemSpec(
-        11, "Average speed of answer", None, None, "speed_of_answer",
-        blocking_reason=(
-            "Answer time is a call-queue measurement and no queue exists yet "
-            "(gap R9)."
-        ),
-    ),
-    ControlItemSpec(
-        12, "Service level (calls answered in N seconds)", None, None, "service_level",
-        blocking_reason=(
-            "Service level is measured against a call queue, which is not yet "
-            "instrumented (gap R9)."
-        ),
-    ),
-    ControlItemSpec(
-        13, "Calls offered", None, None, None,
-        blocking_reason=(
-            "Offered-call volume comes from the telephony platform's queue "
-            "statistics, which are not yet integrated (gap R9)."
-        ),
-    ),
-    ControlItemSpec(
-        14, "Escalations to HQ", None, None, None,
-        blocking_reason=(
-            "What counts as an HQ escalation is not yet defined in the case "
-            "model (client question Q5), so this is unclassified rather than "
-            "zero."
-        ),
+    _gap(
+        14, "Email response time <2WD",
+        "Per-channel response attainment is not built yet, so email response "
+        "time is not measured; Task 32 will supply it.",
     ),
 ]
 

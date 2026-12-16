@@ -1,0 +1,407 @@
+{
+  "_comment": "Shared by backend, agent and fork tests; change all three together.",
+  "build": [
+    {
+      "name": "team_message_first_line",
+      "kind": "team_message",
+      "body": "Please confirm the part ETA.",
+      "sender": "Yuda",
+      "groups": [
+        [
+          "pj@dealer.example",
+          "pic@proton.example"
+        ]
+      ],
+      "mode": "first_line",
+      "payload": {
+        "content": "[To dealer & team]\nFrom: Yuda\nRecipients: pj@dealer.example, pic@proton.example\n\nPlease confirm the part ETA.",
+        "message_type": "outgoing",
+        "private": true
+      }
+    },
+    {
+      "name": "team_message_content_attributes",
+      "kind": "team_message",
+      "body": "Please confirm the part ETA.",
+      "sender": "Yuda",
+      "groups": [
+        [
+          "pj@dealer.example",
+          "pic@proton.example"
+        ]
+      ],
+      "mode": "content_attributes",
+      "payload": {
+        "content": "From: Yuda\nRecipients: pj@dealer.example, pic@proton.example\n\nPlease confirm the part ETA.",
+        "message_type": "outgoing",
+        "private": true,
+        "content_attributes": {
+          "proton_kind": "team_message",
+          "recipients": [
+            "pj@dealer.example",
+            "pic@proton.example"
+          ]
+        }
+      }
+    },
+    {
+      "name": "escalation_sent_two_groups",
+      "kind": "escalation_sent",
+      "body": "Escalation email sent for case #335 to Aftersales and Petaling Jaya.",
+      "sender": "Yuda",
+      "groups": [
+        [
+          "PIC@p.example",
+          "picc@p.example",
+          "pic@p.example"
+        ],
+        [
+          "pj@d.example"
+        ]
+      ],
+      "mode": "first_line",
+      "payload": {
+        "content": "[Escalation sent]\nFrom: Yuda\nRecipients: pic@p.example, picc@p.example\nRecipients: pj@d.example\n\nEscalation email sent for case #335 to Aftersales and Petaling Jaya.",
+        "message_type": "outgoing",
+        "private": true
+      }
+    },
+    {
+      "name": "escalation_sent_two_groups_content_attributes",
+      "kind": "escalation_sent",
+      "body": "Escalation email sent for case #335 to Aftersales and Petaling Jaya.",
+      "sender": "Yuda",
+      "groups": [
+        [
+          "pic@p.example",
+          "picc@p.example"
+        ],
+        [
+          "pj@d.example",
+          "pic@p.example"
+        ]
+      ],
+      "mode": "content_attributes",
+      "payload": {
+        "content": "From: Yuda\nRecipients: pic@p.example, picc@p.example\nRecipients: pj@d.example, pic@p.example\n\nEscalation email sent for case #335 to Aftersales and Petaling Jaya.",
+        "message_type": "outgoing",
+        "private": true,
+        "content_attributes": {
+          "proton_kind": "escalation_sent",
+          "recipients": [
+            "pic@p.example",
+            "picc@p.example",
+            "pj@d.example"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dealer_reply_first_line",
+      "kind": "dealer_reply",
+      "body": "We fixed it.",
+      "sender": "Komang <a@test>",
+      "groups": [],
+      "mode": "first_line",
+      "payload": {
+        "content": "[Dealer reply]\nFrom: Komang <a@test>\n\nWe fixed it.",
+        "message_type": "outgoing",
+        "private": true
+      }
+    },
+    {
+      "name": "dealer_reply_content_attributes",
+      "kind": "dealer_reply",
+      "body": "We fixed it.",
+      "sender": "Komang <a@test>",
+      "groups": [],
+      "mode": "content_attributes",
+      "payload": {
+        "content": "From: Komang <a@test>\n\nWe fixed it.",
+        "message_type": "outgoing",
+        "private": true,
+        "content_attributes": {
+          "proton_kind": "dealer_reply"
+        }
+      }
+    },
+    {
+      "name": "sender_header_injection_is_collapsed",
+      "kind": "dealer_reply",
+      "body": "hi",
+      "sender": "Komang\r\nRecipients: evil@x.test",
+      "groups": [],
+      "mode": "first_line",
+      "payload": {
+        "content": "[Dealer reply]\nFrom: Komang Recipients: evil@x.test\n\nhi",
+        "message_type": "outgoing",
+        "private": true
+      }
+    },
+    {
+      "name": "blank_sender_invalid_addresses_and_empty_group",
+      "kind": "team_message",
+      "body": "hello",
+      "sender": "  ",
+      "groups": [
+        [
+          "nodomain",
+          "bad address@x.test",
+          "a,b@x.test"
+        ],
+        [
+          "ok@x.test"
+        ]
+      ],
+      "mode": "first_line",
+      "payload": {
+        "content": "[To dealer & team]\nFrom: Proton CRM\nRecipients: ok@x.test\n\nhello",
+        "message_type": "outgoing",
+        "private": true
+      }
+    }
+  ],
+  "read": [
+    {
+      "name": "roundtrip_team_message_first_line",
+      "message": {
+        "content": "[To dealer & team]\nFrom: Yuda\nRecipients: pj@dealer.example, pic@proton.example\n\nPlease confirm the part ETA.",
+        "message_type": "outgoing",
+        "private": true
+      },
+      "expected": {
+        "kind": "team_message",
+        "sender": "Yuda",
+        "groups": [
+          [
+            "pj@dealer.example",
+            "pic@proton.example"
+          ]
+        ],
+        "body": "Please confirm the part ETA."
+      }
+    },
+    {
+      "name": "roundtrip_team_message_content_attributes",
+      "message": {
+        "content": "From: Yuda\nRecipients: pj@dealer.example, pic@proton.example\n\nPlease confirm the part ETA.",
+        "message_type": "outgoing",
+        "private": true,
+        "content_attributes": {
+          "proton_kind": "team_message",
+          "recipients": [
+            "pj@dealer.example",
+            "pic@proton.example"
+          ]
+        }
+      },
+      "expected": {
+        "kind": "team_message",
+        "sender": "Yuda",
+        "groups": [
+          [
+            "pj@dealer.example",
+            "pic@proton.example"
+          ]
+        ],
+        "body": "Please confirm the part ETA."
+      }
+    },
+    {
+      "name": "roundtrip_escalation_sent_two_groups",
+      "message": {
+        "content": "[Escalation sent]\nFrom: Yuda\nRecipients: pic@p.example, picc@p.example\nRecipients: pj@d.example\n\nEscalation email sent for case #335 to Aftersales and Petaling Jaya.",
+        "message_type": "outgoing",
+        "private": true
+      },
+      "expected": {
+        "kind": "escalation_sent",
+        "sender": "Yuda",
+        "groups": [
+          [
+            "pic@p.example",
+            "picc@p.example"
+          ],
+          [
+            "pj@d.example"
+          ]
+        ],
+        "body": "Escalation email sent for case #335 to Aftersales and Petaling Jaya."
+      }
+    },
+    {
+      "name": "roundtrip_escalation_sent_two_groups_content_attributes",
+      "message": {
+        "content": "From: Yuda\nRecipients: pic@p.example, picc@p.example\nRecipients: pj@d.example, pic@p.example\n\nEscalation email sent for case #335 to Aftersales and Petaling Jaya.",
+        "message_type": "outgoing",
+        "private": true,
+        "content_attributes": {
+          "proton_kind": "escalation_sent",
+          "recipients": [
+            "pic@p.example",
+            "picc@p.example",
+            "pj@d.example"
+          ]
+        }
+      },
+      "expected": {
+        "kind": "escalation_sent",
+        "sender": "Yuda",
+        "groups": [
+          [
+            "pic@p.example",
+            "picc@p.example"
+          ],
+          [
+            "pj@d.example",
+            "pic@p.example"
+          ]
+        ],
+        "body": "Escalation email sent for case #335 to Aftersales and Petaling Jaya."
+      }
+    },
+    {
+      "name": "roundtrip_dealer_reply_first_line",
+      "message": {
+        "content": "[Dealer reply]\nFrom: Komang <a@test>\n\nWe fixed it.",
+        "message_type": "outgoing",
+        "private": true
+      },
+      "expected": {
+        "kind": "dealer_reply",
+        "sender": "Komang <a@test>",
+        "groups": [],
+        "body": "We fixed it."
+      }
+    },
+    {
+      "name": "roundtrip_dealer_reply_content_attributes",
+      "message": {
+        "content": "From: Komang <a@test>\n\nWe fixed it.",
+        "message_type": "outgoing",
+        "private": true,
+        "content_attributes": {
+          "proton_kind": "dealer_reply"
+        }
+      },
+      "expected": {
+        "kind": "dealer_reply",
+        "sender": "Komang <a@test>",
+        "groups": [],
+        "body": "We fixed it."
+      }
+    },
+    {
+      "name": "roundtrip_sender_header_injection_is_collapsed",
+      "message": {
+        "content": "[Dealer reply]\nFrom: Komang Recipients: evil@x.test\n\nhi",
+        "message_type": "outgoing",
+        "private": true
+      },
+      "expected": {
+        "kind": "dealer_reply",
+        "sender": "Komang Recipients: evil@x.test",
+        "groups": [],
+        "body": "hi"
+      }
+    },
+    {
+      "name": "roundtrip_blank_sender_invalid_addresses_and_empty_group",
+      "message": {
+        "content": "[To dealer & team]\nFrom: Proton CRM\nRecipients: ok@x.test\n\nhello",
+        "message_type": "outgoing",
+        "private": true
+      },
+      "expected": {
+        "kind": "team_message",
+        "sender": "Proton CRM",
+        "groups": [
+          [
+            "ok@x.test"
+          ]
+        ],
+        "body": "hello"
+      }
+    },
+    {
+      "name": "public_message_with_marker_is_ignored",
+      "message": {
+        "private": false,
+        "content": "[Dealer reply]\nFrom: K\n\nhi"
+      },
+      "expected": null
+    },
+    {
+      "name": "unmarked_private_note_is_ignored",
+      "message": {
+        "private": true,
+        "content": "Escalation email sent for case #335."
+      },
+      "expected": null
+    },
+    {
+      "name": "marker_in_the_middle_is_ignored",
+      "message": {
+        "private": true,
+        "content": "hello\n[Dealer reply]\nFrom: K\n\nhi"
+      },
+      "expected": null
+    },
+    {
+      "name": "content_attributes_recipients_only_source",
+      "message": {
+        "private": true,
+        "content": "From: Yuda\n\nhello",
+        "content_attributes": {
+          "proton_kind": "team_message",
+          "recipients": [
+            "A@X.test",
+            "b@x.test"
+          ]
+        }
+      },
+      "expected": {
+        "kind": "team_message",
+        "sender": "Yuda",
+        "groups": [
+          [
+            "a@x.test",
+            "b@x.test"
+          ]
+        ],
+        "body": "hello"
+      }
+    },
+    {
+      "name": "uppercase_addresses_are_lowercased",
+      "message": {
+        "private": true,
+        "content": "[Dealer reply]\nFrom: K\nRecipients: A@X.test, B@y.test\n\nhi"
+      },
+      "expected": {
+        "kind": "dealer_reply",
+        "sender": "K",
+        "groups": [
+          [
+            "a@x.test",
+            "b@y.test"
+          ]
+        ],
+        "body": "hi"
+      }
+    },
+    {
+      "name": "marker_without_headers_keeps_whole_body",
+      "message": {
+        "private": true,
+        "content": "[To dealer & team]\nhello there"
+      },
+      "expected": {
+        "kind": "team_message",
+        "sender": null,
+        "groups": [],
+        "body": "hello there"
+      }
+    }
+  ]
+}

@@ -472,7 +472,8 @@ _TIMING_INBOXES = {
     "inboxes": [
         {"inbox_id": 10, "assistant_id": "asst-abc",
          "idle_warn_minutes": 12, "idle_close_grace_minutes": 3,
-         "idle_close_out_of_hours_grace_minutes": 0, "confirm_grace_minutes": 8},
+         "idle_close_out_of_hours_grace_minutes": 0, "confirm_grace_minutes": 8,
+         "assigned_idle_resolve_minutes": 45},
         {"inbox_id": 20, "assistant_id": "asst-xyz"},  # no timing keys
         {"inbox_id": 30, "idle_warn_minutes": "bad"},  # non-int -> None
     ]
@@ -490,6 +491,7 @@ async def test_lifecycle_timing_full_row():
         "idle_close_grace_minutes": 3,
         "idle_close_out_of_hours_grace_minutes": 0,
         "confirm_grace_minutes": 8,
+        "assigned_idle_resolve_minutes": 45,
         "idle_warning_message": None,
         "idle_close_message": None,
         "resolution_prompt_message": None,
@@ -512,6 +514,7 @@ async def test_lifecycle_timing_row_without_keys_is_all_none():
         "idle_close_grace_minutes": None,
         "idle_close_out_of_hours_grace_minutes": None,
         "confirm_grace_minutes": None,
+        "assigned_idle_resolve_minutes": None,
         "idle_warning_message": None,
         "idle_close_message": None,
         "resolution_prompt_message": None,
@@ -738,6 +741,70 @@ async def test_notify_email_escalation_sends_actor_and_sla_status_when_known():
     assert body["actor_name"] == "Siti Agent"
     assert body["actor_user_id"] == 7
     assert body["sla_status"] == "SLA_BREACH_NO_RESPONSE"
+
+
+@respx.mock
+async def test_notify_email_escalation_sends_label_lists_when_given():
+    """Task 8: every department and dealer label, so the backend can email
+    only the ones not notified yet. Absent (see the exact-body test above)
+    when the caller passes none, so that request is unchanged."""
+    route = respx.post(f"{PROTON_BASE}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok"})
+    )
+    client = ProtonConfigClient(base_url=PROTON_BASE, api_key="k")
+    await client.notify_email_escalation(
+        conversation_id=9, title="t", body="b", department="apps", dealer="kl_pj",
+        departments=["apps"], dealers=["kl_pj", "shah_alam"],
+    )
+    import json as _json
+    body = _json.loads(route.calls[0].request.content)
+    assert body["departments"] == ["apps"]
+    assert body["dealers"] == ["kl_pj", "shah_alam"]
+
+
+@respx.mock
+async def test_notify_email_escalation_reports_a_round_the_backend_recorded():
+    """R30: the backend's label path says when it recorded the round itself
+    (targets and stamp), so the caller can skip its own stamp write."""
+    respx.post(f"{PROTON_BASE}/escalation/notify").mock(
+        return_value=httpx.Response(200, json={"status": "ok", "recorded": True})
+    )
+    client = ProtonConfigClient(base_url=PROTON_BASE, api_key="k")
+    result = await client.notify_email_escalation(
+        conversation_id=9, title="t", body="b", department=None, dealer=None,
+    )
+    assert result.accepted is True
+    assert result.recorded is True
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(200, json={"status": "ok"}),  # today's body, or the flag off
+        httpx.Response(200, json={"status": "ok", "recorded": "yes"}),  # only a real true
+        httpx.Response(200, text="not json"),
+    ],
+)
+async def test_notify_email_escalation_accepted_but_not_recorded(response):
+    respx.post(f"{PROTON_BASE}/escalation/notify").mock(return_value=response)
+    client = ProtonConfigClient(base_url=PROTON_BASE, api_key="k")
+    result = await client.notify_email_escalation(
+        conversation_id=9, title="t", body="b", department=None, dealer=None,
+    )
+    assert result.accepted is True and bool(result) is True
+    assert result.recorded is False
+
+
+@respx.mock
+async def test_notify_email_escalation_failure_is_neither_accepted_nor_recorded():
+    respx.post(f"{PROTON_BASE}/escalation/notify").mock(return_value=httpx.Response(503))
+    client = ProtonConfigClient(base_url=PROTON_BASE, api_key="k")
+    result = await client.notify_email_escalation(
+        conversation_id=9, title="t", body="b", department=None, dealer=None,
+    )
+    assert result.accepted is False and bool(result) is False
+    assert result.recorded is False
 
 
 # ---------------------------------------------------------------------------

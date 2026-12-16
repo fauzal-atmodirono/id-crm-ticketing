@@ -98,6 +98,7 @@ async def test_pic_set_writes_document() -> None:
             "pic_name": "Jane Doe",
             "pic_email": "jane@example.com",
             "pic_whatsapp": "+1987654321",
+            "pic_whatsapp_numbers": ["+1987654321"],
             "cc_emails": ["cc@example.com"],
             # P2 task 7: always written, empty when the department has no
             # manager configured.
@@ -432,3 +433,125 @@ def test_firestore_client_is_built_once_per_store() -> None:
         store._client()
         store._client()
     assert client_cls.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# WhatsApp numbers as a list (E1, task 1)
+# ---------------------------------------------------------------------------
+
+
+def _pic_doc(**extra: Any) -> dict[str, Any]:
+    return {"department": "sales", "pic_name": "J", "pic_email": "j@x.my", **extra}
+
+
+@pytest.mark.asyncio
+async def test_store_reads_every_legacy_shape() -> None:
+    docs = [
+        _pic_doc(pic_whatsapp="+601"),
+        _pic_doc(pic_whatsapp=""),
+        _pic_doc(pic_whatsapp="+601, +602"),
+        _pic_doc(),
+        _pic_doc(pic_whatsapp="+609", pic_whatsapp_numbers=["+601", "+602"]),
+    ]
+    expected = [["+601"], [], ["+601", "+602"], [], ["+601", "+602"]]
+    for doc, want in zip(docs, expected, strict=True):
+        with patch(
+            "chatbot.features.chat.pic_store.firestore.Client", autospec=True
+        ) as MockClient:
+            ref = MagicMock()
+            ref.get.return_value = _make_snap(True, doc)
+            MockClient.return_value.collection.return_value.document.return_value = ref
+            rec = await _pic_store().get("sales")
+        assert rec is not None
+        assert rec.pic_whatsapp == want
+
+    with patch(
+        "chatbot.features.chat.pic_store.firestore.Client", autospec=True
+    ) as MockClient:
+        snaps = [_make_snap(True, d) for d in docs]
+        MockClient.return_value.collection.return_value.stream.return_value = snaps
+        recs = await _pic_store().list_all()
+    assert [r.pic_whatsapp for r in recs] == expected
+
+
+@pytest.mark.asyncio
+async def test_store_writes_first_number_to_the_old_key() -> None:
+    for numbers, first in ((["+601", "+602"], "+601"), ([], "")):
+        with patch(
+            "chatbot.features.chat.pic_store.firestore.Client", autospec=True
+        ) as MockClient:
+            doc = MagicMock()
+            MockClient.return_value.collection.return_value.document.return_value = doc
+            await _pic_store().set(
+                "sales", pic_name="J", pic_email="j@x.my", pic_whatsapp=numbers
+            )
+        body = doc.set.call_args.args[0]
+        assert body["pic_whatsapp"] == first
+        assert body["pic_whatsapp_numbers"] == numbers
+
+
+def test_pic_record_equality_and_primary() -> None:
+    a = PicRecord("s", "n", "e", ["+601", "+602"])
+    b = PicRecord("s", "n", "e", "+601, +602")  # type: ignore[arg-type]
+    assert a == b and hash(a) == hash(b)
+    assert a.primary_whatsapp == "+601"
+    assert PicRecord("s", "n", "e", "").primary_whatsapp == ""  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# WhatsApp numbers per dealer role (E1, task 2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dealer_whatsapp_round_trip() -> None:
+    with patch(
+        "chatbot.features.chat.pic_store.firestore.Client", autospec=True
+    ) as MockClient:
+        doc = MagicMock()
+        MockClient.return_value.collection.return_value.document.return_value = doc
+        await _dealer_store().set(
+            "kl",
+            ["desk@kl.my"],
+            whatsapp={
+                "principal": ["+601"],
+                "owner": "+602, +603",  # type: ignore[dict-item]
+                "nobody": ["+609"],
+                "cre": [],
+            },
+        )
+        body = doc.set.call_args.args[0]
+        assert body["whatsapp"] == {"principal": ["+601"], "owner": ["+602", "+603"]}
+
+        doc.get.return_value = _make_snap(True, body)
+        rec = await _dealer_store().get("kl")
+    assert rec is not None
+    assert rec.whatsapp == {"principal": ["+601"], "owner": ["+602", "+603"]}
+    assert rec.whatsapp_for("principal") == ["+601"]
+    assert rec.whatsapp_for("cre") == []
+
+
+@pytest.mark.asyncio
+async def test_dealer_set_without_whatsapp_writes_old_body() -> None:
+    with patch(
+        "chatbot.features.chat.pic_store.firestore.Client", autospec=True
+    ) as MockClient:
+        doc = MagicMock()
+        MockClient.return_value.collection.return_value.document.return_value = doc
+        await _dealer_store().set("kl", ["desk@kl.my"])
+    assert "whatsapp" not in doc.set.call_args.args[0]
+
+
+def test_dealer_doc_without_whatsapp_loads_empty() -> None:
+    rec = _dealer_record_from_dict({"dealer": "kl", "emails": ["a@kl.my"]}, "kl")
+    assert rec.whatsapp == {}
+    bad = _dealer_record_from_dict({"dealer": "kl", "whatsapp": "oops"}, "kl")
+    assert bad.whatsapp == {}
+
+
+def test_dealer_equality_includes_whatsapp() -> None:
+    a = DealerRecord(dealer="kl", whatsapp={"owner": ["+601"]})
+    b = DealerRecord(dealer="kl", whatsapp={"owner": ["+601"]})
+    c = DealerRecord(dealer="kl", whatsapp={"owner": ["+602"]})
+    assert a == b and hash(a) == hash(b)
+    assert a != c

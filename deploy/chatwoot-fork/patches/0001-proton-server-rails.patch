@@ -1,0 +1,265 @@
+From: Proton CRM <noreply@proton.local>
+Subject: [PATCH] Proton server-side Rails views, initializers, mailers, and filter fixes (rebased to v4.20.3)
+
+Includes: runtime config injection (0001), session timeout (0079), password expiry (0082),
+days_before filter fix (0086), and customer email case footer/subject (0123).
+---
+diff --git a/app/mailers/conversation_reply_mailer.rb b/app/mailers/conversation_reply_mailer.rb
+index 1396d085..cc7febf0 100644
+--- a/app/mailers/conversation_reply_mailer.rb
++++ b/app/mailers/conversation_reply_mailer.rb
+@@ -119,7 +119,22 @@ class ConversationReplyMailer < ApplicationMailer
+     should_use_conversation_email_address? ? parse_email(@account.support_email) : parse_email(inbox_from_email_address)
+   end
+ 
++  # Fork patch 0123: the customer-facing subject, optionally tagged with the
++  # case number. Off (the default) it is exactly upstream's subject. The tag
++  # is added to Email-channel inboxes only and never twice: the subject may
++  # already carry "[Case #n]" or upstream's own "[#n]" prefix, and a subject
++  # that changed on a later reply would split the customer's thread.
+   def mail_subject
++    subject = upstream_mail_subject
++    return subject unless ENV.fetch('CUSTOMER_EMAIL_CASE_SUBJECT_ENABLED', 'false') == 'true' && @inbox.email?
++
++    case_id = @conversation.display_id
++    return subject if subject.include?("[Case ##{case_id}]") || subject.include?("[##{case_id}]")
++
++    "#{subject} [Case ##{case_id}]"
++  end
++
++  def upstream_mail_subject
+     subject = @message&.forwarded? ? forwarded_subject : @conversation.additional_attributes['mail_subject']
+     return "[##{@conversation.display_id}] #{I18n.t('conversations.reply.email_subject')}" if subject.nil?
+     return "Fwd: #{subject}" if @message&.forwarded?
+diff --git a/app/services/filter_service.rb b/app/services/filter_service.rb
+index 0a79b371..c4638587 100644
+--- a/app/services/filter_service.rb
++++ b/app/services/filter_service.rb
+@@ -104,6 +104,19 @@ class FilterService
+     "#{operator} :value_#{current_index}"
+   end
+ 
++  def days_before_filter_query(query_hash, current_index)
++    date = Time.zone.today - query_hash['values'][0].to_i.days
++    # The controller hands us ActionController::Parameters, which has no
++    # with_indifferent_access (NoMethodError -> HTTP 500); plain hashes do.
++    base_hash = query_hash.respond_to?(:to_unsafe_h) ? query_hash.to_unsafe_h : query_hash
++    updated_query_hash = base_hash.with_indifferent_access.merge(
++      values: [date.strftime],
++      filter_operator: 'is_less_than'
++    )
++
++    lt_gt_filter_query(updated_query_hash, current_index)
++  end
++
+   # Computes mine/unassigned/all counts in one scan of the filtered set instead of
+   # three separate COUNT queries.
+   def set_count_for_all_conversations
+diff --git a/app/views/api/v1/models/_agent.json.jbuilder b/app/views/api/v1/models/_agent.json.jbuilder
+index 6d37860d..334ad398 100644
+--- a/app/views/api/v1/models/_agent.json.jbuilder
++++ b/app/views/api/v1/models/_agent.json.jbuilder
+@@ -7,7 +7,9 @@ json.confirmed resource.confirmed?
+ json.email resource.email
+ json.provider resource.provider
+ json.available_name resource.available_name
+-json.custom_attributes resource.custom_attributes if resource.custom_attributes.present?
++# FIX-44 (patch 0082): never leak password age to colleagues / platform callers.
++_visible_attrs = (resource.custom_attributes || {}).except('password_changed_at')
++json.custom_attributes _visible_attrs if _visible_attrs.present?
+ json.name resource.name
+ json.role resource.role
+ json.thumbnail resource.avatar_url
+diff --git a/app/views/api/v1/models/_user.json.jbuilder b/app/views/api/v1/models/_user.json.jbuilder
+index bdd284ff..68c147a8 100644
+--- a/app/views/api/v1/models/_user.json.jbuilder
++++ b/app/views/api/v1/models/_user.json.jbuilder
+@@ -18,6 +18,8 @@ json.id resource.id
+ json.inviter_id active_account_user&.inviter_id
+ json.name resource.name
+ json.provider resource.provider
++# FIX-44 (patch 0082): only emitted when PASSWORD_MAX_AGE_DAYS is on and the password is old.
++json.password_expired true if resource.respond_to?(:password_expired?) && resource.password_expired?
+ json.pubsub_token resource.pubsub_token if authenticated_resource
+ json.custom_attributes resource.custom_attributes if resource.custom_attributes.present?
+ json.role active_account_user&.role
+diff --git a/app/views/layouts/vueapp.html.erb b/app/views/layouts/vueapp.html.erb
+index 75f75660..c8bd848a 100644
+--- a/app/views/layouts/vueapp.html.erb
++++ b/app/views/layouts/vueapp.html.erb
+@@ -69,6 +69,55 @@
+       }
+       window.errorLoggingConfig = '<%= ENV.fetch('SENTRY_FRONTEND_DSN', '') || ENV.fetch('SENTRY_DSN', '') %>'
+     </script>
++    <%
++      # ONE SWITCH PER FEATURE (P9 task 7). Some Proton features are gated on
++      # this list client-side AND on a backend Settings flag of the same name
++      # server-side. Two switches for one feature means an operator flips the
++      # documented one, sees nothing, and reports the feature as broken -- which
++      # has already happened twice (INBOUND_ALERTS_ENABLED and
++      # FAQ_SUGGESTION_POPUP_ENABLED). So the flag env var is the single truth:
++      # docker-compose.tenant.yml passes the SAME variable from
++      # tenants/<tenant>.env to the backend (via env_file) and to Rails (via
++      # x-chatwoot-env), and this block turns it into the feature name the SPA
++      # reads. PROTON_FEATURES still works and is still additive -- a tenant
++      # that already lists a name keeps it, so this never turns anything off.
++      #
++      # The truthy set matches pydantic-settings' own bool parsing, deliberately:
++      # if the two disagreed, a tenant writing INBOUND_ALERTS_ENABLED=y would get
++      # the backend on and the frontend off, which is the very state this exists
++      # to remove.
++      proton_flag_features = {
++        'INBOUND_ALERTS_ENABLED' => 'inbound_alerts',
++        'FAQ_SUGGESTION_POPUP_ENABLED' => 'faq_suggestion_popup',
++        'PHONE_AGENT_SOFTPHONE_ENABLED' => 'agent_softphone',
++        'EMAIL_THREAD_CLEANUP_ENABLED' => 'email_thread_cleanup',
++      }
++      proton_features = ENV.fetch('PROTON_FEATURES', '').split(',').map { |f| f.strip }.reject { |f| f.empty? }
++      proton_flag_features.each do |flag_name, feature_name|
++        next unless %w[1 true t yes y on].include?(ENV.fetch(flag_name, '').to_s.strip.downcase)
++        proton_features << feature_name unless proton_features.include?(feature_name)
++      end
++    %>
++    <script>
++      window.__PROTON_CONFIG__ = {
++        backendUrl: "<%= ENV.fetch('PROTON_BACKEND_URL', '') %>",
++        backendKey: "<%= ENV.fetch('PROTON_BACKEND_KEY', '') %>",
++        features: "<%= proton_features.join(',') %>".split(',').filter(Boolean)
++      };
++    </script>
++    <script>
++      // FIX-18: minutes of no input before the SPA signs the user out.
++      // 0 / unset = off (SESSION_IDLE_TIMEOUT_MINUTES, default off).
++      window.__PROTON_IDLE_TIMEOUT_MINUTES__ = <%= [ENV.fetch('SESSION_IDLE_TIMEOUT_MINUTES', '0').to_i, 0].max %>;
++    </script>
++    <script>
++      // FIX-49 (patch 0088): client-side PII masking in Chatwoot's contact
++      // views runs only when the backend's PII_MASKING_ENABLED is on. Same
++      // env var the backend reads (forwarded by docker-compose.tenant.yml's
++      // x-chatwoot-env) and the same truthy set as patch 0058's flags.
++      // Off / unset: the SPA never asks /authz/me/pii and never masks.
++      window.__PROTON_PII_MASKING__ = <%= %w[1 true t yes y on].include?(ENV.fetch('PII_MASKING_ENABLED', '').to_s.strip.downcase) %>;
++    </script>
+     <% if @global_config['CLOUD_ANALYTICS_TOKEN'].present? %>
+     <script>
+       window.analyticsConfig = {
+diff --git a/app/views/mailers/conversation_reply_mailer/email_reply.html.erb b/app/views/mailers/conversation_reply_mailer/email_reply.html.erb
+index 919c4738..516ef3a8 100644
+--- a/app/views/mailers/conversation_reply_mailer/email_reply.html.erb
++++ b/app/views/mailers/conversation_reply_mailer/email_reply.html.erb
+@@ -9,3 +9,6 @@
+ <p><a href="<%= attachment.file_url %>" target="_blank"><%= attachment.file.filename.to_s %></a></p>
+ <% end %>
+ <% end %>
++<% if ENV.fetch('CUSTOMER_EMAIL_CASE_FOOTER_ENABLED', 'false') == 'true' %>
++<p>Your case number is #<%= @conversation.display_id %>. Reply to this email to continue.</p>
++<% end %>
+diff --git a/app/views/platform/api/v1/models/_user.json.jbuilder b/app/views/platform/api/v1/models/_user.json.jbuilder
+index 7cf39416..b9b455f1 100644
+--- a/app/views/platform/api/v1/models/_user.json.jbuilder
++++ b/app/views/platform/api/v1/models/_user.json.jbuilder
+@@ -10,7 +10,9 @@ json.id resource.id
+ json.name resource.name
+ json.provider resource.provider
+ json.pubsub_token resource.pubsub_token
+-json.custom_attributes resource.custom_attributes if resource.custom_attributes.present?
++# FIX-44 (patch 0082): never leak password age to colleagues / platform callers.
++_visible_attrs = (resource.custom_attributes || {}).except('password_changed_at')
++json.custom_attributes _visible_attrs if _visible_attrs.present?
+ json.role resource.active_account_user&.role
+ json.ui_settings resource.ui_settings
+ json.uid resource.uid
+diff --git a/config/initializers/zz_proton_password_expiry.rb b/config/initializers/zz_proton_password_expiry.rb
+new file mode 100644
+index 00000000..6a16375d
+--- /dev/null
++++ b/config/initializers/zz_proton_password_expiry.rb
+@@ -0,0 +1,63 @@
++# FIX-44 (patch 0082): password expiry. RFP 2026_028 7.6 asks to "prompt to
++# change password every 3 months". Upstream Chatwoot has no password ageing.
++#
++# PASSWORD_MAX_AGE_DAYS (env) unset / 0 / not a positive integer = OFF: nothing
++# is flagged and the JSON payload is byte-identical to upstream.
++#
++# Storage: the change time lives in users.custom_attributes['password_changed_at']
++# (jsonb, already exists) rather than a new column. Fork patches are applied with
++# `git apply` at image-build time and the runtime image only copies selected
++# files, so there is no migration step; a schema change here would need a
++# `db:migrate` on every tenant at deploy and a half-migrated Rails would crash.
++# A user with no stamp is treated as "changed at account creation" (created_at).
++#
++# Stamping is a before_save on encrypted_password, so EVERY path that changes the
++# password resets the clock: profile self-service change, the reset-password
++# email flow, an admin setting it in /super_admin, and account creation.
++#
++# Enforcement is advisory-plus-UI: the user payload carries password_expired and
++# the SPA routes the user to Profile settings until they change it. API access
++# tokens (non-browser) are never blocked, and SSO users (provider != 'email')
++# have no password of ours to expire.
++module ProtonPasswordExpiry
++  STAMP_KEY = 'password_changed_at'.freeze
++
++  def self.max_age_days
++    ENV.fetch('PASSWORD_MAX_AGE_DAYS', '0').to_i
++  end
++
++  def self.included(base)
++    base.before_save :stamp_password_changed_at
++  end
++
++  def password_changed_at
++    raw = (custom_attributes || {})[STAMP_KEY]
++    (raw.present? && Time.zone.parse(raw.to_s)) || created_at
++  rescue ArgumentError
++    created_at
++  end
++
++  def password_expired?
++    days = ProtonPasswordExpiry.max_age_days
++    return false unless days.positive?
++    return false unless provider == 'email'
++
++    changed = password_changed_at
++    return false if changed.nil?
++
++    Time.current >= changed + days.days
++  end
++
++  private
++
++  def stamp_password_changed_at
++    return unless will_save_change_to_encrypted_password?
++
++    self.custom_attributes = (custom_attributes || {}).merge(STAMP_KEY => Time.current.iso8601)
++  end
++end
++
++# to_prepare so the include survives code reloading in development; harmless once in production.
++Rails.application.config.to_prepare do
++  User.include(ProtonPasswordExpiry) unless User.include?(ProtonPasswordExpiry)
++end
+diff --git a/config/initializers/zz_proton_session.rb b/config/initializers/zz_proton_session.rb
+new file mode 100644
+index 00000000..91237b12
+--- /dev/null
++++ b/config/initializers/zz_proton_session.rb
+@@ -0,0 +1,19 @@
++# FIX-18 (patch 0079): optional cap on the devise_token_auth session lifetime.
++#
++# Upstream Chatwoot sets DeviseTokenAuth.token_lifespan to 2 months in
++# config/initializers/devise_token_auth.rb. This file is named zz_ so it loads
++# AFTER that one and can override it. SESSION_TOKEN_LIFESPAN_HOURS unset (or
++# not a positive integer) changes nothing.
++#
++# Note the semantics: with change_headers_on_each_request off, the token expiry
++# is fixed when it is issued, so this is an ABSOLUTE session cap, not an idle
++# timer (the idle timer is client side, SESSION_IDLE_TIMEOUT_MINUTES). Tokens
++# already issued keep their old expiry; the cap applies from the next login.
++hours = ENV.fetch('SESSION_TOKEN_LIFESPAN_HOURS', '').to_i
++# Second guard (patch 0092): a lifespan under 48 h is refused. Short lifespans
++# are not a supported way to get an idle timeout (use SESSION_IDLE_TIMEOUT_MINUTES).
++if hours.positive? && hours < 48
++  Rails.logger.warn("SESSION_TOKEN_LIFESPAN_HOURS=#{hours} ignored: values under 48 are refused")
++elsif hours.positive?
++  DeviseTokenAuth.token_lifespan = hours.hours
++end

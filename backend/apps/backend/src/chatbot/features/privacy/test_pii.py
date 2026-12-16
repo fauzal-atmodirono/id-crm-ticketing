@@ -31,6 +31,56 @@ def test_ic_number_patterns(raw: str, masked: str) -> None:
     assert mask_pii_text(raw) == masked
 
 
+@pytest.mark.parametrize(
+    ("raw", "masked"),
+    [
+        ("HP:0123456789", f"HP:01{MASK * 4}6789"),
+        ("hp.0123456789", f"hp.01{MASK * 4}6789"),
+        ("no.0123456789", f"no.01{MASK * 4}6789"),
+        ("tel no.0123456789", f"tel no.01{MASK * 4}6789"),
+        ("Phone#0123456789", f"Phone#01{MASK * 4}6789"),
+        ("h/p:012-3456789", f"h/p:01{MASK * 4}6789"),
+        ("mobile: +60123456789", f"mobile: +60{MASK * 5}6789"),
+        ("mobile:+60123456789", f"mobile:+60{MASK * 5}6789"),
+        ("WhatsApp=0123456789", f"WhatsApp=01{MASK * 4}6789"),
+        ("contact : 012 345 6789 ok", f"contact : 01{MASK * 4}6789 ok"),
+        ("call.0123456789", f"call.01{MASK * 4}6789"),
+        ("ph:0123456789", f"ph:01{MASK * 4}6789"),
+        ("wa:0123456789", f"wa:01{MASK * 4}6789"),
+        ("mob:0123456789", f"mob:01{MASK * 4}6789"),
+        ("phone no:0123456789", f"phone no:01{MASK * 4}6789"),
+        ("mobile: 0123456789", f"mobile: 01{MASK * 4}6789"),
+    ],
+)
+def test_labelled_phone_is_masked_when_glued_to_its_label(raw: str, masked: str) -> None:
+    assert mask_pii_text(raw) == masked
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "10:30",
+        "at 10:30 today",
+        "2026-12-11 10:30:00",
+        "2026-12-11",
+        "https://x.com/0123456789",
+        "https://x.com/a?id=0123456789",
+        "?id=0123456789",
+        "CASE-0123456789",
+        "#0123456789",
+        "case #0123456789",
+        "ref no.2026-12-11",
+        "no.10:30",
+        "phone 10:30",
+        "hp:2026-12-11",
+        "xhp:0123456789 ids",
+        "unknown:0123456789",
+    ],
+)
+def test_labelled_phone_rule_leaves_timestamps_urls_and_ids_alone(raw: str) -> None:
+    assert mask_pii_text(raw) == raw
+
+
 def test_phone_email_vin_card_patterns() -> None:
     # Phone: country code (or the national 01x prefix) and the last 4 kept.
     assert mask_pii_text("+60123456789") == f"+60{MASK * 5}6789"

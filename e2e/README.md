@@ -33,6 +33,9 @@ after 15 idle minutes. Tests navigate all the time, and each test also
 refreshes the shared idle stamp, so the session stays alive while the run is
 going.
 
+Full proof run (all flags, live calls, publish, clean-up, last result): see
+`docs/runbooks/e2e-tracker-proof-run.md`.
+
 Optional flags, off by default:
 
 | Flag | Effect |
@@ -40,6 +43,10 @@ Optional flags, off by default:
 | `--allow-demo-reset` | VOICE-X05 presses **Reset** and then **Seed** on the test console's Demo tab. Both rewrite the `[DEMO]` contacts. |
 | `--allow-taxonomy-write` | Runs TAX-002 and TAX-003 instead of marking them manual. They add a `[TEST]` node to the live taxonomy and retire it again. |
 | `--allow-console-handoff` | Runs AI-001, AI-002 and CONV-033 instead of marking them manual. Their test-console Chat turns are built to hand off, and the backend may open a **real** human handoff that is routed to live agents and can notify PICs. The run can neither tag nor sweep it. |
+| `--allow-config-roundtrip` | ESC-002/003/004, SLA-001, KNOW-008, SET-001 and AUD-001 change a live setting to a `[TEST]` value, prove it (API read-back and the page after a reload), then put the original back in a `finally` and prove that too. SLA-001 and KNOW-008 use an orphan inbox id, or else a temporary `[TEST] … scratch inbox` (API channel, no agents) that the sweep deletes. AUD-001 gives the test agent one extra backend role and removes it. A failed restore fails the test, prints a banner and saves the original to `results/restore-<run>-<what>.json`. |
+| `--allow-ladder-dry-run` | ESC-011 tries a back-dated `[TEST]` dealer case on the escalation ladder; it refuses unless the ladder is in dry run and always resolves and strips the case. On proton it reports Blocked: the ladder only scans `SLA_INBOX_IDS`. |
+| `--allow-escalation-send` | ESC-X01 (`specs/escalate-dialog.spec.ts`) sends one Escalate-dialog round on a `[TEST]` case: it **emails** the test dealer (`dealer_testing`) and one department PIC. It refuses (Blocked) unless every address both route to is the Devoteam test mailbox, and it fails when you are signed in as a Proton staff account. Without the flag it opens the dialog, picks, and cancels. RM-X05 (`specs/reply-modes.spec.ts`) uses the same flag: it emails one allowed test-mailbox recipient; without it nothing is sent. |
+| `--agent-profile <dir>` | A second Chromium profile signed in as a **true agent** (agent role, not a superadmin). CONV-008 (mention), CONV-014 (assignment notification), WF-002/003 (the agent's status seen on the admin's Workforce dashboard) and PLAT-005 (masking without `pii.view`) then run as two people; without it they stay manual. |
 
 Environment overrides: `E2E_BASE_URL`, `E2E_CONSOLE_URL`, `E2E_PROFILE_DIR`,
 `E2E_CDP_PORT` (default 9339), `E2E_CALL_CONVERSATION` (default 214).
@@ -48,6 +55,8 @@ Environment overrides: `E2E_BASE_URL`, `E2E_CONSOLE_URL`, `E2E_PROFILE_DIR`,
 
 - `results/html/`: the HTML report (`npx playwright show-report results/html`).
 - `results/results.json`: the JSON report. The publisher reads this file.
+- `results/runs/results-<time>.json`: a dated copy of every run's JSON
+  report, so a partial re-run never loses an earlier run's evidence.
 - `results/screenshots/<ID>.png`: the key screen for each row. Every row gets
   one, including rows that fail. Screenshots can show live CRM data, such as
   list pages and report tables. They stay local: `results/` is gitignored, and
@@ -105,6 +114,8 @@ New features without a row of their own run as extra tests:
 | VOICE-X02 / X03 | Test console Chat tab: talking as Ahmad, the reply mentions "Ahmad". Talking as Anonymous, it does not. |
 | VOICE-X04 | Test console Phone tab: the "Call as" persona list. It never presses Call. |
 | VOICE-X05 | Test console Demo tab: the seed status of each persona. This is read-only unless `--allow-demo-reset` is passed. |
+| ESC-X01 | The conversation header's Escalate dialog (`specs/escalate-dialog.spec.ts`, needs the escalate-dialog deploy): on a `[TEST]` API-inbox case it picks a department and `dealer_testing` and cancels; with `--allow-escalation-send` it sends, then checks the alert, the private note, the "Escalated" button, the notified record and labels, and that reopening lists both under "Already notified" with nothing to send. |
+| RM-X01..X05 | Phase 2 Reply modes (`specs/reply-modes.spec.ts`, needs the reply-modes deploy; Blocked while `TEAM_REPLY_ENABLED` is off or the Caddy route is missing): the composer's "Reply to dealer & team" toggle, a picker that never offers the customer's address, 422 for a non-allowed recipient, the forward route answering 404 on the CRM host, and (with `--allow-escalation-send`) a purple `team_message` note with no customer-visible message. Uses its own `[TEST]` case, or `E2E_REPLY_MODES_CONV=<id>` for an existing `[TEST]` one. |
 
 ## Production safety (live tenant)
 
@@ -130,15 +141,22 @@ New features without a row of their own run as extra tests:
 - `[TEST]` knowledge content (FAQs, bulk FAQs, documents, scenarios, tools) is
   a meaningless `E2E-ZZ-<run id>` marker, so it can never answer a real
   customer.
-- `@mention` (CONV-008) targets only the signed-in person.
+- `@mention` (CONV-008) targets only the test agent of `--agent-profile`
+  (without it the row stays manual).
 - The Help Center portal and its article have to be public for HELP-001..003
   to check the public pages. The portal is deleted at the end of HELP-003 and
   again by the sweep.
-- The suite never sends WhatsApp or email. It never changes escalation
-  routing, SLA policies, roles, account or inbox settings, ladder `dry_run`,
-  AI modes, lifecycle messages, account alert defaults or any feature flag.
+- The suite never sends WhatsApp or email, except ESC-X01 with
+  `--allow-escalation-send` (test mailbox only, see the flag table). Without `--allow-config-roundtrip`
+  it never changes escalation routing, SLA policies, roles, account or inbox
+  settings; with it, only the round trips in the flag table, each restored and
+  re-checked. It never changes ladder `dry_run`, AI modes, lifecycle messages,
+  account alert defaults or any feature flag.
   The only FAQs it uploads are `[TEST]` ones, and it deletes them.
 - Two writes affect you personally:
+  - With `--agent-profile`, WF-002 and WF-003 change the **test agent's**
+    status instead (two Busy-type statuses, never Available, so its softphone
+    never rings) and put its availability back in a `finally`. Without it:
   - WF-002 and WF-003 set your **own** status to Busy, then Break, so no
     conversation is routed to you. Before changing anything, they check that
     your current status can be set back from My status; if it cannot, they
@@ -160,11 +178,17 @@ lib/tracker.ts         one test per sheet row; manual(), extras
 lib/api.ts             in-browser Chatwoot and Proton-backend calls with your session
 lib/data.ts            [TEST] conversation and contact helpers and the run-id sweep
 lib/ui.ts              selectors and helpers (CRM and test console)
+lib/customer.ts        acting as the customer on the API inbox: incoming media, CSAT rating on the public survey page
+fixtures/              tiny media the customer sends (voice.wav 1.5 s, photo.png 320x240, clip.mp4 1.5 s H.264)
 lib/results.ts         report-to-sheet mapping (pure; unit-tested in unit/)
 specs/*.spec.ts        one file per tracker tab
 scripts/run.mjs        `npm run e2e` wrapper (own flags become env vars)
 scripts/publish.ts     writes K:M (dry run by default)
 scripts/sync-tracker.py  refreshes data/tracker.json from the sheet (read-only)
+scripts/softphone-call.ts      live call: console caller -> AI handoff -> softphone (VOICE-003/006)
+scripts/hold-transfer-call.ts  live call with mute, hold/resume and transfer between two agents (VOICE-004)
+scripts/agent-access.ts        what a true agent login can see and open (RBAC-003/004 and the admin pages)
+scripts/merge-results.ts       merges several run reports plus data/overrides/<date>.json into one report for publish
 ```
 
 The browser is launched in global setup, not in a worker. Playwright discards a

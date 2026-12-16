@@ -18,7 +18,7 @@
           {
             "status": "resolved",
             "labels": [],
-            "custom_attributes": {"caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1101", "vehicle_model": "Proton X50", "case_type": "Service Booking"},
+            "custom_attributes": {"channel": "Phone Call", "caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1101", "vehicle_model": "Proton X50", "case_type": "Service Booking"},
             "message": "[DEMO] Hi, I would like to book the 20,000 km service for my Proton X50 at Petaling Jaya next week."
           }
         ],
@@ -42,7 +42,7 @@
           {
             "status": "open",
             "labels": [],
-            "custom_attributes": {"caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1102", "vehicle_model": "Proton Saga", "case_type": "Complaint"},
+            "custom_attributes": {"channel": "Phone Call", "caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1102", "vehicle_model": "Proton Saga", "case_type": "Complaint"},
             "message": "[DEMO] Saya ingin membuat aduan: penghawa dingin Proton Saga saya tidak sejuk selepas servis minggu lepas."
           }
         ],
@@ -66,13 +66,13 @@
           {
             "status": "resolved",
             "labels": [],
-            "custom_attributes": {"caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1103", "vehicle_model": "Proton X70"},
+            "custom_attributes": {"channel": "Phone Call", "caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1103", "vehicle_model": "Proton X70"},
             "message": "[DEMO] 你好，我想问一下我的 Proton X70 的保养时间。"
           },
           {
             "status": "resolved",
             "labels": [],
-            "custom_attributes": {"caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1104", "vehicle_model": "Proton Persona"},
+            "custom_attributes": {"channel": "Phone Call", "caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1104", "vehicle_model": "Proton Persona"},
             "message": "[DEMO] 你好，我的 Proton Persona 需要更换轮胎。"
           }
         ],
@@ -96,7 +96,7 @@
           {
             "status": "resolved",
             "labels": [],
-            "custom_attributes": {"caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1105", "vehicle_model": "Proton X70"},
+            "custom_attributes": {"channel": "Phone Call", "caller_dealer": "petaling_jaya", "vehicle_plate": "DMO1105", "vehicle_model": "Proton X70"},
             "message": "[DEMO] Thank you for the tow last month, the X70 is running fine now."
           }
         ],

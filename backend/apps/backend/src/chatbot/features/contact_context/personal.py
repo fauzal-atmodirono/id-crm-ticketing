@@ -65,7 +65,8 @@ _CHAT_UNKNOWN = (
 )
 
 
-# /chat/turn + /voice/turn, recognised customer on a trusted number (R51):
+# /chat/turn + /voice/turn, any customer on a trusted number (R51; since 16 Nov
+# also a new or shared-number customer, who is writing FROM that number):
 # book_test_drive_tool is given the number server-side, so the model never
 # needs to ask for it -- and still never reads it out (PRIVACY_FLOOR).
 BOOKING_LINE = (
@@ -133,10 +134,18 @@ def _join(items: list[str], last: str) -> str:
 
 
 def recognised_paragraph(
-    customer: Mapping[str, Any], *, channel: Channel, extra_facts: Sequence[str] = ()
+    customer: Mapping[str, Any],
+    *,
+    channel: Channel,
+    extra_facts: Sequence[str] = (),
+    single_car_model_line: bool = False,
 ) -> str:
     """The paragraph for a number that matches exactly one customer; the
-    unknown paragraph when the record carries nothing that identifies them."""
+    unknown paragraph when the record carries nothing that identifies them.
+
+    `single_car_model_line` (PHONE_KB_SINGLE_CAR_MODEL_ENABLED) adds the "my
+    car means <model>" line, and only for `channel == "call"`: the chat and
+    WhatsApp prompt is the same with the flag on or off."""
     if not has_facts(customer):
         return unknown_paragraph(channel=channel)
     cars = _cars(customer)
@@ -170,6 +179,10 @@ def recognised_paragraph(
     if cars:
         use.append("refer to their car by its model")
     text += (", e.g. " + " and ".join(use) + ". ") if use else ". "
+    if single_car_model_line and channel == "call" and len(cars) == 1:
+        only_model = str(cars[0].get("model") or "").strip()
+        if only_model:
+            text += f"When the {who} says 'my car', they mean their {only_model}. "
     if not cars:
         text += "Ask for their car registration number and model only if it matters. "
     known = (["first name"] if first else []) + (["car model(s)"] if cars else [])

@@ -217,9 +217,15 @@ class RoutingService:
         self._last_assigned[chosen] = self._assignment_seq
         return chosen
 
-    async def pick_agent(self, conv_channel: str) -> int | None:
-        """Return the best available agent id for ``conv_channel``, or ``None``."""
+    async def pick_agent(self, conv_channel: str, inbox_id: int | None = None) -> int | None:
+        """Return the best available agent id for ``conv_channel``, or ``None``.
+
+        With ``routing_inbox_membership_enabled`` and an ``inbox_id``, only
+        agents who can open that inbox (members, or administrators) are
+        candidates; the filter runs before tiering so every tier sees it.
+        """
         agents = await self._presence.fetch_agents()
+        agents = await self._presence.filter_agents_for_inbox(agents, inbox_id)
         priorities = await self._store.list_all()
 
         fair_share = self._settings.routing_fair_share_enabled

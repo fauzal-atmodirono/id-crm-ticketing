@@ -25,6 +25,7 @@ from chatbot.features.tenant_config.custom_features import (
     CUSTOM_FEATURE_REGISTRY,
     CustomFeatureStoreUnavailable,
     enabled_features,
+    feature_live,
     stored_terms,
 )
 from chatbot.features.tenant_config.term_dictionary import (
@@ -121,7 +122,7 @@ def build_custom_features_router(
                     "key": f.key,
                     "label": f.label,
                     "group": f.group,
-                    "enabled": bool(stored.get(f.key, False)),
+                    "enabled": feature_live(f.key, stored, settings),
                 }
                 for f in CUSTOM_FEATURE_REGISTRY.values()
             ]
@@ -133,7 +134,7 @@ def build_custom_features_router(
             }
 
         return {
-            "features": enabled_features(stored),
+            "features": enabled_features(stored, settings),
             "is_superadmin": superadmin,
             "registry": registry,
             "behavior": behavior,

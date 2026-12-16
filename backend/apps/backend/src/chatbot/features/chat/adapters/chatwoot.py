@@ -187,6 +187,19 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
                 return channel
         return "web"
 
+    async def _conv_inbox_id(self, conv_id: str) -> int | None:
+        """The conversation's own inbox, falling back to the configured one.
+
+        Only read when inbox-membership routing is on, so the default path
+        costs no extra GET.
+        """
+        if not self._settings.routing_inbox_membership_enabled:
+            return None
+        fallback = self._settings.chatwoot_inbox_id or None
+        conv = await self._request("GET", f"/conversations/{conv_id}")
+        inbox_id = conv.get("inbox_id") if isinstance(conv, dict) else None
+        return inbox_id if isinstance(inbox_id, int) else fallback
+
     async def _assign_conversation(self, conv_id: str, fallback_team_id: int | None = None) -> None:
         """Assign to an agent (routing) or a team (fallback).
 
@@ -200,7 +213,12 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         """
         if self._settings.routing_enabled and self._routing_service is not None:
             channel = await self._resolve_conv_channel()
-            agent_id = await self._routing_service.pick_agent(channel)
+            inbox_id = await self._conv_inbox_id(conv_id)
+            agent_id = (
+                await self._routing_service.pick_agent(channel, inbox_id=inbox_id)
+                if inbox_id is not None
+                else await self._routing_service.pick_agent(channel)
+            )
             if agent_id is not None:
                 await self._request(
                     "POST",
@@ -312,8 +330,16 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         )
 
     async def _request(
-        self, method: str, path: str, payload: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        null_ok: bool = False,
     ) -> dict[str, Any] | None:
+        """The JSON body, ``{}`` for an empty one, None on any failure.
+        ``null_ok``: a 2xx whose body is JSON ``null`` (Chatwoot's answer to
+        ``{"assignee_id": null}``) is ``{}`` too, not the failure None."""
         if not self._settings.chatwoot_enabled:
             _log.info("chatwoot_disabled_skipping_request", path=path)
             return None
@@ -333,9 +359,54 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             async with httpx.AsyncClient() as client:
                 res = await client.request(method, url, json=payload, headers=headers, timeout=10.0)
                 res.raise_for_status()
-                return res.json() if res.content else {}
+                body = res.json() if res.content else {}
+                return {} if body is None and null_ok else body
         except Exception as e:
             _log.error("chatwoot_request_failed", method=method, path=path, error=str(e))
+            return None
+
+    async def post_multipart_message(
+        self,
+        conv_id: str,
+        payload: dict[str, Any],
+        attachments: list[tuple[str, bytes, str]],
+    ) -> dict[str, Any] | None:
+        """POST a message with binary ``attachments[]`` via ``multipart/form-data``
+        (used by ``Reply to dealer & team`` so files emailed to a dealer are also
+        attached onto the marked private note in Chatwoot)."""
+        if not self._settings.chatwoot_enabled:
+            _log.info("chatwoot_disabled_skipping_multipart", conv_id=conv_id)
+            return None
+        url = f"{self._base()}/conversations/{conv_id}/messages"
+        token = self._settings.chatwoot_api_token
+        headers = {
+            "api_access_token": token,
+            "Api-Access-Token": token,
+        }
+        data: list[tuple[str, str]] = [
+            ("content", str(payload.get("content") or "")),
+            ("message_type", str(payload.get("message_type") or "outgoing")),
+            ("private", "true" if payload.get("private") else "false"),
+        ]
+        attrs = payload.get("content_attributes")
+        if isinstance(attrs, dict):
+            for k, v in attrs.items():
+                if isinstance(v, list):
+                    for item in v:
+                        data.append((f"content_attributes[{k}][]", str(item)))
+                elif v is not None:
+                    data.append((f"content_attributes[{k}]", str(v)))
+        files = [
+            ("attachments[]", (fname, content, mime))
+            for fname, content, mime in attachments
+        ]
+        try:
+            async with httpx.AsyncClient() as client:
+                res = await client.post(url, data=data, files=files, headers=headers, timeout=30.0)
+                res.raise_for_status()
+                return res.json() if res.content else {}
+        except Exception as e:
+            _log.error("chatwoot_multipart_message_failed", conv_id=conv_id, error=str(e))
             return None
 
     def _ticket_lock(self, ticket_id: str) -> asyncio.Lock:
@@ -397,7 +468,9 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
                     del self._ticket_locks[key]
         return lock
 
-    async def _post_labels_union(self, conv_id: str, labels: list[str]) -> None:
+    async def _post_labels_union(
+        self, conv_id: str, labels: list[str], *, skip_on_read_failure: bool = False
+    ) -> None:
         """Apply a BATCH of labels in one POST without replacing the set.
 
         Whole-branch review fix (Important 9): ``create_ticket`` and
@@ -422,6 +495,11 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         anyway (today's exact behaviour, logged), never silently doing
         nothing. Serialised under the per-conversation lock like every
         other read-modify-write here (see ``_ticket_lock``).
+
+        ``skip_on_read_failure=True`` (``add_labels``, the L2 callback label)
+        takes ``add_ticket_tag``'s rule instead: nothing depends on that
+        label firing, so a failed read skips the write rather than risk
+        wiping the set. The default keeps the escalation callers' behaviour.
         """
         async with self._ticket_lock(conv_id):
             res = await self._request("GET", f"/conversations/{conv_id}/labels")
@@ -429,6 +507,8 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             if res is None:
                 if self._settings.chatwoot_enabled:
                     _log.error("chatwoot_labels_read_failed", conversation_id=conv_id)
+                if skip_on_read_failure:
+                    return
             else:
                 payload = res.get("payload") if isinstance(res, dict) else None
                 current = [str(x) for x in payload] if isinstance(payload, list) else []
@@ -708,6 +788,16 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         payload = (res or {}).get("payload") if isinstance(res, dict) else None
         return [c for c in (payload or []) if isinstance(c, dict)]
 
+    async def get_contact(self, contact_id: int) -> dict[str, Any] | None:
+        """GET one contact (Customer 360 pick-list selection); None on any
+        failure or absence. Chatwoot wraps the record in ``payload``."""
+        res = await self._request("GET", f"/contacts/{int(contact_id)}", None)
+        if not isinstance(res, dict):
+            return None
+        payload = res.get("payload")
+        contact = payload if isinstance(payload, dict) else res
+        return contact if contact.get("id") is not None else None
+
     async def list_contact_conversations(self, contact_id: int) -> list[dict[str, Any]]:
         """Return ALL conversations (any status, any inbox) for a contact.
 
@@ -936,6 +1026,84 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
             f"/conversations/{ticket_id}/messages",
             {"content": text, "message_type": "outgoing", "private": True},
         )
+
+    async def list_teams(self) -> list[dict[str, Any]] | None:
+        """Chatwoot teams as ``[{"id", "name"}]``.
+
+        ``None`` means the lookup FAILED (``_request`` swallows HTTP errors and
+        returns None); ``[]`` means Chatwoot really has no teams. Callers that
+        cache must tell the two apart. Never raises.
+        """
+        try:
+            data = await self._request("GET", "/teams")
+            if not isinstance(data, list):
+                return None
+            return [
+                {"id": t["id"], "name": str(t.get("name") or "")}
+                for t in data
+                if isinstance(t, dict) and isinstance(t.get("id"), int)
+            ]
+        except Exception as e:  # noqa: BLE001 - fail-open by contract
+            _log.warning("chatwoot_list_teams_failed", error=str(e))
+            return None
+
+    async def list_team_member_ids(self, team_id: int) -> list[int] | None:
+        """User ids on a team. ``None`` = lookup failed, ``[]`` = genuinely empty."""
+        try:
+            data = await self._request("GET", f"/teams/{team_id}/team_members")
+            if not isinstance(data, list):
+                return None
+            return [u["id"] for u in data if isinstance(u, dict) and isinstance(u.get("id"), int)]
+        except Exception as e:  # noqa: BLE001 - fail-open by contract
+            _log.warning("chatwoot_list_team_members_failed", team_id=team_id, error=str(e))
+            return None
+
+    async def assign_conversation(
+        self, conversation_id: str, *, assignee_id: int | None, team_id: int | None
+    ) -> bool:
+        """Assign a conversation to an agent and/or a team. Best-effort: never raises.
+
+        Up to two POSTs, in an order that keeps Chatwoot's team auto-assign
+        from picking (and notifying) a random member:
+
+        - a person (the answered flow, an agent callback, an escalation to a
+          person): the person FIRST, then the team. The team POST keeps an
+          assignee who is a member of the team.
+        - a team only (the team callback): the team first, then
+          ``{"assignee_id": null}`` to clear any assignee, auto-assigned or
+          previous.
+
+        Each POST is attempted even if the other failed. Returns True only if
+        every POST succeeded (a 2xx, whatever its body).
+        """
+        path = f"/conversations/{conversation_id}/assignments"
+
+        async def _post(body: dict[str, Any]) -> bool:
+            return (await self._request("POST", path, body, null_ok=True)) is not None
+
+        try:
+            if assignee_id is not None:
+                ok = await _post({"assignee_id": assignee_id})
+                if team_id is not None:
+                    ok = await _post({"team_id": team_id}) and ok
+                return ok
+            if team_id is None:
+                return True
+            ok = await _post({"team_id": team_id})
+            return await _post({"assignee_id": None}) and ok
+        except Exception as e:  # noqa: BLE001 - fail-open by contract
+            _log.warning("chatwoot_assign_conversation_failed", error=str(e))
+            return False
+
+    async def add_labels(self, conversation_id: str, labels: list[str]) -> None:
+        """Union ``labels`` into the conversation's set (never replaces). If
+        the current set cannot be read the write is skipped (logged), as in
+        ``add_ticket_tag``: posting only ``labels`` would replace the whole
+        set. Never raises."""
+        try:
+            await self._post_labels_union(conversation_id, labels, skip_on_read_failure=True)
+        except Exception as e:  # noqa: BLE001 - best-effort write
+            _log.warning("chatwoot_add_labels_failed", error=str(e))
 
     def _pause_client(self) -> firestore.Client:
         # ONE client reused across pause reads/writes: the AI activity monitor
@@ -1289,6 +1457,45 @@ class ChatwootAdapter(ChatPort, TicketingPort, ConversationLogPort, HumanAgentBr
         if transcript_object:
             attrs["call_recording_transcript_object"] = transcript_object
         await self._merge_custom_attributes(ticket_id, attrs)
+
+    async def upsert_call_record(
+        self,
+        *,
+        call_sid: str,
+        conversation_display_id: str | int,
+        direction: str = "incoming",
+        status: str = "completed",
+        started_at: str | int | None = None,
+        duration_seconds: int | None = None,
+        end_reason: str | None = None,
+        accepted_by_agent_id: str | int | None = None,
+        transcript: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> bool:
+        """Idempotently upsert one Proton Twilio Voice call into Chatwoot's
+        native `calls` table (`POST /api/v1/accounts/:id/calls/sync`, fork
+        patch 0169). Fail-open: returns False when Chatwoot is disabled,
+        unreachable, or on an older image without the endpoint."""
+        body: dict[str, Any] = {
+            "call_sid": call_sid,
+            "conversation_display_id": str(conversation_display_id),
+            "direction": direction,
+            "status": status,
+        }
+        if started_at is not None:
+            body["started_at"] = started_at
+        if duration_seconds is not None:
+            body["duration_seconds"] = int(duration_seconds)
+        if end_reason:
+            body["end_reason"] = end_reason
+        if accepted_by_agent_id is not None and str(accepted_by_agent_id).strip():
+            body["accepted_by_agent_id"] = str(accepted_by_agent_id)
+        if transcript:
+            body["transcript"] = transcript
+        if meta:
+            body["meta"] = meta
+        res = await self._request("POST", "/calls/sync", body)
+        return isinstance(res, dict) and res.get("id") is not None
 
     async def get_inbox_working_hours(self, inbox_id: int) -> dict[str, Any] | None:
         """GET one inbox's business-hours config for the Task 6 handoff

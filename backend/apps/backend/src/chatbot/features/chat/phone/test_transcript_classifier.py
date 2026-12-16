@@ -102,3 +102,17 @@ async def test_concern_is_length_capped() -> None:
     gemini = _gemini(text='{"concern": "' + ("x" * 500) + '"}')
     result = await classify("USER: hi", gemini)
     assert len(result["concern"]) == 200
+
+
+async def test_uses_the_model_it_is_given() -> None:
+    """The bridge passes settings.gemini_model so a GEMINI_MODEL change moves
+    the post-call classifier too, instead of it staying on a hardcoded model."""
+    gemini = _gemini(text='{"status": "resolved"}')
+    await classify("USER: hi", gemini, "gemini-4-hydrogen")
+    assert gemini.aio.models.generate_content.call_args.kwargs["model"] == "gemini-4-hydrogen"
+
+
+async def test_falls_back_to_default_model_when_none_given() -> None:
+    gemini = _gemini(text='{"status": "resolved"}')
+    await classify("USER: hi", gemini)
+    assert gemini.aio.models.generate_content.call_args.kwargs["model"] == "gemini-4-hydrogen"

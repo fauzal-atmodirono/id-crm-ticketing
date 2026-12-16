@@ -1,0 +1,17 @@
+Subject: [PATCH] Label Channel::TwilioSms and Channel::Whatsapp as WhatsApp in Cases
+
+---
+diff --git a/app/javascript/dashboard/api/protonCases.js b/app/javascript/dashboard/api/protonCases.js
+index 7b0aacd..93228b2 100644
+--- a/app/javascript/dashboard/api/protonCases.js
++++ b/app/javascript/dashboard/api/protonCases.js
+@@ -191,6 +191,9 @@ function channelFromMeta(meta) {
+   const channelType = meta && meta.channel;
+   if (!channelType || typeof channelType !== 'string') return null;
+   const short = channelType.split('::').pop();
++  // 0168: Twilio WhatsApp inboxes use Channel::TwilioSms; normalize both
++  // TwilioSms and Whatsapp to "WhatsApp" in the Cases list and Channel filter.
++  if (short === 'TwilioSms' || short === 'Whatsapp') return 'WhatsApp';
+   return blankToNull(short);
+ }
+ 

@@ -1,0 +1,97 @@
+From: Proton CRM <dev@proton.local>
+Subject: [PATCH 0176] Show Proton case_ref as primary Case ID in Cases table and ConversationHeader
+
+Makes Proton's custom_attributes.case_ref (e.g. 030626-PROEV-31728) the primary
+displayed Case ID in both ProtonCasesTable.vue (default & Weekly Report views)
+and ConversationHeader.vue, keeping the internal Chatwoot #id as a subtle
+secondary tag for [CASE-n] email threading. Also adds shrink-0 to the header
+case_ref so narrow viewports never collapse it to 0px, and updates click-to-copy
+in ConversationHeader.vue to copy case_ref when present.
+---
+diff --git a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+index ee762c8..5ac4f05 100644
+--- a/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
++++ b/app/javascript/dashboard/components/widgets/ProtonCasesTable.vue
+@@ -628,20 +628,15 @@ export default {
+             <td class="px-3 py-2 whitespace-nowrap">
+               <router-link
+                 :to="conversationLink(row)"
++                :data-test="row.caseRef ? 'case-ref' : undefined"
+                 class="font-medium text-n-brand hover:underline"
+                 @click.stop
+               >
+-                #{{ row.id }}
++                {{ row.caseRef || `#${row.id}` }}
+               </router-link>
+-              <div
+-                v-if="row.caseRef"
+-                data-test="case-ref"
+-                class="text-xs text-n-slate-10"
+-              >
+-                {{ row.caseRef }}
+-              </div>
+               <div class="text-xs text-n-slate-10">
+-                {{ row.channel ?? '—' }}
++                <template v-if="row.caseRef">#{{ row.id }} · </template
++                >{{ row.channel ?? '—' }}
+               </div>
+               <div
+                 v-if="row.masterCaseId"
+@@ -884,16 +879,17 @@ export default {
+             <td class="px-3 py-2 whitespace-nowrap">
+               <router-link
+                 :to="conversationLink(row)"
++                :data-test="row.caseRef ? 'case-ref' : undefined"
+                 class="font-medium text-n-brand hover:underline"
+               >
+-                #{{ row.id }}
++                {{ row.caseRef || `#${row.id}` }}
+               </router-link>
+               <div
+                 v-if="row.caseRef"
+-                data-test="case-ref"
++                data-test="case-internal-id"
+                 class="text-xs text-n-slate-10"
+               >
+-                {{ row.caseRef }}
++                #{{ row.id }}
+               </div>
+             </td>
+             <td class="px-3 py-2 whitespace-nowrap tabular-nums">
+diff --git a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+index ed7e06d..899d382 100644
+--- a/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
++++ b/app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue
+@@ -144,7 +144,7 @@ const backToCases = computed(() => backToCasesLink(route));
+ 
+ const copyConversationId = async () => {
+   try {
+-    await copyTextToClipboard(String(props.chat.id));
++    await copyTextToClipboard(caseRef.value || String(props.chat.id));
+     useAlert(t('CONVERSATION.HEADER.COPY_ID_SUCCESS'));
+   } catch (error) {
+     // error
+@@ -193,17 +193,18 @@ const copyConversationId = async () => {
+         >
+           <button
+             type="button"
+-            class="truncate shrink-0 text-label-small text-n-slate-11 hover:text-n-slate-12 !p-0 cucursor-pointer"
++            :data-test="caseRef ? 'case-ref' : undefined"
++            class="shrink-0 font-medium text-label-small text-n-slate-12 hover:text-n-brand !p-0 cursor-pointer"
+             @click="copyConversationId"
+           >
+-            {{ `Case #${chat.id}` }}
++            {{ caseRef || `Case #${chat.id}` }}
+           </button>
+           <span
+             v-if="caseRef"
+-            data-test="case-ref"
+-            class="truncate text-label-small text-n-slate-11"
++            data-test="case-internal-id"
++            class="shrink-0 text-label-small text-n-slate-10"
+           >
+-            {{ caseRef }}
++            {{ `#${chat.id}` }}
+           </span>
+           <template v-if="protonCaseStatus">
+             <span>•</span>

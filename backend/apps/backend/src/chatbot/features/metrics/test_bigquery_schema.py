@@ -35,6 +35,15 @@ def test_schema_has_expected_fields() -> None:
         "received_in_business_hours",
         "received_at_local",
         # P3: the case columns the report decks print
+        "escalation_notified_at",  # Task 28
+        "escalation_replied_at",
+        "escalation_notified_targets",
+        "escalation_replied_targets",  # Task 28 fix 1
+        "escalation_targets",
+        "ai_handoff_reason",  # Task 33
+        "ai_handoff_at",
+        "ai_draft_outcome",
+        "ai_draft_similarity",
         "case_detail",
         "case_state",
         "escalated_to",
@@ -45,6 +54,7 @@ def test_schema_has_expected_fields() -> None:
         "wip_issue",
         "wip_action_taken",
         "wip_next_action",
+        "temp_close_reason",  # Task 29
         # P4: the raw label list, for the tag breakdown
         "labels",
     }
@@ -87,6 +97,9 @@ def test_view_ddls_keys_and_targets() -> None:
         # are separate views rather than widening the month-grain ones.
         "v_state_trend_daily",
         "v_volume_by_type_division_daily",
+        # Task 27: day-grain concern x vehicle-model pivot
+        "v_concern_model_pivot",
+        "v_escalation_response",
         # P1: the after-hours split
         "v_first_response_by_hours_split",
         "v_volume_after_hours",

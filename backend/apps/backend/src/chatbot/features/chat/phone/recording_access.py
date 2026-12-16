@@ -45,6 +45,20 @@ served unbound. A backend identity that cannot be resolved disables the legacy
 path (fail closed). Residue, stated plainly: if the backend's token is a human
 admin's personal token, that admin's hand-typed notes look backend-authored --
 the CallSid match is what still confines such a note to this call's own audio.
+
+**Author-less legacy notes** (FIX-80 / VOICE-005). Archive notes posted before
+the backend authored them as its own user (on proton: 20 Aug - 9 Nov 2026)
+carry NO sender at all in Chatwoot (`sender_type`/`sender_id` NULL), so the
+author check above refused every one and those calls could not be played. A
+note is accepted as legacy only when it has no author whatsoever (a note by
+any other user, agent bot or contact is still refused), is a private OUTGOING
+message read from this conversation's own list, and parses as an archive note
+in this bucket/prefix. Its objects then face exactly the same proof as a
+backend note's -- metadata bound to this conversation, or a legacy object
+whose CallSid is this conversation's own phone session -- so an author-less
+note (e.g. one an admin's automation rule could post) can at most point at
+this conversation's own recording. The backend identity must still resolve:
+an unknown identity keeps the whole note path closed, as before.
 """
 
 from __future__ import annotations
@@ -277,6 +291,34 @@ def message_sender(msg: dict[str, Any]) -> tuple[str, int] | None:
         return None
 
 
+def _is_authorless(msg: dict[str, Any]) -> bool:
+    """No author of any kind: no `sender` object, and the flat `sender_type`
+    and `sender_id` both null/absent. A message with a type but no id (or the
+    reverse) is malformed, not author-less, and is not accepted as legacy."""
+    return (
+        not msg.get("sender")
+        and msg.get("sender_type") in (None, "")
+        and msg.get("sender_id") is None
+    )
+
+
+def _is_outgoing(msg: dict[str, Any]) -> bool:
+    """Chatwoot message_type `outgoing` (1 in the integer form the messages
+    API returns). Excludes incoming, activity and template messages, which
+    are also sender-less in some cases and were never archive notes."""
+    return msg.get("message_type") in (1, "1", "outgoing")
+
+
+def trusted_archive_author(msg: dict[str, Any], backend: tuple[str, int]) -> bool:
+    """May this private message's archive note be trusted, by who wrote it?
+    The backend's own identity, or -- legacy, FIX-80 -- no author at all on an
+    outgoing message (module docstring). Privacy, the conversation and the
+    note format are checked by the callers; the objects are proven after."""
+    if message_sender(msg) == backend:
+        return True
+    return _is_authorless(msg) and _is_outgoing(msg)
+
+
 def call_sid_of(object_name: str) -> str:
     """`<prefix>/<day>/<CallSid>.<ext>` -> `<CallSid>`."""
     return object_name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
@@ -308,14 +350,15 @@ async def _backend_note(
     bucket: str,
     prefix: str,
 ) -> ArchivedRecording | None:
-    """Newest private archive note authored by the backend itself."""
+    """Newest private archive note authored by the backend itself, or a
+    legacy author-less one (`trusted_archive_author`)."""
     before: Any = None
     for _ in range(_MAX_NOTE_PAGES):
         page = _message_list(await read_messages(conversation_id, before))
         if not page:
             return None
         for msg in sorted(page, key=lambda m: m.get("id") or 0, reverse=True):
-            if not msg.get("private") or message_sender(msg) != backend:
+            if not msg.get("private") or not trusted_archive_author(msg, backend):
                 continue
             rec = parse_archive_note(str(msg.get("content") or ""), bucket, prefix)
             if rec is not None:
@@ -504,8 +547,9 @@ async def resolve_note_recording(  # noqa: PLR0911 -- each return is one documen
     The message is read from this conversation's own message list (Chatwoot's
     `before=<id+1>` page ends at it), so a message id belonging to another
     conversation is simply not found. It must be a private note authored by the
-    backend's own identity (`ApiTokenIdentity`; unknown identity -> refused)
-    that parses as an archive note in this bucket/prefix. Its objects are then
+    backend's own identity (`ApiTokenIdentity`; unknown identity -> refused),
+    or a legacy author-less outgoing note (`trusted_archive_author`), that
+    parses as an archive note in this bucket/prefix. Its objects are then
     proven exactly as the newest-note path proves them
     (`_prove_note_recording`). Status `empty` when no archive bucket is
     configured, `missing` (no such backend archive note here), else as
@@ -529,7 +573,7 @@ async def resolve_note_recording(  # noqa: PLR0911 -- each return is one documen
     if (
         msg is None
         or not msg.get("private")
-        or message_sender(msg) != backend
+        or not trusted_archive_author(msg, backend)
         or (msg.get("conversation_id") is not None and str(msg.get("conversation_id")) != cid)
     ):
         return Resolution("missing")

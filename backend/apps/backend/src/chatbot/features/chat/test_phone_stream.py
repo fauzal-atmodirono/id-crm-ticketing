@@ -1,3 +1,6 @@
+import base64
+import math
+import struct
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -5,6 +8,7 @@ from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 
+from chatbot.features.chat.phone.audio_codec import pcm24k_to_mulaw8k
 from chatbot.features.chat.phone.live_events import AudioOut, LiveEvent
 from chatbot.features.chat.router import build_chat_router
 from chatbot.platform.config import Settings, get_settings
@@ -130,3 +134,60 @@ def test_handoff_paragraph_promises_a_transfer_only_when_the_flag_is_on() -> Non
     assert "Let me try to get a specialist for you now" in instruction
     assert '"transferring"' in instruction
     assert '"ticket_created"' in instruction
+
+
+def test_malaysian_accent_instruction_injected_only_when_configured() -> None:
+    baseline = _captured_instruction(Settings(_env_file=None))
+    assert "Voice & Malaysian delivery style:" not in baseline
+    assert "Kuala Lumpur" not in baseline
+
+    # TTS-only override must not alter phone system_instruction.
+    tts_only = _captured_instruction(
+        Settings(_env_file=None, gemini_tts_style_prompt="Warm studio narrator")
+    )
+    assert tts_only == baseline
+
+    # Named profile injects phone_accent_instruction.
+    profiled = _captured_instruction(Settings(_env_file=None, voice_locale_profile="my_friendly"))
+    assert "Voice & Malaysian delivery style:" in profiled
+    assert "Kuala Lumpur" in profiled
+
+    # Explicit phone accent override works even without a profile name.
+    custom = _captured_instruction(
+        Settings(_env_file=None, phone_accent_instruction="Speak with a warm Penang accent.")
+    )
+    assert "Speak with a warm Penang accent." in custom
+
+
+def test_stream_applies_outbound_ambience_only_when_enabled() -> None:
+    # 20 ms 500 Hz tone at 24 kHz (480 samples) so ambience DSP produces distinct output.
+    tone_samples = [
+        int(12000 * math.sin(2.0 * math.pi * 500.0 * i / 24000.0)) for i in range(480)
+    ]
+    pcm24k = struct.pack(f"<{len(tone_samples)}h", *tone_samples)
+    expected_dry = pcm24k_to_mulaw8k(pcm24k)
+
+    def _run_one_frame(settings: Settings) -> bytes:
+        @asynccontextmanager
+        async def factory(
+            _settings: Any, _system_instruction: Any, _tools: Any
+        ) -> AsyncIterator[_FakeLive]:
+            yield _FakeLive([AudioOut(pcm24k)])
+
+        orch = _orch()
+        orch._settings = settings
+        app = create_app(get_settings())
+        app.include_router(build_chat_router(orch, live_session_factory=factory))
+        client = TestClient(app)
+        with client.websocket_connect("/voice/phone/stream") as ws:
+            ws.send_json({"event": "start", "start": {"streamSid": "S1", "callSid": "C1"}})
+            msg = ws.receive_json()
+            assert msg["event"] == "media"
+            return base64.b64decode(msg["media"]["payload"])
+
+    dry_out = _run_one_frame(Settings(_env_file=None, voice_ambience_enabled=False))
+    assert dry_out == expected_dry
+
+    wet_out = _run_one_frame(Settings(_env_file=None, voice_ambience_enabled=True))
+    assert len(wet_out) == len(expected_dry)
+    assert wet_out != expected_dry

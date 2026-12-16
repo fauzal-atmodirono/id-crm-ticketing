@@ -22,6 +22,7 @@ from chatbot.features.chat.adapters.mock import (
     MockVoiceAdapter,
 )
 from chatbot.features.chat.phone.caller_context import CallerContext
+from chatbot.features.chat.prompts import AGENT_INSTRUCTION
 from chatbot.features.chat.service import OrchestratorService
 from chatbot.features.contact_context.personal import PRIVACY_FLOOR
 from chatbot.platform.config import get_settings
@@ -303,13 +304,30 @@ async def test_recognised_trusted_session_hands_the_number_to_bookings() -> None
 
 
 @pytest.mark.asyncio
-async def test_anonymous_and_unknown_sessions_hand_over_no_number() -> None:
+async def test_anonymous_session_hands_over_no_number() -> None:
     svc, served, deltas = _svc_deltas(_settings(), _Lookup())
     await svc.handle_turn(session_id="sim-1", text="book a test drive")
-    await svc.handle_turn(session_id="sim-2", text="book a test drive", persona_phone=NEW)
     # an entry exists but is not trusted: the number is explicitly cleared
-    assert deltas == [{"caller_trusted_phone": ""}, {"caller_trusted_phone": ""}]
+    assert deltas == [{"caller_trusted_phone": ""}]
     assert "already have their phone number" not in served[-1]
+
+
+@pytest.mark.asyncio
+async def test_new_customer_on_a_trusted_number_is_not_asked_for_it() -> None:
+    # 16 Nov: a WhatsApp test-drive request was asked for the phone number the
+    # chat itself comes from. A verified number (signed WhatsApp sender or an
+    # allowlisted persona) is known whether or not it matches a record.
+    svc, served, deltas = _svc_deltas(_settings(), _Lookup())
+    await svc.handle_turn(session_id="sim-2", text="book a test drive", persona_phone=NEW)
+    assert deltas[-1] == {"caller_trusted_phone": NEW}
+    assert "already have their phone number" in served[-1]
+    assert "NEW customer" in served[-1]
+    assert NEW not in served[-1]
+
+
+def test_the_booking_checklist_defers_to_a_known_phone_number() -> None:
+    line = next(x for x in AGENT_INSTRUCTION.splitlines() if "Phone Number" in x)
+    assert "unless" in line and "already have" in line
 
 
 @pytest.mark.asyncio

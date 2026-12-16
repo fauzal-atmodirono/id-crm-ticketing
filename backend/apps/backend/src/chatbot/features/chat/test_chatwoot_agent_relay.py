@@ -47,6 +47,43 @@ async def test_agent_outgoing_is_relayed_and_published() -> None:
 
 
 @pytest.mark.asyncio
+async def test_private_note_from_a_macro_is_never_relayed() -> None:
+    # FIX-81 / SET-011: a Chatwoot macro's "add private note" step creates an
+    # OUTGOING message with private: true, authored by the agent who ran it,
+    # and fires message_created at us (shape taken from the 9 Dec proton
+    # webhook for message 2704). Chatwoot's own SendReplyJob is a no-op for a
+    # private note; our relay must be too -- it is the one path from Chatwoot
+    # back to the customer's WhatsApp that a fork patch doesn't guard.
+    settings = Settings(crm_provider="chatwoot", phone_enabled=False, chatwoot_webhook_secret="")
+    adapter = ChatwootAdapter(settings)
+    orch = MagicMock()
+    orch._settings = settings
+    orch._ticketing_port = adapter
+    store = InMemoryHandoffStore()
+    bridge = HandoffBridge(store=store)
+    await bridge.register("whatsapp-+60123", "327")
+    bridge.publish = AsyncMock()  # type: ignore[method-assign]
+
+    payload: dict[str, Any] = {
+        "event": "message_created",
+        "id": 2704,
+        "message_type": "outgoing",
+        "private": True,
+        "content": "[TEST] macro ran r123abcde",
+        "content_type": "text",
+        "conversation": {"id": 327, "inbox_id": 1, "channel": "Channel::Api"},
+        "sender": {"id": 9, "name": "Agent", "type": "user"},
+    }
+    assert adapter.parse_webhook_events(payload) == []
+
+    client = _client(orch, bridge, adapter)
+    res = client.post("/webhooks/chatwoot", json=payload)
+    assert res.status_code == 200
+    assert res.json() == {"status": "ignored"}
+    bridge.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_webhook_ignores_other_inbox_on_shared_account() -> None:
     # On a shared Chatwoot account, the account webhook fires for ALL inboxes.
     # Events for an inbox other than ours must be ignored — never run our AI on

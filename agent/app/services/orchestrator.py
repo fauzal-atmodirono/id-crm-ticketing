@@ -34,7 +34,8 @@ from app.clients.deps import get_chatwoot_client, get_proton_config_client
 from app.config import get_settings
 from app.db.models import AiAction
 from app.db.session import async_session_maker
-from app.services import lifecycle, lifecycle_store, whatsapp_format
+from app.services import ai_handoff_reason, lifecycle, lifecycle_store, whatsapp_format
+from app.services.ai_draft_outcome import AI_HANDOFF_ACK_MARKER, SUGGESTED_REPLY_PREFIX
 from app.services.customer_context import format_customer_context
 from app.services import demo_persona
 from app.services import investor_profile
@@ -241,6 +242,23 @@ async def _maybe_handle_lifecycle_reply(payload: dict) -> None:
         )
         return
 
+    if state == lifecycle.AWAITING_SURVEY and lifecycle.parse_rating(
+        payload.get("content") or ""
+    ) is None:
+        # No 1-5 rating in it, so it is not an answer to the survey: the
+        # customer is back with something new ("Hi"). Swallowing it as an
+        # unparsed rating answered them with "Thank you for your feedback!" and
+        # the AI never saw it (proton 9 Dec). Chatwoot has already moved the
+        # resolved conversation to `pending`, so end the survey quietly and let
+        # the message fall through to the bot path below.
+        try:
+            await lifecycle.abandon_survey(conversation_id)
+        except Exception:
+            logger.debug(
+                "orchestrator: abandoning the survey failed for %s", conversation_id,
+                exc_info=True,
+            )
+        return
     if state in (lifecycle.AWAITING_RESOLUTION, lifecycle.AWAITING_SURVEY):
         text = payload.get("content") or ""
         inbox_id: int | None = (payload.get("conversation") or {}).get("inbox_id")
@@ -946,7 +964,10 @@ async def _process_via_chat_agent(
     if result is None:
         # Backend unconfigured/unreachable/error → hand off rather than go silent.
         await _log_chat_action(conversation_id, "chat_turn:unavailable", "backend unavailable")
-        await _handoff_to_human_via_chatwoot(conversation_id, chatwoot, handoff_message)
+        await _handoff_to_human_via_chatwoot(
+            conversation_id, chatwoot, handoff_message,
+            reason_code=ai_handoff_reason.AI_UNAVAILABLE,
+        )
         return
 
     if result.get("forwarded_to_agent"):
@@ -965,14 +986,20 @@ async def _process_via_chat_agent(
         if ai_ack:
             chunks = await _format_reply_for_channel(ai_ack, chatwoot, inbox_id)
             handoff_message = "\n\n".join(chunks) or handoff_message
-        await _handoff_to_human_via_chatwoot(conversation_id, chatwoot, handoff_message)
+        await _handoff_to_human_via_chatwoot(
+            conversation_id, chatwoot, handoff_message,
+            reason_code=ai_handoff_reason.reason_for_chat_turn(reason),
+        )
         return
 
     reply = (result.get("reply") or "").strip()
     if not reply:
         # No reply and no handoff (e.g. empty generation) → fail-open handoff.
         await _log_chat_action(conversation_id, "chat_turn:empty", "")
-        await _handoff_to_human_via_chatwoot(conversation_id, chatwoot, handoff_message)
+        await _handoff_to_human_via_chatwoot(
+            conversation_id, chatwoot, handoff_message,
+            reason_code=ai_handoff_reason.AI_EMPTY_REPLY,
+        )
         return
 
     await _log_chat_action(conversation_id, "chat_turn:reply", reply)
@@ -991,14 +1018,14 @@ async def _process_via_chat_agent(
     else:
         await chatwoot.create_message(
             conversation_id,
-            f"🤖 Suggested reply:\n\n{reply}",
+            f"{SUGGESTED_REPLY_PREFIX}{reply}",
             private=True,
         )
         await chatwoot.toggle_status(conversation_id, "open")
 
 
 async def _handoff_to_human_via_chatwoot(
-    conversation_id, chatwoot, handoff_message: str
+    conversation_id, chatwoot, handoff_message: str, reason_code: str | None = None
 ) -> None:
     """Acknowledge the customer (best-effort) then reopen the conversation for
     a human. Used for `handoff_to_human` and, on Chatwoot-only tenants, for
@@ -1006,11 +1033,25 @@ async def _handoff_to_human_via_chatwoot(
     post never prevents the reopen: a handoff must ALWAYS leave the
     conversation visible to a human, never silently stuck in bot-pending. The
     text is the assistant's persona `handoff_message`, falling back to the
-    tenant `handoff_default_message` (empty → nothing posted, reopen only)."""
-    text = handoff_message or get_settings().handoff_default_message
+    tenant `handoff_default_message` (empty → nothing posted, reopen only).
+
+    `reason_code` (Task 33) is the AI's normalised handoff reason; it is
+    stamped on the conversation AFTER the reopen and assignment, so the stamp
+    can never delay or block the handoff (no-op while
+    AI_HANDOFF_REASON_STAMP_ENABLED is off, or without a code)."""
+    settings = get_settings()
+    text = handoff_message or settings.handoff_default_message
     if text:
+        # Task 33 fix 1: tagged while draft acceptance runs, so the ack (posted
+        # with the integration user's token) is never taken for the human's
+        # reply to an AI draft. Off: the post is exactly as before.
+        tag = (
+            {"content_attributes": {AI_HANDOFF_ACK_MARKER: True}}
+            if settings.ai_draft_outcome_enabled
+            else {}
+        )
         try:
-            await chatwoot.create_message(conversation_id, text, private=False)
+            await chatwoot.create_message(conversation_id, text, private=False, **tag)
         except httpx.HTTPError:
             logger.exception(
                 "orchestrator: failed to post handoff acknowledgment for "
@@ -1021,6 +1062,8 @@ async def _handoff_to_human_via_chatwoot(
     proton = get_proton_config_client()
     if proton is not None:
         await proton.assign_agent(conversation_id)
+    if reason_code is not None:
+        await ai_handoff_reason.stamp_handoff_reason(conversation_id, reason_code, chatwoot)
 
 
 async def _execute_decision(
@@ -1081,7 +1124,7 @@ async def _execute_decision(
         else:
             await chatwoot.create_message(
                 conversation_id,
-                f"🤖 Suggested reply:\n\n{text}",
+                f"{SUGGESTED_REPLY_PREFIX}{text}",
                 private=True,
             )
             await chatwoot.toggle_status(conversation_id, "open")
@@ -1090,7 +1133,10 @@ async def _execute_decision(
         # Chatwoot handoff — acknowledge the customer and reopen for a human
         # agent.
         await _handoff_to_human_via_chatwoot(
-            conversation_id, chatwoot, handoff_message
+            conversation_id, chatwoot, handoff_message,
+            reason_code=ai_handoff_reason.reason_for_decision(
+                decision.action, decision.args.get("reason")
+            ),
         )
     else:
         # handoff_to_human, or any unrecognized action -- always hand off
@@ -1102,4 +1148,9 @@ async def _execute_decision(
                 decision.action,
                 conversation_id,
             )
-        await _handoff_to_human_via_chatwoot(conversation_id, chatwoot, handoff_message)
+        await _handoff_to_human_via_chatwoot(
+            conversation_id, chatwoot, handoff_message,
+            reason_code=ai_handoff_reason.reason_for_decision(
+                decision.action, decision.args.get("reason")
+            ),
+        )

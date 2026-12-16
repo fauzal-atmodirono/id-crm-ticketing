@@ -11,14 +11,17 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import structlog
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, Text, func, text
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, Text, func, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     async_sessionmaker,
     create_async_engine,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+_log = structlog.get_logger(__name__)
 
 EMBEDDING_DIM = 768  # text-embedding-004
 
@@ -38,6 +41,13 @@ class KbDocument(Base):
     char_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
     error: Mapped[str | None] = mapped_column(Text)
+    active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    doc_type: Mapped[str] = mapped_column(
+        Text, nullable=False, default="document", server_default=text("'document'")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -91,3 +101,31 @@ async def init_kb_db(engine: AsyncEngine) -> None:
                 "ON kb_chunks USING hnsw (embedding vector_cosine_ops)"
             )
         )
+    await _upgrade_kb_documents(engine)
+
+
+# Same three columns, types and defaults as scripts/ops/kb_alter_2026-12.sql.
+# create_all never alters an existing table, and every ORM read of
+# kb_documents names these columns, so a tenant whose table predates Phase 4
+# would lose its operator KB until the SQL ran. The manual script stays the
+# controlled path; this makes deploy order irrelevant.
+_KB_DOCUMENT_UPGRADES = (
+    "ALTER TABLE kb_documents "
+    "ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT true, "
+    "ADD COLUMN IF NOT EXISTS valid_until TIMESTAMPTZ NULL, "
+    "ADD COLUMN IF NOT EXISTS doc_type TEXT NOT NULL DEFAULT 'document'"
+)
+
+
+async def _upgrade_kb_documents(engine: AsyncEngine) -> None:
+    """Own transaction with a 5 s lock_timeout: the ALTER needs a brief ACCESS
+    EXCLUSIVE lock and must not queue behind a long query and block KB reads.
+    Fail open -- a failure leaves the KB degraded (logged), never aborts boot."""
+    if engine.dialect.name != "postgresql":
+        return
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+            await conn.execute(text(_KB_DOCUMENT_UPGRADES))
+    except Exception as exc:
+        _log.error("kb_schema_upgrade_failed", error_type=type(exc).__name__, error=str(exc))

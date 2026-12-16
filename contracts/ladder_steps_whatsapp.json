@@ -1,0 +1,8 @@
+[
+  {"step_no": 1, "delay_working_hours": 0, "to_roles": ["cre", "sales_aftersales_mgr"], "cc_roles": ["principal", "area_regional_mgr", "hod"], "label": ""},
+  {"step_no": 2, "delay_working_hours": 2, "to_roles": [], "cc_roles": [], "label": "ACKNOWLEDGEMENT DUE"},
+  {"step_no": 3, "delay_working_hours": 4, "to_roles": ["principal"], "cc_roles": ["owner", "sales_aftersales_mgr", "cre", "area_regional_mgr", "hod"], "label": "1ST REMINDER", "channels": ["email", "whatsapp"]},
+  {"step_no": 4, "delay_working_hours": 8, "to_roles": ["owner"], "cc_roles": ["principal", "sales_aftersales_mgr", "cre", "area_regional_mgr", "hod"], "label": "2ND REMINDER", "channels": ["email", "whatsapp"]},
+  {"step_no": 5, "delay_working_hours": 8, "to_roles": ["principal", "owner"], "cc_roles": ["sales_aftersales_mgr", "cre", "area_regional_mgr", "hod"], "label": "FINAL ESCALATION - TELEPHONE", "channels": ["phone"]},
+  {"step_no": 6, "delay_working_hours": 48, "to_roles": ["owner"], "cc_roles": ["principal", "area_regional_mgr", "hod"], "label": "48H UNRESOLVED", "fires_after_reply": true, "channels": ["email", "whatsapp"]}
+]

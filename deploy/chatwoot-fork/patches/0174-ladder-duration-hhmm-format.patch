@@ -1,0 +1,60 @@
+Subject: [PATCH] Display and prompt escalation ladder timers in hh:mm format (A23/Q3)
+
+PRONET confirmed `hh:mm` as the escalation ladder timer format (15 Dec 2026,
+A23 / Q3). Update `formatHours()` in `ladderDuration.js` to format stored
+working hours as zero-padded `hh:mm` (e.g. `00:30`, `01:30`, `04:00`, `48:00`)
+and update `LadderTab.vue` placeholder, validation alert, and helper hint to
+`hh:mm` while keeping `parseDuration()` backward-compatible with legacy inputs.
+
+---
+diff --git a/app/javascript/dashboard/views/escalationRouting/LadderTab.vue b/app/javascript/dashboard/views/escalationRouting/LadderTab.vue
+index b13b7b8..a9ff11a 100644
+--- a/app/javascript/dashboard/views/escalationRouting/LadderTab.vue
++++ b/app/javascript/dashboard/views/escalationRouting/LadderTab.vue
+@@ -83,7 +83,7 @@ function preview(key) {
+ 
+ async function save() {
+   if (invalidSteps.value.length) {
+-    useAlert('Some step times are not understood. Use e.g. 30m, 1h 30m, 4h or DD:HH:MM.');
++    useAlert('Some step times are not understood. Use hh:mm (e.g. 00:30, 01:30, 04:00).');
+     return;
+   }
+   saving.value = true;
+@@ -169,7 +169,7 @@ const hoursInput =
+               v-model="local[s.key]"
+               type="text"
+               inputmode="text"
+-              placeholder="e.g. 30m"
++              placeholder="hh:mm"
+               :aria-label="`Step ${s.no} duration`"
+               :aria-invalid="parsed[s.key] === 'invalid'"
+               :class="[hoursInput, parsed[s.key] === 'invalid' ? '!border-n-ruby-8' : '']"
+@@ -233,7 +233,7 @@ const hoursInput =
+         {{ saving ? 'Saving…' : 'Save ladder' }}
+       </button>
+       <span class="text-xs text-n-slate-11">
+-        Times take 30m, 1h 30m, 4h, 1d (24 working hours) or DD:HH:MM. Blank uses the deployment's value.
++        Format: hh:mm (working hours, e.g. 00:30, 02:00, 04:00, 48:00). Blank uses the deployment's value.
+       </span>
+     </div>
+   </div>
+diff --git a/app/javascript/dashboard/views/escalationRouting/ladderDuration.js b/app/javascript/dashboard/views/escalationRouting/ladderDuration.js
+index f122124..35550af 100644
+--- a/app/javascript/dashboard/views/escalationRouting/ladderDuration.js
++++ b/app/javascript/dashboard/views/escalationRouting/ladderDuration.js
+@@ -64,13 +64,12 @@ export function parseDuration(raw) {
+   return consumed ? fromMinutes(total) : 'invalid';
+ }
+ 
+-// Hours -> the short form the field shows ("1h 30m", "30m", "28h").
++// Hours -> hh:mm form (patch 0174, A23/Q3: "00:30", "01:30", "04:00", "48:00").
+ export function formatHours(value) {
+   if (value === null || value === undefined || value === '') return '';
+   const total = Math.round(Number(value) * 60);
+   if (!Number.isFinite(total)) return '';
+   const hours = Math.floor(total / 60);
+   const minutes = total % 60;
+-  if (!hours) return `${minutes}m`;
+-  return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
++  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+ }

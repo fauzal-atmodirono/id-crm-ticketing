@@ -348,7 +348,16 @@ def build_routing_router(
             return {"assigned_agent_id": None, "disabled": True}
 
         channel = await assigner.resolve_channel(body.conversation_id)
-        agent_id = await routing_svc.pick_agent(channel)
+        inbox_id = (
+            await assigner.resolve_inbox_id(body.conversation_id)
+            if settings.routing_inbox_membership_enabled
+            else None
+        )
+        agent_id = (
+            await routing_svc.pick_agent(channel, inbox_id=inbox_id)
+            if inbox_id is not None
+            else await routing_svc.pick_agent(channel)
+        )
         if agent_id is not None:
             await assigner.assign(body.conversation_id, agent_id)
         return {"assigned_agent_id": agent_id, "channel": channel}

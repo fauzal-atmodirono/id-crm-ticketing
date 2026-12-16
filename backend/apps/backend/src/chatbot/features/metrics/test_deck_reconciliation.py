@@ -460,9 +460,8 @@ def test_monthly_case_type_totals_match_the_deck() -> None:
 #   to "June 2026" without misrepresenting what the number means. Forcing a
 #   test to assert 353 against an all-time query would be exactly the kind
 #   of test that "tells a human the numbers reconcile when they do not."
-# - HQ: there is no "escalated to HQ" concept anywhere in the schema at
-#   all. `CONVERSATIONS_SCHEMA` and every view in `bigquery_schema.py` only
-#   ever track `dealer_escalated_at` (escalation *to a dealer*); nothing
-#   records an HQ escalation timestamp, flag, or dimension. This isn't a
-#   period-filtering gap like the one above -- the data literally doesn't
-#   exist yet. See the spec for this as a new, not-yet-scoped gap.
+# - HQ: since Task 29, `escalated_to` = `hq` marks a case notified to an
+#   internal department with no dealer (mapping.py `_escalated_to`) and
+#   `v_case_state_trend` / `/metrics/case-state-trend` carry it. There is
+#   still no HQ escalation TIMESTAMP, so an HQ turnaround cannot be
+#   reconciled against a deck figure; only the count can.

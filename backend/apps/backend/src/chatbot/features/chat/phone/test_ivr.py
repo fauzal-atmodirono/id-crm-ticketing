@@ -688,7 +688,10 @@ def test_menu_off_with_after_hours_and_voicemail_on_leaves_incoming_unchanged(cl
     client, _ = _client(_IvrLog(), settings=settings)
     res = client.post("/voice/phone/incoming")
     assert res.text == connect_stream_twiml("wss://example.ngrok.app/voice/phone/stream", None)
-    assert client.post("/voice/phone/ivr/voicemail").status_code == 404
+    # Task 4: the voicemail <Record action> route is served without the menu
+    # (signature-checked: unsigned -> 401); the menu routes are not.
+    assert client.post("/voice/phone/ivr/voicemail").status_code == 401
+    assert client.post("/voice/phone/ivr/menu").status_code == 404
 
 
 @pytest.mark.parametrize("call_status", ["completed", "canceled"])
@@ -890,3 +893,126 @@ def test_ivr_acw_respects_the_flag_and_the_hold() -> None:
         {"DialCallStatus": "completed"},
     )
     assert acw.calls == []
+
+
+# --- Task 17: voicemails reach the archive, and lose the Twilio link ---------
+
+_RE_VM = "RE" + "c" * 32
+_VM_FORM = {
+    "RecordingSid": _RE_VM,
+    "RecordingUrl": f"https://api.twilio.com/2010-04-01/Accounts/AC1/Recordings/{_RE_VM}",
+    "RecordingDuration": "9",
+}
+_VM_Q = {"lang": "en", "cat": "inquiry", "reason": "no_answer"}
+
+
+@pytest.mark.usefixtures("clock")
+def test_voicemail_archived_when_only_archive_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Archive on, transcription off: the voicemail must still be archived,
+    or its Twilio copy could never be removed."""
+    from unittest.mock import AsyncMock
+
+    from chatbot.features.chat.phone import ivr_router
+    from chatbot.features.chat.phone.voicemail_ingest import reset_processed_voicemails
+
+    reset_processed_voicemails()
+    processed = AsyncMock(return_value=True)
+    monkeypatch.setattr(ivr_router, "process_recording", processed)
+    client, _ = _client(
+        _IvrLog(),
+        settings=_agent_settings(
+            phone_voicemail_ingest_enabled=True,
+            phone_recording_archive_enabled=True,
+            phone_recording_archive_bucket="bucket-x",
+            phone_recording_transcription_enabled=False,
+        ),
+    )
+    _post(client, "/voice/phone/ivr/voicemail", _VM_Q, _VM_FORM)
+    processed.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("clock")
+def test_voicemail_passes_recording_sid(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from chatbot.features.chat.phone import ivr_router
+    from chatbot.features.chat.phone.voicemail_ingest import reset_processed_voicemails
+
+    reset_processed_voicemails()
+    processed = AsyncMock(return_value=True)
+    monkeypatch.setattr(ivr_router, "process_recording", processed)
+    client, _ = _client(
+        _IvrLog(),
+        settings=_agent_settings(
+            phone_voicemail_ingest_enabled=True, phone_recording_transcription_enabled=True
+        ),
+    )
+    _post(client, "/voice/phone/ivr/voicemail", _VM_Q, _VM_FORM)
+    assert processed.await_args.kwargs["recording_sid"] == _RE_VM
+
+
+@pytest.mark.usefixtures("clock")
+def test_voicemail_note_points_at_player_when_delete_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Twilio's copy is deleted once archived, so the player is the place to
+    listen. Review fix (Important 2): the Twilio link stays as the fallback
+    for the time before archiving -- or if archiving fails, when Twilio's copy
+    is kept and would otherwise be unreachable from the CRM."""
+    from unittest.mock import AsyncMock
+
+    from chatbot.features.chat.phone import ivr_router
+    from chatbot.features.chat.phone.voicemail_ingest import reset_processed_voicemails
+
+    reset_processed_voicemails()
+    monkeypatch.setattr(ivr_router, "process_recording", AsyncMock(return_value=True))
+    log = _IvrLog()
+    client, _ = _client(
+        log,
+        settings=_agent_settings(
+            phone_voicemail_ingest_enabled=True,
+            phone_recording_archive_enabled=True,
+            phone_recording_archive_bucket="bucket-x",
+            phone_recording_twilio_delete_enabled=True,
+        ),
+    )
+    _post(client, "/voice/phone/ivr/voicemail", _VM_Q, _VM_FORM)
+    note = log.comments[0][1]
+    assert "Recording: play it from the call recording on this conversation" in note
+    assert f"Until it is archived: {_VM_FORM['RecordingUrl']}.mp3" in note
+
+
+@pytest.mark.usefixtures("clock")
+def test_voicemail_note_unchanged_when_delete_flag_on_but_archive_off() -> None:
+    """Delete flag without the archive does nothing, so the note must not
+    send agents to a player that has no recording."""
+    from chatbot.features.chat.phone.voicemail_ingest import reset_processed_voicemails
+
+    reset_processed_voicemails()
+    log = _IvrLog()
+    client, _ = _client(
+        log,
+        settings=_agent_settings(
+            phone_voicemail_ingest_enabled=True, phone_recording_twilio_delete_enabled=True
+        ),
+    )
+    _post(client, "/voice/phone/ivr/voicemail", _VM_Q, _VM_FORM)
+    note = log.comments[0][1]
+    assert "call recording on this conversation" not in note
+    assert (
+        f"Recording: {_VM_FORM['RecordingUrl']}.mp3 (playing the recording needs a Twilio console login)"
+        in note
+    )
+
+
+@pytest.mark.usefixtures("clock")
+def test_voicemail_note_unchanged_when_delete_disabled() -> None:
+    from chatbot.features.chat.phone.voicemail_ingest import reset_processed_voicemails
+
+    reset_processed_voicemails()
+    log = _IvrLog()
+    client, _ = _client(log, settings=_agent_settings(phone_voicemail_ingest_enabled=True))
+    _post(client, "/voice/phone/ivr/voicemail", _VM_Q, _VM_FORM)
+    note = log.comments[0][1]
+    assert (
+        f"Recording: {_VM_FORM['RecordingUrl']}.mp3 (playing the recording needs a Twilio console login)"
+        in note
+    )

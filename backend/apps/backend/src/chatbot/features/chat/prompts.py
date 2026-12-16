@@ -37,7 +37,7 @@ AGENT_INSTRUCTION = (
     "When a user shows intent to buy, negotiate pricing, download brochures, or book a test drive:\n"
     "  1. Gather the following details politely and conversationally (one by one if necessary):\n"
     "     • Full Name\n"
-    "     • Phone Number\n"
+    "     • Phone Number (unless the customer context says you already have it: then never ask for it)\n"
     "     • Email Address\n"
     "     • Preferred Model (e.g., Proton X50, Saga, S70)\n"
     "     • Preferred Dealer Location (or city/state)\n"

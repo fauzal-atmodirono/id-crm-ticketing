@@ -11,8 +11,7 @@ loose:
   fragments the dealer dimension within days, and the dealer dimension is what
   the escalation routing keys on.
 
-`escalated_to` deliberately rejects `hq` until client question Q5 is answered.
-A plausible wrong number on a headline slide is worse than a truthful gap.
+`escalated_to` accepts `hq` from Task 29 (internal department, no dealer).
 """
 
 from __future__ import annotations
@@ -78,15 +77,18 @@ def test_a_blank_value_is_accepted_as_clearing_the_field():
     assert validate("wip_issue", "   ") is None
 
 
-def test_escalated_to_accepts_dealer_and_none_but_not_hq():
-    """DELIBERATE, TEMPORARY: `hq` is rejected until client question Q5 tells
-    us what an HQ escalation actually is. When Q5 is answered this test
-    changes, and the reviewer knows exactly why it changed."""
-    assert validate("escalated_to", "dealer") == "dealer"
-    assert validate("escalated_to", "none") == "none"
-    with pytest.raises(InvalidCaseField) as excinfo:
-        validate("escalated_to", "hq")
-    assert "Q5" in str(excinfo.value)
+def test_escalated_to_accepts_dealer_hq_and_none():
+    """Task 29: `hq` (an internal department, no dealer) is now a value."""
+    for v in ("dealer", "hq", "none"):
+        assert validate("escalated_to", v) == v
+    with pytest.raises(InvalidCaseField):
+        validate("escalated_to", "region")
+
+
+def test_case_state_variants_normalise_to_the_canonical_value():
+    for raw in ("temp closed", "temp-closed", "TEMP_CLOSED", " Temp_Closed "):
+        assert validate("case_state", raw) == "TEMP_CLOSED"
+    assert validate("case_state", "wip") == "WIP"
 
 
 def test_an_unknown_field_name_is_rejected():

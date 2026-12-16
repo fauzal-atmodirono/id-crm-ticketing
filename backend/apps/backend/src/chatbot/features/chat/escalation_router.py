@@ -9,6 +9,19 @@ autonomous escalation path (fired from ChatwootAdapter._fire_escalation) and
 never reaches this endpoint -- the codebase already suppresses the `escalate`
 label on AI-driven escalations to avoid the two paths colliding.
 
+With ESCALATE_DIALOG_ENABLED the agent's call also carries department and
+dealer labels as lists -- every one on a first escalation, and on a case that
+already has an ``escalation_notified_targets`` record only the ones ADDED in
+the event that triggered it (ruling R27) -- and the call becomes one
+escalation round of the same kind the Escalate dialog runs: only the targets
+not yet notified are emailed, and only the ones that really went are
+recorded. A dealer label added by hand after the dialog therefore emails only
+that dealer, and the dialog's own label echo emails nobody. A failed leg is
+not retried by a later label event; it is retried from the dialog. See
+``_notify_lists``. Without the lists (``escalate`` alone), or with the flag
+off, the call runs today's single-department/dealer path unchanged, and that
+path writes no record.
+
 GET /escalation/contacts exists because escalation mail now carries a
 correlation token (Reply-To + [CASE-n] subject, see escalation_notifier.py)
 so a dealer/PIC's reply can be matched back onto the conversation it came
@@ -44,7 +57,22 @@ from pydantic import BaseModel
 
 from chatbot.features.chat.audit_events import EVENT_REPLY_LINK, record_event
 from chatbot.features.chat.escalation_ack import ack_transport
+from chatbot.features.chat.escalation_contacts import read_agents, scan_contacts, staff_contacts
+from chatbot.features.chat.escalation_content import build_content
 from chatbot.features.chat.escalation_context import derive_context
+from chatbot.features.chat.escalation_round_lock import round_lock
+from chatbot.features.chat.escalation_targets import (
+    NOTIFIED_ATTR,
+    acknowledges,
+    is_first_escalation,
+    keys_for,
+    notified_targets,
+    round_landed,
+    round_update,
+    split_new,
+    split_sent,
+    target_slugs,
+)
 from chatbot.features.chat.handoff_note import is_phone_conversation
 from chatbot.features.chat.sla import ACKNOWLEDGED_STATE
 
@@ -60,10 +88,10 @@ _CWRequest = Callable[..., Coroutine[Any, Any, dict[str, Any] | None]]
 _MergeAttrs = Callable[[str, dict[str, Any]], Coroutine[Any, Any, None]]
 _AddLabel = Callable[[str, str], Coroutine[Any, Any, None]]
 
-# The agent service's once-per-escalation stamp (agent/app/services/sync.py
-# _NOTIFIED_ATTR). Written here only when this endpoint itself adds a
-# dealer_<slug> label -- see _fill_dealer.
-_NOTIFIED_ATTR = "escalation_notified_at"
+# NOTIFIED_ATTR (escalation_targets), the agent service's once-per-escalation
+# stamp, is written here when this endpoint itself adds a dealer_<slug> label
+# (see _label_dealer) and, if absent, by the list path together with the
+# targets it records (see _notify_lists).
 _SLUG_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 
@@ -93,6 +121,13 @@ class _NotifyIn(BaseModel):
     actor_name: str | None = None
     actor_user_id: int | None = None
     sla_status: str | None = None
+    # Task 8: the department and dealer labels to escalate to -- every one on
+    # a first escalation, only the ones added in this event on a case with a
+    # record (ruling R27) -- where the two fields above carry only the first
+    # of each. Read only with ESCALATE_DIALOG_ENABLED -- see _notify_lists.
+    # Absent (an older agent service) or with the flag off, today's path runs.
+    departments: list[str] | None = None
+    dealers: list[str] | None = None
 
 
 class _AcknowledgeIn(BaseModel):
@@ -166,7 +201,7 @@ class ContactsCache:
 
     def __init__(self, ttl: float = CONTACTS_CACHE_TTL_SECONDS) -> None:
         self._ttl = ttl
-        self._entry: tuple[float, dict[str, list[dict[str, str]]]] | None = None
+        self._entry: tuple[float, dict[str, list[dict[str, Any]]]] | None = None
         self._generation = 0
         self.lock = asyncio.Lock()
 
@@ -174,12 +209,12 @@ class ContactsCache:
     def generation(self) -> int:
         return self._generation
 
-    def get(self) -> dict[str, list[dict[str, str]]] | None:
+    def get(self) -> dict[str, list[dict[str, Any]]] | None:
         if self._entry is None or time.monotonic() - self._entry[0] >= self._ttl:
             return None
         return self._entry[1]
 
-    def put(self, value: dict[str, list[dict[str, str]]], generation: int) -> None:
+    def put(self, value: dict[str, list[dict[str, Any]]], generation: int) -> None:
         if generation == self._generation:
             self._entry = (time.monotonic(), value)
 
@@ -200,19 +235,31 @@ def build_escalation_router(
     add_label: _AddLabel | None = None,
 ) -> APIRouter:
     """``merge_attributes`` / ``add_label`` (merge-safe Chatwoot writers) are
-    used only with ``handoff_note_enabled``, by the one-click dealer
-    escalation in ``_do_notify``."""
+    used with ``handoff_note_enabled`` by the one-click dealer escalation in
+    ``_do_notify``; ``merge_attributes`` also records the list path's
+    targets (``escalate_dialog_enabled``, see ``_notify_lists``), which
+    without it falls back to today's path."""
     router = APIRouter()
     auth = _require_api_key(settings)
     # key -> (monotonic start time, shared task). The task, not the result, is
     # stored so a retry arriving while the first call is still running joins it
     # instead of starting a second send.
-    inflight: dict[tuple[str, str, str, str, str], tuple[float, asyncio.Task[dict[str, str]]]] = {}
+    inflight: dict[tuple[str, ...], tuple[float, asyncio.Task[dict[str, Any]]]] = {}
     cache = contacts_cache if contacts_cache is not None else ContactsCache()
 
+    def _list_path_keys(payload: _NotifyIn) -> list[str]:
+        """The targets the list path will run a round for, or [] when
+        today's path runs: the request carries lists, ESCALATE_DIALOG_ENABLED
+        is on and there is a writer to record the round with. The ONE
+        condition both the idempotency key and ``_do_notify`` use (ruling
+        R26), so with the flag off neither sees the lists."""
+        if not settings.escalate_dialog_enabled or merge_attributes is None:
+            return []
+        return keys_for(payload.departments or [], payload.dealers or [])
+
     @router.post("/escalation/notify", dependencies=[Depends(auth)])
-    async def notify(payload: _NotifyIn) -> dict[str, str]:
-        key = (
+    async def notify(payload: _NotifyIn) -> dict[str, Any]:
+        key: tuple[str, ...] = (
             payload.conversation_id,
             (payload.department or "").strip().lower(),
             (payload.dealer or "").strip().lower(),
@@ -223,6 +270,18 @@ def build_escalation_router(
             # identical payload (a timeout retry) is suppressed.
             hashlib.sha256(f"{payload.title}\x00{payload.body}".encode()).hexdigest()[:16],
         )
+        listed = _list_path_keys(payload)
+        if listed:
+            # Task 8: the label lists, sorted, but ONLY when the list path
+            # will run (R26). There a department or dealer label added since
+            # the last call is a new request, not a retry of it. Otherwise the
+            # key stays exactly today's: with the flag off, two unstamped
+            # events that differ only in their label sets are one escalation
+            # and the second joins the first.
+            key += (
+                ",".join(sorted(k for k in listed if k.startswith("dept:"))),
+                ",".join(sorted(k for k in listed if k.startswith("dealer:"))),
+            )
         now = time.monotonic()
         for k in [k for k, (t, _) in inflight.items() if now - t > NOTIFY_IDEMPOTENCY_WINDOW_SECONDS]:
             del inflight[k]
@@ -268,14 +327,14 @@ def build_escalation_router(
             return
         try:
             stamp = datetime.now(UTC).isoformat()
-            await merge_attributes(conv_id, {_NOTIFIED_ATTR: stamp})
+            await merge_attributes(conv_id, {NOTIFIED_ATTR: stamp})
             # The merge writer swallows Chatwoot errors (fail-open), so
             # confirm the stamp landed before labelling: a label without it
             # lets the agent's echo send the dealer email and ack again.
             # Losing the label is the lesser failure (the email went).
             conv = await _read_conversation(conv_id)
             attrs = (conv or {}).get("custom_attributes") or {}
-            if not isinstance(attrs, dict) or not attrs.get(_NOTIFIED_ATTR):
+            if not isinstance(attrs, dict) or not attrs.get(NOTIFIED_ATTR):
                 _log.warning("escalation_notify_dealer_label_skipped_unstamped", conv_id=conv_id)
                 return
             await add_label(conv_id, f"dealer_{slug}")
@@ -284,7 +343,46 @@ def build_escalation_router(
                 "escalation_notify_dealer_label_failed", conv_id=conv_id, error=str(e)
             )
 
-    async def _do_notify(payload: _NotifyIn) -> dict[str, str]:
+    async def _audit_context(payload: _NotifyIn) -> dict[str, Any]:
+        """Who escalated and where the SLA stood, for the audit rows. Only
+        forwarded when known, so a call without them is identical to the
+        pre-FIX-17 call. The agent service sends none of these today, so with
+        an audit store wired the backend derives them (escalation_context):
+        the SLA status from the case's own trail, the actor from the
+        conversation's "<name> added escalate" activity."""
+        actor_name = payload.actor_name
+        actor_user_id = payload.actor_user_id
+        sla_status = payload.sla_status
+        actor_source: str | None = None
+        if audit is not None:
+            derived_actor, derived_sla, actor_source = await derive_context(
+                audit,
+                chatwoot_request,
+                payload.conversation_id,
+                need_actor=actor_name is None,
+                need_sla=sla_status is None,
+            )
+            if actor_name is None:
+                actor_name = derived_actor
+            else:
+                actor_source = None
+            if sla_status is None:
+                sla_status = derived_sla
+        return {
+            k: v
+            for k, v in (
+                ("actor_name", actor_name),
+                ("actor_user_id", actor_user_id),
+                ("sla_status", sla_status),
+                ("actor_source", actor_source),
+            )
+            if v is not None
+        }
+
+    async def _do_notify(payload: _NotifyIn) -> dict[str, Any]:
+        requested = _list_path_keys(payload)
+        if requested and merge_attributes is not None:
+            return await _notify_lists(payload, requested, merge_attributes)
         transport = (
             "email" if payload.channel_type is None else ack_transport(payload.channel_type)
         )
@@ -311,39 +409,7 @@ def build_escalation_router(
             if transport == "email"
             else None
         )
-        # Only forwarded when known, so a call without them is identical to the
-        # pre-FIX-17 call. The agent service sends none of these today, so with
-        # an audit store wired the backend derives them (escalation_context):
-        # the SLA status from the case's own trail, the actor from the
-        # conversation's "<name> added escalate" activity.
-        actor_name = payload.actor_name
-        actor_user_id = payload.actor_user_id
-        sla_status = payload.sla_status
-        actor_source: str | None = None
-        if audit is not None:
-            derived_actor, derived_sla, actor_source = await derive_context(
-                audit,
-                chatwoot_request,
-                payload.conversation_id,
-                need_actor=actor_name is None,
-                need_sla=sla_status is None,
-            )
-            if actor_name is None:
-                actor_name = derived_actor
-            else:
-                actor_source = None
-            if sla_status is None:
-                sla_status = derived_sla
-        audit_ctx = {
-            k: v
-            for k, v in (
-                ("actor_name", actor_name),
-                ("actor_user_id", actor_user_id),
-                ("sla_status", sla_status),
-                ("actor_source", actor_source),
-            )
-            if v is not None
-        }
+        audit_ctx = await _audit_context(payload)
         await notifier.notify_escalation(
             conv_id=payload.conversation_id,
             title=payload.title,
@@ -360,8 +426,140 @@ def build_escalation_router(
             await _label_dealer(payload.conversation_id, filled_dealer)
         return {"status": "ok"}
 
+    async def _notify_lists(
+        payload: _NotifyIn, requested: list[str], record: _MergeAttrs
+    ) -> dict[str, Any]:
+        """One escalation round for the label path: email only the department
+        and dealer labels nobody has been sent yet, and record who was.
+
+        The same round as the Escalate dialog's, under the same
+        per-conversation lock (``escalation_round_lock``): read the
+        conversation, split the requested targets against who is already
+        notified, send the new ones, write the record. Inside the lock, so a
+        dialog round or a second label landing at the same moment reads this
+        round's record instead of "nobody notified yet". Failed legs are
+        never recorded, but nothing here retries them either: on a recorded
+        case the agent sends only the labels ADDED in its event (ruling R27),
+        so a failed leg is retried by picking it in the dialog (the round's
+        failure note says so) or by re-adding its label. (A first round where
+        every leg failed records no target; the agent then stamps its guard
+        on this 200 and does not retry -- the same as today's path, which
+        answers 200 whatever the legs did.) No label is written here: the
+        labels already exist (they are why the agent called).
+
+        "Already notified" is ``notified_targets`` with the stamp as the only
+        evidence of an escalation that wrote no record (ruling R29, the same
+        rule as the dialog's minus the ``escalate`` label: that label is why
+        the agent called, so counting it would make every first escalation
+        by label email nobody).
+
+        ``"recorded": true`` in the answer (ruling R30) means this round's
+        targets and the stamp were written AND read back. The agent then
+        skips its own stamp write, which reads every custom attribute and
+        posts them back outside this lock and could put back a record a
+        dialog round wrote in between. Absent (nothing sent, the write did
+        not land, today's path, the flag off): the agent stamps as before.
+
+        The customer is acknowledged only on a first escalation -- no target
+        recorded, no ``escalation_notified_at``, no
+        ``escalation_customer_ack_at`` -- and an acknowledgement stamps
+        ``escalation_customer_ack_at`` in the same attribute write as the
+        targets, so a round that reached nobody does not acknowledge twice
+        on its retry (the dialog's rule, ruling R20).
+
+        Reached only with at least one department or dealer: ``escalate``
+        alone keeps today's path, which acknowledges the customer and (with
+        ``handoff_note_enabled``) fills the dealer the customer confirmed --
+        an empty round here would tell nobody.
+
+        An unreadable conversation is a 502, not a 200: without it nobody
+        knows who was already told, so nothing is sent blind, and the agent
+        does not stamp its guard on a failed call. On a first escalation the
+        next event therefore retries (it sends every label); on a recorded
+        case it does not (it sends only labels added in that event), and the
+        label's target is picked in the dialog instead.
+
+        The email names no escalating agent ("An agent escalated this case"):
+        the label's author is not known here, and the assignee or the person
+        who added ``escalate`` may not be who added this label.
+        """
+        conv_id = payload.conversation_id
+        async with round_lock(conv_id):
+            conv = await _read_conversation(conv_id)
+            if conv is None:
+                raise HTTPException(
+                    status_code=502, detail="The conversation could not be read from Chatwoot"
+                )
+            raw_attrs = conv.get("custom_attributes")
+            attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
+            notified = notified_targets(
+                attrs, conv.get("labels"), escalate_label_counts=False
+            )
+            new, _already = split_new(requested, notified)
+            if not new:
+                _log.info("escalation_notify_lists_nothing_new", conv_id=conv_id)
+                return {"status": "ok"}
+
+            ack: str | None = None
+            if is_first_escalation(attrs, notified):
+                if is_phone_conversation(conv):
+                    ack = "none"
+                elif payload.channel_type is None:
+                    ack = "email"
+                else:
+                    ack = ack_transport(payload.channel_type)
+            acked = acknowledges(ack)
+
+            audit_ctx = await _audit_context(payload)
+            content = await build_content(
+                chatwoot_request,
+                conv_id,
+                settings=settings,
+                agent_name=None,
+                agent_message=None,
+                conversation=conv,
+            )
+            try:
+                results = await notifier.notify_targets(
+                    content=content,
+                    departments=target_slugs(new, "dept"),
+                    dealers=target_slugs(new, "dealer"),
+                    ack_transport=ack,
+                    customer_subject=payload.customer_subject,
+                    audit_ctx=audit_ctx,
+                )
+            except Exception as exc:  # it never raises; if it did, nobody is recorded
+                _log.error("escalation_notify_lists_failed", conv_id=conv_id, error=str(exc))
+                results = {}
+            ok, failed = split_sent(new, results)
+
+            now = datetime.now(UTC).replace(microsecond=0).isoformat()
+            update = round_update(attrs, notified, ok, acked=acked, now=now)
+            if update:
+                try:
+                    await record(conv_id, update)
+                except Exception as exc:
+                    _log.warning(
+                        "escalation_notify_lists_record_failed", conv_id=conv_id, error=str(exc)
+                    )
+            # Read back (the merge writer swallows errors): only a round that
+            # really landed tells the agent to skip its stamp (ruling R30).
+            recorded = False
+            if ok:
+                after = await _read_conversation(conv_id)
+                after_attrs = (after or {}).get("custom_attributes")
+                recorded = isinstance(after_attrs, dict) and round_landed(after_attrs, ok)
+            _log.info(
+                "escalation_notify_lists_round",
+                conv_id=conv_id,
+                sent=ok,
+                failed=failed,
+                recorded=recorded,
+            )
+            return {"status": "ok", "recorded": True} if recorded else {"status": "ok"}
+
     @router.get("/escalation/contacts", dependencies=[Depends(auth)])
-    async def contacts() -> dict[str, list[dict[str, str]]]:
+    async def contacts() -> dict[str, list[dict[str, Any]]]:
         """Every address the escalation mail can reach, for the agent
         service's reply-sender allowlist -- see this module's docstring for
         why the allowlist exists at all.
@@ -389,55 +587,17 @@ def build_escalation_router(
                 cache.put(result, generation)
             return result
 
-    async def _scan_contacts() -> tuple[dict[str, list[dict[str, str]]], bool]:
-        degraded = False
-        seen: set[str] = set()
-        out: list[dict[str, str]] = []
-
-        def _add(email: str | None, name: str, kind: str) -> None:
-            key = (email or "").strip().lower()
-            if not key or key in seen:
-                return
-            seen.add(key)
-            out.append({"email": key, "name": name, "kind": kind})
-
-        if pic_store is not None:
-            try:
-                pics = await pic_store.list_all()
-            except Exception:
-                _log.warning("escalation_contacts_pic_store_failed")
-                degraded = True
-                pics = []
-            for rec in pics:
-                _add(rec.pic_email, rec.pic_name, "pic")
-                for cc in rec.cc_emails:
-                    _add(cc, f"{rec.pic_name} (CC)", "pic")
-
-        if dealer_store is not None:
-            try:
-                dealers = await dealer_store.list_all()
-            except Exception:
-                _log.warning("escalation_contacts_dealer_store_failed")
-                degraded = True
-                dealers = []
-            for rec in dealers:
-                for member in rec.emails:
-                    _add(member, rec.dealer, "dealer")
-                # The ladder's named roles. Steps 3 and 4 mail a Dealer
-                # Principal and a Dealer Owner who may appear NOWHERE in the
-                # flat group above -- that is the whole point of the roles.
-                # Leaving them off this list means their replies are refused
-                # as unknown senders, so the ladder never learns the dealer
-                # engaged and climbs to the next person anyway: exactly the
-                # duplicate escalation it exists to prevent.
-                for role, address in (rec.contacts or {}).items():
-                    _add(address, f"{rec.dealer} ({role.replace('_', ' ')})", "dealer")
-                # A CC'd manager who hits reply-all is answering the
-                # escalation too.
-                for cc in rec.cc_emails:
-                    _add(cc, f"{rec.dealer} (CC)", "dealer")
-
-        return {"contacts": out}, degraded
+    async def _scan_contacts() -> tuple[dict[str, list[dict[str, Any]]], bool]:
+        contacts, degraded = await scan_contacts(pic_store, dealer_store)
+        if settings.team_reply_enabled:
+            # A staff recipient who replies all is linked like a dealer.
+            seen = {c["email"] for c in contacts}
+            contacts += [
+                row
+                for row in staff_contacts(await read_agents(chatwoot_request))
+                if row["email"] not in seen and not seen.add(row["email"])
+            ]
+        return {"contacts": contacts}, degraded
 
     @router.post("/escalation/acknowledge", dependencies=[Depends(auth)])
     async def acknowledge(payload: _AcknowledgeIn) -> dict[str, str]:

@@ -1,0 +1,594 @@
+diff --git a/backend/apps/backend/src/chatbot/features/chat/csat.py b/backend/apps/backend/src/chatbot/features/chat/csat.py
+index 486e9e8d..593baffe 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/csat.py
++++ b/backend/apps/backend/src/chatbot/features/chat/csat.py
+@@ -16,6 +16,14 @@ if TYPE_CHECKING:
+ 
+ _log = structlog.get_logger(__name__)
+ 
++# Task 31 fix 1: the agent id stamped (`csat_agent_unattributed` /
++# `nps_agent_unattributed`) when the survey after a human-handled call cannot
++# tell who answered -- a PSTN/hunt-group leg, the softphone off, or a failed
++# lookup. `features.metrics.mapping` reads it as "no agent" (Unassigned in the
++# views), so such a score is never credited to the conversation's assignee,
++# who need not have taken the call. Only that survey writes it.
++UNATTRIBUTED_AGENT = "unattributed"
++
+ 
+ async def record_csat_on_ticket(
+     port: ConversationLogPort, ticket_id: str, score: int, channel: str
+@@ -40,6 +48,7 @@ async def record_csat_agent_attribution(
+     the agent who ANSWERED the call, who need not be the conversation's
+     assignee. `features.metrics.mapping` prefers this tag over the live
+     assignee for a CSAT-bearing row, so `v_csat_by_agent` reads it unchanged.
++    `agent_id` may be `UNATTRIBUTED_AGENT` when the answerer is unknown.
+     Best-effort; must never raise. Call it once, when the rating is recorded.
+     """
+     try:
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py b/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py
+index 62ee763b..b2f40f0f 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/bridge.py
+@@ -2343,6 +2343,22 @@ class PhoneBridge:
+             if ticket_id is None:
+                 return
+ 
++            if (
++                self.handoff is not None
++                and self._settings.phone_human_survey_enabled
++                and (self.nps_score is not None or self.csat_score is not None)
++            ):
++                # Task 31: the AI took a rating and THEN handed off. The score
++                # stays unrecorded (as before), but the caller was asked: the
++                # survey after the human leg must not ask them again. Written
++                # FIRST (fix 1) -- the human leg is already ringing while this
++                # finalize runs, so every write ahead of it widens the window
++                # for a second survey. Its own failure stops nothing else.
++                try:
++                    await self._log_port.add_ticket_tag(ticket_id, AI_SURVEYED_TAG)
++                except Exception as e:
++                    _log.error("phone_ai_surveyed_marker_failed", ticket_id=ticket_id, error=str(e))
++
+             if self._settings.phone_transcript_classification_enabled:
+                 status = await self._classify_and_apply(ticket_id, body, status)
+ 
+@@ -2411,14 +2427,6 @@ class PhoneBridge:
+                     await record_nps_agent_attribution(self._log_port, ticket_id, agent_id)
+             elif self.handoff is None and self.csat_score is not None:
+                 await record_csat_on_ticket(self._log_port, ticket_id, self.csat_score, "phone")
+-            elif (
+-                self._settings.phone_human_survey_enabled
+-                and (self.nps_score is not None or self.csat_score is not None)
+-            ):
+-                # Task 31: the AI took a rating and THEN handed off. The score
+-                # stays unrecorded (as before), but the caller was asked: the
+-                # survey after the human leg must not ask them again.
+-                await self._log_port.add_ticket_tag(ticket_id, AI_SURVEYED_TAG)
+         except Exception as e:
+             _log.error(
+                 "phone_finalize_failed",
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py b/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py
+index 3be76cfd..99f794b1 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/call_control.py
+@@ -109,10 +109,16 @@ class CallControl:
+         reached, so this is the one way to map the winning leg back to a
+         Chatwoot user.
+ 
+-        Safe to call here despite being a Twilio round trip: the only caller is
+-        `_enter_acw_best_effort`, which Starlette runs as a background task
+-        AFTER the TwiML response has been sent, so this is nowhere near the
+-        live call's critical path -- unlike `redirect()` above.
++        A Twilio round trip, so neither caller puts it in front of TwiML:
++        - `_enter_acw_best_effort`, which Starlette runs as a background task
++          AFTER the TwiML response has been sent;
++        - (Task 31) `ChatRouter._survey_answering_agent`, during the survey
++          after a human-handled call. It runs concurrently with the survey
++          question, capped at `_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS`, and is
++          only awaited after the survey stream has closed -- so a slow Twilio
++          never delays what the caller hears; it only makes the score
++          unattributed.
++        Unlike `redirect()` above, neither is on the live call's critical path.
+         """
+         client = self._twilio()
+         if client is None:
+diff --git a/backend/apps/backend/src/chatbot/features/chat/phone/human_survey.py b/backend/apps/backend/src/chatbot/features/chat/phone/human_survey.py
+index d6b8b26f..5b7bfd37 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/phone/human_survey.py
++++ b/backend/apps/backend/src/chatbot/features/chat/phone/human_survey.py
+@@ -37,10 +37,15 @@ handoff target and, at finalize, writes the closing comment and flips the
+ status -- every one of which would be wrong a second time on a call that has
+ them already. This session only asks the one existing question (same
+ wording, same `submit_csat`/`submit_nps` tool), forwards audio both ways,
+-ends once its thank-you has PLAYED (a Twilio mark echo), and is hard-capped
+-at `HUMAN_SURVEY_MAX_SECONDS`. Shortly before the cap a still-silent caller
+-is thanked and let go. Nothing is written while it runs; silence or no
+-rating records nothing.
++ends once its thank-you has PLAYED (a Twilio mark echo) -- or
++`THANK_YOU_GRACE_SECONDS` after the score if the model never finishes one --
++and is hard-capped at `HUMAN_SURVEY_MAX_SECONDS`, which the router applies
++to everything the caller hears (the Gemini connect included). Shortly before
++the cap a still-silent caller is thanked and let go. Nothing is written while
++it runs; silence or no rating records nothing. The router closes the stream
++(= hangs the call up) the moment the session ends and only THEN looks up the
++agent and writes the score, so the caller is never held on dead air while
++Chatwoot is slow.
+ 
+ Attribution: to the agent who ANSWERED -- the winning `<Dial>` leg
+ (`DialCallSid`) mapped to its `client:agent_<id>` identity, the same lookup
+@@ -49,13 +54,18 @@ time. The score is written on the call's own conversation with channel
+ "phone" by the existing helpers: NPS with `nps_agent_<id>`, CSAT with its
+ sibling `csat_agent_<id>` (`csat.record_csat_agent_attribution`), which the
+ metrics mapping prefers over the live assignee, so `v_csat_by_agent` picks it
+-up unchanged. A PSTN leg has no agent behind it: the score is still recorded,
+-with no agent tag (the views then use the assignee, as for any other case).
++up unchanged. When who answered is unknown (a PSTN/hunt-group leg, the
++softphone off, a failed or slow lookup) the score is still recorded and
++stamped `*_agent_unattributed` (`csat.UNATTRIBUTED_AGENT`): the mapping
++reads that as no agent (Unassigned), never as the assignee, who need not have
++taken the call.
+ 
+ Trust: the Media Streams websocket is unauthenticated, so the parameters
+-carry an HMAC (Twilio auth token) over CallSid, conversation and DialCallSid
+--- the same scheme as the caller parameters (`caller_context.sign_caller`).
+-An unsigned or mis-signed survey stream is closed without opening Gemini.
++carry an HMAC (Twilio auth token) over CallSid, conversation, DialCallSid and
++the time they were issued -- the same scheme as the caller parameters
++(`caller_context.sign_caller`). An unsigned, mis-signed, or more than
++`SURVEY_SIGNATURE_MAX_AGE_SECONDS` old survey stream is closed without
++opening Gemini, so a captured stream cannot be replayed later.
+ """
+ 
+ from __future__ import annotations
+@@ -64,12 +74,18 @@ import asyncio
+ import base64
+ import hashlib
+ import hmac
++import time
+ from collections.abc import Awaitable, Callable
+ from typing import TYPE_CHECKING, Any
+ 
+ import structlog
++from starlette.websockets import WebSocketDisconnect
+ 
+-from chatbot.features.chat.csat import record_csat_agent_attribution, record_csat_on_ticket
++from chatbot.features.chat.csat import (
++    UNATTRIBUTED_AGENT,
++    record_csat_agent_attribution,
++    record_csat_on_ticket,
++)
+ from chatbot.features.chat.nps import record_nps_agent_attribution, record_nps_on_ticket
+ from chatbot.features.chat.phone.audio_codec import mulaw8k_to_pcm16k, pcm24k_to_mulaw8k
+ from chatbot.features.chat.phone.caller_context import build_language_instruction
+@@ -93,8 +109,16 @@ SURVEY_MODE_PARAM = "mode"
+ SURVEY_MODE = "human_survey"
+ SURVEY_CONVERSATION_PARAM = "survey_conversation"
+ SURVEY_DIAL_PARAM = "survey_dial"
++SURVEY_TS_PARAM = "survey_ts"
+ SURVEY_SIG_PARAM = "survey_sig"
+ 
++# Fix 1 (replay): the signature covers the time it was issued, and a survey
++# stream signed longer ago than this is refused before Gemini opens. Twilio
++# runs the TwiML at once, so a genuine stream connects within seconds.
++SURVEY_SIGNATURE_MAX_AGE_SECONDS = 600
++# Clock skew tolerated the other way (an issue time in the future).
++_SURVEY_SIGNATURE_FUTURE_SKEW_SECONDS = 60
++
+ # Stamped by the AI bridge (flag on) when the AI collected a rating on a call
+ # it then handed off: that caller was already asked.
+ AI_SURVEYED_TAG = "phone_ai_surveyed"
+@@ -104,6 +128,10 @@ HUMAN_SURVEY_MAX_SECONDS = 60.0
+ # How long before the cap a caller who has given no rating is thanked and let
+ # go, so the hard stop is not the first thing they hear.
+ CLOSING_LEAD_SECONDS = 10.0
++# Fix 1: after the score, how long the model has to say its thank-you. If no
++# thank-you has finished by then (the model went silent), the session ends
++# instead of holding the caller on the line until the cap.
++THANK_YOU_GRACE_SECONDS = 8.0
+ 
+ # The AI path's own question wording (router.py's rating instruction is built
+ # from these), so both surveys ask the identical question.
+@@ -127,28 +155,54 @@ _CLOSING_PROMPT = (
+ # --- parameters -------------------------------------------------------------------
+ 
+ 
+-def sign_survey(secret: str, call_sid: str, conversation_id: str, dial_call_sid: str) -> str:
+-    msg = f"survey|{call_sid}|{conversation_id}|{dial_call_sid}".encode()
++def sign_survey(
++    secret: str, call_sid: str, conversation_id: str, dial_call_sid: str, issued_at: int
++) -> str:
++    msg = f"survey|{call_sid}|{conversation_id}|{dial_call_sid}|{issued_at}".encode()
+     return hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()[:32]
+ 
+ 
+ def verify_survey(
+-    secret: str, call_sid: str, conversation_id: str, dial_call_sid: str, signature: str
++    secret: str,
++    call_sid: str,
++    conversation_id: str,
++    dial_call_sid: str,
++    issued_at: str,
++    signature: str,
++    *,
++    now: float | None = None,
+ ) -> bool:
++    """True only for parameters `survey_parameters` signed for THIS call,
++    issued within `SURVEY_SIGNATURE_MAX_AGE_SECONDS`. The issue time is part
++    of the signed message, so it cannot be edited to look fresh."""
+     if not secret or not signature or not call_sid or not conversation_id:
+         return False
+-    expected = sign_survey(secret, call_sid, conversation_id, dial_call_sid)
++    try:
++        issued = int(issued_at)
++    except (TypeError, ValueError):
++        return False
++    age = (time.time() if now is None else now) - issued
++    if age > SURVEY_SIGNATURE_MAX_AGE_SECONDS or age < -_SURVEY_SIGNATURE_FUTURE_SKEW_SECONDS:
++        return False
++    expected = sign_survey(secret, call_sid, conversation_id, dial_call_sid, issued)
+     return hmac.compare_digest(expected, signature)
+ 
+ 
+ def survey_parameters(
+-    secret: str, call_sid: str, conversation_id: str, dial_call_sid: str
++    secret: str,
++    call_sid: str,
++    conversation_id: str,
++    dial_call_sid: str,
++    *,
++    issued_at: int | None = None,
+ ) -> dict[str, str]:
++    issued = int(time.time()) if issued_at is None else issued_at
+     return {
+         SURVEY_MODE_PARAM: SURVEY_MODE,
+         SURVEY_CONVERSATION_PARAM: conversation_id,
+         SURVEY_DIAL_PARAM: dial_call_sid,
+-        SURVEY_SIG_PARAM: sign_survey(secret, call_sid, conversation_id, dial_call_sid),
++        SURVEY_TS_PARAM: str(issued),
++        SURVEY_SIG_PARAM: sign_survey(secret, call_sid, conversation_id, dial_call_sid, issued),
+     }
+ 
+ 
+@@ -197,17 +251,18 @@ async def record_human_survey(
+     nps_mode: bool,
+     agent_id: int | None,
+ ) -> None:
+-    """Write the rating with the existing helpers (channel "phone"), then the
+-    answering agent's attribution tag when one is known. Best-effort: each
+-    helper logs and swallows its own failure."""
++    """Write the rating with the existing helpers (channel "phone"), then its
++    attribution tag: the answering agent, or -- when who answered is unknown
++    (PSTN/hunt-group leg, softphone off, lookup failed) --
++    `UNATTRIBUTED_AGENT`, so the score is never credited to the assignee.
++    Best-effort: each helper logs and swallows its own failure."""
++    who = UNATTRIBUTED_AGENT if agent_id is None else str(agent_id)
+     if nps_mode:
+         await record_nps_on_ticket(port, ticket_id, score, "phone")
+-        if agent_id is not None:
+-            await record_nps_agent_attribution(port, ticket_id, str(agent_id))
++        await record_nps_agent_attribution(port, ticket_id, who)
+     else:
+         await record_csat_on_ticket(port, ticket_id, score, "phone")
+-        if agent_id is not None:
+-            await record_csat_agent_attribution(port, ticket_id, str(agent_id))
++        await record_csat_agent_attribution(port, ticket_id, who)
+ 
+ 
+ # --- the session ------------------------------------------------------------------------
+@@ -229,6 +284,7 @@ class HumanSurveySession:
+         nps_mode: bool,
+         max_seconds: float | None = None,
+         closing_lead_seconds: float | None = None,
++        thank_you_grace_seconds: float | None = None,
+     ) -> None:
+         self._live = live
+         self._send = send_twilio
+@@ -239,6 +295,10 @@ class HumanSurveySession:
+         self._closing_lead = (
+             CLOSING_LEAD_SECONDS if closing_lead_seconds is None else closing_lead_seconds
+         )
++        self._grace_seconds = (
++            THANK_YOU_GRACE_SECONDS if thank_you_grace_seconds is None else thank_you_grace_seconds
++        )
++        self._grace_task: asyncio.Task[None] | None = None
+         self.score: int | None = None
+         self.timed_out = False
+         self.stream_sid: str | None = None
+@@ -303,11 +363,21 @@ class HumanSurveySession:
+             if not done:
+                 self.timed_out = True
+                 _log.info("phone_human_survey_capped", call_sid=self.call_sid)
++            # Same rule as phone_stream: a caller hang-up surfaces as
++            # WebSocketDisconnect (expected); anything else is a real error.
++            for t in done:
++                if not t.cancelled():
++                    exc = t.exception()
++                    if exc is not None and not isinstance(exc, WebSocketDisconnect):
++                        _log.error(
++                            "phone_human_survey_task_error", call_sid=self.call_sid, error=str(exc)
++                        )
+         finally:
+-            for t in (*tasks, closing):
++            extra = [closing] if self._grace_task is None else [closing, self._grace_task]
++            for t in (*tasks, *extra):
+                 t.cancel()
+             # Retrieves every task's outcome, a caller hang-up included.
+-            await asyncio.gather(*tasks, closing, return_exceptions=True)
++            await asyncio.gather(*tasks, *extra, return_exceptions=True)
+ 
+     async def _prompt(self, text: str) -> None:
+         send = getattr(self._live, "send_greeting", None)
+@@ -367,6 +437,18 @@ class HumanSurveySession:
+         if score is not None:
+             self.score = score
+             self._enter_closing()
++            if self._grace_task is None:
++                self._grace_task = asyncio.create_task(self._end_unless_thanked())
+         await self._live.send_tool_response(
+             event.id, event.name, {"status": "recorded" if score is not None else "ignored"}
+         )
++
++    async def _end_unless_thanked(self) -> None:
++        """After the score: if the thank-you turn has not finished within the
++        grace period (no mark sent -- the model went silent), end the session
++        rather than hold the caller until the cap. A finished thank-you is
++        left to play out; its mark echo ends the session."""
++        await asyncio.sleep(self._grace_seconds)
++        if not self._mark_sent:
++            _log.info("phone_human_survey_thank_you_missing", call_sid=self.call_sid)
++            self._done.set()
+diff --git a/backend/apps/backend/src/chatbot/features/chat/router.py b/backend/apps/backend/src/chatbot/features/chat/router.py
+index 63e0ddde..07486197 100644
+--- a/backend/apps/backend/src/chatbot/features/chat/router.py
++++ b/backend/apps/backend/src/chatbot/features/chat/router.py
+@@ -72,6 +72,7 @@ from chatbot.features.chat.phone.handoff_csat_tools import (
+     SUBMIT_CSAT_TOOL,
+     SUBMIT_NPS_TOOL,
+ )
++from chatbot.features.chat.phone import human_survey as human_survey_module
+ from chatbot.features.chat.phone.human_survey import (
+     AI_SURVEYED_TAG,
+     CSAT_QUESTION,
+@@ -79,6 +80,7 @@ from chatbot.features.chat.phone.human_survey import (
+     SURVEY_CONVERSATION_PARAM,
+     SURVEY_DIAL_PARAM,
+     SURVEY_SIG_PARAM,
++    SURVEY_TS_PARAM,
+     HumanSurveySession,
+     human_survey_twiml,
+     is_survey_start,
+@@ -179,6 +181,10 @@ _QUEUE_STATUS_PATH = "/webhooks/phone/queue/status"
+ # Task 31: cap on writing the survey's score after the survey stream ended
+ # (a couple of Chatwoot calls; nothing live is waiting on it any more).
+ _HUMAN_SURVEY_RECORD_TIMEOUT_SECONDS = 30.0
++# Task 31 fix 1: the survey's own lookup cap -- the conversation + marker read
++# in front of the `completed` TwiML, and the answering-agent lookup. Same
++# value as the queue's, but its own knob.
++_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS = 3.0
+ # A dial ends `canceled` when the caller hung up while it rang: nobody is
+ # left to put into the queue (an already-open visit just keeps its loop; the
+ # status callback closes it as abandoned).
+@@ -2436,12 +2442,17 @@ class ChatRouter:
+         """Task 31: the survey-only stream (see phone/human_survey.py).
+ 
+         Refuses -- no Gemini session, nothing recorded -- a stream whose
+-        parameters were not signed by `_human_survey_twiml` for this CallSid.
+-        The answering agent is looked up (Twilio) while the question is asked,
+-        and the score is written only after the session ended, on the
+-        conversation the signed parameters name. Closes the stream itself:
+-        with no TwiML verb after `<Connect>`, that hangs the call up. Never
+-        raises."""
++        parameters were not signed by `_human_survey_twiml` for this CallSid,
++        or were signed too long ago (replay). The answering agent is looked up
++        (Twilio) while the question is asked.
++
++        Fix 1: `HUMAN_SURVEY_MAX_SECONDS` caps everything the caller hears --
++        the Gemini connect, the question and the session -- and the stream is
++        closed (with no TwiML verb after `<Connect>`, that hangs the call up)
++        the moment it ends, on every path. Only then is the agent lookup
++        awaited and the score written, on the conversation the signed
++        parameters name, so a slow Chatwoot never holds the caller on dead
++        air. Never raises."""
+         settings = self.orchestrator._settings
+         conversation_id = str(custom.get(SURVEY_CONVERSATION_PARAM) or "")
+         dial_call_sid = str(custom.get(SURVEY_DIAL_PARAM) or "")
+@@ -2450,6 +2461,7 @@ class ChatRouter:
+             call_sid,
+             conversation_id,
+             dial_call_sid,
++            str(custom.get(SURVEY_TS_PARAM) or ""),
+             str(custom.get(SURVEY_SIG_PARAM) or ""),
+         ):
+             _log.warning("phone_human_survey_param_rejected", call_sid=call_sid)
+@@ -2460,22 +2472,41 @@ class ChatRouter:
+         nps_mode = should_survey_nps(f"phone-{call_sid}", settings.nps_sample_rate)
+         agent_task = asyncio.create_task(self._survey_answering_agent(call_sid, dial_call_sid))
+         session: HumanSurveySession | None = None
++        capped = False
++        loop = asyncio.get_running_loop()
++        # Read at call time (module attribute), so a test can shrink it.
++        deadline = loop.time() + human_survey_module.HUMAN_SURVEY_MAX_SECONDS
+         try:
+-            async with self._live_session_factory(
+-                settings,
+-                survey_instruction(nps_mode, settings.gemini_live_language),
+-                [SUBMIT_NPS_TOOL if nps_mode else SUBMIT_CSAT_TOOL],
+-            ) as live:
+-                session = HumanSurveySession(live, websocket.send_json, nps_mode=nps_mode)
+-                await session.handle_twilio(start_msg)
++            async with asyncio.timeout_at(deadline):
++                async with self._live_session_factory(
++                    settings,
++                    survey_instruction(nps_mode, settings.gemini_live_language),
++                    [SUBMIT_NPS_TOOL if nps_mode else SUBMIT_CSAT_TOOL],
++                ) as live:
++                    # The session's own cap (and its goodbye nudge) is what is
++                    # left of the budget once Gemini is connected.
++                    session = HumanSurveySession(
++                        live,
++                        websocket.send_json,
++                        nps_mode=nps_mode,
++                        max_seconds=max(0.0, deadline - loop.time()),
++                    )
++                    await session.handle_twilio(start_msg)
+ 
+-                async def receive() -> dict[str, Any]:
+-                    raw = json.loads(await websocket.receive_text())
+-                    return raw if isinstance(raw, dict) else {}
++                    async def receive() -> dict[str, Any]:
++                        raw = json.loads(await websocket.receive_text())
++                        return raw if isinstance(raw, dict) else {}
+ 
+-                await session.run(receive)
++                    await session.run(receive)
++        except TimeoutError:
++            capped = True
++            _log.info("phone_human_survey_capped", call_sid=call_sid)
+         except Exception as e:
+             _log.error("phone_human_survey_failed", call_sid=call_sid, error=str(e))
++        finally:
++            # Release the caller FIRST: everything below is bookkeeping.
++            with contextlib.suppress(Exception):
++                await websocket.close()
+         agent_id = await agent_task
+         score = session.score if session is not None else None
+         _log.info(
+@@ -2483,7 +2514,7 @@ class ChatRouter:
+             call_sid=call_sid,
+             nps=nps_mode,
+             rated=score is not None,
+-            timed_out=bool(session and session.timed_out),
++            timed_out=capped or bool(session and session.timed_out),
+             agent_known=agent_id is not None,
+         )
+         if score is not None:
+@@ -2500,18 +2531,18 @@ class ChatRouter:
+                 )
+             except Exception as e:
+                 _log.error("phone_human_survey_record_failed", call_sid=call_sid, error=str(e))
+-        with contextlib.suppress(Exception):
+-            await websocket.close()
+ 
+     async def _survey_answering_agent(self, call_sid: str, dial_call_sid: str) -> int | None:
+         """The agent who answered the human leg (its `client:agent_<id>`), or
+-        None: softphone off, no leg sid, a PSTN leg, or a failed lookup. The
+-        same lookup ACW uses, bounded; never raises."""
++        None: softphone off, no leg sid, a PSTN leg, or a failed lookup (the
++        score is then stamped unattributed). The same lookup ACW uses,
++        bounded; never raises."""
+         if not self.orchestrator._settings.phone_agent_softphone_enabled or not dial_call_sid:
+             return None
+         try:
+             return await asyncio.wait_for(
+-                self._answering_agent_id(dial_call_sid), timeout=_QUEUE_LOOKUP_TIMEOUT_SECONDS
++                self._answering_agent_id(dial_call_sid),
++                timeout=_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS,
+             )
+         except Exception as e:
+             _log.warning("phone_human_survey_agent_lookup_failed", call_sid=call_sid, error=str(e))
+@@ -2972,7 +3003,7 @@ class ChatRouter:
+         try:
+             ticket_id, ai_surveyed = await asyncio.wait_for(
+                 self._survey_conversation(call_sid, params),
+-                timeout=_QUEUE_LOOKUP_TIMEOUT_SECONDS,
++                timeout=_HUMAN_SURVEY_LOOKUP_TIMEOUT_SECONDS,
+             )
+         except Exception as e:
+             _log.warning("phone_human_survey_lookup_failed", call_sid=call_sid, error=str(e))
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/mapping.py b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+index 64877448..4227bac4 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/mapping.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/mapping.py
+@@ -17,6 +17,7 @@ import structlog
+ 
+ from chatbot.features.chat.case_fields import InvalidCaseField
+ from chatbot.features.chat.case_fields import validate as validate_case_field
++from chatbot.features.chat.csat import UNATTRIBUTED_AGENT
+ from chatbot.features.chat.escalation_targets import notified_targets, parse_targets
+ from chatbot.features.metrics.business_hours import working_minutes_between
+ 
+@@ -44,7 +45,8 @@ _NPS_AGENT_TAG = re.compile(r"^nps_agent_(.+)$")
+ # Task 31: the CSAT sibling, `csat.record_csat_agent_attribution`. The survey
+ # after a human-handled phone call stamps the agent who ANSWERED the call, who
+ # need not be the assignee; a CSAT-bearing row is attributed to it the same
+-# way. Nothing else writes it, so every other row is unchanged.
++# way. Nothing else writes it, so every other row is unchanged. Both agent
++# tags may carry `csat.UNATTRIBUTED_AGENT` (see `_rated_agent`).
+ _CSAT_AGENT_TAG = re.compile(r"^csat_agent_(.+)$")
+ 
+ CATEGORY_TO_DIVISION = {
+@@ -180,6 +182,18 @@ def _first_tag(tags: list[str], pattern: re.Pattern[str]) -> str | None:
+     return None
+ 
+ 
++def _rated_agent(tags: list[str], pattern: re.Pattern[str], assignee: str | None) -> str | None:
++    """The agent a rating is attributed to: its attribution tag when there is
++    one, else the assignee. Task 31 fix 1: the `unattributed` stamp means the
++    survey could not tell who answered, so the row gets NO agent (Unassigned
++    in the views) rather than falling back to an assignee who need not have
++    taken the call."""
++    tagged = _first_tag(tags, pattern)
++    if tagged is None:
++        return assignee
++    return None if tagged == UNATTRIBUTED_AGENT else tagged
++
++
+ def _sla_deadline(created_at: str | None, sla_minutes: int | None) -> str | None:
+     if not created_at or sla_minutes is None:
+         return None
+@@ -247,9 +261,9 @@ def map_ticket_to_row(ticket: dict[str, object]) -> ConversationRow | None:
+     # SURVEY-ANSWER TIME (the nps_agent_<id> tag), not the ticket's current
+     # assignee -- see _NPS_AGENT_TAG's comment above.
+     if nps is not None:
+-        agent_id = _first_tag(tags, _NPS_AGENT_TAG) or agent_id
++        agent_id = _rated_agent(tags, _NPS_AGENT_TAG, agent_id)
+     elif csat is not None:
+-        agent_id = _first_tag(tags, _CSAT_AGENT_TAG) or agent_id
++        agent_id = _rated_agent(tags, _CSAT_AGENT_TAG, agent_id)
+     division = CATEGORY_TO_DIVISION.get(category.lower()) if category else None
+ 
+     resolved_at, first_response_at, reopen_count = _timing_from_metric_set(
+@@ -634,9 +648,9 @@ def map_chatwoot_conversation_to_row(
+     # SURVEY-ANSWER TIME (the nps_agent_<id> label), not the conversation's
+     # current assignee -- see _NPS_AGENT_TAG's comment above.
+     if nps is not None:
+-        agent_id = _first_tag(labels, _NPS_AGENT_TAG) or agent_id
++        agent_id = _rated_agent(labels, _NPS_AGENT_TAG, agent_id)
+     elif csat is not None:
+-        agent_id = _first_tag(labels, _CSAT_AGENT_TAG) or agent_id
++        agent_id = _rated_agent(labels, _CSAT_AGENT_TAG, agent_id)
+     dealer = _first_tag(labels, _DEALER_TAG)
+     dealer_escalated_at = custom_attrs.get("dealer_escalated_at")
+     reopen_count = _chatwoot_reopen_count(conv)
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+index 1769a3e3..9c14543e 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+@@ -1077,8 +1077,10 @@ class BigQueryMetricsQuery:
+             )
+             for b in rows
+         ]
+-        # Per channel: rankable rows by average (ties share a rank, like the
+-        # view's RANK()), then the unranked ones by volume.
++        # Per channel: the rankable rows first, then the unranked ones; within
++        # each group by average (best first), then by responses, then agent id.
++        # Only rankable rows get a rank, and ties on the average share it
++        # (like the view's RANK()).
+         built.sort(
+             key=lambda r: (
+                 r.channel,
+diff --git a/backend/apps/backend/src/chatbot/platform/config.py b/backend/apps/backend/src/chatbot/platform/config.py
+index 805e9c5b..5c3c6527 100644
+--- a/backend/apps/backend/src/chatbot/platform/config.py
++++ b/backend/apps/backend/src/chatbot/platform/config.py
+@@ -791,7 +791,9 @@ class Settings(BaseSettings):
+     # this call. Off (default) -> the completed callback hangs up exactly as
+     # today. Inert without phone_handoff_enabled (no dial-status route);
+     # attribution to the answering agent needs phone_agent_softphone_enabled
+-    # (a PSTN leg has no agent behind it -- the score is still recorded).
++    # (a PSTN leg, the softphone off or a failed lookup: the score is still
++    # recorded, stamped unattributed -- Unassigned in the reports, never the
++    # assignee).
+     phone_human_survey_enabled: bool = False
+     # FIX-15 (RFP 4.6): Hold / Resume / Transfer buttons on the softphone.
+     # Default off -> no hook in dial-status, /voice/agent/call/* 404, nothing

@@ -33,10 +33,20 @@ def mulaw8k_to_pcm16k(mulaw: bytes) -> bytes:
     return pcm16k
 
 
+def pcm24k_to_pcm8k(pcm: bytes) -> bytes:
+    """Gemini Live output PCM16 24 kHz → PCM16 8 kHz."""
+    pcm8k, _ = audioop.ratecv(pcm, _WIDTH, _CHANNELS, 24000, 8000, None)
+    return pcm8k
+
+
+def pcm8k_to_mulaw8k(pcm: bytes) -> bytes:
+    """PCM16 8 kHz → μ-law 8 kHz for Twilio playback."""
+    return audioop.lin2ulaw(pcm, _WIDTH)
+
+
 def pcm24k_to_mulaw8k(pcm: bytes) -> bytes:
     """Gemini Live output PCM16 24 kHz → μ-law 8 kHz for Twilio playback."""
-    pcm8k, _ = audioop.ratecv(pcm, _WIDTH, _CHANNELS, 24000, 8000, None)
-    return audioop.lin2ulaw(pcm8k, _WIDTH)
+    return pcm8k_to_mulaw8k(pcm24k_to_pcm8k(pcm))
 
 
 def wav_to_mulaw8k(wav: bytes) -> bytes:

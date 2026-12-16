@@ -1,0 +1,46 @@
+Subject: [PATCH] Default /calls view to the signed-in user's own calls (matching Cases and Conversations)
+
+On /app/accounts/:id/calls, upstream CallsIndex.vue defaulted administrators
+to `assigneeId = null` (All Calls), showing calls picked by every agent and
+the AI Voice Bot on first load. Align /calls with Cases (0136) and
+Conversations (0134/0135) so every user — administrators included — starts on
+their own calls (`currentUserId`), while admins can still switch the Assignee
+dropdown to "All assignees" (`?assignee_id=all`) or another agent.
+
+---
+diff --git a/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue b/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue
+index e05cedf..9d36370 100644
+--- a/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue
++++ b/app/javascript/dashboard/routes/dashboard/calls/pages/CallsIndex.vue
+@@ -72,9 +72,16 @@ const activity = ref(
+   CALL_ACTIVITY_PARAMS[route.query.activity] ? route.query.activity : null
+ );
+ 
+-const assigneeId = ref(
+-  isAdmin.value ? Number(route.query.assignee_id) || null : currentUserId.value
+-);
++// 0172: Match Cases (0136) and Conversations (0134/0135) — everyone, admins
++// included, starts on their own calls. Admins can still pick "All assignees"
++// (persisted as ?assignee_id=all) or another agent from the Assignee menu.
++const resolveInitialAssigneeId = () => {
++  if (!isAdmin.value) return currentUserId.value;
++  if (route.query.assignee_id === 'all') return null;
++  return Number(route.query.assignee_id) || currentUserId.value || null;
++};
++
++const assigneeId = ref(resolveInitialAssigneeId());
+ const inboxId = ref(Number(route.query.inbox_id) || null);
+ const currentPage = ref(Number(route.query.page) || 1);
+ 
+@@ -82,8 +89,9 @@ const syncFiltersToUrl = () => {
+   router.replace({
+     query: {
+       ...(activity.value && { activity: activity.value }),
+-      ...(isAdmin.value &&
+-        assigneeId.value && { assignee_id: assigneeId.value }),
++      ...(isAdmin.value && {
++        assignee_id: assigneeId.value || 'all',
++      }),
+       ...(inboxId.value && { inbox_id: inboxId.value }),
+       ...(currentPage.value > 1 && { page: currentPage.value }),
+     },

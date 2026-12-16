@@ -57,7 +57,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from chatbot.features.authz.data_scope import (
     Scope,
@@ -221,6 +221,9 @@ def _phones_match(a: str | None, b: str | None) -> bool:
 # contact can't stall the page.
 _MODEL_SCAN_BUDGET_SECONDS = 2.0
 _MAX_PLATE_CONTACTS = 5
+# Chatwoot's /contacts/search returns one page of this size; a full page means
+# there may be more matches than the pick list shows (m11).
+_CHATWOOT_SEARCH_PAGE = 15
 
 
 def _pick_best_contact(contacts: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
@@ -360,8 +363,22 @@ _C360_SECRET_PARAM = re.compile(r"(^|&)(phone|vehicle_no|q)=[^&]*")
 def redact_customer360_query(text: str) -> str:
     """Replace the ``phone``, ``vehicle_no`` and ``q`` values in any
     /admin/customer360/ URL inside ``text`` with REDACTED."""
-    return _C360_QUERY.sub(
+    redacted = _C360_QUERY.sub(
         lambda m: m.group(1) + _C360_SECRET_PARAM.sub(r"\1\2=REDACTED", m.group(2)), text
+    )
+    return _redact_kb_suggest_query(redacted)
+
+
+# m13: /kb/suggest?q= carries the agent's in-progress reply draft (typing
+# suggestions), which can hold anything a customer said. Same filter, same
+# logger; only `q` is redacted so limit= stays readable.
+_KB_SUGGEST_QUERY = re.compile(r"(/kb/suggest\?)([^\s\"]*)")
+_KB_SUGGEST_SECRET_PARAM = re.compile(r"(^|&)q=[^&]*")
+
+
+def _redact_kb_suggest_query(text: str) -> str:
+    return _KB_SUGGEST_QUERY.sub(
+        lambda m: m.group(1) + _KB_SUGGEST_SECRET_PARAM.sub(r"\1q=REDACTED", m.group(2)), text
     )
 
 
@@ -564,6 +581,15 @@ async def _plate_lookup(
         _merge_conversations(conversations, convs)
 
 
+async def _one_or_none(awaitable: Any, what: str) -> dict[str, Any] | None:
+    try:
+        res = await awaitable
+    except Exception as exc:
+        _log.warning("customer360_lookup_failed", what=what, error_type=type(exc).__name__)
+        return None
+    return res if isinstance(res, dict) else None
+
+
 def build_customer360_router(
     chatwoot: ChatwootAdapter,
     rsa_repo: RsaRepositoryPort,
@@ -585,24 +611,93 @@ def build_customer360_router(
     # still runs on the raw query -- the caller typed it, so it reveals nothing.
     pii_policy = build_pii_dependency(settings, repo=authz_repo, validator=validator)
 
+    async def _rsa_for_contact(contact: dict[str, Any]) -> list[dict[str, Any]]:
+        """RSA incidents for one known contact: same phone, or the SAME plate
+        (equality of normalised plates, not substring -- m9)."""
+        c_phone = contact.get("phone_number")
+        c_plate = _plate_key((contact.get("custom_attributes") or {}).get("vehicle_no"))
+        incidents = await rsa_repo.list_incidents()
+        return [
+            _rsa_incident_dict(row)
+            for row in incidents
+            if (c_phone and _phones_match(c_phone, getattr(row, "customer_phone", None)))
+            or (c_plate and c_plate == _plate_key(row.vehicle_no))
+        ]
+
+    async def _open_contact(contact_id: int, scope: Scope, pii: PiiPolicy) -> dict[str, Any]:
+        """Open ONE pick-list choice (I4). Same scope and PII handling as a
+        search. The contact itself is account-wide, but a caller whose data
+        scope leaves them no conversation of this contact gets nothing --
+        a scoped agent must not be able to enumerate contacts by id."""
+        empty: dict[str, Any] = {"contact": None, "conversations": [], "rsa_incidents": []}
+        contact = await _one_or_none(chatwoot.get_contact(contact_id), "contact by id")
+        if contact is None:
+            return empty
+        conversations = apply_scope(
+            await _dicts_or_empty(
+                chatwoot.list_contact_conversations(contact_id), "contact conversations"
+            ),
+            scope,
+            conversation_dimensions,
+        )
+        rsa_incidents = apply_scope(await _rsa_for_contact(contact), scope, _rsa_dims)
+        if not scope.unrestricted and not conversations and not rsa_incidents:
+            return empty
+        c_phone = str(contact.get("phone_number") or "").strip() or None
+        c_plate = str((contact.get("custom_attributes") or {}).get("vehicle_no") or "").strip()
+        result: dict[str, Any] = {
+            "contact": contact,
+            "conversations": conversations,
+            "rsa_incidents": rsa_incidents,
+        }
+        dms_block = _scope_dms_block(
+            await _build_dms_block(
+                dms_config_store,
+                dms_client,
+                phone=c_phone,
+                vehicle_no=None if c_phone else (c_plate or None),
+            ),
+            scope,
+        )
+        if dms_block is not None:
+            result["dms"] = dms_block
+        return pii.apply(result)
+
     @router.get("/search", dependencies=[Depends(view_360)])
     async def search(
-        q: str = Query(min_length=2),
+        q: str | None = Query(default=None, min_length=2),
+        contact_id: str | None = Query(default=None, pattern=r"^\d{1,12}$"),
         scope: Scope = Depends(data_scope),
         pii: PiiPolicy = Depends(pii_policy),
     ) -> dict[str, Any]:
+        if q is None and contact_id is None:
+            raise HTTPException(status_code=422, detail="Provide q or contact_id.")
         if scope.deny_all:
             # Unreadable scope (data_scope.py rule 7): nothing at all -- not
             # even the contact or the DMS block, and no lookups are made.
             return {"contact": None, "conversations": [], "rsa_incidents": []}
+        if contact_id is not None:
+            return await _open_contact(int(contact_id), scope, pii)
+        assert q is not None
         contact: dict[str, Any] | None = None
         conversations: list[dict[str, Any]] = []
         rsa_incidents: list[dict[str, Any]] = []
+        choices: list[dict[str, Any]] | None = None
+        truncated = False
 
         q_stripped = q.strip()
         is_phone = bool(_PHONE_RE.match(q_stripped))
+        is_name_candidate = (
+            getattr(settings, "customer360_name_search_enabled", False)
+            and not is_phone
+            and not _plate_shaped(q_stripped)
+        )
         phone = q_stripped if is_phone else None
-        vehicle_no = q_stripped if not is_phone else None
+        vehicle_no = q_stripped if (not is_phone and not is_name_candidate) else None
+        # I5: a name query that matches no contact falls through to the WHOLE
+        # vehicle path (RSA plate substring, plate lookup, model scan), so a
+        # partial plate such as "5518" keeps working with the name flag on.
+        use_vehicle_path = not is_phone and not is_name_candidate
 
         # Kicked off now, awaited at the end: the DMS side-trip runs
         # concurrently with the CRM lookups below rather than after them, so
@@ -630,7 +725,40 @@ def build_customer360_router(
                 for row in incidents
                 if _phones_match(q_stripped, getattr(row, "customer_phone", None))
             ]
-        else:
+        elif is_name_candidate:
+            # Name search path (roadmap M1, MOM #4): neither phone nor
+            # plate-shaped. Search Chatwoot contacts by name; return a pick
+            # list when >1 match instead of guessing. Zero matches fall back
+            # to the legacy model scan below so queries like "X50" still work.
+            name_contacts = await _dicts_or_empty(
+                chatwoot.search_contacts(q_stripped), "name contact search"
+            )
+            lowered_q = q_stripped.lower()
+            matched_contacts = [
+                c for c in name_contacts if lowered_q in str(c.get("name") or "").lower()
+            ]
+            if len(matched_contacts) == 1:
+                contact = matched_contacts[0]
+                if contact.get("id") is not None:
+                    conversations = await chatwoot.list_contact_conversations(int(contact["id"]))
+                rsa_incidents = await _rsa_for_contact(contact)
+            elif len(matched_contacts) > 1:
+                choices = [
+                    {
+                        "id": c.get("id"),
+                        "contact_id": c.get("id"),
+                        "name": c.get("name"),
+                        "phone_number": c.get("phone_number"),
+                        "vehicle_no": (c.get("custom_attributes") or {}).get("vehicle_no"),
+                    }
+                    for c in matched_contacts
+                ]
+                if len(name_contacts) >= _CHATWOOT_SEARCH_PAGE:
+                    truncated = True
+            else:
+                use_vehicle_path = True
+
+        if use_vehicle_path:
             # Vehicle-number search path. RSA incidents match on the
             # normalised plate (spaces/case/punctuation ignored, substring so
             # staff may search a partial plate). Conversations are found the
@@ -705,6 +833,10 @@ def build_customer360_router(
             "conversations": conversations,
             "rsa_incidents": rsa_incidents,
         }
+        if choices is not None:
+            result["choices"] = choices
+            if truncated:
+                result["choices_truncated"] = True
         dms_block = _scope_dms_block(await dms_task, scope)
         if dms_block is not None:
             result["dms"] = dms_block

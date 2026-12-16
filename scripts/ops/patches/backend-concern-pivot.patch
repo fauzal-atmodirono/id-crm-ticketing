@@ -1,0 +1,310 @@
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+index 735e6d00..3e0de0bc 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/bigquery_schema.py
+@@ -674,6 +674,23 @@ def view_ddls(
+             f"COALESCE(division, 'Unknown') AS division, COUNT(*) AS volume "
+             f"FROM {fq} GROUP BY day, channel, case_type, division"
+         ),
++        # Task 27 (C1-6/7, C2-3/8): concern x vehicle-model pivot at day grain,
++        # so any week/month window can be summed from it. `vehicle_model` is the
++        # `vehicle_model` conversation custom attribute (mapping.py). `channel`
++        # and `dealer` ride along so the report filter bar can narrow it.
++        # division/category/subcategory/vehicle_model stay NULL when unset: the
++        # fork renders null as "Unspecified" and the totals keep agreeing with
++        # the headline case count. `case_type` is COALESCEd like its siblings.
++        "v_concern_model_pivot": (
++            f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_concern_model_pivot` AS "
++            f"SELECT {d_created} AS day, "
++            f"COALESCE(case_type, 'Unknown') AS case_type, "
++            f"channel, dealer, division, category, subcategory, vehicle_model, "
++            f"COUNT(*) AS count "
++            f"FROM {fq} WHERE created_at IS NOT NULL "
++            f"GROUP BY day, case_type, channel, dealer, division, category, subcategory, "
++            f"vehicle_model"
++        ),
+         "v_category_by_vehicle_model": (
+             f"CREATE OR REPLACE VIEW `{project}.{dataset}.v_category_by_vehicle_model` AS "
+             f"SELECT COALESCE(category, 'Unknown') AS category, "
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/filter_query.py b/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
+index 7bbd972a..a93939ec 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/filter_query.py
+@@ -56,6 +56,9 @@ VIEW_COLUMNS: dict[str, frozenset[str]] = {
+     # five standard filters a loud 400 here instead of a filter placeholder
+     # against a column the view does not have.
+     "v_ai_cost": frozenset(),
++    # Task 27: the concern x vehicle-model pivot carries channel and dealer
++    # (and division, case_type -- not offered as filters here).
++    "v_concern_model_pivot": frozenset({"channel", "dealer", "division"}),
+ }
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+index 021d8e6b..a0ab9326 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/insights_router.py
+@@ -287,6 +287,18 @@ def build_metrics_insights_router(
+         metrics = await port.fetch_dealer_escalation(period, filters)
+         return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
+ 
++    @router.get("/metrics/concern-pivot", dependencies=unscoped_only)
++    async def concern_pivot(
++        period_query: PeriodQuery,
++        filters: MetricFiltersQuery,
++        case_type: str | None = None,
++        x_api_key: str | None = Header(default=None),
++    ) -> dict[str, Any]:
++        _require_key(x_api_key)
++        period = parse_period_or_400(period_query)
++        metrics = await port.fetch_concern_pivot(period, filters, case_type)
++        return _with_scopes(_stamp_batch_freshness(asdict(metrics), settings), metrics)
++
+     @router.get("/metrics/sla-buckets", dependencies=unscoped_only)
+     async def sla_buckets(
+         period_query: PeriodQuery,
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+index 291108aa..37d343fd 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_adapter.py
+@@ -99,6 +99,9 @@ from chatbot.features.metrics.query_port import (
+     CaseAgingRow,
+     CaseLifecycleRow,
+     CategoryByVehicleModelRow,
++    ConcernModelRow,
++    ConcernPivotMetrics,
++    ConcernPivotRow,
+     ComplaintTypeRow,
+     CsatRow,
+     DashboardMetrics,
+@@ -142,10 +145,23 @@ _log = structlog.get_logger(__name__)
+ 
+ _T = TypeVar("_T")
+ 
++
+ # BigQuery FORMAT_DATE elements, keyed by PeriodRange.granularity. Not a
+ # query parameter -- these are a fixed, code-controlled allowlist (falls
+ # back to "%Y-%m" for anything unrecognised), never interpolated user input;
+ # only the range bounds themselves go in as named parameters.
++def _case_type_prefixes(case_type: str | None) -> tuple[str, ...] | str | None:
++    """Lower-cased `startswith` prefix(es) for a `case_type` filter, or None."""
++    if case_type is None or not case_type.strip():
++        return None
++    value = case_type.strip().lower()
++    if value.startswith(("inquir", "enquir")):
++        return ("inquir", "enquir")
++    if value.startswith("complain"):
++        return "complain"
++    return value
++
++
+ _BUCKET_FORMAT = {
+     "day": "%Y-%m-%d",
+     "week": "%G-W%V",  # ISO year + ISO week, matches period.bucket_key
+@@ -711,6 +727,66 @@ class BigQueryMetricsQuery:
+     ) -> DealerEscalationMetrics:
+         return await asyncio.to_thread(self._fetch_dealer_escalation_sync, period, filters)
+ 
++    def _fetch_concern_pivot_sync(
++        self,
++        period: PeriodRange | None = None,
++        filters: Any | None = None,
++        case_type: str | None = None,
++    ) -> ConcernPivotMetrics:
++        group = ("case_type", "division", "category", "subcategory", "vehicle_model")
++        if period is None:
++            # All-time: the day-keyed view summed over every day.
++            rows, ok = self._query_block(
++                "v_concern_model_pivot",
++                ConcernModelRow,
++                filters,
++                rollup=(
++                    f"SELECT {', '.join(group)}, SUM(count) AS count "
++                    f"FROM ({{inner}}) GROUP BY {', '.join(group)}"
++                ),
++            )
++            scope = (
++                _UNFILTERED_SCOPE
++                if ok
++                else BlockScope(status="unavailable", period=None, supported_granularity=None)
++            )
++        else:
++            rows, ok = self._day_grain_block_for_period(
++                "v_concern_model_pivot", ConcernModelRow, period, group, "count", filters
++            )
++            scope = BlockScope(
++                status="ok" if ok else "unavailable", period=period, supported_granularity=None
++            )
++        # One cell per (division, category, subcategory, vehicle_model): the
++        # period read returns one row per bucket (and per case type), so sum.
++        wanted = _case_type_prefixes(case_type)
++        cells: dict[tuple[Any, ...], int] = {}
++        for r in rows:
++            if wanted is not None and not (r.case_type or "").lower().startswith(wanted):
++                continue
++            key = (r.division, r.category, r.subcategory, r.vehicle_model)
++            cells[key] = cells.get(key, 0) + int(r.count)
++        metrics = ConcernPivotMetrics(rows=[ConcernPivotRow(*k, count=v) for k, v in cells.items()])
++        metrics.attach_scopes({"rows": scope})
++        return metrics
++
++    async def fetch_concern_pivot(
++        self,
++        period: PeriodRange | None = None,
++        filters: Any | None = None,
++        case_type: str | None = None,
++    ) -> ConcernPivotMetrics:
++        """Case counts by division > category > subcategory x vehicle model.
++
++        `case_type` matches case-insensitively by prefix, because the taxonomy
++        emits "Inquiry", "Complaint" and "Compliment & Feedback" and the fork's
++        `isInquiryType` is tolerant of spelling: `inquir`/`enquir` is Inquiry,
++        `complain` is Complaint. An unrecognised value matches by its own
++        lower-cased prefix. `vehicle_model` is the conversation's
++        `vehicle_model` custom attribute (mapping.py).
++        """
++        return await asyncio.to_thread(self._fetch_concern_pivot_sync, period, filters, case_type)
++
+     def _fetch_sla_buckets_sync(
+         self, period: PeriodRange | None = None, filters: Any | None = None
+     ) -> SlaBucketMetrics:
+@@ -865,7 +941,10 @@ class BigQueryMetricsQuery:
+                     sql += " WHERE day BETWEEN @start AND @end"
+                 config = self._range_job_config(period)
+             try:
+-                rows = [_jsonable_row(dict(r)) for r in self._client.query(sql, job_config=config).result()]
++                rows = [
++                    _jsonable_row(dict(r))
++                    for r in self._client.query(sql, job_config=config).result()
++                ]
+                 scopes[key] = (
+                     _UNFILTERED_SCOPE
+                     if period is None
+@@ -884,9 +963,7 @@ class BigQueryMetricsQuery:
+         metrics.attach_scopes(scopes)
+         return metrics
+ 
+-    async def fetch_ai_performance(
+-        self, period: PeriodRange | None = None
+-    ) -> AiPerformanceMetrics:
++    async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
+         return await asyncio.to_thread(self._fetch_ai_performance_sync, period)
+ 
+ 
+diff --git a/backend/apps/backend/src/chatbot/features/metrics/query_port.py b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+index 45113f70..edd8cb60 100644
+--- a/backend/apps/backend/src/chatbot/features/metrics/query_port.py
++++ b/backend/apps/backend/src/chatbot/features/metrics/query_port.py
+@@ -604,6 +604,39 @@ class CategoryByVehicleModelRow:
+     cases: int
+ 
+ 
++@dataclass(frozen=True)
++class ConcernModelRow:
++    """One bucket of `v_concern_model_pivot` as read from BigQuery. The
++    adapter sums these across buckets into `ConcernPivotRow`s."""
++
++    case_type: str
++    division: str | None
++    category: str | None
++    subcategory: str | None
++    vehicle_model: str | None
++    count: int
++    # The period read selects the bucket key as `month` (see
++    # `_day_grain_block_for_period`); the pivot sums buckets away.
++    month: str | None = None
++    bucket: str | None = field(default=None, metadata={"period_only": True})
++
++
++@dataclass(frozen=True)
++class ConcernPivotRow:
++    """One cell of the concern x vehicle-model pivot over the whole period."""
++
++    division: str | None
++    category: str | None
++    subcategory: str | None
++    vehicle_model: str | None
++    count: int
++
++
++@dataclass(frozen=True)
++class ConcernPivotMetrics(_ScopedMetrics):
++    rows: list[ConcernPivotRow]
++
++
+ @dataclass(frozen=True)
+ class DepartmentsMetrics(_ScopedMetrics):
+     dept_pic: list[DeptPicRow]
+@@ -650,6 +683,12 @@ class MetricsQueryPort(Protocol):
+     async def fetch_volume_by_type_division(
+         self, period: PeriodRange | None = None
+     ) -> VolumeByTypeDivisionMetrics: ...
++    async def fetch_concern_pivot(
++        self,
++        period: PeriodRange | None = None,
++        filters: object | None = None,
++        case_type: str | None = None,
++    ) -> ConcernPivotMetrics: ...
+     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics: ...
+     async def fetch_by_tag(
+         self, period: PeriodRange | None = None, tag: str | None = None
+@@ -938,6 +977,19 @@ class MockMetricsQuery:
+         metrics.attach_scopes({"volume": self._scope})
+         return metrics
+ 
++    async def fetch_concern_pivot(
++        self,
++        period: PeriodRange | None = None,
++        filters: object | None = None,
++        case_type: str | None = None,
++    ) -> ConcernPivotMetrics:
++        del period, filters, case_type
++        metrics = ConcernPivotMetrics(
++            rows=[] if self._degraded else [ConcernPivotRow("Sales", "Pricing", "Quote", "X70", 5)]
++        )
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
+     async def fetch_by_tag(
+         self, period: PeriodRange | None = None, tag: str | None = None
+     ) -> TagVolumeMetrics:
+@@ -952,9 +1004,7 @@ class MockMetricsQuery:
+         metrics.attach_scopes({"by_tag": self._scope})
+         return metrics
+ 
+-    async def fetch_ai_performance(
+-        self, period: PeriodRange | None = None
+-    ) -> AiPerformanceMetrics:
++    async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
+         del period
+         blocks: dict[str, list[dict]] = {key: [] for key in AI_PERFORMANCE_VIEWS}
+         if not self._degraded:
+@@ -1112,6 +1162,17 @@ class EmptyMetricsQuery:
+         metrics.attach_scopes({"volume": self._scope})
+         return metrics
+ 
++    async def fetch_concern_pivot(
++        self,
++        period: PeriodRange | None = None,
++        filters: object | None = None,
++        case_type: str | None = None,
++    ) -> ConcernPivotMetrics:
++        del period, filters, case_type
++        metrics = ConcernPivotMetrics(rows=[])
++        metrics.attach_scopes({"rows": self._scope})
++        return metrics
++
+     async def fetch_by_tag(
+         self, period: PeriodRange | None = None, tag: str | None = None
+     ) -> TagVolumeMetrics:
+@@ -1120,9 +1181,7 @@ class EmptyMetricsQuery:
+         metrics.attach_scopes({"by_tag": self._scope})
+         return metrics
+ 
+-    async def fetch_ai_performance(
+-        self, period: PeriodRange | None = None
+-    ) -> AiPerformanceMetrics:
++    async def fetch_ai_performance(self, period: PeriodRange | None = None) -> AiPerformanceMetrics:
+         del period
+         metrics = AiPerformanceMetrics(blocks={key: [] for key in AI_PERFORMANCE_VIEWS})
+         metrics.attach_scopes({key: self._scope for key in AI_PERFORMANCE_VIEWS})

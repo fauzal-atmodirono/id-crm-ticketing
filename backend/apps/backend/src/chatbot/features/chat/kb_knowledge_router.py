@@ -13,7 +13,8 @@ extract→chunk→embed pipeline to a background task, matching the platform's
 from __future__ import annotations
 
 import hmac
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, UploadFile
 from pydantic import BaseModel
@@ -26,6 +27,15 @@ _CHARS_PER_TOKEN = 4  # coarse token→char factor for the chunker
 class _TextDocRequest(BaseModel):
     title: str
     body: str
+    active: bool = True
+    valid_until: datetime | None = None
+    doc_type: Literal["document", "sop"] = "document"
+
+
+class _UpdateDocRequest(BaseModel):
+    active: bool | None = None
+    valid_until: datetime | None = None
+    doc_type: Literal["document", "sop"] | None = None
 
 
 def build_kb_knowledge_router(repo, embedder, settings) -> APIRouter:
@@ -44,10 +54,14 @@ def build_kb_knowledge_router(repo, embedder, settings) -> APIRouter:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     def _doc_dict(row) -> dict[str, Any]:
+        vu = getattr(row, "valid_until", None)
         return {
             "id": row.id, "title": row.title, "source_type": row.source_type,
             "status": row.status, "error": row.error, "char_count": row.char_count,
             "chunk_count": row.chunk_count, "created_at": row.created_at.isoformat(),
+            "active": bool(getattr(row, "active", True)),
+            "valid_until": vu.isoformat() if vu else None,
+            "doc_type": str(getattr(row, "doc_type", "document") or "document"),
         }
 
     @router.post("/kb/knowledge/text")
@@ -59,6 +73,7 @@ def build_kb_knowledge_router(repo, embedder, settings) -> APIRouter:
         doc_id = await repo.create_document(
             title=payload.title, source_type="text",
             original_filename=None, mime_type=None, char_count=len(payload.body),
+            active=payload.active, valid_until=payload.valid_until, doc_type=payload.doc_type,
         )
         background.add_task(
             ingest_text_document, repo, embedder, doc_id, payload.body,
@@ -93,10 +108,35 @@ def build_kb_knowledge_router(repo, embedder, settings) -> APIRouter:
         return {"id": doc_id, "status": "pending"}
 
     @router.get("/kb/knowledge")
-    async def list_documents(x_api_key: str | None = Header(default=None)) -> dict[str, Any]:
+    async def list_documents(
+        doc_type: str | None = None,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _authorize(x_api_key)
         rows = await repo.list_documents()
+        if doc_type:
+            rows = [r for r in rows if getattr(r, "doc_type", "document") == doc_type]
         return {"documents": [_doc_dict(r) for r in rows]}
+
+    @router.patch("/kb/knowledge/{document_id}")
+    async def update_document(
+        document_id: str,
+        payload: _UpdateDocRequest,
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _authorize(x_api_key)
+        fields = payload.model_dump(exclude_unset=True)
+        clear_vu = "valid_until" in fields and fields["valid_until"] is None
+        row = await repo.update_document(
+            document_id,
+            active=fields.get("active"),
+            valid_until=fields.get("valid_until"),
+            clear_valid_until=clear_vu,
+            doc_type=fields.get("doc_type"),
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        return _doc_dict(row)
 
     @router.get("/kb/knowledge/{document_id}")
     async def get_document(

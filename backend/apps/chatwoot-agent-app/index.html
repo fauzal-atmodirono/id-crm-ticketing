@@ -367,11 +367,14 @@
           const sourceLink = url
             ? `<a href="${escapeAttr(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(suggestion.source_type || 'source')}</a>`
             : escapeHtml(suggestion.source_type || 'unknown');
+          const snippetText = isResolvedCase
+            ? String(suggestion.snippet || '').replace(/\*\*/g, '').replace(/\s*\*\s+/g, ' • ').trim()
+            : (suggestion.snippet || '');
           return `
             <div class="suggestion${isResolvedCase ? ' resolved-case' : ''}" data-article-id="${escapeHtml(suggestion.title)}" data-index="${idx}">
               ${badgeHtml}
               <div class="suggestion-title">${escapeHtml(suggestion.title)}</div>
-              <div class="suggestion-snippet">${escapeHtml(suggestion.snippet || '')}</div>
+              <div class="suggestion-snippet">${escapeHtml(snippetText)}</div>
               <div class="suggestion-source">Source: ${sourceLink}</div>
               <div class="suggestion-actions">
                 <button class="copy-btn" data-action="copy" data-idx="${idx}" title="Copy to clipboard">

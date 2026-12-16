@@ -119,3 +119,54 @@ def test_multipart_enforces_total_byte_budget(monkeypatch):
     assert res.status_code == 422
     assert "50 MB" in res.json()["detail"]
     assert fx.sends() == []
+
+
+def test_chatwoot_adapter_post_multipart_message_uses_real_async_client(respx_mock):
+    import asyncio
+    import httpx
+    from chatbot.features.chat.adapters.chatwoot import ChatwootAdapter
+    from chatbot.platform.config import get_settings
+
+    settings = get_settings().model_copy(
+        update={
+            "chatwoot_enabled": True,
+            "chatwoot_api_url": "https://cw.example",
+            "chatwoot_account_id": 1,
+            "chatwoot_api_token": "tok-123",
+        }
+    )
+    adapter = ChatwootAdapter(settings)
+    captured: dict[str, Any] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["content_type"] = request.headers.get("content-type", "")
+        captured["body"] = request.content.decode("latin1")
+        return httpx.Response(200, json={"id": 555, "attachments": [{"id": 1}]})
+
+    respx_mock.post("https://cw.example/api/v1/accounts/1/conversations/552/messages").mock(
+        side_effect=_handler
+    )
+
+    result = asyncio.run(
+        adapter.post_multipart_message(
+            "552",
+            {
+                "content": "Hi dealer\n\nAttached (1): brochure.pdf",
+                "message_type": "outgoing",
+                "private": True,
+                "content_attributes": {
+                    "proton_note_type": "team_reply",
+                    "proton_note_recipients": ["a@d.example", "b@p.example"],
+                },
+            },
+            [("brochure.pdf", b"%PDF-1.4 test", "application/pdf")],
+        )
+    )
+    assert result == {"id": 555, "attachments": [{"id": 1}]}
+    assert captured["content_type"].startswith("multipart/form-data; boundary=")
+    assert 'name="private"\r\n\r\ntrue' in captured["body"]
+    assert 'name="content_attributes[proton_note_type]"\r\n\r\nteam_reply' in captured["body"]
+    assert 'name="content_attributes[proton_note_recipients][]"\r\n\r\na@d.example' in captured["body"]
+    assert 'name="content_attributes[proton_note_recipients][]"\r\n\r\nb@p.example' in captured["body"]
+    assert 'filename="brochure.pdf"' in captured["body"]
+    assert "%PDF-1.4 test" in captured["body"]

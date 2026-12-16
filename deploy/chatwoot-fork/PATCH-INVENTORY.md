@@ -1,6 +1,6 @@
 # Patch inventory — deploy/chatwoot-fork/patches/
 
-**19 patches**, applied in shell-glob (numeric) order by
+**20 patches**, applied in shell-glob (numeric) order by
 `deploy/chatwoot-fork/Dockerfile` at image build time. Pinned upstream:
 **v4.20.3** (`UPSTREAM_VERSION`).
 
@@ -47,11 +47,12 @@
 | 0175 | Add server-side status, archive search, Load More pagination, and imported operator display to Cases | 3 file(s)<br>`app/javascript/dashboard/api/protonCases.js`<br>`app/javascript/dashboard/components/widgets/ProtonCasesTable.vue`<br>`app/javascript/dashboard/views/ProtonCasesPage.vue` | +256 / -20 | low |
 | 0176 | [PATCH 0176] Show Proton case_ref as primary Case ID in Cases table and ConversationHeader | 2 file(s)<br>`app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue`<br>`app/javascript/dashboard/components/widgets/ProtonCasesTable.vue` | +15 / -18 | upstream-owned |
 | 0177 | [PATCH 0177] Add document and file attachments (50 MB max) to Reply to dealer & team | 2 file(s)<br>`app/javascript/dashboard/api/protonTeamReply.js`<br>`app/javascript/dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue` | +122 / -11 | low |
+| 0178 | jinny uat bubble attachments summary bullets faq sidebar (from filename) | 5 file(s)<br>`app/javascript/dashboard/components/proton/ProtonCustomerSummaryCard.vue`<br>`app/javascript/dashboard/components/proton/ProtonFaqAssistPanel.vue` (new)<br>`app/javascript/dashboard/components/proton/ProtonMarkedNoteBubble.vue`<br>`app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue`<br>`app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue` | +543 / -12 | upstream-owned |
 
 ## What the totals mean for pricing the fork
 
-- **19 patches** in the series.
-- **10** modify at least one upstream-owned file, so each one
+- **20 patches** in the series.
+- **11** modify at least one upstream-owned file, so each one
   is exposed to every upstream release.
 - **9** touch only files this series created, so upstream cannot
   conflict with them textually.

@@ -54,10 +54,21 @@ _UNAVAILABLE = "Summary unavailable"
 
 _SUMMARY_PROMPT = (
     "You are summarising a customer's recent support history for a Proton customer "
-    "care agent. Write a concise, factual 2-4 sentence summary of the earlier cases "
-    "below (what the customer contacted about and how/whether it was resolved). "
-    "Do not invent details and do not include raw phone numbers or IC numbers."
+    "care agent. Write concise, scannable bullet points — one bullet per earlier case, "
+    "each starting with '- Case #<id> (<status>): ' followed by one short factual "
+    "sentence covering what the customer contacted about and how/whether it was "
+    "resolved or what remains pending. Do not merge cases into a single paragraph, "
+    "do not use markdown bold (**), do not invent details, and do not include raw "
+    "phone numbers or IC numbers."
 )
+
+
+def _clean_stored_summary(raw: str) -> str:
+    """Flatten multi-line markdown bullets from stored resolved_case_summaries
+    into one clean sentence fragment for a single bullet item."""
+    text = raw.replace("**", "").replace("*", "")
+    lines = [ln.strip().lstrip("-• ").strip() for ln in text.splitlines() if ln.strip()]
+    return " ".join(lines)
 
 
 def _activity_ts(conv: dict[str, Any]) -> float:
@@ -220,7 +231,9 @@ def build_contact_summary_router(
                 _log.warning("contact_summary_stored_lookup_failed", error_type=type(exc).__name__)
 
         stored_lines = [
-            f"Case #{c['id']}: {stored[str(c['id'])]}" for c in last_three if str(c["id"]) in stored
+            f"- Case #{c['id']} ({c.get('status') or 'resolved'}): {_clean_stored_summary(stored[str(c['id'])])}"
+            for c in last_three
+            if str(c["id"]) in stored
         ]
         unsummarised = [c for c in last_three if str(c["id"]) not in stored]
 

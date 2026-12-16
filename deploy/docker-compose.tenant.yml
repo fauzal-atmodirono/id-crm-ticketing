@@ -26,7 +26,10 @@ x-chatwoot-env: &chatwoot-env
   POSTGRES_DATABASE: chatwoot_${TENANT}
   REDIS_URL: redis://:${REDIS_PASSWORD}@${TENANT}-redis:6379
   REDIS_PASSWORD: ${REDIS_PASSWORD}
-  ACTIVE_STORAGE_SERVICE: local
+  ACTIVE_STORAGE_SERVICE: ${ACTIVE_STORAGE_SERVICE:-local}
+  GCS_PROJECT: ${GCS_PROJECT:-}
+  GCS_BUCKET: ${GCS_BUCKET:-}
+  GCS_CREDENTIALS: ${GCS_CREDENTIALS_HOST_PATH:+/gcp/gcs.json}
   # Outbound SMTP: defaults to the shared Mailpit catcher; override per tenant in
   # tenants/<tenant>.env (e.g. Gmail SMTP) to deliver real mail.
   SMTP_ADDRESS: ${SMTP_ADDRESS:-mailpit}
@@ -168,6 +171,7 @@ services:
       <<: *chatwoot-env
     volumes:
       - chatwoot_storage:/app/storage
+      - ${GCS_CREDENTIALS_HOST_PATH:-/dev/null}:/gcp/gcs.json:ro
     networks:
       platform:
         aliases:
@@ -192,6 +196,7 @@ services:
       <<: *chatwoot-env
     volumes:
       - chatwoot_storage:/app/storage
+      - ${GCS_CREDENTIALS_HOST_PATH:-/dev/null}:/gcp/gcs.json:ro
     networks:
       platform:
         aliases:

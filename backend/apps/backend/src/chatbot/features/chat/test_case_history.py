@@ -158,3 +158,28 @@ def test_history_entry_default_sender_for_team_message() -> None:
     )
     assert entry is not None
     assert (entry.who, entry.to, entry.kind) == ("Proton CRM", "a@x.example", "team_message")
+
+
+async def test_proton_lifecycle_notices_excluded_from_case_history() -> None:
+    h = await _history(
+        [
+            _msg(1, 0, "No 4G. What should I do now"),
+            _msg(
+                2,
+                1,
+                "Your chat will close shortly if we do not hear from you",
+                content_attributes={"proton_lifecycle": True},
+            ),
+            _msg(
+                3,
+                1,
+                "Closed due to inactivity",
+                content_attributes={"proton_lifecycle": True},
+            ),
+            _msg(4, 1, "Hi Jinny, let me check your SIM provisioning."),
+        ]
+    )
+    assert [e.text for e in h] == [
+        "Hi Jinny, let me check your SIM provisioning.",
+        "No 4G. What should I do now",
+    ]

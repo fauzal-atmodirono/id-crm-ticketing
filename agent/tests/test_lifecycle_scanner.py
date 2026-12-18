@@ -616,3 +616,27 @@ async def test_stale_handoff_never_resolves_an_assigned_phone_call(monkeypatch):
     await lifecycle_scanner.scan_once()
     client.toggle_status.assert_not_awaited()
     assert await lifecycle_store.get_state(275) == "closed"
+
+
+async def test_scan_never_warns_or_closes_open_unassigned_human_queue_conversation(monkeypatch):
+    # Case #555 regression (Jinny UAT 18 Dec): a handed-off conversation sitting
+    # in the human queue (status='open', assignee=None because no agent is Online)
+    # must NEVER receive customer inactivity warnings or auto-close before an
+    # agent attends to it.
+    now = datetime(2026, 12, 18, 2, 48, tzinfo=timezone.utc)
+    conv = {
+        "id": 555,
+        "inbox_id": 3,
+        "status": "open",
+        "last_activity_at": int(now.timestamp()) - 15 * 60,
+        "meta": {"assignee": None},
+    }
+    client = _one_conv_client(conv, "open")
+    _wire(monkeypatch, client, now)
+    await lifecycle_store.seed_active(555, channel="Channel::TwilioSms")
+
+    await lifecycle_scanner.scan_once()
+
+    assert await lifecycle_store.get_state(555) == "active"
+    client.create_message.assert_not_awaited()
+    client.toggle_status.assert_not_awaited()

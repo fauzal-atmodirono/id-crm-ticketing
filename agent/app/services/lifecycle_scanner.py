@@ -230,6 +230,12 @@ async def _process_one(conv, settings, chatwoot, now, inbox_cache) -> None:
         await _maybe_resolve_stale_handoff(conv, settings, now, timing)
         return
 
+    # Open + unassigned conversations on our own bot tenants have been handed off
+    # to the human queue and are waiting for an agent to attend — never warn or
+    # auto-close the customer for inactivity while they wait for a human agent.
+    if not settings.lifecycle_skip_pending and conv.get("status") == "open":
+        return
+
     row = await lifecycle_store.get_row(conversation_id)
     if row is None:
         await lifecycle_store.seed_active(conversation_id, channel=channel)

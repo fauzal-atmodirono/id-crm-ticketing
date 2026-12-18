@@ -77,6 +77,9 @@ def history_entry(
 ) -> HistoryEntry | None:
     """The history row for one Chatwoot message, or None when it is not shown."""
     mtype = msg.get("message_type")
+    ca = msg.get("content_attributes")
+    if isinstance(ca, dict) and ca.get("proton_lifecycle"):
+        return None
     at = _stamp(msg.get("created_at"), tz)
     if msg.get("private"):
         note = read_note(msg)

@@ -782,7 +782,8 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
             # P2: carries the customer's photos/PDFs into the PIC and dealer
             # mail. Inert until escalation_attachment_budget_bytes is non-zero.
             attachment_fetcher=ChatwootAttachmentFetcher(
-                chatwoot_client._request  # type: ignore[arg-type]
+                chatwoot_client._request,  # type: ignore[arg-type]
+                internal_base_url=settings.chatwoot_api_url,
             ),
             # P2: one audit row per escalation leg, so "we escalated it" can be
             # checked rather than assumed.
@@ -1546,6 +1547,10 @@ def bootstrap_application() -> FastAPI:  # noqa: PLR0912, PLR0915
                 repo=authz_repo,
                 validator=authz_validator,
                 post_note_with_attachments=chatwoot_client.post_multipart_message,
+                attachment_fetcher=ChatwootAttachmentFetcher(
+                    chatwoot_client._request,  # type: ignore[arg-type]
+                    internal_base_url=settings.chatwoot_api_url,
+                ),
             )
         )
 

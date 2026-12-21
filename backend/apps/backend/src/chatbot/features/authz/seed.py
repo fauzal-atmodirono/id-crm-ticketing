@@ -131,6 +131,11 @@ PERMISSION_REGISTRY: dict[str, str] = {
     # ai_activity.view: the whole point is that the default agent role does
     # NOT have it. Proton compliance decides which further roles get it.
     "pii.view": "See personal data (phone, e-mail, IC, VIN) unmasked",
+    # Carfix RSA integration (Phase 1): read-only access to RSA (roadside
+    # assistance) records for Call Centre Operators. Granted to "agent" below
+    # so operators can search & view Carfix RSA records inside the CRM UI
+    # without holding admin write permission (sla.manage).
+    "rsa.view": "View RSA (roadside assistance) records",
 }
 
 _AGENT_PERMISSIONS = {
@@ -140,6 +145,7 @@ _AGENT_PERMISSIONS = {
     "presence.set_own_status",
     "translation.use",
     "alerts.set_own_preferences",
+    "rsa.view",
 }
 
 # Native Chatwoot conversation/inbox visibility, mirrored into Chatwoot's own

@@ -1,0 +1,1547 @@
+diff --git a/app/javascript/dashboard/api/protonRsa.js b/app/javascript/dashboard/api/protonRsa.js
+index 6a97fa7..2f8216f 100644
+--- a/app/javascript/dashboard/api/protonRsa.js
++++ b/app/javascript/dashboard/api/protonRsa.js
+@@ -45,12 +45,22 @@ async function rsaRequest(path, { method = 'GET', body } = {}) {
+   return text ? JSON.parse(text) : {};
+ }
+ 
+-// GET /rsa/incidents -> [{ id, incident_date, vehicle_no, vehicle_model, cause,
++// GET /rsa/incidents -> [{ id, external_case_id, source, status, assigned_to,
++//   nature_of_call, service_needed, caller_name, customer_phone,
++//   incident_date, vehicle_no, vehicle_model, cause, workshop,
+ //   purchased_from, breakdown_location, arrived_location,
+ //   customer_called_in_time, towing_assigned_time, time_arrived_breakdown_area,
+-//   time_arrived_outlet, total_km, late_reason, remarks, created_by }]
+-export async function listRsaIncidents() {
+-  const data = await rsaRequest('/rsa/incidents');
++//   time_arrived_outlet, total_km, late_reason, remarks, created_by,
++//   external_url, synced_at }]
++export async function listRsaIncidents(params = {}) {
++  const qs = new URLSearchParams();
++  Object.entries(params || {}).forEach(([key, value]) => {
++    if (value !== undefined && value !== null && String(value).trim() !== '') {
++      qs.set(key, String(value).trim());
++    }
++  });
++  const suffix = qs.toString() ? `?${qs.toString()}` : '';
++  const data = await rsaRequest(`/rsa/incidents${suffix}`);
+   return Array.isArray(data.incidents) ? data.incidents : [];
+ }
+ 
+diff --git a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+index 88b3abb..b8ffdc7 100644
+--- a/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
++++ b/app/javascript/dashboard/components-next/sidebar/Sidebar.vue
+@@ -716,12 +716,11 @@ const menuItems = computed(() => {
+           },
+         ]
+       : []),
+-    // RSA incident log — the backend /rsa/incidents* endpoints authorize by the
+-    // shared x-api-key (like /kb + /metrics), NOT the RBAC require_permission
+-    // used by SLA/Audit/Roles, so there is no dedicated `rsa.manage` permission
+-    // in the authz seed. Gate on `sla.manage` — the same operational-admin
+-    // cohort that manages SLA policies owns roadside-assistance data entry.
+-    ...(protonHasFeature('rsa_incidents') && protonHasPermission('sla.manage')
++    // RSA incident log — operators with `rsa.view` get read-only access to
++    // Carfix CRM RSA records; admins with `sla.manage` can also manage manual
++    // entries.
++    ...(protonHasFeature('rsa_incidents') &&
++    (protonHasPermission('rsa.view') || protonHasPermission('sla.manage'))
+       ? [
+           {
+             name: 'RsaIncidents',
+diff --git a/app/javascript/dashboard/components/proton/ProtonRsaContactCard.vue b/app/javascript/dashboard/components/proton/ProtonRsaContactCard.vue
+new file mode 100644
+index 0000000..0af2f29
+--- /dev/null
++++ b/app/javascript/dashboard/components/proton/ProtonRsaContactCard.vue
+@@ -0,0 +1,157 @@
++<!-- ProtonRsaContactCard.vue — OUR file (Patch 0180).
++     Compact read-only card in the Conversation right sidebar that looks up
++     Carfix / RSA records matching the active contact's phone number so Call
++     Centre Operators see active breakdown / towing status without leaving the
++     chat. Hides silently when the feature/permission is absent, the contact
++     has no phone number, or no RSA records match. -->
++<script setup>
++import { computed, ref, watch } from 'vue';
++import { useRoute } from 'vue-router';
++import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
++import { listRsaIncidents } from 'dashboard/api/protonRsa';
++
++const props = defineProps({
++  contact: {
++    type: Object,
++    default: () => ({}),
++  },
++  conversationId: {
++    type: [Number, String],
++    default: null,
++  },
++});
++
++const route = useRoute();
++const { hasFeature } = useCustomFeatures();
++const { hasPermission } = useProtonPermissions();
++
++const incidents = ref([]);
++const loading = ref(false);
++let requestSeq = 0;
++
++const canViewRsa = computed(
++  () =>
++    hasFeature('rsa_incidents') &&
++    (hasPermission('rsa.view') || hasPermission('sla.manage'))
++);
++
++const contactPhone = computed(() =>
++  String(props.contact?.phone_number || '').trim()
++);
++
++const rsaLogRoute = computed(() => ({
++  name: 'proton_rsa_incidents',
++  params: { accountId: route.params.accountId },
++  query: contactPhone.value ? { q: contactPhone.value.replace(/^\+/, '') } : {},
++}));
++
++function statusBadgeClass(status) {
++  const s = String(status || '')
++    .trim()
++    .toUpperCase();
++  if (s === 'WORK IN PROGRESS' || s === 'IN PROGRESS' || s === 'PENDING') {
++    return 'bg-amber-300 text-slate-900';
++  }
++  if (s === 'COMPLETED' || s === 'RESOLVED') {
++    return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200';
++  }
++  if (s === 'DISPATCHED' || s === 'ASSIGNED' || s === 'OPEN') {
++    return 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-200';
++  }
++  if (s === 'CANCELLED' || s === 'CLOSED') {
++    return 'bg-n-slate-3 text-n-slate-11';
++  }
++  return 'bg-n-alpha-2 text-n-slate-11';
++}
++
++async function fetchForContact() {
++  const seq = ++requestSeq;
++  if (!canViewRsa.value || !contactPhone.value) {
++    incidents.value = [];
++    return;
++  }
++  loading.value = true;
++  try {
++    const rows = await listRsaIncidents({ phone: contactPhone.value });
++    if (seq !== requestSeq) return;
++    incidents.value = rows.slice(0, 3);
++  } catch {
++    if (seq !== requestSeq) return;
++    incidents.value = [];
++  } finally {
++    if (seq === requestSeq) {
++      loading.value = false;
++    }
++  }
++}
++
++watch([contactPhone, canViewRsa], fetchForContact, { immediate: true });
++</script>
++
++<template>
++  <section
++    v-if="canViewRsa && incidents.length > 0"
++    class="mx-2 mb-3 p-3 rounded-lg border border-n-weak bg-n-surface-2"
++    data-proton-rsa-contact-card
++  >
++    <div class="flex items-center justify-between gap-2 mb-2">
++      <div class="flex items-center gap-1.5 min-w-0">
++        <span class="i-lucide-truck size-3.5 text-n-slate-11 shrink-0" />
++        <h3 class="m-0 text-xs font-semibold text-n-slate-12 truncate">
++          RSA Records
++        </h3>
++        <span
++          class="px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-n-alpha-2 text-n-slate-11"
++        >
++          {{ incidents.length }}
++        </span>
++      </div>
++      <RouterLink
++        :to="rsaLogRoute"
++        class="text-[11px] font-medium text-n-blue-text hover:underline whitespace-nowrap"
++      >
++        View all →
++      </RouterLink>
++    </div>
++
++    <div class="flex flex-col gap-2">
++      <div
++        v-for="row in incidents"
++        :key="row.id"
++        class="p-2 rounded-md border border-n-weak bg-n-solid-1 text-xs"
++      >
++        <div class="flex items-center justify-between gap-1.5 mb-1">
++          <RouterLink
++            :to="rsaLogRoute"
++            class="font-semibold text-n-blue-text hover:underline truncate"
++          >
++            {{ row.external_case_id || `RSA #${row.id}` }}
++          </RouterLink>
++          <span
++            v-if="row.status"
++            class="px-1.5 py-0.5 text-[10px] font-semibold rounded-full whitespace-nowrap uppercase"
++            :class="statusBadgeClass(row.status)"
++          >
++            {{ row.status }}
++          </span>
++        </div>
++        <p class="m-0 text-[11px] text-n-slate-12 font-medium truncate">
++          {{ row.service_needed || row.nature_of_call || row.cause }}
++        </p>
++        <p class="m-0 mt-0.5 text-[11px] text-n-slate-11 truncate">
++          <span>{{ row.vehicle_no }}</span>
++          <span v-if="row.vehicle_model"> · {{ row.vehicle_model }}</span>
++        </p>
++        <p
++          v-if="row.workshop || row.assigned_to"
++          class="m-0 mt-0.5 text-[10px] text-n-slate-10 truncate"
++        >
++          <span v-if="row.workshop">{{ row.workshop }}</span>
++          <span v-if="row.workshop && row.assigned_to"> · </span>
++          <span v-if="row.assigned_to">Assigned: {{ row.assigned_to }}</span>
++        </p>
++      </div>
++    </div>
++  </section>
++</template>
+diff --git a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
+index 5523637..429aa26 100644
+--- a/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
++++ b/app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue
+@@ -36,6 +36,8 @@ import ProtonCustomerSummaryCard from 'dashboard/components/proton/ProtonCustome
+ import ProtonChildCasesCard from 'dashboard/components/proton/ProtonChildCasesCard.vue';
+ // 0178: side-by-side right-sidebar FAQ Assist panel.
+ import ProtonFaqAssistPanel from 'dashboard/components/proton/ProtonFaqAssistPanel.vue';
++// 0180: Carfix RSA records card matched by customer phone number.
++import ProtonRsaContactCard from 'dashboard/components/proton/ProtonRsaContactCard.vue';
+ 
+ const props = defineProps({
+   conversationId: {
+@@ -224,6 +226,8 @@ onMounted(() => {
+     <ProtonCallRecordingPanel :conversation-id="conversationId" />
+     <!-- 0099: shown only with the customer360 feature + customer360.view -->
+     <ProtonDmsCard :contact="contact" :conversation-id="conversationId" />
++    <!-- 0180: Carfix RSA records matched by customer phone (hides when empty) -->
++    <ProtonRsaContactCard :contact="contact" :conversation-id="conversationId" />
+     <!-- 0138: shown only on a master case with child cases -->
+     <ProtonChildCasesCard :conversation-id="conversationId" />
+     <div class="px-2 pb-8 list-group">
+diff --git a/app/javascript/dashboard/views/ProtonRsaPage.vue b/app/javascript/dashboard/views/ProtonRsaPage.vue
+index fe4fb46..e5ec4e4 100644
+--- a/app/javascript/dashboard/views/ProtonRsaPage.vue
++++ b/app/javascript/dashboard/views/ProtonRsaPage.vue
+@@ -1,14 +1,13 @@
+-<!-- ProtonRsaPage.vue — OUR file. Standalone roadside-assistance (RSA)
+-     incident-log entry/report page. Three stacked sections sharing one page
+-     shell: (a) an aggregate summary (cases by cause, cases by dealer, from
+-     the incident list, windowed by the report bar), (b) a data-entry form that POSTs a new
+-     incident, and (c) a table of existing incidents with per-row inline edit
+-     (PATCH) and delete. Manual staff data entry only — no dispatch-system
+-     integration. Mirrors ProtonSlaPoliciesPage.vue's shell (header, n-* tokens,
+-     useAlert toasts). Field names match Task 20's _IncidentRequest exactly. -->
++<!-- ProtonRsaPage.vue — OUR file (upgraded in Patch 0180).
++     Roadside Assistance (RSA) Records page combining read-only Carfix CRM
++     records (11-column PRONET layout with search, status/source filters, and
++     clickable Case ID detail drawer) with optional manual incident entry for
++     admins with `sla.manage`. Operators with `rsa.view` get full read-only
++     access to Carfix RSA records. -->
+ <script>
+ import { useAlert } from 'dashboard/composables';
+ import { useCustomFeatures } from 'dashboard/composables/useCustomFeatures';
++import { useProtonPermissions } from 'dashboard/composables/useProtonPermissions';
+ import { useReportFilters } from 'dashboard/composables/useReportFilters';
+ import ReportFilterBar from 'dashboard/routes/dashboard/settings/reports/components/proton/ReportFilterBar.vue';
+ import {
+@@ -18,8 +17,6 @@ import {
+   deleteRsaIncident,
+ } from 'dashboard/api/protonRsa';
+ 
+-// The editable fields, in deck-column order. Kept as one list so the create
+-// form, the inline-edit row, and the payload builder all stay in lockstep.
+ const EMPTY_FORM = {
+   incident_date: '',
+   vehicle_no: '',
+@@ -38,82 +35,214 @@ const EMPTY_FORM = {
+   remarks: '',
+ };
+ 
+-// datetime-local inputs want a 'YYYY-MM-DDTHH:mm' string; backend returns ISO
+-// (possibly with seconds/offset), so slice for display and drop empties on send.
++const MONTHS = [
++  'JAN',
++  'FEB',
++  'MAR',
++  'APR',
++  'MAY',
++  'JUN',
++  'JUL',
++  'AUG',
++  'SEP',
++  'OCT',
++  'NOV',
++  'DEC',
++];
++
+ function toLocalInput(value) {
+   return value ? String(value).slice(0, 16) : '';
+ }
+ 
++function formatCarfixDate(row) {
++  const raw = row.customer_called_in_time || row.incident_date || '';
++  if (!raw) return '—';
++  const str = String(raw).trim();
++  const match = str.match(
++    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/
++  );
++  if (!match) return str;
++  const [, year, monthIdx, day, hh, mm, ss] = match;
++  const mon = MONTHS[Number(monthIdx) - 1] || monthIdx;
++  const datePart = `${day} ${mon} ${year}`;
++  if (hh && mm) {
++    return `${datePart} ${hh}:${mm}:${ss || '00'}`;
++  }
++  return datePart;
++}
++
+ export default {
+   name: 'ProtonRsaPage',
+   components: { ReportFilterBar },
+   setup() {
+     const { t } = useCustomFeatures();
++    const { hasPermission } = useProtonPermissions();
+     const { appliedPeriod: period, state } = useReportFilters();
+-    return { t, period, reportState: state };
++    return { t, hasPermission, period, reportState: state };
+   },
+   data() {
+     return {
+       incidents: [],
++      searchQuery: '',
++      statusFilter: '',
++      sourceFilter: '',
++      selectedIncident: null,
++      showManualForm: false,
++      showSummary: false,
+       form: { ...EMPTY_FORM },
+       editingId: null,
+       editForm: { ...EMPTY_FORM },
+       loading: true,
+       errored: false,
+       saving: false,
+-      // RSA-001: the field the last create/edit attempt was missing, named
+-      // in the operator's own term ("Vehicle model is required.").
+       formError: '',
+-      // Same check for the inline-edit row, shown in that row.
+       editError: '',
+     };
+   },
+   computed: {
+-    // Patch 0143: the shared report bar's period and dealer filter. The RSA
+-    // endpoints take neither (the aggregate is computed over every incident),
+-    // so the list is windowed by incident_date / purchased_from here, and the
+-    // two summaries are counted from what is shown, so they always agree with
+-    // the table below. A half-typed custom range keeps the last applied period.
++    canManageRsa() {
++      return this.hasPermission('sla.manage');
++    },
++    availableStatuses() {
++      const defaults = [
++        'WORK IN PROGRESS',
++        'OPEN',
++        'DISPATCHED',
++        'COMPLETED',
++        'CLOSED',
++        'CANCELLED',
++      ];
++      const set = new Set(defaults);
++      this.incidents.forEach(row => {
++        const s = String(row.status || '').trim();
++        if (s) set.add(s.toUpperCase());
++      });
++      return [...set];
++    },
+     shownIncidents() {
+       const dealer = (this.reportState.filters.dealer || '').toLowerCase();
++      const q = this.searchQuery.trim().toLowerCase();
++      const statusNeedle = this.statusFilter.trim().toLowerCase();
++      const sourceNeedle = this.sourceFilter.trim().toLowerCase();
++
+       return this.incidents.filter(row => {
+         if (this.period) {
+           const day = String(row.incident_date ?? '').slice(0, 10);
+-          if (day < this.period.from || day > this.period.to) return false;
++          if (day && (day < this.period.from || day > this.period.to))
++            return false;
++        }
++        if (dealer) {
++          const workshopOrDealer = String(
++            row.workshop || row.purchased_from || ''
++          ).toLowerCase();
++          if (!workshopOrDealer.includes(dealer)) return false;
++        }
++        if (
++          statusNeedle &&
++          String(row.status || '')
++            .trim()
++            .toLowerCase() !== statusNeedle
++        ) {
++          return false;
+         }
+-        if (dealer && String(row.purchased_from ?? '').toLowerCase() !== dealer)
++        if (
++          sourceNeedle &&
++          String(row.source || 'manual')
++            .trim()
++            .toLowerCase() !== sourceNeedle
++        ) {
+           return false;
++        }
++        if (q) {
++          const haystack = [
++            row.external_case_id,
++            row.id ? `#${row.id}` : '',
++            row.status,
++            row.assigned_to,
++            row.nature_of_call,
++            row.service_needed,
++            row.caller_name,
++            row.customer_phone,
++            row.vehicle_model,
++            row.vehicle_no,
++            row.workshop,
++            row.cause,
++            row.purchased_from,
++            row.remarks,
++          ]
++            .filter(Boolean)
++            .join(' ')
++            .toLowerCase();
++          if (!haystack.includes(q)) return false;
++        }
+         return true;
+       });
+     },
+     aggregate() {
+-      const count = (rows, key) => {
++      const count = (rows, keyFn) => {
+         const tally = new Map();
+         rows.forEach(r => {
+-          const k = r[key] || 'Unknown';
++          const k = keyFn(r) || 'Unknown';
+           tally.set(k, (tally.get(k) ?? 0) + 1);
+         });
+         return [...tally.entries()]
+-          .map(([name, n]) => ({
+-            [key === 'cause' ? 'cause' : 'dealer']: name,
+-            count: n,
+-          }))
++          .map(([name, n]) => ({ name, count: n }))
+           .sort((a, b) => b.count - a.count);
+       };
+       return {
+-        by_cause: count(this.shownIncidents, 'cause'),
+-        by_dealer: count(this.shownIncidents, 'purchased_from'),
++        by_cause: count(
++          this.shownIncidents,
++          r => r.nature_of_call || r.cause
++        ),
++        by_dealer: count(
++          this.shownIncidents,
++          r => r.workshop || r.purchased_from
++        ),
+       };
+     },
+   },
+   async mounted() {
++    if (this.$route?.query?.q) {
++      this.searchQuery = String(this.$route.query.q);
++    }
+     await this.load();
+   },
+   methods: {
+-    // RSA-001: Vehicle model is required (the backend answers 422
+-    // "vehicle_model is required" too). `required` on the input stops an
+-    // empty submit; this also catches whitespace and the inline edit row,
+-    // and names the field before anything is sent.
++    formatCreatedDate(row) {
++      return formatCarfixDate(row);
++    },
++    isCarfixRow(row) {
++      return String(row?.source || '').toLowerCase() === 'carfix';
++    },
++    statusBadgeClass(status) {
++      const s = String(status || '')
++        .trim()
++        .toUpperCase();
++      if (s === 'WORK IN PROGRESS' || s === 'IN PROGRESS' || s === 'PENDING') {
++        return 'bg-amber-300 text-slate-900';
++      }
++      if (s === 'COMPLETED' || s === 'RESOLVED') {
++        return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200';
++      }
++      if (s === 'DISPATCHED' || s === 'ASSIGNED' || s === 'OPEN') {
++        return 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-200';
++      }
++      if (s === 'CANCELLED' || s === 'CLOSED') {
++        return 'bg-n-slate-3 text-n-slate-11';
++      }
++      return 'bg-n-alpha-2 text-n-slate-11';
++    },
++    openDetail(incident) {
++      this.selectedIncident = incident;
++    },
++    closeDetail() {
++      this.selectedIncident = null;
++    },
++    clearFilters() {
++      this.searchQuery = '';
++      this.statusFilter = '';
++      this.sourceFilter = '';
++    },
+     missingVehicleModel(source, errorKey = 'formError') {
+       if (String(source.vehicle_model ?? '').trim()) {
+         this[errorKey] = '';
+@@ -123,8 +252,6 @@ export default {
+       useAlert(this[errorKey]);
+       return true;
+     },
+-    // Empty strings mean "unset" — convert them to null so the backend's
+-    // Optional[...] fields (and PATCH's "skip null" filter) behave correctly.
+     buildPayload(source) {
+       const payload = {};
+       Object.keys(EMPTY_FORM).forEach(key => {
+@@ -155,6 +282,7 @@ export default {
+         await createRsaIncident(this.buildPayload(this.form));
+         useAlert(`${this.t('field_incident')} logged.`);
+         this.form = { ...EMPTY_FORM };
++        this.showManualForm = false;
+         await this.load();
+       } catch (err) {
+         useAlert(
+@@ -166,6 +294,7 @@ export default {
+       }
+     },
+     startEdit(incident) {
++      if (this.isCarfixRow(incident)) return;
+       this.editingId = incident.id;
+       this.editError = '';
+       this.editForm = {
+@@ -216,6 +345,7 @@ export default {
+         await deleteRsaIncident(id);
+         useAlert(`${this.t('field_incident')} deleted.`);
+         if (this.editingId === id) this.cancelEdit();
++        if (this.selectedIncident?.id === id) this.closeDetail();
+         await this.load();
+       } catch (err) {
+         useAlert(
+@@ -232,17 +362,95 @@ export default {
+ 
+ <template>
+   <div class="w-full h-full p-6 overflow-y-auto">
+-    <h1 class="mb-1 text-lg font-medium text-n-slate-12">
+-      {{ t('field_incident') }} Log
+-    </h1>
+-    <p class="mb-6 text-sm text-n-slate-11">
+-      Log {{ t('field_incident', 'plural_lower') }} and review a running summary
+-      by cause and {{ t('partner', 'lower') }}. Manual staff data entry — this
+-      does not connect to any dispatch system.
+-    </p>
++    <!-- Header -->
++    <div class="flex flex-wrap items-start justify-between gap-4 mb-4">
++      <div>
++        <h1 class="mb-1 text-lg font-semibold text-n-slate-12">
++          {{ t('field_incident') }} Records
++        </h1>
++        <p class="m-0 text-sm text-n-slate-11">
++          Roadside Assistance records synced from Carfix CRM (read-only) for
++          Call Centre Operator lookup.
++        </p>
++      </div>
++      <div class="flex items-center gap-2">
++        <button
++          type="button"
++          class="px-3 py-1.5 text-xs font-medium rounded-lg border border-n-weak bg-n-solid-1 text-n-slate-12 hover:bg-n-alpha-2 cursor-pointer"
++          @click="showSummary = !showSummary"
++        >
++          {{ showSummary ? 'Hide summary' : 'Show summary' }}
++        </button>
++        <button
++          v-if="canManageRsa"
++          type="button"
++          class="px-3 py-1.5 text-xs font-medium rounded-lg bg-n-brand text-white hover:opacity-90 cursor-pointer border-0"
++          @click="showManualForm = !showManualForm"
++        >
++          {{ showManualForm ? 'Close manual form' : `+ Log manual ${t('field_incident')}` }}
++        </button>
++      </div>
++    </div>
+ 
+     <ReportFilterBar :endpoints="['rsa-incidents']" />
+ 
++    <!-- Search & Filter Toolbar -->
++    <div
++      class="flex flex-wrap items-center gap-3 p-3 mb-4 border rounded-lg border-n-weak bg-n-surface-2"
++      data-proton-rsa-toolbar
++    >
++      <div class="flex-1 min-w-[220px]">
++        <input
++          v-model="searchQuery"
++          type="search"
++          placeholder="Search Case ID, plate no., phone, caller, workshop…"
++          class="w-full px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++        />
++      </div>
++      <select
++        v-model="statusFilter"
++        aria-label="Filter by status"
++        class="px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++      >
++        <option value="">All statuses</option>
++        <option
++          v-for="status in availableStatuses"
++          :key="status"
++          :value="status"
++        >
++          {{ status }}
++        </option>
++      </select>
++      <select
++        v-model="sourceFilter"
++        aria-label="Filter by source"
++        class="px-3 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++      >
++        <option value="">All sources</option>
++        <option value="carfix">Carfix CRM</option>
++        <option value="manual">Manual</option>
++      </select>
++      <button
++        v-if="searchQuery || statusFilter || sourceFilter"
++        type="button"
++        class="px-2.5 py-1.5 text-xs font-medium text-n-slate-11 hover:text-n-slate-12 cursor-pointer bg-transparent border-0"
++        @click="clearFilters"
++      >
++        Clear
++      </button>
++      <button
++        type="button"
++        :disabled="loading"
++        class="px-3 py-1.5 text-xs font-medium border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12 hover:bg-n-alpha-2 disabled:opacity-50 cursor-pointer"
++        @click="load"
++      >
++        Refresh
++      </button>
++      <span class="text-xs text-n-slate-11 whitespace-nowrap">
++        {{ shownIncidents.length }} record{{ shownIncidents.length === 1 ? '' : 's' }}
++      </span>
++    </div>
++
+     <div v-if="loading" class="py-10 text-sm text-center text-n-slate-11">
+       Loading…
+     </div>
+@@ -251,11 +459,14 @@ export default {
+     </div>
+ 
+     <template v-else>
+-      <!-- (a) Aggregate summary -->
+-      <section class="grid grid-cols-1 gap-6 mb-8 md:grid-cols-2 max-w-3xl">
++      <!-- Optional Summary Cards -->
++      <section
++        v-if="showSummary"
++        class="grid grid-cols-1 gap-6 mb-6 md:grid-cols-2 max-w-3xl"
++      >
+         <div class="p-4 border rounded-lg border-n-weak bg-n-alpha-black2">
+           <h2 class="mb-3 text-sm font-medium text-n-slate-12">
+-            Cases by cause
++            Cases by nature / cause
+           </h2>
+           <p v-if="!aggregate.by_cause.length" class="text-sm text-n-slate-11">
+             No {{ t('field_incident', 'plural_lower') }} yet.
+@@ -263,17 +474,17 @@ export default {
+           <ul v-else class="flex flex-col gap-1 m-0 list-none">
+             <li
+               v-for="row in aggregate.by_cause"
+-              :key="row.cause"
++              :key="row.name"
+               class="flex justify-between text-sm text-n-slate-11"
+             >
+-              <span>{{ row.cause }}</span>
++              <span>{{ row.name }}</span>
+               <span class="font-medium text-n-slate-12">{{ row.count }}</span>
+             </li>
+           </ul>
+         </div>
+         <div class="p-4 border rounded-lg border-n-weak bg-n-alpha-black2">
+           <h2 class="mb-3 text-sm font-medium text-n-slate-12">
+-            Cases by {{ t('partner', 'lower') }}
++            Cases by workshop / {{ t('partner', 'lower') }}
+           </h2>
+           <p v-if="!aggregate.by_dealer.length" class="text-sm text-n-slate-11">
+             No {{ t('field_incident', 'plural_lower') }} yet.
+@@ -281,365 +492,283 @@ export default {
+           <ul v-else class="flex flex-col gap-1 m-0 list-none">
+             <li
+               v-for="row in aggregate.by_dealer"
+-              :key="row.dealer"
++              :key="row.name"
+               class="flex justify-between text-sm text-n-slate-11"
+             >
+-              <span>{{ row.dealer }}</span>
++              <span>{{ row.name }}</span>
+               <span class="font-medium text-n-slate-12">{{ row.count }}</span>
+             </li>
+           </ul>
+         </div>
+       </section>
+ 
+-      <!-- (b) Data-entry form -->
+-      <h2 class="mb-3 text-base font-medium text-n-slate-12">
+-        New {{ t('field_incident') }}
+-      </h2>
+-      <form
+-        class="grid max-w-3xl grid-cols-1 gap-4 mb-10 md:grid-cols-2"
+-        @submit.prevent="create"
++      <!-- Collapsible Manual Entry Form (Admin sla.manage only) -->
++      <section
++        v-if="canManageRsa && showManualForm"
++        class="p-4 mb-6 border rounded-lg border-n-weak bg-n-surface-2"
+       >
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11"
+-            >{{ t('field_incident') }} date *</label
+-          >
+-          <input
+-            v-model="form.incident_date"
+-            type="date"
+-            required
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11"
+-            >{{ t('asset_id') }} *</label
+-          >
+-          <input
+-            v-model="form.vehicle_no"
+-            type="text"
+-            required
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11"
+-            >{{ t('asset_model') }} *</label
+-          >
+-          <input
+-            v-model="form.vehicle_model"
+-            type="text"
+-            required
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11"
+-            >Customer phone</label
+-          >
+-          <input
+-            v-model="form.customer_phone"
+-            type="tel"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">Cause *</label>
+-          <input
+-            v-model="form.cause"
+-            type="text"
+-            required
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11"
+-            >Purchased from</label
+-          >
+-          <input
+-            v-model="form.purchased_from"
+-            type="text"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">
+-            Breakdown location
+-          </label>
+-          <input
+-            v-model="form.breakdown_location"
+-            type="text"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">
+-            Arrived location
+-          </label>
+-          <input
+-            v-model="form.arrived_location"
+-            type="text"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">
+-            Customer called-in time
+-          </label>
+-          <input
+-            v-model="form.customer_called_in_time"
+-            type="datetime-local"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">
+-            Towing assigned time
+-          </label>
+-          <input
+-            v-model="form.towing_assigned_time"
+-            type="datetime-local"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">
+-            Time arrived breakdown area
+-          </label>
+-          <input
+-            v-model="form.time_arrived_breakdown_area"
+-            type="datetime-local"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">
+-            Time arrived outlet
+-          </label>
+-          <input
+-            v-model="form.time_arrived_outlet"
+-            type="datetime-local"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">Total km</label>
+-          <input
+-            v-model.number="form.total_km"
+-            type="number"
+-            min="0"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">Late reason</label>
+-          <input
+-            v-model="form.late_reason"
+-            type="text"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <div>
+-          <label class="block mb-1 text-sm text-n-slate-11">Remarks</label>
+-          <input
+-            v-model="form.remarks"
+-            type="text"
+-            class="w-full px-3 py-2 text-sm border rounded-lg border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-          />
+-        </div>
+-        <p
+-          v-if="formError"
+-          role="alert"
+-          class="m-0 text-sm md:col-span-2 text-n-ruby-11"
++        <h2 class="mb-3 text-sm font-semibold text-n-slate-12">
++          Log manual {{ t('field_incident') }}
++        </h2>
++        <form
++          class="grid max-w-4xl grid-cols-1 gap-3 md:grid-cols-3"
++          @submit.prevent="create"
+         >
+-          {{ formError }}
+-        </p>
+-        <div class="md:col-span-2">
+-          <button
+-            type="submit"
+-            :disabled="saving"
+-            class="px-4 py-2 text-sm font-medium rounded-lg w-fit bg-n-brand text-white hover:opacity-90 disabled:opacity-50"
++          <div>
++            <label class="block mb-1 text-xs text-n-slate-11"
++              >{{ t('field_incident') }} date *</label
++            >
++            <input
++              v-model="form.incident_date"
++              type="date"
++              required
++              class="w-full px-2.5 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++            />
++          </div>
++          <div>
++            <label class="block mb-1 text-xs text-n-slate-11"
++              >Car plate no. *</label
++            >
++            <input
++              v-model="form.vehicle_no"
++              type="text"
++              required
++              class="w-full px-2.5 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++            />
++          </div>
++          <div>
++            <label class="block mb-1 text-xs text-n-slate-11"
++              >{{ t('asset_model') }} *</label
++            >
++            <input
++              v-model="form.vehicle_model"
++              type="text"
++              required
++              class="w-full px-2.5 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++            />
++          </div>
++          <div>
++            <label class="block mb-1 text-xs text-n-slate-11"
++              >Caller phone number</label
++            >
++            <input
++              v-model="form.customer_phone"
++              type="tel"
++              class="w-full px-2.5 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++            />
++          </div>
++          <div>
++            <label class="block mb-1 text-xs text-n-slate-11">Cause *</label>
++            <input
++              v-model="form.cause"
++              type="text"
++              required
++              class="w-full px-2.5 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++            />
++          </div>
++          <div>
++            <label class="block mb-1 text-xs text-n-slate-11"
++              >Workshop / Purchased from</label
++            >
++            <input
++              v-model="form.purchased_from"
++              type="text"
++              class="w-full px-2.5 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++            />
++          </div>
++          <div>
++            <label class="block mb-1 text-xs text-n-slate-11">
++              Breakdown location
++            </label>
++            <input
++              v-model="form.breakdown_location"
++              type="text"
++              class="w-full px-2.5 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++            />
++          </div>
++          <div>
++            <label class="block mb-1 text-xs text-n-slate-11">
++              Arrived location
++            </label>
++            <input
++              v-model="form.arrived_location"
++              type="text"
++              class="w-full px-2.5 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++            />
++          </div>
++          <div>
++            <label class="block mb-1 text-xs text-n-slate-11">Remarks</label>
++            <input
++              v-model="form.remarks"
++              type="text"
++              class="w-full px-2.5 py-1.5 text-sm border rounded-lg border-n-weak bg-n-solid-1 text-n-slate-12"
++            />
++          </div>
++          <p
++            v-if="formError"
++            role="alert"
++            class="m-0 text-xs md:col-span-3 text-n-ruby-11"
+           >
+-            New {{ t('field_incident') }}
+-          </button>
+-        </div>
+-      </form>
++            {{ formError }}
++          </p>
++          <div class="flex items-center gap-2 md:col-span-3">
++            <button
++              type="submit"
++              :disabled="saving"
++              class="px-4 py-1.5 text-xs font-medium rounded-lg bg-n-brand text-white hover:opacity-90 disabled:opacity-50 border-0 cursor-pointer"
++            >
++              Save manual record
++            </button>
++            <button
++              type="button"
++              class="px-3 py-1.5 text-xs font-medium rounded-lg border border-n-weak bg-n-solid-1 text-n-slate-11 hover:text-n-slate-12 cursor-pointer"
++              @click="showManualForm = false"
++            >
++              Cancel
++            </button>
++          </div>
++        </form>
++      </section>
+ 
+-      <!-- (c) Incident table with inline edit / delete -->
+-      <h2 class="mb-3 text-base font-medium text-n-slate-12">
+-        {{ t('field_incident', 'plural') }}
+-      </h2>
+-      <p v-if="!shownIncidents.length" class="text-sm text-n-slate-11">
+-        No {{ t('field_incident', 'plural_lower') }} logged yet.
++      <!-- 11-Column Carfix RSA Table -->
++      <p v-if="!shownIncidents.length" class="py-8 text-sm text-center text-n-slate-11">
++        No matching RSA records found.
+       </p>
+-      <div v-else class="overflow-x-auto border rounded-lg border-n-weak">
+-        <table class="w-full text-sm border-collapse text-n-slate-11">
++      <div
++        v-else
++        class="overflow-x-auto border rounded-lg border-n-weak bg-n-solid-1"
++        data-proton-rsa-table
++      >
++        <table class="w-full text-xs border-collapse text-n-slate-12">
+           <thead>
+-            <tr class="text-left border-b border-n-weak text-n-slate-12">
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">Date</th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">
+-                {{ t('asset_id') }}
++            <tr
++              class="text-left border-b border-n-weak bg-n-surface-2 text-n-slate-11 uppercase tracking-wide text-[11px]"
++            >
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Created Date
++              </th>
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Case ID
++              </th>
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Status
++              </th>
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Assigned To
++              </th>
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Nature of Call
++              </th>
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Service Needed
+               </th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">
+-                {{ t('asset_model') }}
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Caller Name
+               </th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">Cause</th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">
+-                Purchased from
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Caller Phone Number
+               </th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">Breakdown</th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">Arrived</th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">Called in</th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">
+-                Towing assigned
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Car Model
+               </th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">
+-                Arrived breakdown
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Car Plate No
+               </th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">
+-                Arrived outlet
++              <th class="px-3 py-2.5 font-semibold whitespace-nowrap">
++                Workshop
+               </th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">Total km</th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">
+-                Late reason
++              <th
++                v-if="canManageRsa"
++                class="px-3 py-2.5 font-semibold whitespace-nowrap"
++              >
++                Actions
+               </th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">Remarks</th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">Phone</th>
+-              <th class="px-3 py-2 font-medium whitespace-nowrap">Actions</th>
+             </tr>
+           </thead>
+           <tbody>
+             <tr
+               v-for="incident in shownIncidents"
+               :key="incident.id"
+-              class="border-b border-n-weak last:border-b-0"
++              class="border-b border-n-weak last:border-b-0 hover:bg-n-alpha-1 align-top"
+             >
+               <template v-if="editingId === incident.id">
+-                <td class="px-2 py-1">
++                <td class="px-2 py-2">
+                   <input
+                     v-model="editForm.incident_date"
+                     type="date"
+-                    class="w-36 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
++                    class="w-32 px-2 py-1 text-xs border rounded border-n-weak bg-n-solid-1 text-n-slate-12"
+                   />
+                 </td>
+-                <td class="px-2 py-1">
+-                  <input
+-                    v-model="editForm.vehicle_no"
+-                    type="text"
+-                    class="w-28 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-                  />
++                <td class="px-2 py-2 text-n-slate-11">
++                  #{{ incident.id }}
+                 </td>
+-                <td class="px-2 py-1">
+-                  <input
+-                    v-model="editForm.vehicle_model"
+-                    type="text"
+-                    required
+-                    class="w-28 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-                  />
+-                  <p
+-                    v-if="editError"
+-                    role="alert"
+-                    class="m-0 mt-1 text-xs text-n-ruby-11"
+-                  >
+-                    {{ editError }}
+-                  </p>
++                <td class="px-2 py-2 text-n-slate-11">Manual</td>
++                <td class="px-2 py-2 text-n-slate-11">
++                  {{ incident.created_by || '—' }}
+                 </td>
+-                <td class="px-2 py-1">
++                <td class="px-2 py-2">
+                   <input
+                     v-model="editForm.cause"
+                     type="text"
+-                    class="w-28 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
++                    class="w-28 px-2 py-1 text-xs border rounded border-n-weak bg-n-solid-1 text-n-slate-12"
+                   />
+                 </td>
+-                <td class="px-2 py-1">
++                <td class="px-2 py-2">
+                   <input
+-                    v-model="editForm.purchased_from"
++                    v-model="editForm.remarks"
+                     type="text"
+-                    class="w-28 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
++                    class="w-28 px-2 py-1 text-xs border rounded border-n-weak bg-n-solid-1 text-n-slate-12"
+                   />
+                 </td>
+-                <td class="px-2 py-1">
++                <td class="px-2 py-2 text-n-slate-11">—</td>
++                <td class="px-2 py-2">
+                   <input
+-                    v-model="editForm.breakdown_location"
+-                    type="text"
+-                    class="w-28 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
++                    v-model="editForm.customer_phone"
++                    type="tel"
++                    class="w-28 px-2 py-1 text-xs border rounded border-n-weak bg-n-solid-1 text-n-slate-12"
+                   />
+                 </td>
+-                <td class="px-2 py-1">
++                <td class="px-2 py-2">
+                   <input
+-                    v-model="editForm.arrived_location"
++                    v-model="editForm.vehicle_model"
+                     type="text"
+-                    class="w-28 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-                  />
+-                </td>
+-                <td class="px-2 py-1">
+-                  <input
+-                    v-model="editForm.customer_called_in_time"
+-                    type="datetime-local"
+-                    class="w-44 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-                  />
+-                </td>
+-                <td class="px-2 py-1">
+-                  <input
+-                    v-model="editForm.towing_assigned_time"
+-                    type="datetime-local"
+-                    class="w-44 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-                  />
+-                </td>
+-                <td class="px-2 py-1">
+-                  <input
+-                    v-model="editForm.time_arrived_breakdown_area"
+-                    type="datetime-local"
+-                    class="w-44 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-                  />
+-                </td>
+-                <td class="px-2 py-1">
+-                  <input
+-                    v-model="editForm.time_arrived_outlet"
+-                    type="datetime-local"
+-                    class="w-44 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-                  />
+-                </td>
+-                <td class="px-2 py-1">
+-                  <input
+-                    v-model.number="editForm.total_km"
+-                    type="number"
+-                    min="0"
+-                    class="w-20 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
++                    required
++                    class="w-32 px-2 py-1 text-xs border rounded border-n-weak bg-n-solid-1 text-n-slate-12"
+                   />
++                  <p
++                    v-if="editError"
++                    role="alert"
++                    class="m-0 mt-1 text-[11px] text-n-ruby-11"
++                  >
++                    {{ editError }}
++                  </p>
+                 </td>
+-                <td class="px-2 py-1">
++                <td class="px-2 py-2">
+                   <input
+-                    v-model="editForm.late_reason"
++                    v-model="editForm.vehicle_no"
+                     type="text"
+-                    class="w-28 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
++                    class="w-24 px-2 py-1 text-xs border rounded border-n-weak bg-n-solid-1 text-n-slate-12"
+                   />
+                 </td>
+-                <td class="px-2 py-1">
++                <td class="px-2 py-2">
+                   <input
+-                    v-model="editForm.remarks"
++                    v-model="editForm.purchased_from"
+                     type="text"
+-                    class="w-28 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
+-                  />
+-                </td>
+-                <td class="px-2 py-1">
+-                  <input
+-                    v-model="editForm.customer_phone"
+-                    type="tel"
+-                    class="w-28 px-2 py-1 text-sm border rounded border-n-weak bg-n-alpha-black2 text-n-slate-12"
++                    class="w-32 px-2 py-1 text-xs border rounded border-n-weak bg-n-solid-1 text-n-slate-12"
+                   />
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
++                <td v-if="canManageRsa" class="px-3 py-2 whitespace-nowrap">
+                   <button
+                     type="button"
+                     :disabled="saving"
+-                    class="mr-2 font-medium text-n-brand hover:underline disabled:opacity-50"
++                    class="mr-2 font-medium text-n-brand hover:underline disabled:opacity-50 bg-transparent border-0 cursor-pointer"
+                     @click="saveEdit(incident.id)"
+                   >
+                     Save
+                   </button>
+                   <button
+                     type="button"
+-                    class="text-n-slate-11 hover:underline"
++                    class="text-n-slate-11 hover:underline bg-transparent border-0 cursor-pointer"
+                     @click="cancelEdit"
+                   >
+                     Cancel
+@@ -647,67 +776,82 @@ export default {
+                 </td>
+               </template>
+               <template v-else>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.incident_date }}
+-                </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.vehicle_no }}
+-                </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.vehicle_model }}
+-                </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.cause }}
+-                </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.purchased_from }}
++                <td class="px-3 py-2.5 whitespace-nowrap text-n-slate-11">
++                  {{ formatCreatedDate(incident) }}
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.breakdown_location }}
++                <td class="px-3 py-2.5 whitespace-nowrap">
++                  <button
++                    type="button"
++                    class="p-0 font-semibold text-left text-n-blue-text hover:underline bg-transparent border-0 cursor-pointer"
++                    @click="openDetail(incident)"
++                  >
++                    {{ incident.external_case_id || `RSA-#${incident.id}` }}
++                  </button>
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.arrived_location }}
++                <td class="px-3 py-2.5 whitespace-nowrap">
++                  <span
++                    v-if="incident.status"
++                    class="inline-block px-2.5 py-0.5 text-[11px] font-semibold rounded-full uppercase"
++                    :class="statusBadgeClass(incident.status)"
++                  >
++                    {{ incident.status }}
++                  </span>
++                  <span v-else class="text-n-slate-10">—</span>
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.customer_called_in_time }}
++                <td class="px-3 py-2.5 whitespace-nowrap">
++                  {{ incident.assigned_to || incident.created_by || '—' }}
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.towing_assigned_time }}
++                <td class="px-3 py-2.5 whitespace-nowrap">
++                  {{ incident.nature_of_call || incident.cause || '—' }}
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.time_arrived_breakdown_area }}
++                <td class="px-3 py-2.5 min-w-[140px]">
++                  {{ incident.service_needed || '—' }}
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.time_arrived_outlet }}
++                <td class="px-3 py-2.5 whitespace-nowrap">
++                  {{ incident.caller_name || '—' }}
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.total_km }}
++                <td class="px-3 py-2.5 whitespace-nowrap font-mono">
++                  {{ incident.customer_phone || '—' }}
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.late_reason }}
++                <td class="px-3 py-2.5 min-w-[150px]">
++                  {{ incident.vehicle_model || '—' }}
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.remarks }}
++                <td class="px-3 py-2.5 whitespace-nowrap font-medium">
++                  {{ incident.vehicle_no || '—' }}
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  {{ incident.customer_phone }}
++                <td class="px-3 py-2.5 min-w-[160px]">
++                  {{
++                    incident.workshop ||
++                    incident.arrived_location ||
++                    incident.purchased_from ||
++                    '—'
++                  }}
+                 </td>
+-                <td class="px-3 py-2 whitespace-nowrap">
+-                  <button
+-                    type="button"
+-                    class="mr-2 font-medium text-n-brand hover:underline"
+-                    @click="startEdit(incident)"
+-                  >
+-                    Edit
+-                  </button>
+-                  <button
+-                    type="button"
+-                    :disabled="saving"
+-                    class="text-n-ruby-11 hover:underline disabled:opacity-50"
+-                    @click="remove(incident.id)"
++                <td v-if="canManageRsa" class="px-3 py-2.5 whitespace-nowrap">
++                  <span
++                    v-if="isCarfixRow(incident)"
++                    class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded-full bg-n-alpha-2 text-n-slate-11"
++                    title="Synced from Carfix CRM — managed in Carfix CRM"
+                   >
+-                    Delete
+-                  </button>
++                    Carfix · Read-only
++                  </span>
++                  <template v-else>
++                    <button
++                      type="button"
++                      class="mr-2 font-medium text-n-brand hover:underline bg-transparent border-0 cursor-pointer"
++                      @click="startEdit(incident)"
++                    >
++                      Edit
++                    </button>
++                    <button
++                      type="button"
++                      :disabled="saving"
++                      class="text-n-ruby-11 hover:underline disabled:opacity-50 bg-transparent border-0 cursor-pointer"
++                      @click="remove(incident.id)"
++                    >
++                      Delete
++                    </button>
++                  </template>
+                 </td>
+               </template>
+             </tr>
+@@ -715,5 +859,151 @@ export default {
+         </table>
+       </div>
+     </template>
++
++    <!-- Read-only Detail Slide-Over Drawer -->
++    <div
++      v-if="selectedIncident"
++      class="fixed inset-0 z-50 flex justify-end bg-black/40"
++      data-proton-rsa-detail-drawer
++      @click.self="closeDetail"
++    >
++      <aside
++        class="w-full max-w-md h-full overflow-y-auto bg-n-solid-1 border-l border-n-weak p-5 shadow-xl flex flex-col gap-4"
++      >
++        <div class="flex items-start justify-between gap-3 border-b border-n-weak pb-3">
++          <div class="min-w-0">
++            <p class="m-0 text-[11px] uppercase tracking-wide text-n-slate-10">
++              {{ isCarfixRow(selectedIncident) ? 'Carfix CRM · Read-only' : 'Manual RSA Record' }}
++            </p>
++            <h2 class="m-0 mt-0.5 text-base font-semibold text-n-slate-12 break-all">
++              {{ selectedIncident.external_case_id || `RSA-#${selectedIncident.id}` }}
++            </h2>
++            <span
++              v-if="selectedIncident.status"
++              class="inline-block mt-1.5 px-2.5 py-0.5 text-[11px] font-semibold rounded-full uppercase"
++              :class="statusBadgeClass(selectedIncident.status)"
++            >
++              {{ selectedIncident.status }}
++            </span>
++          </div>
++          <button
++            type="button"
++            class="px-2 py-1 text-xs rounded border border-n-weak bg-n-surface-2 text-n-slate-11 hover:text-n-slate-12 cursor-pointer"
++            @click="closeDetail"
++          >
++            Close
++          </button>
++        </div>
++
++        <dl class="grid grid-cols-1 gap-3 m-0 text-xs">
++          <div>
++            <dt class="text-[11px] text-n-slate-10 uppercase">Created Date</dt>
++            <dd class="m-0 mt-0.5 font-medium text-n-slate-12">
++              {{ formatCreatedDate(selectedIncident) }}
++            </dd>
++          </div>
++          <div>
++            <dt class="text-[11px] text-n-slate-10 uppercase">Assigned To</dt>
++            <dd class="m-0 mt-0.5 font-medium text-n-slate-12">
++              {{ selectedIncident.assigned_to || selectedIncident.created_by || '—' }}
++            </dd>
++          </div>
++          <div class="grid grid-cols-2 gap-3">
++            <div>
++              <dt class="text-[11px] text-n-slate-10 uppercase">Nature of Call</dt>
++              <dd class="m-0 mt-0.5 font-medium text-n-slate-12">
++                {{ selectedIncident.nature_of_call || selectedIncident.cause || '—' }}
++              </dd>
++            </div>
++            <div>
++              <dt class="text-[11px] text-n-slate-10 uppercase">Service Needed</dt>
++              <dd class="m-0 mt-0.5 font-medium text-n-slate-12">
++                {{ selectedIncident.service_needed || '—' }}
++              </dd>
++            </div>
++          </div>
++          <div class="grid grid-cols-2 gap-3">
++            <div>
++              <dt class="text-[11px] text-n-slate-10 uppercase">Caller Name</dt>
++              <dd class="m-0 mt-0.5 font-medium text-n-slate-12">
++                {{ selectedIncident.caller_name || '—' }}
++              </dd>
++            </div>
++            <div>
++              <dt class="text-[11px] text-n-slate-10 uppercase">Caller Phone Number</dt>
++              <dd class="m-0 mt-0.5 font-mono font-medium text-n-slate-12">
++                {{ selectedIncident.customer_phone || '—' }}
++              </dd>
++            </div>
++          </div>
++          <div class="grid grid-cols-2 gap-3">
++            <div>
++              <dt class="text-[11px] text-n-slate-10 uppercase">Car Model</dt>
++              <dd class="m-0 mt-0.5 font-medium text-n-slate-12">
++                {{ selectedIncident.vehicle_model || '—' }}
++              </dd>
++            </div>
++            <div>
++              <dt class="text-[11px] text-n-slate-10 uppercase">Car Plate No</dt>
++              <dd class="m-0 mt-0.5 font-medium text-n-slate-12">
++                {{ selectedIncident.vehicle_no || '—' }}
++              </dd>
++            </div>
++          </div>
++          <div>
++            <dt class="text-[11px] text-n-slate-10 uppercase">Workshop</dt>
++            <dd class="m-0 mt-0.5 font-medium text-n-slate-12">
++              {{
++                selectedIncident.workshop ||
++                selectedIncident.arrived_location ||
++                selectedIncident.purchased_from ||
++                '—'
++              }}
++            </dd>
++          </div>
++          <div v-if="selectedIncident.breakdown_location">
++            <dt class="text-[11px] text-n-slate-10 uppercase">Breakdown Location</dt>
++            <dd class="m-0 mt-0.5 text-n-slate-12">
++              {{ selectedIncident.breakdown_location }}
++            </dd>
++          </div>
++          <div v-if="selectedIncident.total_km !== null && selectedIncident.total_km !== undefined">
++            <dt class="text-[11px] text-n-slate-10 uppercase">Total KM</dt>
++            <dd class="m-0 mt-0.5 text-n-slate-12">
++              {{ selectedIncident.total_km }} km
++            </dd>
++          </div>
++          <div v-if="selectedIncident.late_reason">
++            <dt class="text-[11px] text-n-slate-10 uppercase">Late Reason</dt>
++            <dd class="m-0 mt-0.5 text-n-slate-12">
++              {{ selectedIncident.late_reason }}
++            </dd>
++          </div>
++          <div v-if="selectedIncident.remarks">
++            <dt class="text-[11px] text-n-slate-10 uppercase">Remarks</dt>
++            <dd class="m-0 mt-0.5 text-n-slate-12 whitespace-pre-wrap">
++              {{ selectedIncident.remarks }}
++            </dd>
++          </div>
++          <div v-if="selectedIncident.synced_at">
++            <dt class="text-[11px] text-n-slate-10 uppercase">Last Synced from Carfix</dt>
++            <dd class="m-0 mt-0.5 text-n-slate-11">
++              {{ selectedIncident.synced_at }}
++            </dd>
++          </div>
++        </dl>
++
++        <div v-if="selectedIncident.external_url" class="pt-3 border-t border-n-weak">
++          <a
++            :href="selectedIncident.external_url"
++            target="_blank"
++            rel="noopener noreferrer"
++            class="inline-flex items-center gap-1.5 text-xs font-medium text-n-blue-text hover:underline"
++          >
++            Open in Carfix CRM ↗
++          </a>
++        </div>
++      </aside>
++    </div>
+   </div>
+ </template>

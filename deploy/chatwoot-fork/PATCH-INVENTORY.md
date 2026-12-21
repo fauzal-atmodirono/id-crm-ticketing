@@ -1,6 +1,6 @@
 # Patch inventory — deploy/chatwoot-fork/patches/
 
-**21 patches**, applied in shell-glob (numeric) order by
+**22 patches**, applied in shell-glob (numeric) order by
 `deploy/chatwoot-fork/Dockerfile` at image build time. Pinned upstream:
 **v4.20.3** (`UPSTREAM_VERSION`).
 
@@ -49,11 +49,12 @@
 | 0177 | [PATCH 0177] Add document and file attachments (50 MB max) to Reply to dealer & team | 2 file(s)<br>`app/javascript/dashboard/api/protonTeamReply.js`<br>`app/javascript/dashboard/components-next/teamReply/ProtonTeamReplyPanel.vue` | +122 / -11 | low |
 | 0178 | jinny uat bubble attachments summary bullets faq sidebar (from filename) | 5 file(s)<br>`app/javascript/dashboard/components/proton/ProtonCustomerSummaryCard.vue`<br>`app/javascript/dashboard/components/proton/ProtonFaqAssistPanel.vue` (new)<br>`app/javascript/dashboard/components/proton/ProtonMarkedNoteBubble.vue`<br>`app/javascript/dashboard/components/widgets/conversation/ReplyBox.vue`<br>`app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue` | +543 / -12 | upstream-owned |
 | 0179 | ai ownership status pill reopen guard handback (from filename) | 2 file(s)<br>`app/javascript/dashboard/components/buttons/ResolveAction.vue`<br>`app/javascript/dashboard/components/widgets/conversation/ConversationHeader.vue` | +147 / -15 | upstream-owned |
+| 0180 | carfix rsa table operator access contact card (from filename) | 5 file(s)<br>`app/javascript/dashboard/api/protonRsa.js`<br>`app/javascript/dashboard/components-next/sidebar/Sidebar.vue`<br>`app/javascript/dashboard/components/proton/ProtonRsaContactCard.vue` (new)<br>`app/javascript/dashboard/routes/dashboard/conversation/ContactPanel.vue`<br>`app/javascript/dashboard/views/ProtonRsaPage.vue` | +842 / -400 | upstream-owned |
 
 ## What the totals mean for pricing the fork
 
-- **21 patches** in the series.
-- **12** modify at least one upstream-owned file, so each one
+- **22 patches** in the series.
+- **13** modify at least one upstream-owned file, so each one
   is exposed to every upstream release.
 - **9** touch only files this series created, so upstream cannot
   conflict with them textually.

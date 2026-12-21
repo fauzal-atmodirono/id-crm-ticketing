@@ -13,7 +13,12 @@ from typing import Protocol
 from sqlalchemy import insert, select
 from sqlalchemy.orm import defer
 
-from chatbot.features.rsa.rsa_db import RsaIncident, phone_column_available
+from chatbot.features.rsa.rsa_db import (
+    CARFIX_COLUMN_NAMES,
+    RsaIncident,
+    carfix_columns_available,
+    phone_column_available,
+)
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,16 @@ class _InMemoryRow:
     late_reason: str | None = None
     remarks: str | None = None
     created_by: str | None = None
+    external_case_id: str | None = None
+    source: str | None = None
+    status: str | None = None
+    assigned_to: str | None = None
+    nature_of_call: str | None = None
+    service_needed: str | None = None
+    caller_name: str | None = None
+    workshop: str | None = None
+    external_url: str | None = None
+    synced_at: datetime | None = None
 
 
 class InMemoryRsaRepository:
@@ -92,6 +107,14 @@ class InMemoryRsaRepository:
     async def delete_incident(self, incident_id: str) -> bool:
         return self._rows.pop(incident_id, None) is not None
 
+    async def upsert_external_incident(self, external_case_id: str, **fields) -> str:
+        for row in self._rows.values():
+            if row.external_case_id == external_case_id:
+                for key, value in fields.items():
+                    setattr(row, key, value)
+                return row.id
+        return await self.create_incident(external_case_id=external_case_id, **fields)
+
     async def aggregate(self) -> RsaAggregate:
         cause_counter = Counter(r.cause for r in self._rows.values())
         dealer_counter = Counter(
@@ -117,31 +140,45 @@ class PgRsaRepository:
     def _has_phone(self) -> bool:
         return phone_column_available(self._session_maker.kw.get("bind"))
 
+    def _has_carfix(self) -> bool:
+        return carfix_columns_available(self._session_maker.kw.get("bind"))
+
     def _select(self):
         stmt = select(RsaIncident)
         if not self._has_phone():
             stmt = stmt.options(defer(RsaIncident.customer_phone))
+        if not self._has_carfix():
+            stmt = stmt.options(*(defer(getattr(RsaIncident, c)) for c in CARFIX_COLUMN_NAMES))
         return stmt
 
     def _plain(self, row: RsaIncident):
-        """Detach a row loaded without customer_phone into a plain object, so
-        callers reading ``.customer_phone`` never trigger a lazy load."""
-        if self._has_phone():
+        """Detach a row loaded without optional migrated columns into a plain
+        object, so callers reading those attributes never trigger a lazy load."""
+        if self._has_phone() and self._has_carfix():
             return row
+        skip = {"created_at", "updated_at"}
+        if not self._has_phone():
+            skip.add("customer_phone")
+        if not self._has_carfix():
+            skip.update(CARFIX_COLUMN_NAMES)
         data = {
             c.key: getattr(row, c.key)
             for c in RsaIncident.__table__.columns
-            if c.key not in ("customer_phone", "created_at", "updated_at")
+            if c.key not in skip
         }
         return _InMemoryRow(**data)
 
     async def create_incident(self, **fields) -> str:
         incident_id = str(uuid.uuid4())
         async with self._session_maker() as session:
-            if self._has_phone():
+            if self._has_phone() and self._has_carfix():
                 session.add(RsaIncident(id=incident_id, **fields))
             else:
-                fields.pop("customer_phone", None)
+                if not self._has_phone():
+                    fields.pop("customer_phone", None)
+                if not self._has_carfix():
+                    for col in CARFIX_COLUMN_NAMES:
+                        fields.pop(col, None)
                 await session.execute(insert(RsaIncident).values(id=incident_id, **fields))
             await session.commit()
         return incident_id
@@ -187,6 +224,26 @@ class PgRsaRepository:
             await session.delete(row)
             await session.commit()
             return True
+
+    async def upsert_external_incident(self, external_case_id: str, **fields) -> str:
+        if not self._has_phone():
+            fields.pop("customer_phone", None)
+        async with self._session_maker() as session:
+            result = await session.execute(
+                self._select().where(RsaIncident.external_case_id == external_case_id)
+            )
+            row = result.scalar_one_or_none()
+            if row is not None:
+                for key, value in fields.items():
+                    setattr(row, key, value)
+                await session.commit()
+                return row.id
+            incident_id = str(uuid.uuid4())
+            session.add(
+                RsaIncident(id=incident_id, external_case_id=external_case_id, **fields)
+            )
+            await session.commit()
+            return incident_id
 
     async def aggregate(self) -> RsaAggregate:
         async with self._session_maker() as session:

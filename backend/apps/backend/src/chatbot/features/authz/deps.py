@@ -161,6 +161,47 @@ def require_permission(
     return _check
 
 
+def require_any_permission(
+    permissions: tuple[str, ...],
+    *,
+    repo: AuthzRepository | None = None,
+    validator: TokenValidator | None = None,
+    settings: Settings,
+):
+    """Pass when the caller holds AT LEAST ONE of ``permissions``."""
+
+    async def _check(
+        x_api_key: str | None = Header(default=None),
+        x_chatwoot_access_token: str | None = Header(default=None),
+        x_chatwoot_client: str | None = Header(default=None),
+        x_chatwoot_uid: str | None = Header(default=None),
+    ) -> None:
+        if not settings.rbac_enabled:
+            _shared_secret_check(settings, x_api_key)
+            return
+
+        user_id, is_super_admin_type = await _resolve_session(
+            x_chatwoot_access_token,
+            x_chatwoot_client,
+            x_chatwoot_uid,
+            validator=validator,
+            repo=repo,
+            needs_repo=True,
+            missing_detail="Missing Chatwoot access token",
+        )
+        if is_platform_superadmin(user_id, is_super_admin_type):
+            return
+
+        perms = await repo.permissions_for_user(user_id)
+        if not any(p in perms for p in permissions):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Missing permission: {' or '.join(permissions)}",
+            )
+
+    return _check
+
+
 def require_authenticated(
     *,
     repo: AuthzRepository | None = None,  # noqa: ARG001 -- kept for signature parity with require_permission

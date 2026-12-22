@@ -951,6 +951,20 @@ class ResponseAttainmentRow:
 
 
 @dataclass(frozen=True)
+class CallQaRow:
+    """Rolled-up `v_call_qa` row for the Monthly C1 scorecard (Row #3)."""
+
+    calls_reviewed: int
+    calls_scored: int
+    avg_call_qa_percentage: float | None
+
+
+@dataclass(frozen=True)
+class CallQaMetrics(_ScopedMetrics):
+    rows: list[CallQaRow]
+
+
+@dataclass(frozen=True)
 class ResponseAttainmentMetrics(_ScopedMetrics):
     """Block `rows`. `clock` is "working" or "calendar" (the SLA engine's
     SLA_WORKING_HOURS_ENABLED); `basis` says what is and is not measured."""
@@ -1051,6 +1065,7 @@ class MetricsQueryPort(Protocol):
     async def fetch_response_attainment(
         self, period: PeriodRange | None = None, filters: object | None = None
     ) -> ResponseAttainmentMetrics: ...
+    async def fetch_call_qa(self, period: PeriodRange | None = None) -> CallQaMetrics: ...
 
 
 _UNFILTERED_SCOPE = BlockScope(status="unfiltered", period=None, supported_granularity=None)
@@ -1512,6 +1527,14 @@ class MockMetricsQuery:
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 
+    async def fetch_call_qa(self, period: PeriodRange | None = None) -> CallQaMetrics:
+        del period
+        metrics = CallQaMetrics(
+            rows=[] if self._degraded else [CallQaRow(10, 10, 88.5)]
+        )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
     async def fetch_after_hours(self, period: PeriodRange | None = None) -> AfterHoursMetrics:
         del period  # mock always returns the same canned payload
         metrics = AfterHoursMetrics(
@@ -1744,6 +1767,12 @@ class EmptyMetricsQuery:
         metrics = ResponseAttainmentMetrics(
             rows=[], clock="calendar", timezone="Asia/Kuala_Lumpur", basis=""
         )
+        metrics.attach_scopes({"rows": self._scope})
+        return metrics
+
+    async def fetch_call_qa(self, period: PeriodRange | None = None) -> CallQaMetrics:
+        del period
+        metrics = CallQaMetrics(rows=[])
         metrics.attach_scopes({"rows": self._scope})
         return metrics
 

@@ -121,6 +121,8 @@ from chatbot.features.metrics.query_port import (
     BlockScope,
     BounceRow,
     CallCentreMetrics,
+    CallQaMetrics,
+    CallQaRow,
     CaseAgingMetrics,
     CaseAgingRow,
     CaseLifecycleRow,
@@ -1582,6 +1584,24 @@ class BigQueryMetricsQuery:
         "no target" survives the rollup. See RESPONSE_ATTAINMENT_BASIS for the
         wall-clock age."""
         return await asyncio.to_thread(self._fetch_response_attainment_sync, period, filters)
+
+    def _fetch_call_qa_sync(self, period: PeriodRange | None = None) -> CallQaMetrics:
+        rows, scope = self._windowed_block(
+            "v_call_qa",
+            CallQaRow,
+            period,
+            None,
+            "SELECT COALESCE(SUM(calls_reviewed), 0) AS calls_reviewed, "
+            "COALESCE(SUM(calls_scored), 0) AS calls_scored, "
+            "SAFE_DIVIDE(SUM(avg_call_qa_percentage * calls_scored), SUM(calls_scored)) "
+            "AS avg_call_qa_percentage FROM ({inner})",
+        )
+        metrics = CallQaMetrics(rows=rows)
+        metrics.attach_scopes({"rows": scope})
+        return metrics
+
+    async def fetch_call_qa(self, period: PeriodRange | None = None) -> CallQaMetrics:
+        return await asyncio.to_thread(self._fetch_call_qa_sync, period)
 
     def _fetch_ai_escalation_reasons_sync(
         self, period: PeriodRange | None = None, filters: Any | None = None

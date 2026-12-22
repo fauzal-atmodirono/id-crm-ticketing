@@ -61,28 +61,28 @@ def test_the_response_always_contains_exactly_fourteen_rows():
     assert len(res.json()["items"]) == 14
 
 
-def test_the_six_unsupported_rows_report_no_data():
+def test_the_two_unsupported_rows_report_no_data():
     rows = _rows(_client().get("/metrics/control-items", headers=HEADERS))
-    for number in (3, 6, 8, 11, 13, 14):
+    for number in (11, 13):
         assert rows[number]["status"] in ("no_data", "no_target")
         assert rows[number]["measurable"] is False
 
 
 def test_an_unmeasured_row_reports_no_data_and_not_zero():
-    """The false claim this package must never make (was the abandon row; that
-    row is now measured, so the guard uses WhatsApp response, row 6)."""
+    """The false claim this package must never make (rows 3, 6, 8, 14 are now
+    measured, so the guard uses Social Media response, row 13)."""
     rows = _rows(_client().get("/metrics/control-items", headers=HEADERS))
-    whatsapp = rows[6]
+    social = rows[13]
 
-    assert whatsapp["actual"] is None
-    assert whatsapp["actual"] != 0
-    assert whatsapp["status"] != "missed"
-    assert "capturing the first human reply is not built yet" in whatsapp["blocking_reason"]
+    assert social["actual"] is None
+    assert social["actual"] != 0
+    assert social["status"] != "missed"
+    assert "not connected" in social["blocking_reason"]
 
 
 def test_each_no_data_row_carries_a_human_readable_blocking_reason():
     rows = _rows(_client().get("/metrics/control-items", headers=HEADERS))
-    for number in (3, 6, 8, 11, 13, 14):
+    for number in (11, 13):
         assert rows[number]["blocking_reason"]
 
 

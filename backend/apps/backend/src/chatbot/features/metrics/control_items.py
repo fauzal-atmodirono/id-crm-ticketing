@@ -53,10 +53,8 @@ CONTROL_ITEMS: list[ControlItemSpec] = [
     ControlItemSpec(
         2, "Total incoming cases from each channel", "v_volume_by_type_division", "volume", None
     ),
-    _gap(
-        3, "QA performance (Calls)",
-        "QA scoring form — not built yet; call quality is not scored anywhere, "
-        "so this is not a zero result.",
+    ControlItemSpec(
+        3, "QA performance (Calls)", "v_call_qa", "avg_call_qa_percentage", "call_qa", unit="%"
     ),
     ControlItemSpec(
         4, "Response time (call) - (Exclude misdial data)", "daily_stats",
@@ -65,18 +63,16 @@ CONTROL_ITEMS: list[ControlItemSpec] = [
     ControlItemSpec(
         5, "AHT call (Exclude misdial data)", "daily_stats", "careline_aht_seconds", "aht",
     ),
-    _gap(
-        6, "Response time (WhatsApp)",
-        "The human first reply on WhatsApp is not separated from the bot's reply yet; "
-        "capturing the first human reply is not built yet, so this is not measured.",
+    ControlItemSpec(
+        6, "Response time (WhatsApp)", "v_first_response_by_channel",
+        "avg_first_response_min", "whatsapp_response", unit="min",
     ),
     ControlItemSpec(
         7, "Complaint Resolution Time / (No. of Cases)", "v_resolution_sla_buckets", "cases", None,
     ),
-    _gap(
-        8, "Case Resolution",
-        "The percentage of cases resolved within target is not computed yet, "
-        "so it is not measured; Task 32 (percentages from data we hold) will supply it.",
+    ControlItemSpec(
+        8, "Case Resolution", "v_sla_achievement", "sla_achievement_rate",
+        "case_resolution_pct", unit="%",
     ),
     ControlItemSpec(
         9, "Number of WIP cases (as of report date)", "v_case_aging", "cases", None,
@@ -95,13 +91,12 @@ CONTROL_ITEMS: list[ControlItemSpec] = [
     ),
     _gap(
         13, "Social Media response time <2WH",
-        "Per-channel response attainment is not built yet, so social media response "
-        "time is not measured; Task 32 will supply it.",
+        "Social media channels (Facebook Messenger and Instagram) are not connected "
+        "yet, so social media response time is not measured.",
     ),
-    _gap(
-        14, "Email response time <2WD",
-        "Per-channel response attainment is not built yet, so email response "
-        "time is not measured; Task 32 will supply it.",
+    ControlItemSpec(
+        14, "Email response time <2WD", "v_response_attainment", "attainment",
+        "email_response_pct", unit="%",
     ),
 ]
 

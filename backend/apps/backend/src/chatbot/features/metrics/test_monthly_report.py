@@ -52,7 +52,7 @@ C1_LABELS = [
     "Social Media response time <2WH",
     "Email response time <2WD",
 ]
-UNMEASURED = (3, 6, 8, 11, 13, 14)
+UNMEASURED = (11, 13)
 OK = SimpleNamespace(status="ok")
 
 
@@ -160,22 +160,39 @@ def test_control_items_return_c1s_14_rows_with_month_and_ytd_actuals():
 def test_unmeasured_rows_carry_a_true_reason():
     assert [i.number for i in UNMEASURABLE_ITEMS] == list(UNMEASURED)
     by_number = {i.number: i.blocking_reason for i in UNMEASURABLE_ITEMS}
-    assert by_number[3].startswith("QA scoring form — not built yet")
-    assert "Task 31" not in by_number[3]  # Task 31 is the NPS survey, not QA scoring
-    for number in (8, 13, 14):
-        assert "Task 32" in by_number[number]
-    # Task 32 works from data we hold; nothing captures the first human reply.
-    assert by_number[6].endswith(
-        "not separated from the bot's reply yet; capturing the first human reply "
-        "is not built yet, so this is not measured."
-    )
-    for number in (3, 6, 11):
-        assert "Task" not in by_number[number]  # no task supplies these: say so
+    assert "RSA arrival timestamps" in by_number[11]
+    assert "not connected" in by_number[13]
     rows = _app(None).get("/metrics/control-items", headers=HEADERS).json()["items"]
     for r in rows:
         if not r["measurable"]:
             assert r["actual"] is None and r["status"] != "missed"
             assert r["ytd"]["actual"] is None
+
+
+async def test_rows_3_6_8_14_populate_from_bigquery_views():
+    class _FullPort(_Port):
+        async def fetch_call_qa(self, period: Any = None) -> Any:
+            rows = [SimpleNamespace(calls_reviewed=5, calls_scored=5, avg_call_qa_percentage=92.0)]
+            return _with_scopes(SimpleNamespace(rows=rows), rows=OK)
+
+        async def fetch_callcenter(self, period: Any = None, filters: Any = None) -> Any:
+            fr = [SimpleNamespace(channel="WhatsApp", avg_first_response_min=1.5, with_first_response=12)]
+            sla = [SimpleNamespace(channel="WhatsApp", division="Sales", with_sla=20, met=18, sla_achievement_rate=0.9)]
+            return _with_scopes(
+                SimpleNamespace(first_response=fr, sla=sla),
+                first_response=OK,
+                sla=OK,
+            )
+
+        async def fetch_response_attainment(self, period: Any = None, filters: Any = None) -> Any:
+            rows = [SimpleNamespace(channel="Email", attainment=0.875)]
+            return _with_scopes(SimpleNamespace(rows=rows), rows=OK)
+
+    actuals = await build_actuals_provider(_FullPort(), lambda: None)(PERIOD, "")
+    assert actuals[3] == 92.0
+    assert actuals[6] == 1.5
+    assert actuals[8] == 90.0
+    assert actuals[14] == 87.5
 
 
 def test_percentage_rows_carry_a_percent_unit():

@@ -118,6 +118,74 @@ def build_actuals_provider(port: Any, queue_getter: Callable[[], Any]) -> Any:
                 )
         except Exception as exc:
             _log.warning("scorecard_wip_failed", error=str(exc))
+
+        # Row 3: QA performance (Calls) from v_call_qa (weighted by calls_scored).
+        if hasattr(port, "fetch_call_qa"):
+            try:
+                qa = await port.fetch_call_qa(period)
+                if _scope_ok(qa, "rows"):
+                    scored = sum(int(getattr(r, "calls_scored", 0) or 0) for r in qa.rows)
+                    if scored > 0:
+                        weighted = sum(
+                            float(getattr(r, "avg_call_qa_percentage", 0.0) or 0.0)
+                            * int(getattr(r, "calls_scored", 0) or 0)
+                            for r in qa.rows
+                            if getattr(r, "avg_call_qa_percentage", None) is not None
+                        )
+                        out[3] = round(weighted / scored, 2)
+            except Exception as exc:
+                _log.warning("scorecard_call_qa_failed", error=str(exc))
+
+        # Row 6 (WhatsApp first response min) & Row 8 (Case Resolution % within SLA)
+        # from callcenter metrics (v_first_response_by_channel & v_sla_achievement).
+        if hasattr(port, "fetch_callcenter"):
+            try:
+                cc = await port.fetch_callcenter(period)
+                if _scope_ok(cc, "first_response"):
+                    wa_rows = [
+                        r
+                        for r in cc.first_response
+                        if str(getattr(r, "channel", "") or "").strip().lower() == "whatsapp"
+                        and getattr(r, "avg_first_response_min", None) is not None
+                        and int(getattr(r, "with_first_response", 0) or 0) > 0
+                    ]
+                    if wa_rows:
+                        total_wa = sum(int(r.with_first_response) for r in wa_rows)
+                        out[6] = round(
+                            sum(
+                                float(r.avg_first_response_min) * int(r.with_first_response)
+                                for r in wa_rows
+                            )
+                            / total_wa,
+                            2,
+                        )
+                if _scope_ok(cc, "sla"):
+                    total_with_sla = sum(int(getattr(r, "with_sla", 0) or 0) for r in cc.sla)
+                    total_met = sum(int(getattr(r, "met", 0) or 0) for r in cc.sla)
+                    if total_with_sla > 0:
+                        out[8] = round(100.0 * total_met / total_with_sla, 2)
+            except Exception as exc:
+                _log.warning("scorecard_callcenter_failed", error=str(exc))
+
+        # Row 14: Email response time <2WD attainment % from v_response_attainment.
+        if hasattr(port, "fetch_response_attainment"):
+            try:
+                att = await port.fetch_response_attainment(period)
+                if _scope_ok(att, "rows"):
+                    email_row = next(
+                        (
+                            r
+                            for r in att.rows
+                            if str(getattr(r, "channel", "") or "").strip().lower() == "email"
+                            and getattr(r, "attainment", None) is not None
+                        ),
+                        None,
+                    )
+                    if email_row is not None:
+                        out[14] = round(float(email_row.attainment) * 100.0, 2)
+            except Exception as exc:
+                _log.warning("scorecard_response_attainment_failed", error=str(exc))
+
         return out
 
     return provider

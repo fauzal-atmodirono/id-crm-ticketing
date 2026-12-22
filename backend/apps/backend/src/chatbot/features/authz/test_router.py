@@ -57,6 +57,7 @@ def test_permissions_endpoint_returns_callers_own_permissions(client):
         "cases.view",
         "knowledge.edit",
         "presence.set_own_status",
+        "rsa.view",
         "translation.use",
     ]
 

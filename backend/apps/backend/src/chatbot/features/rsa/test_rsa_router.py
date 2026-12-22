@@ -223,3 +223,73 @@ def test_legacy_incident_without_model_still_lists_and_patches():
     assert rows[0]["vehicle_model"] is None
     assert c.patch(f"/rsa/incidents/{iid}", json={"remarks": "ok"},
                    headers=_headers()).status_code == 200
+
+
+def test_carfix_rsa_fields_search_filters_and_read_only_guard():
+    import asyncio
+    from chatbot.platform.config import get_settings
+
+    settings = get_settings().model_copy(update={"faq_admin_api_key": "test-key"})
+    repo = InMemoryRsaRepository()
+    carfix_id = asyncio.run(
+        repo.upsert_external_incident(
+            "211226-PROEV-46666",
+            source="carfix",
+            incident_date="2026-12-21 12:42:41",
+            status="WORK IN PROGRESS",
+            assigned_to="NEEVITHA SHRI",
+            nature_of_call="BREAKDOWN",
+            cause="BREAKDOWN",
+            service_needed="TOWING - VEHICLE CARRIER",
+            caller_name="MS AJDA HADIRAH",
+            customer_phone="60133735340",
+            vehicle_model="PROTON E.MAS E.MAS 5 PREMIUM",
+            vehicle_no="VRA7486",
+            workshop="CARFIX PERAK SDN. BHD. VPV8863",
+        )
+    )
+    # Second upsert with same external_case_id updates in place instead of duplicating.
+    carfix_id_2 = asyncio.run(
+        repo.upsert_external_incident(
+            "211226-PROEV-46666",
+            source="carfix",
+            incident_date="2026-12-21 12:42:41",
+            status="WORK IN PROGRESS",
+            assigned_to="NEEVITHA SHRI",
+            nature_of_call="BREAKDOWN",
+            cause="BREAKDOWN",
+            service_needed="TOWING - VEHICLE CARRIER",
+            caller_name="MS AJDA HADIRAH",
+            customer_phone="60133735340",
+            vehicle_model="PROTON E.MAS E.MAS 5 PREMIUM",
+            vehicle_no="VRA7486",
+            workshop="CARFIX PERAK SDN. BHD. VPV8863",
+        )
+    )
+    assert carfix_id_2 == carfix_id
+
+    app = FastAPI()
+    app.include_router(build_rsa_router(repo, settings))
+    c = TestClient(app)
+
+    # Search by plate, phone (with +60 prefix), status, and q.
+    by_q = c.get("/rsa/incidents?q=46666", headers=_headers()).json()["incidents"]
+    assert len(by_q) == 1
+    assert by_q[0]["external_case_id"] == "211226-PROEV-46666"
+    assert by_q[0]["workshop"] == "CARFIX PERAK SDN. BHD. VPV8863"
+    assert by_q[0]["source"] == "carfix"
+
+    by_phone = c.get("/rsa/incidents?phone=%2B60133735340", headers=_headers()).json()["incidents"]
+    assert len(by_phone) == 1
+
+    by_status = c.get("/rsa/incidents?status=WORK+IN+PROGRESS", headers=_headers()).json()["incidents"]
+    assert len(by_status) == 1
+
+    no_match = c.get("/rsa/incidents?status=COMPLETED", headers=_headers()).json()["incidents"]
+    assert no_match == []
+
+    # Carfix records are read-only via PATCH / DELETE (409 Conflict).
+    assert c.patch(
+        f"/rsa/incidents/{carfix_id}", json={"remarks": "edit"}, headers=_headers()
+    ).status_code == 409
+    assert c.delete(f"/rsa/incidents/{carfix_id}", headers=_headers()).status_code == 409

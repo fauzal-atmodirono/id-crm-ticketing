@@ -91,6 +91,8 @@ from chatbot.features.chat.case_notes import (
 )
 from chatbot.features.chat.crm_links import case_reply_to, crm_case_link
 from chatbot.features.chat.escalate_dialog_router import _attrs, _one_page_reader
+from chatbot.features.chat.escalation_attachments import AttachmentFetcher
+from chatbot.features.chat.escalation_attachments import collect as collect_attachments
 from chatbot.features.chat.escalation_contacts import agent_display_name, read_agents
 from chatbot.features.chat.escalation_content import build_content, collect_messages
 from chatbot.features.chat.escalation_email import render_forward, render_team_reply
@@ -304,6 +306,7 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
         [str, dict[str, Any], list[tuple[str, bytes, str]]], Coroutine[Any, Any, Any]
     ]
     | None = None,
+    attachment_fetcher: AttachmentFetcher | None = None,
 ) -> APIRouter:
     async def _check_enabled() -> None:  # async: no threadpool hop per request
         if not settings.team_reply_enabled:
@@ -489,13 +492,34 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
                 target_label=_target_label(conv),
                 crm_link=crm_case_link(settings, conv_id),
             )
+            customer_attachments: list[tuple[str, bytes, str]] = []
+            if include_history and attachment_fetcher is not None:
+                manual_bytes = sum(len(blob) for _, blob, _ in attachments)
+                configured = int(getattr(settings, "escalation_attachment_budget_bytes", 0) or 0)
+                cap = configured if configured > 0 else TEAM_REPLY_MAX_TOTAL_BYTES
+                remaining = max(0, min(cap, TEAM_REPLY_MAX_TOTAL_BYTES - manual_bytes))
+                if remaining > 0:
+                    collected, _skipped = await collect_attachments(
+                        attachment_fetcher,
+                        conv_id,
+                        budget_bytes=remaining,
+                        customer_only=True,
+                        infer_mime_from_name=True,
+                    )
+                    seen = {(fname.lower(), len(blob)) for fname, blob, _ in attachments}
+                    for item in collected:
+                        key = (item[0].lower(), len(item[1]))
+                        if key not in seen:
+                            seen.add(key)
+                            customer_attachments.append(item)
+            email_attachments = [*attachments, *customer_attachments]
             accepted = await asyncio.to_thread(
                 email_sender.send,
                 to=to,
                 cc=cc,
                 subject=email.subject,
                 body=email.text,
-                attachments=attachments,
+                attachments=email_attachments,
                 reply_to=reply_to,
                 html=email.html,
             )
@@ -508,7 +532,13 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
             note_body = message
             if attachments:
                 names_line = ", ".join(fname for fname, _, _ in attachments)
-                note_body = f"{message}\n\nAttached ({len(attachments)}): {names_line}"
+                note_body = f"{note_body}\n\nAttached ({len(attachments)}): {names_line}"
+            if customer_attachments:
+                cust_names = ", ".join(fname for fname, _, _ in customer_attachments)
+                note_body = (
+                    f"{note_body}\n\nIncluded customer attachments "
+                    f"({len(customer_attachments)}): {cust_names}"
+                )
             note_payload = build_note(
                 "team_message",
                 note_body,
@@ -530,10 +560,13 @@ def build_team_reply_router(  # noqa: PLR0915 - route factory, nested handlers s
                 conv_id=conv_id,
                 recipients=len(to) + len(cc),
                 attachments=len(attachments),
+                customer_attachments=len(customer_attachments),
             )
             resp: dict[str, Any] = {"sent": True, "to": to, "cc": cc}
             if attachments:
                 resp["attachments"] = [fname for fname, _, _ in attachments]
+            if customer_attachments:
+                resp["customer_attachments"] = [fname for fname, _, _ in customer_attachments]
             return resp
 
     async def _check_forward_enabled() -> None:

@@ -16,8 +16,9 @@ recent evidence is the most relevant to whatever was just escalated.
 
 from __future__ import annotations
 
+import mimetypes
 from typing import Any, Protocol
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import structlog
 
@@ -59,9 +60,16 @@ class ChatwootAttachmentFetcher:
     origin entirely (GCS, S3) where sending it would leak the credential.
     """
 
-    def __init__(self, request: Any, *, timeout: float = 15.0) -> None:
+    def __init__(
+        self,
+        request: Any,
+        *,
+        timeout: float = 15.0,
+        internal_base_url: str | None = None,
+    ) -> None:
         self._request = request
         self._timeout = timeout
+        self._internal_base_url = (internal_base_url or "").rstrip("/")
 
     async def list_messages(self, conv_id: str) -> list[dict[str, Any]]:
         data = await self._request("GET", f"/conversations/{conv_id}/messages", None)
@@ -70,20 +78,39 @@ class ChatwootAttachmentFetcher:
             return list(payload) if isinstance(payload, list) else []
         return list(data) if isinstance(data, list) else []
 
+    def _resolve_download_url(self, url: str) -> str:
+        """Rewrite Chatwoot ActiveStorage redirect URLs onto the internal Docker
+        host when configured, avoiding GCP external-IP hairpinning before
+        following the 302 redirect to GCS signed URLs."""
+        if not self._internal_base_url:
+            return url
+        parsed = urlparse(url)
+        if not parsed.path.startswith("/rails/active_storage/"):
+            return url
+        base = urlparse(self._internal_base_url)
+        if not base.scheme or not base.netloc:
+            return url
+        return urlunparse((base.scheme, base.netloc, parsed.path, parsed.params, parsed.query, ""))
+
     async def download(self, url: str) -> bytes:
         import httpx
 
+        target = self._resolve_download_url(url)
         async with httpx.AsyncClient() as client:
-            res = await client.get(url, timeout=self._timeout, follow_redirects=True)
+            res = await client.get(target, timeout=self._timeout, follow_redirects=True)
             res.raise_for_status()
             return bytes(res.content)
 
 
-def _rows(messages: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+def _rows(
+    messages: list[dict[str, Any]], *, customer_only: bool = False
+) -> list[tuple[int, dict[str, Any]]]:
     """Flatten messages to (created_at, attachment) pairs, newest first."""
     out: list[tuple[int, dict[str, Any]]] = []
     for message in messages or []:
         if not isinstance(message, dict):
+            continue
+        if customer_only and (message.get("private") or message.get("message_type") != 0):
             continue
         try:
             stamp = int(message.get("created_at") or 0)
@@ -96,17 +123,30 @@ def _rows(messages: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
     return out
 
 
-def _mimetype(attachment: dict[str, Any]) -> str:
+def _mimetype(attachment: dict[str, Any], name: str = "", *, infer_from_name: bool = False) -> str:
     """The real MIME type of a Chatwoot attachment, or ``""``.
 
     Chatwoot puts a *category* ("image", "file") in ``file_type`` and the MIME
     type in ``content_type``. Reading ``file_type`` first skipped every real
     photo as "unsupported type image", so only a value containing ``/`` counts.
+    When ``infer_from_name`` is True (used by Reply to dealer & team for
+    Chatwoot payloads that omit ``content_type``), fall back to guessing from
+    the filename or extension.
     """
     for key in ("content_type", "file_type"):
         value = attachment.get(key)
         if isinstance(value, str) and "/" in value:
-            return value
+            return value.split(";", 1)[0].strip().lower()
+    if infer_from_name:
+        if name:
+            guessed, _ = mimetypes.guess_type(name)
+            if guessed:
+                return guessed.lower()
+        ext = attachment.get("extension")
+        if isinstance(ext, str) and ext.strip():
+            guessed, _ = mimetypes.guess_type(f"file.{ext.strip().lstrip('.')}")
+            if guessed:
+                return guessed.lower()
     return ""
 
 
@@ -136,6 +176,8 @@ async def collect(
     *,
     budget_bytes: int,
     allowed: tuple[str, ...] = DEFAULT_ALLOWED,
+    customer_only: bool = False,
+    infer_mime_from_name: bool = False,
 ) -> tuple[list[Attachment], list[str]]:
     """Return ``(attachments, skip_notes)`` for a conversation.
 
@@ -160,9 +202,11 @@ async def collect(
     skipped: list[str] = []
     used = 0
 
-    for index, (_stamp, attachment) in enumerate(_rows(messages), start=1):
+    for index, (_stamp, attachment) in enumerate(
+        _rows(messages, customer_only=customer_only), start=1
+    ):
         name = _name(attachment, index)
-        mimetype = _mimetype(attachment)
+        mimetype = _mimetype(attachment, name=name, infer_from_name=infer_mime_from_name)
         url = attachment.get("data_url") or attachment.get("thumb_url")
 
         if mimetype not in allowed:

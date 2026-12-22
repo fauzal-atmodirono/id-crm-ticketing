@@ -170,3 +170,108 @@ def test_chatwoot_adapter_post_multipart_message_uses_real_async_client(respx_mo
     assert 'name="content_attributes[proton_note_recipients][]"\r\n\r\nb@p.example' in captured["body"]
     assert 'filename="brochure.pdf"' in captured["body"]
     assert "%PDF-1.4 test" in captured["body"]
+
+
+def test_include_history_auto_attaches_customer_images_to_dealer_email_only():
+    class _CustomerAttachmentFetcher:
+        def __init__(self) -> None:
+            self.list_calls = 0
+
+        async def list_messages(self, conv_id: str) -> list[dict[str, Any]]:
+            self.list_calls += 1
+            return [
+                {
+                    "created_at": 10,
+                    "message_type": 0,
+                    "private": False,
+                    "attachments": [
+                        {
+                            "file_type": "image",
+                            "data_url": "https://crm.example/rails/active_storage/blobs/1/no4g-screen.jpg",
+                            "file_size": 7,
+                        }
+                    ],
+                },
+                {
+                    "created_at": 20,
+                    "message_type": 1,
+                    "private": True,
+                    "attachments": [
+                        {
+                            "file_type": "file",
+                            "content_type": "application/pdf",
+                            "data_url": "https://crm.example/internal.pdf",
+                            "file_size": 5,
+                        }
+                    ],
+                },
+            ]
+
+        async def download(self, url: str) -> bytes:
+            return b"IMGDATA" if "no4g-screen" in url else b"%PDF-"
+
+    fx = Effects()
+    cw = FakeChatwoot(fx, _conv())
+    sender = FakeSender(fx, accept=True)
+    validator = AsyncMock()
+    validator.resolve_identity.return_value = (17, False)
+    repo = AsyncMock()
+    repo.permissions_for_user.return_value = {"cases.manage"}
+    repo.effective_scope.return_value = Scope()
+    fetcher = _CustomerAttachmentFetcher()
+
+    async def fake_multipart(conv_id: str, payload: dict[str, Any], atts: list[tuple[str, bytes, str]]):
+        fx.items.append(("multipart_note", conv_id, payload, [n for n, _, _ in atts]))
+        return {"id": 999}
+
+    app = FastAPI()
+    app.include_router(
+        build_team_reply_router(
+            chatwoot_request=cw.request,
+            settings=_settings(),
+            email_sender=sender,  # type: ignore[arg-type]
+            pic_store=FakePicStore(),  # type: ignore[arg-type]
+            dealer_store=FakeDealerStore(),  # type: ignore[arg-type]
+            repo=repo,
+            validator=validator,
+            post_note_with_attachments=fake_multipart,
+            attachment_fetcher=fetcher,
+        )
+    )
+    client = TestClient(app)
+
+    # 1. include_history=true -> auto-attaches customer photo to dealer email,
+    #    excludes private note PDF, and uploads ONLY agent's manual file to note.
+    res = client.post(
+        _URL,
+        headers=_AUTH,
+        data={"to": ["pj@d.example"], "message": "Please check", "include_history": "true"},
+        files=[("files", ("brochure.pdf", b"%PDF-1.4", "application/pdf"))],
+    )
+    assert res.status_code == 200
+    assert res.json() == {
+        "sent": True,
+        "to": ["pj@d.example"],
+        "cc": [],
+        "attachments": ["brochure.pdf"],
+        "customer_attachments": ["no4g-screen.jpg"],
+    }
+    assert [(n, m) for n, _, m in fx.sends()[0]["attachments"]] == [
+        ("brochure.pdf", "application/pdf"),
+        ("no4g-screen.jpg", "image/jpeg"),
+    ]
+    mp_notes = [i for i in fx.items if i[0] == "multipart_note"]
+    assert mp_notes[0][3] == ["brochure.pdf"]
+    assert "Included customer attachments (1): no4g-screen.jpg" in mp_notes[0][2]["content"]
+
+    # 2. include_history=false -> does NOT fetch or attach customer images.
+    before_calls = fetcher.list_calls
+    res2 = client.post(
+        _URL,
+        headers=_AUTH,
+        json={"to": ["pj@d.example"], "message": "Quick note", "include_history": False},
+    )
+    assert res2.status_code == 200
+    assert "customer_attachments" not in res2.json()
+    assert fetcher.list_calls == before_calls
+    assert fx.sends()[1]["attachments"] == []

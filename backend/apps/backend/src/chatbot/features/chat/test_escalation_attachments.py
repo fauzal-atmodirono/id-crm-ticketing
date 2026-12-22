@@ -326,3 +326,64 @@ async def test_category_only_file_type_is_not_mistaken_for_a_mime_type():
     att = {"file_type": "image", "data_url": "https://crm.example/x.jpg", "file_size": 10}
     files, skipped = await collect(_fetcher_with([att], blob=b"x"), "335", budget_bytes=10_000)
     assert files == [] and skipped == ["x.jpg (unsupported type unknown)"]
+
+
+async def test_customer_only_skips_private_and_outgoing_and_infers_mime_when_enabled():
+    from chatbot.features.chat.escalation_attachments import ChatwootAttachmentFetcher
+
+    fetcher = _Fetcher(
+        messages=[
+            {
+                "created_at": 1,
+                "message_type": 0,
+                "private": False,
+                "attachments": [
+                    {
+                        "file_type": "image",
+                        "data_url": "https://proton.crm.example/rails/active_storage/blobs/abc/bumper.jpg",
+                        "file_size": 5,
+                    }
+                ],
+            },
+            {
+                "created_at": 2,
+                "message_type": 1,
+                "private": True,
+                "attachments": [_att("priv", "secret.pdf", "application/pdf", size=5)],
+            },
+            {
+                "created_at": 3,
+                "message_type": 1,
+                "private": False,
+                "attachments": [_att("out", "brochure.pdf", "application/pdf", size=5)],
+            },
+        ],
+        blobs={
+            "https://proton.crm.example/rails/active_storage/blobs/abc/bumper.jpg": b"JPG12",
+            "priv": b"%PDF1",
+            "out": b"%PDF2",
+        },
+    )
+    files, skipped = await collect(
+        fetcher,
+        "555",
+        budget_bytes=10_000,
+        customer_only=True,
+        infer_mime_from_name=True,
+    )
+    assert files == [("bumper.jpg", b"JPG12", "image/jpeg")]
+    assert skipped == []
+
+    cw_fetcher = ChatwootAttachmentFetcher(
+        None, internal_base_url="http://proton-chatwoot-rails:3000"
+    )
+    assert (
+        cw_fetcher._resolve_download_url(
+            "https://proton.crm.example/rails/active_storage/blobs/redirect/tok/bumper.jpg"
+        )
+        == "http://proton-chatwoot-rails:3000/rails/active_storage/blobs/redirect/tok/bumper.jpg"
+    )
+    assert (
+        cw_fetcher._resolve_download_url("https://storage.googleapis.com/bucket/bumper.jpg")
+        == "https://storage.googleapis.com/bucket/bumper.jpg"
+    )

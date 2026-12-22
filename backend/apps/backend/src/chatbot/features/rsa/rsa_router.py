@@ -21,7 +21,7 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -31,7 +31,7 @@ from chatbot.features.authz.data_scope import (
     build_scope_dependency,
     require_unrestricted,
 )
-from chatbot.features.authz.deps import require_permission
+from chatbot.features.authz.deps import require_any_permission, require_permission
 from chatbot.features.metrics.export import spreadsheet_safe
 from chatbot.features.privacy.access import PiiPolicy, build_pii_dependency
 
@@ -63,6 +63,16 @@ class _IncidentRequest(BaseModel):
     late_reason: str | None = None
     remarks: str | None = None
     created_by: str | None = None
+    external_case_id: str | None = None
+    source: str | None = None
+    status: str | None = None
+    assigned_to: str | None = None
+    nature_of_call: str | None = None
+    service_needed: str | None = None
+    caller_name: str | None = None
+    workshop: str | None = None
+    external_url: str | None = None
+    synced_at: datetime | None = None
 
 
 class _IncidentUpdateRequest(BaseModel):
@@ -81,11 +91,88 @@ class _IncidentUpdateRequest(BaseModel):
     total_km: int | None = None
     late_reason: str | None = None
     remarks: str | None = None
+    status: str | None = None
+    assigned_to: str | None = None
+    nature_of_call: str | None = None
+    service_needed: str | None = None
+    caller_name: str | None = None
+    workshop: str | None = None
+
+
+def _digits(value: str | None) -> str:
+    return "".join(ch for ch in (value or "") if ch.isdigit())
+
+
+def _matches_filters(
+    row: Any,
+    *,
+    q: str | None = None,
+    status: str | None = None,
+    phone: str | None = None,
+    plate: str | None = None,
+    source: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> bool:
+    if status and (getattr(row, "status", None) or "").strip().lower() != status.strip().lower():
+        return False
+    if source and (getattr(row, "source", None) or "manual").strip().lower() != source.strip().lower():
+        return False
+    if phone:
+        needle = _digits(phone)
+        hay = _digits(getattr(row, "customer_phone", None))
+        if not needle or not hay:
+            return False
+        # Match either full digits or last 8+ digits so +6013... matches 013...
+        tail = needle[-8:] if len(needle) >= 8 else needle
+        if needle not in hay and tail not in hay:
+            return False
+    if plate:
+        pneedle = plate.strip().lower().replace(" ", "")
+        phay = (getattr(row, "vehicle_no", None) or "").strip().lower().replace(" ", "")
+        if pneedle not in phay:
+            return False
+    if date_from:
+        row_date = str(getattr(row, "incident_date", "") or "")[:10]
+        if row_date and row_date < date_from[:10]:
+            return False
+    if date_to:
+        row_date = str(getattr(row, "incident_date", "") or "")[:10]
+        if row_date and row_date > date_to[:10]:
+            return False
+    if q:
+        needle = q.strip().lower()
+        fields = (
+            getattr(row, "external_case_id", None),
+            getattr(row, "id", None),
+            getattr(row, "vehicle_no", None),
+            getattr(row, "vehicle_model", None),
+            getattr(row, "customer_phone", None),
+            getattr(row, "caller_name", None),
+            getattr(row, "assigned_to", None),
+            getattr(row, "nature_of_call", None),
+            getattr(row, "cause", None),
+            getattr(row, "service_needed", None),
+            getattr(row, "workshop", None),
+            getattr(row, "status", None),
+            getattr(row, "remarks", None),
+        )
+        if not any(needle in str(val).lower() for val in fields if val):
+            return False
+    return True
 
 
 def build_rsa_router(repo, settings, authz_repo=None, validator=None) -> APIRouter:
     router = APIRouter()
-    guard = Depends(
+    read_guard = Depends(
+        require_any_permission(
+            ("rsa.view", "sla.manage"),
+            repo=authz_repo,
+            validator=validator,
+            settings=settings,
+        )
+    )
+    write_guard = Depends(
         require_permission("sla.manage", repo=authz_repo, validator=validator, settings=settings)
     )
 
@@ -133,9 +220,19 @@ def build_rsa_router(repo, settings, authz_repo=None, validator=None) -> APIRout
             "late_reason": row.late_reason,
             "remarks": row.remarks,
             "created_by": row.created_by,
+            "external_case_id": getattr(row, "external_case_id", None),
+            "source": getattr(row, "source", None) or "manual",
+            "status": getattr(row, "status", None),
+            "assigned_to": getattr(row, "assigned_to", None),
+            "nature_of_call": getattr(row, "nature_of_call", None) or row.cause,
+            "service_needed": getattr(row, "service_needed", None),
+            "caller_name": getattr(row, "caller_name", None),
+            "workshop": getattr(row, "workshop", None) or row.arrived_location,
+            "external_url": getattr(row, "external_url", None),
+            "synced_at": getattr(row, "synced_at", None),
         }
 
-    @router.post("/rsa/incidents", dependencies=[guard])
+    @router.post("/rsa/incidents", dependencies=[write_guard])
     async def create_incident(
         payload: _IncidentRequest,
         scope: Scope = Depends(data_scope),
@@ -149,21 +246,43 @@ def build_rsa_router(repo, settings, authz_repo=None, validator=None) -> APIRout
         )
         return {"id": incident_id, "status": "created"}
 
-    @router.get("/rsa/incidents", dependencies=[guard])
+    @router.get("/rsa/incidents", dependencies=[read_guard])
     async def list_incidents(
-        scope: Scope = Depends(data_scope), pii: PiiPolicy = Depends(pii_policy)
+        q: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        phone: str | None = Query(default=None),
+        plate: str | None = Query(default=None),
+        source: str | None = Query(default=None),
+        date_from: str | None = Query(default=None),
+        date_to: str | None = Query(default=None),
+        scope: Scope = Depends(data_scope),
+        pii: PiiPolicy = Depends(pii_policy),
     ) -> dict[str, Any]:
         rows = apply_scope(await repo.list_incidents(), scope, _dims)
-        return {"incidents": [pii.apply(_incident_dict(r)) for r in rows]}
+        filtered = [
+            r
+            for r in rows
+            if _matches_filters(
+                r,
+                q=q,
+                status=status,
+                phone=phone,
+                plate=plate,
+                source=source,
+                date_from=date_from,
+                date_to=date_to,
+            )
+        ]
+        return {"incidents": [pii.apply(_incident_dict(r)) for r in filtered]}
 
-    @router.get("/rsa/incidents/aggregate", dependencies=[guard])
+    @router.get("/rsa/incidents/aggregate", dependencies=[read_guard])
     async def aggregate(scope: Scope = Depends(data_scope)) -> dict[str, Any]:
         # Computed over every incident in the store: no way to narrow it.
         require_unrestricted(scope, "The RSA aggregate")
         agg = await repo.aggregate()
         return asdict(agg)
 
-    @router.get("/rsa/incidents/export", dependencies=[guard])
+    @router.get("/rsa/incidents/export", dependencies=[read_guard])
     async def export_csv(
         format: str = "csv",
         scope: Scope = Depends(data_scope),
@@ -192,7 +311,7 @@ def build_rsa_router(repo, settings, authz_repo=None, validator=None) -> APIRout
             headers={"Content-Disposition": "attachment; filename=rsa-incidents.csv"},
         )
 
-    @router.get("/rsa/incidents/{incident_id}", dependencies=[guard])
+    @router.get("/rsa/incidents/{incident_id}", dependencies=[read_guard])
     async def get_incident(
         incident_id: str,
         scope: Scope = Depends(data_scope),
@@ -203,7 +322,7 @@ def build_rsa_router(repo, settings, authz_repo=None, validator=None) -> APIRout
             raise HTTPException(status_code=404, detail="Not found")
         return pii.apply(_incident_dict(row))
 
-    @router.patch("/rsa/incidents/{incident_id}", dependencies=[guard])
+    @router.patch("/rsa/incidents/{incident_id}", dependencies=[write_guard])
     async def update_incident(
         incident_id: str,
         payload: _IncidentUpdateRequest,
@@ -214,9 +333,14 @@ def build_rsa_router(repo, settings, authz_repo=None, validator=None) -> APIRout
         # Omitted/null leaves the stored model alone; a sent blank would erase it.
         if "vehicle_model" in fields:
             fields["vehicle_model"] = _require_vehicle_model(fields["vehicle_model"])
-        current = None
-        if not scope.unrestricted or pii.masked:
-            current = await repo.get_incident(incident_id)
+        current = await repo.get_incident(incident_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        if (getattr(current, "source", None) or "manual") == "carfix":
+            raise HTTPException(
+                status_code=409,
+                detail="Carfix-synced RSA records are read-only and must be edited in Carfix CRM",
+            )
         if not scope.unrestricted:
             if not _visible(current, scope):
                 raise HTTPException(status_code=404, detail="Not found")
@@ -232,12 +356,18 @@ def build_rsa_router(repo, settings, authz_repo=None, validator=None) -> APIRout
             raise HTTPException(status_code=404, detail="Not found")
         return {"id": incident_id, "status": "updated"}
 
-    @router.delete("/rsa/incidents/{incident_id}", dependencies=[guard])
+    @router.delete("/rsa/incidents/{incident_id}", dependencies=[write_guard])
     async def delete_incident(
         incident_id: str, scope: Scope = Depends(data_scope)
     ) -> dict[str, str]:
-        if not scope.unrestricted and not _visible(await repo.get_incident(incident_id), scope):
+        current = await repo.get_incident(incident_id)
+        if current is None or (not scope.unrestricted and not _visible(current, scope)):
             raise HTTPException(status_code=404, detail="Not found")
+        if (getattr(current, "source", None) or "manual") == "carfix":
+            raise HTTPException(
+                status_code=409,
+                detail="Carfix-synced RSA records are read-only and cannot be deleted here",
+            )
         if not await repo.delete_incident(incident_id):
             raise HTTPException(status_code=404, detail="Not found")
         return {"id": incident_id, "status": "deleted"}

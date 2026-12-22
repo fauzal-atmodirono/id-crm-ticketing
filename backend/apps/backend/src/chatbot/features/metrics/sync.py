@@ -468,5 +468,14 @@ def run_sync(
         )
 
     (load or load_conversations)(settings, rows)
+    if load is None:
+        try:
+            from chatbot.features.metrics.operational_sync import (
+                sync_operational_tables_to_bigquery,
+            )
+
+            sync_operational_tables_to_bigquery(settings)
+        except Exception as exc:
+            _log.warning("operational_bq_sync_failed", error=str(exc))
     _log.info("metrics_sync_done", conversations=len(conversations), rows=len(rows))
     return {"conversations": len(conversations), "rows": len(rows)}

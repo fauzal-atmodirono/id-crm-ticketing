@@ -46,6 +46,11 @@ dev = [
   "aiosqlite>=0.20",
 ]
 
+[tool.uv]
+# Transitive dependency floor via google-adk: remediates CVE-2026-96760 (>=1.9.0)
+# and CVE-2026-114616 / GHSA-8m4g-j4wp-wgcg (>=1.9.1).
+constraint-dependencies = ["authlib>=1.9.1"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/chatbot"]
 

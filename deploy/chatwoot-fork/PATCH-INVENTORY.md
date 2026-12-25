@@ -2,7 +2,7 @@
 
 **22 patches**, applied in shell-glob (numeric) order by
 `deploy/chatwoot-fork/Dockerfile` at image build time. Pinned upstream:
-**v4.20.3** (`UPSTREAM_VERSION`).
+**v4.21.0** (`UPSTREAM_VERSION`).
 
 > **This file is generated.** Run `./rebase.sh --inventory` to regenerate it
 > after adding a patch. Every column below is read out of the patch files
